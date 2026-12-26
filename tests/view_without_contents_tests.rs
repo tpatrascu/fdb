@@ -110,16 +110,11 @@ fn rows_of(session: &mut SqlSession, sql: &str) -> Sum {
 /// The rows of `query` in a transaction, and the commit that it reads at.
 fn snapshot(db: &Arc<Database>, user: Option<&str>, query: &str) -> (u64, Sum) {
     let mut session = session(db, user);
-    loop {
-        let before = db.latest_commit_ts();
-        session.execute("BEGIN").unwrap();
-        let exact = db.latest_commit_ts() == before;
-        let rows = exact.then(|| rows_of(&mut session, query));
-        session.execute("ROLLBACK").unwrap();
-        if let Some(rows) = rows {
-            return (before, rows);
-        }
-    }
+    session.execute("BEGIN").unwrap();
+    let read_ts = session.read_ts().unwrap();
+    let rows = rows_of(&mut session, query);
+    session.execute("COMMIT").unwrap();
+    (read_ts, rows)
 }
 
 fn stats(db: &Database, view: &str) -> fdb::ViewMemoryStats {
@@ -610,6 +605,39 @@ fn random_changes_equal_those_of_an_ordinary_view_without_group_commit() {
     same_changes_as_an_ordinary_view(false);
 }
 
+#[test]
+fn a_session_tells_the_commit_that_its_transaction_reads() {
+    let db = store("nc_read_ts", grouping(true));
+    db.sql("CREATE USER app; GRANT SELECT ON tasks TO app");
+    let mut app = session(&db, Some("app"));
+    assert_eq!(app.read_ts(), None);
+    app.execute("BEGIN").unwrap();
+    let first = app.read_ts().unwrap();
+    assert_eq!(first, db.latest_commit_ts());
+
+    // It stays, with commits of others and after a statement that fails.
+    db.sql(&insert(0..3));
+    app.execute("SELECT 1 / 0").unwrap_err();
+    assert_eq!(app.read_ts(), Some(first));
+    assert!(rows_of(&mut app, "SELECT id FROM tasks").is_empty());
+    app.execute("COMMIT").unwrap();
+    assert_eq!(app.read_ts(), None);
+
+    // Its own changes get a commit of their own, later.
+    let mut host = session(&db, None);
+    host.execute("BEGIN").unwrap();
+    let second = host.read_ts().unwrap();
+    assert!(second > first);
+    host.execute(&insert(3..4)).unwrap();
+    assert_eq!(host.read_ts(), Some(second));
+    host.execute("COMMIT").unwrap();
+    assert!(db.latest_commit_ts() > second);
+    host.execute("BEGIN").unwrap();
+    assert_eq!(host.read_ts(), Some(db.latest_commit_ts()));
+    host.execute("ROLLBACK").unwrap();
+    assert_eq!(host.read_ts(), None);
+}
+
 /// Opening at any moment, then a query and the changes after it give the rows of every later
 /// query.
 #[test]
@@ -655,8 +683,9 @@ fn a_query_and_the_changes_after_it_equal_every_later_query() {
                             assert!(read_ts >= position);
                             let mut pending = Vec::new();
                             for _ in 0..5 {
-                                // Everything up to this commit is there now.
                                 let (later, expected) = snapshot(db, Some("app"), OPEN);
+                                // Waits until all readers have the changes up to it.
+                                assert!(db.latest_commit_ts() >= later);
                                 pending.extend(changes(&mut reader).unwrap());
                                 let after = pending.iter().position(|(ts, _)| *ts > later);
                                 let rest = pending.split_off(after.unwrap_or(pending.len()));

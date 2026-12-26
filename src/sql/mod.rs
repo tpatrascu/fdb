@@ -124,6 +124,15 @@ impl SqlSession {
         self.active_txn.is_some()
     }
 
+    /// The latest commit that the open transaction sees, besides its own changes. `None` outside
+    /// of a transaction, where every statement reads at a commit of its own.
+    ///
+    /// A query in the transaction and all changes of a [view reader](Self::open_view_cdc_reader)
+    /// with a later `commit_ts` together are the current state.
+    pub fn read_ts(&self) -> Option<u64> {
+        self.active_txn.as_ref().map(|txn| txn.read_ts())
+    }
+
     #[cfg(test)]
     pub(crate) fn active_txn_mut(&mut self) -> Option<&mut OwnedTransaction> {
         self.active_txn.as_mut()

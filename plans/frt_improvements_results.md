@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test), [FI-23](#24-fi-23--finished-transactions-are-forgotten) and [FI-24](#25-fi-24--rights-have-a-version-for-each-user), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test), [FI-23](#24-fi-23--finished-transactions-are-forgotten), [FI-24](#25-fi-24--rights-have-a-version-for-each-user) and [FI-25](#26-fi-25--a-session-tells-its-version), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1696,3 +1696,23 @@ A view that is dropped takes the rights to it along. That does not count as a ch
 ### Difference from the proposal
 
 Readers of views, slots and subscriptions still look at the common version first. If it has changed, they compare what their user reads, as before. So a change for somebody else never ended them.
+
+## 26. FI-25 — A session tells its version
+
+`SqlSession::read_ts()` returns the latest commit that the open transaction sees, and `None` outside of a transaction. [The Rust API](../docs/RUST_API.md#follow-a-view-without-contents) shows how to combine a query with the changes of a view this way, without a loop around `BEGIN`.
+
+`latest_commit_ts()` is still needed to learn that a reader has all changes up to a commit. It waits until they have been handed out, and `read_ts()` does not. The documentation says so.
+
+### Tests
+
+- **`a_query_and_the_changes_after_it_equal_every_later_query`** now uses `read_ts()`: two threads write, three combine queries with changes, and each result has to equal a later query.
+- **`a_session_tells_the_commit_that_its_transaction_reads`** checks the value next to commits of others, after a failed statement, and before and after a transaction.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| `view_without_contents_tests` and `docs_tests` | 20 passed |
+| `cargo clippy --all-targets` and `cargo fmt --check` | No warnings |
+
+The method only reads a value and nothing else calls it, so all tests run again together with FI-26.

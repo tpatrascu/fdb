@@ -861,6 +861,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `new` | `(db: Arc<Database>) -> Self` | Create a new autocommit SQL session. |
 | `db` | `(&self) -> &Arc<Database>` | Borrow the underlying `Arc<Database>`. |
 | `in_transaction` | `(&self) -> bool` | `true` when an explicit `BEGIN` transaction is open. |
+| `read_ts` | `(&self) -> Option<u64>` | The latest commit that the open transaction sees, besides its own changes. `None` outside of a transaction. [Combines a query with the changes of a view](#follow-a-view-without-contents). |
 | `set_user` | `(&mut self, user: Option<&str>) -> Result<()>` | Run the following calls with the rights of a user, or without limits for `None`. See [below](#sessions-with-a-user). |
 | `user` | `(&self) -> Option<&str>` | The user that calls run as. |
 | `set_cancel_token` | `(&mut self, token: Option<CancelToken>)` | Lets another thread [cancel](#cancel-a-statement) the following calls. |
@@ -964,15 +965,8 @@ A view with [`contents = none`](SQL.md#views-without-contents) has no snapshot. 
 
 ```rust
 let mut reader = session.open_view_cdc_reader("open_tasks")?;
-// Read at a known commit.
-let read_ts = loop {
-    let before = db.latest_commit_ts();
-    session.execute("BEGIN")?;
-    if db.latest_commit_ts() == before {
-        break before;
-    }
-    session.execute("ROLLBACK")?;
-};
+session.execute("BEGIN")?;
+let read_ts = session.read_ts().expect("BEGIN has succeeded");
 show(session.execute("SELECT id, title FROM tasks WHERE list = 3 AND NOT done")?);
 session.execute("COMMIT")?;
 
@@ -987,7 +981,7 @@ while let Some(mut change) = reader.next_batch_blocking(None)? {
 ```
 
 - **Open the reader before the transaction.** The transaction then never reads at a commit before `position()`, so no change is missing between the two.
-- **Once `latest_commit_ts()` has returned a commit, `next_batch` finds all changes up to it.** So the shown rows are complete up to this commit when `next_batch` returns `None`.
+- **Once `latest_commit_ts()` has returned a commit, `next_batch` finds all changes up to it.** So the shown rows are complete up to this commit when `next_batch` returns `None`. `read_ts()` does not wait for the readers like this: right after `BEGIN`, a change that the query sees may still be on its way.
 - **After any error of the reader, start again** with a new reader and a new query. After `ViewEvicted`, also drop the view and create it again.
 - **It works for every `REFRESH SYNC` view,** and the rights are the same as [above](#follow-a-view-with-the-rights-of-a-user).
 
