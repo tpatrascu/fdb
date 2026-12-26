@@ -9,6 +9,7 @@
 //! | `merge` | The slowest of many commits, when views merge their runs, and reads in between (FI-10) |
 //! | `step` | A commit that makes one view compute much (FI-2) |
 //! | `changes` | Creating views with `contents = none`, and commits with 1 to 100 of them (FI-19) |
+//! | `skip` | Commits that change no row of 0 to 500 views (FI-26) |
 //! | `create` | How long creating an expensive view takes, and cancelling that (FI-3) |
 //! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
 //! | `index` | Building an index that is larger than the buffer pool, and the checkpoint after it (FI-18) |
@@ -40,13 +41,14 @@ const RAM: u64 = 1 << 30;
 /// and used 0.5 GiB of memory.
 const DISK_PER_ROW: u64 = 2 << 10;
 const RAM_PER_ROW: u64 = 1 << 10;
-const PARTS: [&str; 10] = [
+const PARTS: [&str; 11] = [
     "views",
     "pool",
     "limit",
     "merge",
     "step",
     "changes",
+    "skip",
     "create",
     "maintenance",
     "index",
@@ -118,6 +120,9 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
     }
     if wanted("changes") {
         changes(dir, rows.unwrap_or(1_000_000) as usize)?;
+    }
+    if wanted("skip") {
+        skip(dir)?;
     }
     if wanted("create") {
         create(dir, rows.unwrap_or(1_000) as usize)?;
@@ -578,6 +583,57 @@ fn changes(dir: &Path, rows: usize) -> Result<()> {
             }
             for (kind, _, _, times) in kinds {
                 let name = format!("{count} views {kind}, {changed} rows per commit");
+                times.into_iter().collect::<Times>().print(&name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// All commits change rows of list 0. The views read one of the other lists each, or the same
+/// lists with a condition that every view has to check for itself.
+fn skip(dir: &Path) -> Result<()> {
+    const ROWS: usize = 20_000;
+    title("Commits that change no row of the views, table with 20,000 rows");
+    times_header();
+    let columns = "(id BIGINT PRIMARY KEY, list BIGINT NOT NULL, title VARCHAR NOT NULL)";
+    for changed in [1, 2000] {
+        for (condition, counts) in [
+            ("list = ", &[0, 1, 10, 100, 500][..]),
+            ("list + 0 = ", &[1, 10, 100, 500]),
+        ] {
+            for &count in counts {
+                let path = dir.join("skip");
+                _ = std::fs::remove_dir_all(&path);
+                let db = Arc::new(Database::open(&path, config())?);
+                let mut session = SqlSession::new(Arc::clone(&db));
+                session.execute(&format!("CREATE TABLE tasks {columns}"))?;
+                session.execute(&format!(
+                    "INSERT INTO tasks SELECT i, 0, 'title ' || i
+                     FROM generate_series(0, {}) AS s(i)",
+                    ROWS - 1
+                ))?;
+                for k in 1..=count {
+                    session.execute(&format!(
+                        "CREATE MATERIALIZED VIEW v{k} IN MEMORY (contents = none, limit_bytes = 4194304)
+                         AS SELECT id, title FROM tasks WHERE {condition}{k}"
+                    ))?;
+                }
+                let commits = if changed == 1 { 2000 } else { 30 };
+                let mut times = Vec::new();
+                for i in 0..commits {
+                    let first = i * changed * 7 % (ROWS - changed);
+                    session.execute("BEGIN")?;
+                    session.execute(&format!(
+                        "UPDATE tasks SET title = 'new {i}' WHERE id BETWEEN {first} AND {}",
+                        first + changed - 1
+                    ))?;
+                    // The update is the same for all.
+                    let start = Instant::now();
+                    session.execute("COMMIT")?;
+                    times.push(start.elapsed());
+                }
+                let name = format!("{count} views `{condition}k`, {changed} rows per commit");
                 times.into_iter().collect::<Times>().print(&name);
             }
         }

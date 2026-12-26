@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test), [FI-23](#24-fi-23--finished-transactions-are-forgotten), [FI-24](#25-fi-24--rights-have-a-version-for-each-user) and [FI-25](#26-fi-25--a-session-tells-its-version), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), [FI-22](#23-fi-22--random-sql-as-a-permanent-test), [FI-23](#24-fi-23--finished-transactions-are-forgotten), [FI-24](#25-fi-24--rights-have-a-version-for-each-user), [FI-25](#26-fi-25--a-session-tells-its-version) and [FI-26](#27-fi-26--views-that-a-change-does-not-concern-are-skipped), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1716,3 +1716,57 @@ Readers of views, slots and subscriptions still look at the common version first
 | `cargo clippy --all-targets` and `cargo fmt --check` | No warnings |
 
 The method only reads a value and nothing else calls it, so all tests run again together with FI-26.
+
+## 27. FI-26 — Views that a change does not concern are skipped
+
+If a view only reads rows with `column = constant`, a commit whose rows all have other values there no longer calls it. Which conditions count is in [the documentation](../docs/SQL.md#many-views-on-one-table).
+
+- **When the view is created,** its circuit collects these conditions for each scan of a table. They count only if the filter is certain to discard the row without an error.
+- **For each table, there is a map** from a column and a value to the views. A commit looks up the values in its old and new rows. Views without such a condition are called for every commit, as before.
+- **If a view has several conditions, the one that the fewest other views share is used.** All queries of an app have the condition of its rights in common, and it would not tell them apart.
+- **Whether other views read a view** is looked up as well now. Before, a commit went through all views for each view it called.
+
+### Measurements
+
+Commits that change no row of the views, `live-view-bench skip`. Milliseconds, median and p99, each the middle of three runs that alternated between before and after. Release build, no disk sync:
+
+| Views | 1 row before | 1 row after | 2,000 rows before | 2,000 rows after |
+| --- | --- | --- | --- | --- |
+| 0 | 0.012 and 0.029 | 0.012 and 0.030 | 0.23 and 0.38 | 0.22 and 0.34 |
+| 1 | 0.025 and 0.051 | 0.017 and 0.036 | 2.2 and 3.3 | 2.1 and 3.3 |
+| 10 | 0.054 and 0.090 | 0.017 and 0.039 | 2.3 and 3.5 | 2.1 and 3.1 |
+| 100 | 0.37 and 0.55 | **0.017 and 0.038** | 3.0 and 4.7 | **1.9 and 3.1** |
+| 500 | 2.5 and 3.9 | **0.016 and 0.036** | 7.2 and 10.8 | **1.7 and 2.6** |
+
+100 or 500 views together cost 0.005 ms for one row. The target was 0.05 ms.
+
+Views whose condition does not qualify (`list + 0 = k`) take as long as before:
+
+| Views | 1 row before | 1 row after | 2,000 rows before | 2,000 rows after |
+| --- | --- | --- | --- | --- |
+| 1 | 0.027 | 0.030 | 2.1 | 2.1 |
+| 10 | 0.061 | 0.063 | 2.4 | 2.3 |
+| 100 | 0.43 | 0.44 | 3.6 | 3.5 |
+| 500 | 2.8 | 2.2 | 9.6 | 9.0 |
+
+**With 2,000 rows, 1.5 to 2 ms remain as soon as a table has any view.** That is the time to combine the old and new versions of the rows, which happens before the map is asked. It does not depend on the number of views.
+
+### Tests
+
+- **`src/db/tests/skipped_views.rs`** has a table of conditions, and which changes each has to see, with and without group commit. It covers rights, joins of a table with itself, views on views, `NULL`, rows that move, filters that fail, and columns that were added later.
+- **Random transactions of three threads, while views are created and dropped.** Each view has a twin whose condition cannot be looked up. Both delivered the same changes, and had the rows of their query after each round: about 23,000 changes with three seeds.
+- **Every pair of types** is compared with what the filter says about it, next to the code.
+- **Thirteen mistakes were built in on purpose,** such as ignoring the old rows. Each is noticed, three of them only after tests were added or made stricter.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates | 1,908 passed, 11 ignored. One failed, the same as for FI-23, and passes in a build without optimisation. Two tests of the map were added afterwards and pass too |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+### Limits
+
+- **Only `=` with a constant counts,** not `IN`, ranges or `OR`.
+- **Floating-point columns never count,** because the filter tells `0.0` and `-0.0` apart and the map would have to as well.

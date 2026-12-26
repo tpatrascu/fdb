@@ -1279,7 +1279,7 @@ CREATE MATERIALIZED VIEW hot IN MEMORY (limit_step_ms = 50) AS
     SELECT a.id, b.id AS other FROM t a JOIN t b ON a.n < b.n;
 ```
 
-A commit computes the changes of every `REFRESH SYNC` view of its tables. Until that is done, other commits to these tables wait. `limit_step_ms` bounds the time that one view may take for this in one commit.
+A commit computes the changes of every `REFRESH SYNC` view of its tables, except for those [that it cannot concern](#many-views-on-one-table). Until that is done, other commits to these tables wait. `limit_step_ms` bounds the time that one view may take for this in one commit.
 
 - **A view that needs more is evicted,** like one that outgrows its memory. The commit succeeds, usually a few milliseconds after the limit. `Error::ViewEvicted` has the reason `EvictionReason::TooSlow`.
 - **It counts the computing time of the committing thread.** A busy or suspended computer does not make a view slow. If a commit tries a view more than once, all attempts share the limit.
@@ -1289,6 +1289,23 @@ A commit computes the changes of every `REFRESH SYNC` view of its tables. Until 
 - **Creating the view is limited only at its end.** Commits go on while it reads its input. Then it catches up with the last commits, and others wait for that. If this takes longer than the limit, it lets them go on and tries again. After three times, `CREATE` fails with `Error::ViewTooSlow`.
 - **`REFRESH ASYNC` views have no such limit,** because no commit waits for them. Setting one is an error, and the default does not apply to them.
 - **Time limits need Linux or Android.** On other systems, a limit fails with `Error::Unsupported`.
+
+### Many views on one table
+
+A commit does not compute views that read only rows with another value in some column. So a view for each list costs a commit next to nothing, except for the lists that it changes:
+
+```sql
+CREATE MATERIALIZED VIEW list_3 IN MEMORY AS SELECT id, title FROM tasks WHERE list = 3 AND NOT done;
+CREATE MATERIALIZED VIEW list_4 IN MEMORY AS SELECT id, title FROM tasks WHERE list = 4 AND NOT done;
+```
+
+- **The condition must be `column = constant`,** alone or connected to others by `AND`. One is enough. Conditions of [rights](#users-and-rights) count as well.
+- **The column can have any type except a floating-point number or an array.** For a number, the constant must be an integer.
+- **If the view reads the table more than once,** as in a join with itself, each of these needs such a condition.
+- **A row that moves from one list to another** concerns the views of both.
+- **`>`, `IN`, `OR` or an expression such as `list + 0 = 3` do not count,** and neither does a condition behind another one that can fail, such as `1 / n > 0`. Every commit to the table computes such a view.
+
+This holds for `REFRESH SYNC` views. If all lists can share one view, that is still better, because it also saves the memory.
 
 ### Delete unused views
 

@@ -184,7 +184,7 @@ By default, each [in-memory view](SQL.md#in-memory-views) claims its whole `limi
 
 ### Time for the Views of a User
 
-A commit computes all `REFRESH SYNC` views of its tables, one after the other. `limit_step_ms` bounds each of them, but 100 views that each take 10 ms still make every commit take a second. `in_memory_view_user_limit_step_ms` bounds what the in-memory views of one [user](SQL.md#users-and-rights) take together:
+A commit computes all `REFRESH SYNC` views of its tables [that it can concern](SQL.md#many-views-on-one-table), one after the other. `limit_step_ms` bounds each of them, but 100 views that each take 10 ms still make every commit take a second. `in_memory_view_user_limit_step_ms` bounds what the in-memory views of one [user](SQL.md#users-and-rights) take together:
 
 - **Once the time is used up, the view that is being computed is evicted,** and so is each view of the user that the commit has not reached yet. A commit computes older views first, so usually these stay. The reason is `EvictionReason::UserTooSlow`.
 - **Every commit has the whole time again.** Views of other users and of the host are not affected.

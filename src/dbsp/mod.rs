@@ -2,6 +2,7 @@
 //! circuits are in `fdb-query`, and their names are public here too.
 
 pub(crate) mod checkpoint;
+mod readers;
 pub(crate) mod step;
 pub(crate) mod usage;
 pub mod view;

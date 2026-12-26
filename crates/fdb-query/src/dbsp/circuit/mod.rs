@@ -389,6 +389,8 @@ pub struct DbspCircuit {
     output_schema: SchemaRef,
     source_table_ids: Vec<TableId>,
     source_view_ids: Vec<ViewId>,
+    /// The keys of each scan, by table.
+    scan_keys: BTreeMap<TableId, Vec<Vec<ScanKey>>>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
     factory: SpineFactory,
@@ -422,6 +424,15 @@ impl DbspCircuit {
     #[inline]
     pub fn source_view_ids(&self) -> &[ViewId] {
         &self.source_view_ids
+    }
+
+    /// The keys of each scan of `table`. A row of which every scan has a key with another value
+    /// cannot change the result. `None` if some scan has no key, or if the circuit has the table
+    /// for another reason than to scan it.
+    #[doc(hidden)]
+    pub fn scan_keys(&self, table: TableId) -> Option<&[Vec<ScanKey>]> {
+        let scans = self.scan_keys.get(&table)?;
+        (scans.iter().all(|keys| !keys.is_empty())).then_some(scans)
     }
 
     #[inline]
@@ -1201,5 +1212,9 @@ mod linear;
 pub use linear::*;
 mod lower;
 pub use lower::*;
+mod scan_keys;
+use scan_keys::keys_of_scan;
+#[doc(hidden)]
+pub use scan_keys::{KeyRef, KeyValue, ScanKey, for_each_key};
 #[cfg(test)]
 mod tests;

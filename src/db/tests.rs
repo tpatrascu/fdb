@@ -11,6 +11,7 @@ mod maintenance;
 mod rights;
 mod settled;
 mod size_limit;
+mod skipped_views;
 mod subscriptions;
 mod unsynced_commits;
 mod view_checkpoint;

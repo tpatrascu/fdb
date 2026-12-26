@@ -192,6 +192,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     let mut ref_counts: Vec<u32> = Vec::with_capacity(topo.len() + 1);
     let mut source_tables: BTreeSet<TableId> = BTreeSet::new();
     let mut source_views: BTreeSet<ViewId> = BTreeSet::new();
+    let mut scan_keys: BTreeMap<TableId, Vec<Vec<ScanKey>>> = BTreeMap::new();
 
     let mut is_pure_linear = true;
     let mut linear_ops: Vec<LinearOpSpec> = Vec::new();
@@ -239,6 +240,12 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                         }
                     }
                 }
+                scan_keys.entry(*table_id).or_default().push(keys_of_scan(
+                    pushed_filters,
+                    cols,
+                    &table_schema,
+                    &graph.cols,
+                ));
                 let output_schema = schema_for_cols(graph, &out_cids);
                 let slots = cols_to_slot_map(&out_cids);
                 let vec_preds = pushed_filters
@@ -1007,6 +1014,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
         output_schema,
         source_table_ids: source_tables.into_iter().collect(),
         source_view_ids: source_views.into_iter().collect(),
+        scan_keys,
         commit_mode,
         linear_eval,
         factory: spine_factory,

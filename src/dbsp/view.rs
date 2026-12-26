@@ -23,9 +23,10 @@ use crate::cdc::{CdcBatch, CdcEntry, CdcReader};
 use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
 use crate::dbsp::circuit::{
     CircuitCommitMode, DbspCircuit, LinearCircuitEval, LinearEvalOutcome, PreparedCircuitStep,
-    RetiredCircuitResources, ViewSpineStats,
+    RetiredCircuitResources, ScanKey, ViewSpineStats,
 };
 use crate::dbsp::ops::extract_row_values;
+use crate::dbsp::readers::TableReaders;
 use crate::dbsp::retire::RetireSlots;
 use crate::dbsp::step::{CommitSteps, StepControl, StepLimit, StepTimer};
 use crate::dbsp::usage::{UsageClock, ViewUsage};
@@ -1196,6 +1197,8 @@ pub struct MaterializedView {
     output_columns: Vec<ColumnMeta>,
     output_schema: SchemaRef,
     source_table_ids: Vec<TableId>,
+    /// [`DbspCircuit::scan_keys`] of each of these tables.
+    scan_keys: Vec<Option<Vec<Vec<ScanKey>>>>,
     source_view_ids: Vec<ViewId>,
     table_bindings: Vec<ViewTableBinding>,
     optimized_graph: Arc<PlanGraph>,
@@ -1306,6 +1309,9 @@ impl MaterializedView {
         let output_columns = circuit.output_columns().to_vec();
         let output_schema = Arc::clone(circuit.output_schema());
         let source_table_ids = circuit.source_table_ids().to_vec();
+        let scan_keys = (source_table_ids.iter())
+            .map(|table| circuit.scan_keys(*table).map(<[_]>::to_vec))
+            .collect();
         let commit_mode = circuit.commit_mode();
         let linear_eval = circuit.linear_eval().cloned();
         let contents = circuit.output_spine().is_some();
@@ -1332,6 +1338,7 @@ impl MaterializedView {
             output_columns,
             output_schema,
             source_table_ids,
+            scan_keys,
             source_view_ids,
             table_bindings,
             optimized_graph,
@@ -3679,6 +3686,13 @@ struct ViewRegistryInner {
     views_by_id: HashMap<ViewId, Arc<MaterializedView>>,
     /// Topological ordering of all registered views (upstream views before downstream views).
     topo_order: Vec<ViewId>,
+    /// The place of each view in `topo_order`.
+    positions: HashMap<ViewId, usize>,
+    /// The `Sync` views that read a view directly.
+    sync_readers: HashMap<ViewId, Vec<ViewId>>,
+    /// The `Sync` views that read a table directly. In an `Arc`, so that a commit can go through
+    /// its rows without the lock.
+    table_readers: HashMap<TableId, Arc<TableReaders>>,
 }
 
 impl ViewRegistryInner {
@@ -3697,6 +3711,56 @@ impl ViewRegistryInner {
             )));
         }
         Ok(())
+    }
+
+    fn insert(&mut self, view: Arc<MaterializedView>) {
+        if view.refresh_mode() == ViewRefreshMode::Sync {
+            for (table, keys) in view.source_table_ids.iter().zip(&view.scan_keys) {
+                let readers = self.table_readers.entry(*table).or_default();
+                Arc::make_mut(readers).add(view.view_id(), keys.as_deref());
+            }
+            for upstream in view.source_view_ids() {
+                let readers = self.sync_readers.entry(*upstream).or_default();
+                readers.push(view.view_id());
+            }
+        }
+        self.views
+            .insert(view.name().to_string(), Arc::clone(&view));
+        self.views_by_id.insert(view.view_id(), view);
+        self.rebuild_topo_order();
+    }
+
+    fn remove(&mut self, name: &str) -> Option<Arc<MaterializedView>> {
+        let view = self.views.remove(name)?;
+        let id = view.view_id();
+        self.views_by_id.remove(&id);
+        for table in view.source_table_ids() {
+            if let Some(readers) = self.table_readers.get_mut(table) {
+                Arc::make_mut(readers).remove(id);
+                if readers.is_empty() {
+                    self.table_readers.remove(table);
+                }
+            }
+        }
+        for upstream in view.source_view_ids() {
+            if let Some(readers) = self.sync_readers.get_mut(upstream) {
+                readers.retain(|v| *v != id);
+                if readers.is_empty() {
+                    self.sync_readers.remove(upstream);
+                }
+            }
+        }
+        self.rebuild_topo_order();
+        Some(view)
+    }
+
+    /// The view if it is `Sync`, was not evicted and is not being dropped.
+    fn maintained(&self, id: ViewId) -> Option<&Arc<MaterializedView>> {
+        self.views_by_id.get(&id).filter(|v| {
+            v.refresh_mode() == ViewRefreshMode::Sync
+                && !v.dropping.load(Ordering::Acquire)
+                && !v.is_gone()
+        })
     }
 
     fn rebuild_topo_order(&mut self) {
@@ -3731,14 +3795,19 @@ impl ViewRegistryInner {
                 }
             }
         }
+        self.positions = order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
         self.topo_order = order;
     }
 
     fn has_sync_dependents(&self, view_id: ViewId) -> bool {
-        self.views_by_id.values().any(|v| {
-            v.refresh_mode() == ViewRefreshMode::Sync
-                && v.source_view_ids().contains(&view_id)
-                && !v.is_gone()
+        self.sync_readers.get(&view_id).is_some_and(|readers| {
+            (readers.iter()).any(|id| self.views_by_id.get(id).is_some_and(|v| !v.is_gone()))
+        })
+    }
+
+    fn has_sync_reader(&self, table: TableId) -> bool {
+        self.table_readers.get(&table).is_some_and(|readers| {
+            (readers.all().iter()).any(|id| self.views_by_id.get(id).is_some_and(|v| !v.is_gone()))
         })
     }
 }
@@ -3754,6 +3823,9 @@ pub struct ViewRegistry {
     usage_clock: Arc<UsageClock>,
     #[cfg(test)]
     test_after_fallback_locks_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The views that the last commit read changes of tables for.
+    #[cfg(test)]
+    test_reading: Mutex<Vec<ViewId>>,
 }
 
 impl ViewRegistry {
@@ -3826,11 +3898,7 @@ impl ViewRegistry {
         }
         let published = publish()?;
         view.usage.touch();
-        guard
-            .views
-            .insert(view.name().to_string(), Arc::clone(&view));
-        guard.views_by_id.insert(view.view_id(), view);
-        guard.rebuild_topo_order();
+        guard.insert(view);
         Ok(published)
     }
 
@@ -4039,10 +4107,7 @@ impl ViewRegistry {
         }
         let target_id = target.view_id();
         guard.check_no_dependents(name, target_id)?;
-        let removed = guard.views.remove(name).unwrap();
-        guard.views_by_id.remove(&target_id);
-        guard.rebuild_topo_order();
-        Ok(Some(removed))
+        Ok(guard.remove(name))
     }
 
     pub fn has_views_for_table(&self, table_id: TableId) -> bool {
@@ -4068,26 +4133,15 @@ impl ViewRegistry {
     }
 
     pub fn has_sync_views_for(&self, table_id: TableId) -> bool {
-        self.inner.read().unwrap().views_by_id.values().any(|v| {
-            v.refresh_mode() == ViewRefreshMode::Sync
-                && v.source_table_ids().contains(&table_id)
-                && !v.is_gone()
-        })
+        self.inner.read().unwrap().has_sync_reader(table_id)
     }
 
     pub fn has_sync_views_for_any<'a>(
         &self,
         table_ids: impl IntoIterator<Item = &'a TableId>,
     ) -> bool {
-        let tables: Vec<TableId> = table_ids.into_iter().copied().collect();
-        if tables.is_empty() {
-            return false;
-        }
-        self.inner.read().unwrap().views_by_id.values().any(|v| {
-            v.refresh_mode() == ViewRefreshMode::Sync
-                && v.source_table_ids().iter().any(|t| tables.contains(t))
-                && !v.is_gone()
-        })
+        let guard = self.inner.read().unwrap();
+        table_ids.into_iter().any(|t| guard.has_sync_reader(*t))
     }
 
     /// Compute the sorted, deduplicated transitive base `TableId` set for a registered view.
@@ -4172,24 +4226,14 @@ impl ViewRegistry {
         if deltas.is_empty() {
             return Ok(Some(PreparedGroupCommitViews::new(Vec::new())));
         }
+        let reached = self.reading_rows_of(deltas)?;
         let affected: Vec<Arc<MaterializedView>> = {
             let guard = self.inner.read().unwrap();
             let mut list = Vec::new();
-            for &vid in &guard.topo_order {
-                let view = &guard.views_by_id[&vid];
-                if view.refresh_mode() != ViewRefreshMode::Sync
-                    || view.dropping.load(Ordering::Acquire)
-                    || view.is_gone()
-                {
+            for &vid in &reached {
+                let Some(view) = guard.maintained(vid) else {
                     continue;
-                }
-                let direct_hit = view
-                    .source_table_ids()
-                    .iter()
-                    .any(|tid| deltas.contains_key(tid));
-                if !direct_hit {
-                    continue;
-                }
+                };
                 if view.is_cancelled() {
                     if view.dropping.load(Ordering::Acquire) {
                         continue;
@@ -4264,7 +4308,7 @@ impl ViewRegistry {
             return commit(Box::new(|_, _| RetiredViewResources::default()));
         }
         steps.begin_exact();
-        let ordered_sync_views = self.affected_sync_views(deltas);
+        let ordered_sync_views = self.affected_sync_views(deltas)?;
         let mut lock_order: Vec<&Arc<MaterializedView>> = ordered_sync_views.iter().collect();
         lock_order.sort_unstable_by_key(|v| v.view_id());
         let _fallback_guards: Vec<MutexGuard<'_, ()>> = lock_order
@@ -4395,28 +4439,68 @@ impl ViewRegistry {
     fn affected_sync_views(
         &self,
         deltas: &HashMap<TableId, ExecBatch>,
-    ) -> Vec<Arc<MaterializedView>> {
+    ) -> Result<Vec<Arc<MaterializedView>>> {
+        let mut next = self.reading_rows_of(deltas)?;
         let guard = self.inner.read().unwrap();
         let mut reached: HashSet<ViewId> = HashSet::new();
         let mut out = Vec::new();
-        for vid in &guard.topo_order {
-            let Some(v) = guard.views_by_id.get(vid) else {
-                continue;
-            };
-            if v.refresh_mode() != ViewRefreshMode::Sync
-                || v.dropping.load(Ordering::Acquire)
-                || v.is_gone()
+        while let Some(id) = next.pop() {
+            if let Some(view) = guard.maintained(id)
+                && reached.insert(id)
             {
-                continue;
-            }
-            let hit = v.source_table_ids().iter().any(|t| deltas.contains_key(t))
-                || v.source_view_ids().iter().any(|u| reached.contains(u));
-            if hit {
-                reached.insert(*vid);
-                out.push(Arc::clone(v));
+                out.push(Arc::clone(view));
+                next.extend(guard.sync_readers.get(&id).into_iter().flatten());
             }
         }
-        out
+        out.sort_unstable_by_key(|v| guard.positions[&v.view_id()]);
+        Ok(out)
+    }
+
+    /// `Sync` views that read a table in `deltas`, in topological order. Leaves out those that
+    /// discard every row there because of a condition `column = constant`.
+    ///
+    /// The rows are examined without the lock of the registry. The views cannot change meanwhile,
+    /// see [`Self::commit_deltas_with_publish`].
+    fn reading_rows_of(&self, deltas: &HashMap<TableId, ExecBatch>) -> Result<Vec<ViewId>> {
+        let readers: Vec<(Arc<TableReaders>, &ExecBatch)> = {
+            let guard = self.inner.read().unwrap();
+            (deltas.iter())
+                .filter_map(|(table, delta)| {
+                    Some((Arc::clone(guard.table_readers.get(table)?), delta))
+                })
+                .collect()
+        };
+        let mut reached = HashSet::new();
+        for (readers, delta) in &readers {
+            readers.reached_by(&delta.batch, &mut reached)?;
+        }
+        let mut reached: Vec<ViewId> = reached.into_iter().collect();
+        if reached.len() > 1 {
+            let guard = self.inner.read().unwrap();
+            reached.sort_unstable_by_key(|id| guard.positions.get(id).copied());
+        }
+        #[cfg(test)]
+        self.test_reading.lock().unwrap().clone_from(&reached);
+        Ok(reached)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_table_readers(&self) -> bool {
+        let guard = self.inner.read().unwrap();
+        !guard.table_readers.is_empty() || !guard.sync_readers.is_empty()
+    }
+
+    /// The names of the `Sync` views that had to read the changes of tables since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_test_reading(&self) -> Vec<String> {
+        let ids = std::mem::take(&mut *self.test_reading.lock().unwrap());
+        let guard = self.inner.read().unwrap();
+        let mut names: Vec<String> = ids
+            .iter()
+            .filter_map(|id| Some(guard.views_by_id.get(id)?.name().to_string()))
+            .collect();
+        names.sort_unstable();
+        names
     }
 
     /// Install a one-shot hook that runs inside the next Tier-2 commit once it holds its views'

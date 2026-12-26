@@ -60,6 +60,7 @@ const FDB: &[&str] = &[
     "db/",
     "dbsp/checkpoint.rs",
     "dbsp/mod.rs",
+    "dbsp/readers.rs",
     "dbsp/step.rs",
     "dbsp/usage.rs",
     "dbsp/view.rs",
