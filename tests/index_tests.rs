@@ -1019,3 +1019,53 @@ fn catalog_full_create_table_with_indexes_publishes_nothing() {
     run_pax_inspect_verify(&dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Specification FI-18 limits what `CREATE INDEX` may write, so this has to be measurable.
+#[test]
+fn stats_count_every_write_of_a_page_of_the_data_file() {
+    const ROWS: i64 = 20_000;
+    let dir = temp_dir("bytes_written");
+    let mut cfg = DbConfig {
+        page_size: 8192,
+        buffer_pool_pages: 16,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    // It could write pages between two looks at the statistics.
+    cfg.hint_sweeper.enabled = false;
+    let db = Database::open(&dir, cfg.clone()).unwrap();
+    let t = db
+        .create_table("t", vec![ColumnDef::new("k", DataType::Int64, false)])
+        .unwrap();
+    let mut txn = db.begin_txn();
+    for i in 0..ROWS {
+        // Has no common factor with `ROWS`, so every key occurs once, far from the ones before it.
+        txn.insert(t, vec![Value::Int64(i * 7_919 % ROWS)]).unwrap();
+    }
+    txn.commit().unwrap();
+    db.checkpoint().unwrap();
+
+    let size = || std::fs::metadata(dir.join("data.pax")).unwrap().len();
+    let (size_before, before) = (size(), db.stats().data_bytes_written);
+    assert!(before >= size_before, "{before} < {size_before}");
+    db.create_index("t_k", t, vec![0], false).unwrap();
+    db.checkpoint().unwrap();
+    let written = db.stats().data_bytes_written - before;
+    let grown = size() - size_before;
+    assert_eq!(written % 8192, 0);
+    // The index does not fit into the pool, so its pages are written again and again.
+    assert!(written > 2 * grown, "{written} written for {grown}");
+
+    // Only what this open writes counts, and nothing has changed since the checkpoint.
+    drop(db);
+    let db = Database::open(&dir, cfg).unwrap();
+    let opened = db.stats().data_bytes_written;
+    assert!(opened < written, "{opened} written by opening");
+    let txn = db.begin_txn();
+    assert!(txn.get(t, RowId(1)).unwrap().is_some());
+    txn.commit().unwrap();
+    assert_eq!(db.stats().data_bytes_written, opened);
+    println!("{written} bytes written for an index of {grown}");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

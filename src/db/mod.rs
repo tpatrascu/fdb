@@ -203,6 +203,9 @@ impl Drop for SeedTimer<'_> {
 pub struct DatabaseStats {
     pub page_size: usize,
     pub total_pages_allocated: u32,
+    /// What this open has written to `data.pax`, including its recovery. A page counts each time
+    /// it is written, so this can be far more than the size of the file.
+    pub data_bytes_written: u64,
     pub table_count: usize,
     pub latest_commit_ts: u64,
     pub current_lsn: Lsn,
@@ -1176,6 +1179,7 @@ impl Database {
         DatabaseStats {
             page_size: self.config.page_size,
             total_pages_allocated: next_page_id,
+            data_bytes_written: self.disk.bytes_written(),
             table_count,
             latest_commit_ts: self.txn_mgr.latest_commit_ts(),
             current_lsn: self.wal.current_lsn(),

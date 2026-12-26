@@ -17,6 +17,11 @@ use fdb::{
     ReplicationScope, ReplicationSource, Result, SourceEvent, SqlResult, SqlSession, Value,
 };
 
+mod bench_tmp;
+
+/// What the largest part needs, about 100 MiB of files.
+const DISK: u64 = 128 << 20;
+const RAM: u64 = 512 << 20;
 /// Rows of table `t`. Those with an odd `id` are in space 1.
 const ROWS: i64 = 100_000;
 /// Has no common factor with the number of rows, so multiples of it visit every row once.
@@ -26,7 +31,8 @@ const ROUNDS: usize = 31;
 const WARM_UP: usize = 3;
 
 fn main() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("fdb_rights_bench_{}", std::process::id()));
+    let dir =
+        bench_tmp::local_tmp(DISK, RAM).join(format!("fdb_rights_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let result = run(&dir);
     let _ = std::fs::remove_dir_all(&dir);

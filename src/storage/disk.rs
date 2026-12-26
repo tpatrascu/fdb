@@ -4,6 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
@@ -30,6 +31,7 @@ pub struct DiskManager {
     alloc: Mutex<AllocState>,
     /// Learns how many pages there are. Set for `data.pax` of an open database.
     usage: OnceLock<Arc<DiskUsage>>,
+    bytes_written: AtomicU64,
     #[cfg(test)]
     pub(crate) test_write_hook: Mutex<Option<IoHook>>,
     #[cfg(test)]
@@ -127,6 +129,7 @@ impl DiskManager {
                     free_pages: 0,
                 }),
                 usage: OnceLock::new(),
+                bytes_written: AtomicU64::new(0),
                 #[cfg(test)]
                 test_write_hook: Mutex::new(None),
                 #[cfg(test)]
@@ -154,6 +157,7 @@ impl DiskManager {
                 free_pages: 0,
             }),
             usage: OnceLock::new(),
+            bytes_written: AtomicU64::new(0),
             #[cfg(test)]
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -179,6 +183,7 @@ impl DiskManager {
                 free_pages: 0,
             }),
             usage: OnceLock::new(),
+            bytes_written: AtomicU64::new(0),
             #[cfg(test)]
             test_write_hook: Mutex::new(None),
             #[cfg(test)]
@@ -250,6 +255,11 @@ impl DiskManager {
         }
     }
 
+    /// Size of all pages written since the file was opened. A page counts each time it is written.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written.load(Ordering::Relaxed)
+    }
+
     pub fn num_pages_on_disk(&self) -> Result<u32> {
         let len = self.file.metadata()?.len();
         Ok((len / self.page_size as u64) as u32)
@@ -316,6 +326,8 @@ impl DiskManager {
         }
         let offset = self.page_offset(page_id);
         self.file.write_all_at(buf, offset)?;
+        self.bytes_written
+            .fetch_add(buf.len() as u64, Ordering::Relaxed);
         #[cfg(test)]
         observe(&self.test_observer, IoEvent::DataWritten);
         Ok(())

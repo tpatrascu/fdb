@@ -20,6 +20,8 @@ use fdb::{
     Value,
 };
 
+mod bench_tmp;
+
 /// Rows of the table that deltas are applied to.
 const ROWS: i64 = 1_000_000;
 /// Rows of the tables that are pushed to or copied.
@@ -29,16 +31,25 @@ const STRIDE: i64 = 618_033;
 /// How long each case of `streams` and `live` writes, and how often.
 const RUN: Duration = Duration::from_secs(1);
 const ROUNDS: usize = 3;
+/// What `apply` needs, about 1.1 GiB of files.
+const DISK: u64 = 1200 << 20;
+/// What `catchup` needs on the source and the copy together for every commit it catches up with.
+const DISK_PER_COMMIT: u64 = 3 << 10;
+const RAM: u64 = 1 << 30;
 
 fn main() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("fdb_ingest_bench_{}", std::process::id()));
+    let (parts, commits) = arguments();
+    let disk = DISK.max(DISK_PER_COMMIT.saturating_mul(commits as u64));
+    let dir =
+        bench_tmp::local_tmp(disk, RAM).join(format!("fdb_ingest_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let result = run(&dir);
+    let result = run(&dir, &parts, commits);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-fn run(dir: &Path) -> Result<()> {
+/// The parts to run, all if empty, and the number of commits to catch up with.
+fn arguments() -> (Vec<String>, usize) {
     let mut parts = Vec::new();
     let mut commits = 100_000;
     for arg in std::env::args().skip(1) {
@@ -53,6 +64,10 @@ fn run(dir: &Path) -> Result<()> {
             }
         }
     }
+    (parts, commits)
+}
+
+fn run(dir: &Path, parts: &[String], commits: usize) -> Result<()> {
     let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
     if wanted("apply") {
         apply(dir)?;

@@ -14,8 +14,8 @@
 //!
 //! Name parts as arguments to run only those. `rows=N` sets the size of the table for
 //! `maintenance` and for `create`, and `secs=N` how long `idle` counts. All parts take about five
-//! minutes. Uses up to about 1 GiB of memory and of disk space, in a directory of its own under
-//! `$TMPDIR`, which has to be on a local disk.
+//! minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a directory
+//! of its own under `$TMPDIR`, which has to be on a local disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,10 +25,19 @@ use std::time::{Duration, Instant};
 
 use fdb::{CancelToken, Database, DbConfig, Error, Result, RowId, SqlSession, TableId, Value};
 
+mod bench_tmp;
+
 /// Lists of table `tasks`, which take turns.
 const LISTS: i64 = 100;
 /// Has no common factor with any table size used here, so its multiples visit every row.
 const STRIDE: usize = 61_803;
+/// What all parts need with their usual numbers of rows.
+const DISK: u64 = 1 << 30;
+const RAM: u64 = 1 << 30;
+/// What `maintenance` needs for each row of `rows=N`. With 1,000,000 rows it had 1.4 GiB of files
+/// and used 0.5 GiB of memory.
+const DISK_PER_ROW: u64 = 2 << 10;
+const RAM_PER_ROW: u64 = 1 << 10;
 const PARTS: [&str; 8] = [
     "views",
     "pool",
@@ -41,14 +50,24 @@ const PARTS: [&str; 8] = [
 ];
 
 fn main() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("fdb_live_view_bench_{}", std::process::id()));
+    let args = arguments();
+    let rows = u64::from(args.rows.unwrap_or(0));
+    let dir = bench_tmp::local_tmp(DISK.max(rows * DISK_PER_ROW), RAM.max(rows * RAM_PER_ROW))
+        .join(format!("fdb_live_view_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let result = run(&dir);
+    let result = run(&dir, &args);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-fn run(dir: &Path) -> Result<()> {
+struct Args {
+    /// All parts if empty.
+    parts: Vec<String>,
+    rows: Option<u32>,
+    secs: u32,
+}
+
+fn arguments() -> Args {
     let mut parts = Vec::new();
     let (mut rows, mut secs) = (None, 20);
     for arg in std::env::args().skip(1) {
@@ -72,6 +91,11 @@ fn run(dir: &Path) -> Result<()> {
             parts.push(arg);
         }
     }
+    Args { parts, rows, secs }
+}
+
+fn run(dir: &Path, args: &Args) -> Result<()> {
+    let Args { parts, rows, secs } = args;
     let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
     if wanted("views") {
         views(dir)?;
@@ -95,7 +119,7 @@ fn run(dir: &Path) -> Result<()> {
         maintenance(dir, rows.unwrap_or(300_000) as usize)?;
     }
     if wanted("idle") {
-        idle(dir, Duration::from_secs(secs.into()))?;
+        idle(dir, Duration::from_secs((*secs).into()))?;
     }
     Ok(())
 }
@@ -512,8 +536,8 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
     title(&format!(
         "Longest wait of a commit during maintenance, {rows} rows, all changed before"
     ));
-    println!("| Work | Took ms | Longest commit ms | Commits |");
-    println!("| --- | --- | --- | --- |");
+    println!("| Work | Took ms | Longest commit ms | Commits | MiB written to data.pax |");
+    println!("| --- | --- | --- | --- | --- |");
     for (name, work) in [
         ("CHECKPOINT", "CHECKPOINT"),
         ("VACUUM", "VACUUM tasks"),
@@ -565,6 +589,7 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
             "" => live("v", "n >= 0").replace("IN MEMORY", "IN MEMORY (limit_bytes = 1073741824)"),
             work => work.to_string(),
         };
+        let written = tasks.db.stats().data_bytes_written;
         let deadline = Instant::now() + Duration::from_secs(30);
         let (start, result) = loop {
             let start = Instant::now();
@@ -574,6 +599,7 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
             }
         };
         let end = Instant::now();
+        let written = tasks.db.stats().data_bytes_written - written;
         thread::sleep(Duration::from_millis(100));
         stop.store(true, Ordering::Relaxed);
         let times = writer.join().expect("writer panicked")?;
@@ -584,10 +610,11 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
             .map(|&(_, took)| took)
             .collect();
         println!(
-            "| {name} | {:.0} | {:.0} | {} |",
+            "| {name} | {:.0} | {:.0} | {} | {} |",
             ms(end - start),
             ms(during.iter().max().copied().unwrap_or_default()),
-            during.len()
+            during.len(),
+            written >> 20
         );
     }
     Ok(())

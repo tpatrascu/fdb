@@ -296,7 +296,8 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
             let st = session.db().stats();
             println!(
                 "page_size: {} B | pages_allocated: {} | tables: {} | commit_ts: {} | lsn: {}\n\
-                 buffer_pool: resident={}/{} hits={} misses={} inplace_mutations={} cow_clones={} evictions={}",
+                 buffer_pool: resident={}/{} hits={} misses={} inplace_mutations={} cow_clones={} evictions={}\n\
+                 data_written: {} B",
                 st.page_size,
                 st.total_pages_allocated,
                 st.table_count,
@@ -309,6 +310,7 @@ fn handle_dot_command(session: &mut SqlSession, cmd: &str, show_timing: &mut boo
                 st.buffer_pool.inplace_mutations,
                 st.buffer_pool.cow_clones,
                 st.buffer_pool.evictions,
+                st.data_bytes_written,
             );
         }
         ".timing" => {

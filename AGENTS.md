@@ -21,11 +21,13 @@ This project is in the research and development state, do not preserve backwards
 - `cargo clippy --locked --all-targets` lints both libraries, binaries, and tests. Run it without `--all-targets` too: only that build leaves out the hooks for tests (`test-hooks`), as users of the library do.
 - `cargo run --locked --bin fdb-sql -- /path/to/db` opens the interactive SQL REPL (or pass `-c "<sql>"` for one-off commands).
 - `cargo run --bin pax-inspect -- /path/to/db verify` checks an existing database’s on-disk pages.
-- `cargo run --release --bin pax-bench` compares 16, 32, and 64 KiB pages. It replaces its fixed `/tmp/fdb_bench_*` directories.
+- `cargo run --release --bin pax-bench` compares 16, 32, and 64 KiB pages. It replaces its fixed directories `fdb_bench_*` in the temporary directory. Set `TMPDIR` to a local disk.
 - `cargo run --release --bin view-cdc-bench` measures durable view subscriptions in a temporary directory. Set `TMPDIR` to a local disk.
 - `cargo run --release --bin ingest-bench` measures Z-set ingestion and replication in the same way.
 - `cargo run --release --bin rights-bench` measures the cost of users and rights in the same way.
 - `cargo run --release --bin live-view-bench` measures commits with in-memory views and during maintenance in the same way.
+
+No benchmark starts if `TMPDIR` is in memory or on NFS, or if it would need more than half of the free memory or disk space. A new benchmark must get its directory from `bench_tmp::local_tmp` in `src/bin/bench_tmp/` and be listed in `tests/bench_tmp_tests.rs`.
 
 ## Coding Style and Naming
 

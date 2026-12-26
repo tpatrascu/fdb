@@ -51,16 +51,16 @@ cargo run --locked -p fdb-query --example local_view
 # Run release-mode HTAP concurrency stress test
 cargo test --locked --release --test concurrency_tests
 
-# Run 16 KB vs 32 KB vs 64 KB benchmark suite (preserving a 32 KB sample DB at /tmp/fdb_bench_32768)
-cargo run --release --bin pax-bench -- --keep-sample
+# Run 16 KB vs 32 KB vs 64 KB benchmark suite (preserving a 32 KB sample DB at /var/tmp/fdb_bench_32768)
+TMPDIR=/var/tmp cargo run --release --bin pax-bench -- --keep-sample
 
 # Inspect and verify an on-disk database directory
 # (`verify` also checks secondary index pages and the <db_dir>/cdc/ log)
-cargo run --bin pax-inspect -- /tmp/fdb_bench_32768 verify
-cargo run --bin pax-inspect -- /tmp/fdb_bench_32768 summary
-cargo run --bin pax-inspect -- /tmp/fdb_bench_32768 tree orders
-cargo run --bin pax-inspect -- /tmp/fdb_bench_32768 page 2
-cargo run --bin pax-inspect -- /tmp/fdb_bench_32768 wal
+cargo run --bin pax-inspect -- /var/tmp/fdb_bench_32768 verify
+cargo run --bin pax-inspect -- /var/tmp/fdb_bench_32768 summary
+cargo run --bin pax-inspect -- /var/tmp/fdb_bench_32768 tree orders
+cargo run --bin pax-inspect -- /var/tmp/fdb_bench_32768 page 2
+cargo run --bin pax-inspect -- /var/tmp/fdb_bench_32768 wal
 ```
 
 

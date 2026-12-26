@@ -1393,7 +1393,7 @@ Dot-commands are recognized on any line starting with `.` when the multi-line SQ
 | `.tables` | — | None | Run `SHOW TABLES` (lists tables and views) |
 | `.indexes` | — | `[table]` | Run `SHOW INDEXES` or `SHOW INDEXES ON <table>` |
 | `.schema` | — | `[name]` | Run `DESCRIBE <name>` (a quoted name may contain spaces), or describe all tables and views if `<name>` is omitted |
-| `.stats` | — | None | Print `page_size`, `pages_allocated`, `tables`, `commit_ts`, `lsn`, and buffer pool metrics (`resident`/`capacity`, `hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`) |
+| `.stats` | — | None | Print `page_size`, `pages_allocated`, `tables`, `commit_ts`, `lsn`, and buffer pool metrics (`resident`/`capacity`, `hits`, `misses`, `inplace_mutations`, `cow_clones`, `evictions`), and `data_written`, the bytes written to `data.pax` since opening |
 | `.timing` | — | None | Toggle per-statement execution timing display (`µs` below 1 ms, `ms` otherwise); defaults to off |
 | `.checkpoint` | — | None | Run `CHECKPOINT` |
 | `.quit` | `.exit`, `.q` | None | Exit the REPL cleanly (dropping `SqlSession` aborts any uncommitted transaction) |

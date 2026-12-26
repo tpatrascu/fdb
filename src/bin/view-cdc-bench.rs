@@ -4,7 +4,8 @@
 //! in-memory views with durable ones.
 //!
 //! Name any of `steady`, `large`, `abandoned` and `memory` as arguments to run only those parts.
-//! All of them take about four minutes. Uses a directory of its own under `$TMPDIR`, which has to be on a local disk.
+//! All of them take about four minutes. Uses up to about 1.1 GiB in a directory of its own under
+//! `$TMPDIR`, which has to be on a local disk. `large` and `memory` write more than 10 GB each.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,11 +18,17 @@ use fdb::{
     ViewCdcStats, ViewRefreshMode,
 };
 
+mod bench_tmp;
+
+/// What `large` needs, about 1.1 GiB of files at a time.
+const DISK: u64 = 1200 << 20;
+const RAM: u64 = 256 << 20;
 const GROUPS: i64 = 1000;
 const ROUNDS: usize = 3;
 
 fn main() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("fdb_view_cdc_bench_{}", std::process::id()));
+    let dir =
+        bench_tmp::local_tmp(DISK, RAM).join(format!("fdb_view_cdc_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let result = run(&dir);
     let _ = std::fs::remove_dir_all(&dir);

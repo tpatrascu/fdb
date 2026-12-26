@@ -7,8 +7,10 @@
 //! 4. DBSP Incremental Group-By View ($O(|\Delta|)$) vs Full Table Recomputation ($O(|R|)$)
 //! 5. Concurrent HTAP (OLTP writers + wait-free Arrow OLAP scanners reporting CoW hit rate)
 //! 6. Crash recovery latency
+//!
+//! Replaces `fdb_bench_*` under `$TMPDIR`, which has to be on a local disk.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -19,7 +21,14 @@ use fdb::{
     ViewRefreshMode, aggregate_f64_batches,
 };
 
+mod bench_tmp;
+
+/// Its files take less than 20 MiB at a time.
+const DISK: u64 = 64 << 20;
+const RAM: u64 = 256 << 20;
+
 fn main() -> fdb::Result<()> {
+    let tmp = bench_tmp::local_tmp(DISK, RAM);
     let keep_sample = std::env::args().any(|a| a == "--keep-sample");
     println!("=========================================================================");
     println!("  fdb Benchmark: Arrow-Backed Mutable PAX B+ Tree + MVCC + DBSP Z-Sets");
@@ -28,7 +37,7 @@ fn main() -> fdb::Result<()> {
     let num_rows = 20_000usize;
 
     for &page_size in &[16_384usize, 32_768usize, 65_536usize] {
-        let dir = std::env::temp_dir().join(format!("fdb_bench_{page_size}"));
+        let dir = tmp.join(format!("fdb_bench_{page_size}"));
         let _ = std::fs::remove_dir_all(&dir);
         run_suite_for_page_size(&dir, page_size, num_rows)?;
         if !(keep_sample && page_size == 32_768) {
@@ -41,12 +50,12 @@ fn main() -> fdb::Result<()> {
         }
     }
 
-    run_group_commit_benchmark()?;
+    run_group_commit_benchmark(&tmp)?;
 
     Ok(())
 }
 
-fn run_group_commit_benchmark() -> fdb::Result<()> {
+fn run_group_commit_benchmark(tmp: &Path) -> fdb::Result<()> {
     let workers = 8usize;
     let commits_per_worker = 40usize;
     let total_commits = workers * commits_per_worker;
@@ -58,7 +67,7 @@ fn run_group_commit_benchmark() -> fdb::Result<()> {
                     label: &str,
                     group_commit: GroupCommitConfig|
      -> fdb::Result<(f64, fdb::WalStats)> {
-        let dir = std::env::temp_dir().join(format!("fdb_bench_group_commit_{slug}"));
+        let dir = tmp.join(format!("fdb_bench_group_commit_{slug}"));
         let _ = std::fs::remove_dir_all(&dir);
         let cfg = DbConfig {
             page_size: 32_768,

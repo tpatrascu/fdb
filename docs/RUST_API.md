@@ -125,6 +125,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | --- | --- | --- |
 | `page_size` | `usize` | Effective database page size in bytes. |
 | `total_pages_allocated` | `u32` | Next page ID allocator high-water mark (`data.pax` page count). |
+| `data_bytes_written` | `u64` | Size of all pages that this open has written to `data.pax`, including its recovery. A page counts each time it is written. |
 | `size` | `DatabaseSize` | How large the files are: `data_bytes`, `free_data_bytes` (the part of it that can be used again), `wal_bytes`, `cdc_bytes`, `view_bytes`, `temporary_bytes`, and `limit_bytes`, which is `max_database_bytes`. `total_bytes()` is the sum ([usage.rs](../src/storage/usage.rs)). |
 | `table_count` | `usize` | Number of tables currently in the catalog. |
 | `latest_commit_ts` | `u64` | Latest published MVCC commit timestamp. |

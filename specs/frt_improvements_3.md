@@ -64,7 +64,7 @@ The buffer pool has 512 pages by default, which is 16 MiB. Once the index is lar
 
 ## 3. Tests in FRT
 
-None waits for this. After the change, `store_times index 10000000` in the examples of `frt-sim` measures it again. It shows the time, the size of the log and the longest wait, but not how much is written to `data.pax`.
+None waits for this. After the change, `store_times index 10000000` in the examples of `frt-sim` measures it again. It shows the time, the size of the log and the longest wait, but not how much is written to `data.pax`. `DatabaseStats::data_bytes_written` counts that since 2026-12-26.
 
 ## Appendix A: Measurements
 

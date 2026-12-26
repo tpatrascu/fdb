@@ -59,7 +59,7 @@ Always pass `--locked` so Cargo builds against the pinned [Cargo.lock](../Cargo.
 | Check formatting | `cargo fmt --all -- --check` | Standard `rustfmt` (4-space indentation); the whole repository is formatted, so any diff comes from your patch. |
 | Open interactive SQL REPL or run SQL | `cargo run --locked --bin fdb-sql -- /path/to/db` | Supports `--page-size <8192\|16384\|32768\|65536>` and `-c "<sql>"`. |
 | Verify on-disk database integrity | `cargo run --bin pax-inspect -- /path/to/db verify` | Subcommands: `summary`, `verify`, `tree <table>`, `page <id>`, `wal`. |
-| Run the benchmark suite | `cargo run --release --bin pax-bench` | Compares 16, 32, and 64 KiB pages plus group commit. Replaces `/tmp/fdb_bench_*`. |
+| Run the benchmark suite | `TMPDIR=/var/tmp cargo run --release --bin pax-bench` | Compares 16, 32, and 64 KiB pages plus group commit. Replaces `fdb_bench_*` in `TMPDIR`. |
 
 ### Coding style and `unsafe` invariants
 
@@ -75,6 +75,7 @@ Every file in [tests/](../tests/) compiles as its own Cargo integration test tar
 
 | Suite | What it covers |
 | --- | --- |
+| [bench_tmp_tests.rs](../tests/bench_tmp_tests.rs) | No benchmark starts in memory, or with arguments that need more than half of the free memory or disk space. |
 | [cdc_tests.rs](../tests/cdc_tests.rs) | Layer 2 logical Z-set CDC semantics (folding, self-cancellation, `total_cmp` floats, `NULL`s, overflow varlen), WAL chunk byte/row budgets, DDL stream ordering, schema-evolution normalization, blocking tailers, gap-free `create_cdc_slot_with_snapshot`, segment rotation, sparse index seek, retention GC, `CdcSlotExpired`, manifest recovery/rebuild, retryable degradation, and config validation. |
 | [concurrency_tests.rs](../tests/concurrency_tests.rs) | Multi-threaded HTAP stress: 4 OLTP writers + 2 wait-free Arrow OLAP scanners + periodic vacuum/checkpoint + DBSP view equivalence; snapshot stability across leaf splits; concurrent unique-index contention; checkpoint + concurrent commits surviving reopen; active reader blocking `DROP TABLE`; concurrent indexed updates + vacuum; chunked/morsel scans under splits; bulk-scan buffer-pool hit-rate preservation. |
 | [dbsp_circuit_tests.rs](../tests/dbsp_circuit_tests.rs) | Incremental view circuits against SQL recomputation: linear operators, joins, set operations, aggregates, windows, `TopK`, CTEs and cascades; overflow rejection before commit; out-of-core spines; async views, barriers and error propagation; live view CDC; `EXPLAIN DBSP` and the non-incremental matrix. |
@@ -416,8 +417,10 @@ Because this repository has no CI workflow file, this test acts as the in-repo g
 [src/bin/pax-bench.rs](../src/bin/pax-bench.rs) is a self-contained HTAP and durability benchmark harness. Run it in release mode (`Cargo.toml` configures `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`):
 
 ```bash
-cargo run --release --bin pax-bench
+TMPDIR=/var/tmp cargo run --release --bin pax-bench
 ```
+
+**No benchmark starts where it could do harm.** [bench_tmp](../src/bin/bench_tmp/mod.rs) prints how much memory and disk space a run needs, and ends it with status 2 if that is more than half of what is free, or if `TMPDIR` is in memory or on NFS. `/tmp` is in memory on many systems. A new benchmark has to use it too, and [bench_tmp_tests.rs](../tests/bench_tmp_tests.rs) lists them all. The estimate is for the largest size of the files at a time, and not for everything that is written: `view-cdc-bench large` has 1.1 GiB of files and writes 10 GB.
 
 [src/bin/view-cdc-bench.rs](../src/bin/view-cdc-bench.rs) measures what [durable view subscriptions](CDC.md#durable-view-subscriptions) cost commits, async views and the disk, and compares [in-memory views](SQL.md#in-memory-views) with durable ones. It takes about four minutes, or name any of its parts `steady`, `large`, `abandoned` and `memory`. It uses and deletes its own directory under `TMPDIR`, which must be on a local disk:
 
@@ -437,7 +440,7 @@ TMPDIR=/var/tmp cargo run --release --bin ingest-bench -- apply streams
 TMPDIR=/var/tmp cargo run --release --bin rights-bench
 ```
 
-[src/bin/live-view-bench.rs](../src/bin/live-view-bench.rs) measures how long the commits of an application take that changes one row at a time: with many in-memory views, with 100 views that share the pool of a user, with `LIMIT` views, while views merge and are read in between, with a view that computes much, and during `CHECKPOINT`, `VACUUM` and `CREATE INDEX`. It also counts how often the threads of an idle database wake up. All parts take about five minutes. Name any of `views`, `pool`, `limit`, `merge`, `step`, `create`, `maintenance` and `idle` to run only those. `rows=N` sets the size of the table for `create` and `maintenance`, `secs=N` how long `idle` counts:
+[src/bin/live-view-bench.rs](../src/bin/live-view-bench.rs) measures how long the commits of an application take that changes one row at a time: with many in-memory views, with 100 views that share the pool of a user, with `LIMIT` views, while views merge and are read in between, with a view that computes much, and during `CHECKPOINT`, `VACUUM` and `CREATE INDEX`, for which it also shows how much was written to `data.pax`. It also counts how often the threads of an idle database wake up. All parts take about five minutes. Name any of `views`, `pool`, `limit`, `merge`, `step`, `create`, `maintenance` and `idle` to run only those. `rows=N` sets the size of the table for `create` and `maintenance`, `secs=N` how long `idle` counts:
 
 ```bash
 TMPDIR=/var/tmp cargo run --release --bin live-view-bench -- idle secs=60
@@ -451,8 +454,8 @@ cargo run --release -p fdb-query --example local_view_bench
 
 ### Flags and temporary directories
 
-- `--keep-sample`: preserves `/tmp/fdb_bench_32768` at the end of the run so you can inspect it with `pax-inspect` (`summary`, `tree orders`, `page <id>`, `wal`, `verify`). Without this flag, all benchmark directories are deleted when their sub-run finishes.
-- **Directory warning**: `pax-bench` unconditionally deletes and recreates its fixed directories under `/tmp`: `/tmp/fdb_bench_16384`, `/tmp/fdb_bench_32768`, `/tmp/fdb_bench_65536`, `/tmp/fdb_bench_group_commit_serial`, and `/tmp/fdb_bench_group_commit_grouped`.
+- `--keep-sample`: preserves `fdb_bench_32768` in `TMPDIR` at the end of the run so you can inspect it with `pax-inspect` (`summary`, `tree orders`, `page <id>`, `wal`, `verify`). Without this flag, all benchmark directories are deleted when their sub-run finishes.
+- **Directory warning**: `pax-bench` unconditionally deletes and recreates its fixed directories under `TMPDIR`: `fdb_bench_16384`, `fdb_bench_32768`, `fdb_bench_65536`, `fdb_bench_group_commit_serial`, and `fdb_bench_group_commit_grouped`.
 
 ### What `pax-bench` measures
 

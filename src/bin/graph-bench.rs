@@ -29,6 +29,8 @@ use fdb::{
     Database, DbConfig, ExecutionConfig, ExecutionStats, Result, SqlResult, SqlSession, Value,
 };
 
+mod bench_tmp;
+
 const ALL_QUERIES: &[&str] = &[
     "w1", "w3", "w4", "w5", "w7", "w9", "w12", "eng1", "eng3", "eng4",
 ];
@@ -221,87 +223,11 @@ fn estimated_edges(o: &Options) -> u64 {
     }
 }
 
-/// `MemAvailable` from `/proc/meminfo`, in bytes.
-fn available_memory() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    Some(kib * 1024)
-}
-
-/// Free bytes of the file system holding `dir`, from POSIX `df -Pk`.
-fn free_disk(dir: &Path) -> Option<u64> {
-    let out = std::process::Command::new("df")
-        .arg("-Pk")
-        .arg(dir)
-        .output()
-        .ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    let kib: u64 = text
-        .lines()
-        .nth(1)?
-        .split_whitespace()
-        .nth(3)?
-        .parse()
-        .ok()?;
-    Some(kib * 1024)
-}
-
-/// File system type of the mount holding `dir`, from `/proc/mounts`.
-fn fs_type(dir: &Path) -> Option<String> {
-    let dir = dir.canonicalize().ok()?;
-    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
-    mounts
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.split_whitespace();
-            let (_, point, kind) = (f.next()?, f.next()?, f.next()?);
-            dir.starts_with(point)
-                .then(|| (point.len(), kind.to_string()))
-        })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, kind)| kind)
-}
-
-/// Refuse a run whose estimated footprint exceeds half the free memory or disk.
-fn check_resources(o: &Options, base: &Path) -> std::result::Result<(), String> {
+/// Disk and memory that a run needs at most, in bytes.
+fn footprint(o: &Options) -> (u64, u64) {
     let edges = estimated_edges(o) + ENG3_PATH_ROUNDS as u64;
     let ram = edges * RAM_BYTES_PER_EDGE + ((o.mem_mb + o.pool_mb) as u64) * 1024 * 1024;
-    let disk = edges * DISK_BYTES_PER_EDGE;
-    let free_ram = available_memory().ok_or("cannot read MemAvailable from /proc/meminfo")?;
-    let free_disk =
-        free_disk(base).ok_or_else(|| format!("cannot run df on {}", base.display()))?;
-    println!(
-        "footprint estimate: {} MiB memory of {} MiB available, {} MiB disk of {} MiB free",
-        ram >> 20,
-        free_ram >> 20,
-        disk >> 20,
-        free_disk >> 20
-    );
-    if ram > free_ram / 2 {
-        return Err(format!(
-            "refusing: estimated memory {} MiB exceeds half of the available {} MiB; lower --scale, --mem-mb or --pool-mb",
-            ram >> 20,
-            free_ram >> 20
-        ));
-    }
-    if disk > free_disk / 2 {
-        return Err(format!(
-            "refusing: estimated disk {} MiB exceeds half of the free {} MiB under {}",
-            disk >> 20,
-            free_disk >> 20,
-            base.display()
-        ));
-    }
-    if let Some(kind) = fs_type(base)
-        && matches!(kind.as_str(), "tmpfs" | "ramfs" | "nfs" | "nfs4")
-    {
-        return Err(format!(
-            "refusing: {} is on {kind}; set TMPDIR to a local disk",
-            base.display()
-        ));
-    }
-    Ok(())
+    (edges * DISK_BYTES_PER_EDGE, ram)
 }
 
 /// Removes the benchmark directory when dropped, also on error and panic.
@@ -822,11 +748,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let tmp = std::env::temp_dir();
-    if let Err(e) = check_resources(&o, &tmp) {
-        eprintln!("{e}");
-        return ExitCode::from(2);
-    }
+    let (disk, ram) = footprint(&o);
+    let tmp = bench_tmp::local_tmp(disk, ram);
     let dir = BenchDir(tmp.join(format!("fdb_graph_bench_{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
     if let Err(e) = std::fs::create_dir_all(&dir.0) {
