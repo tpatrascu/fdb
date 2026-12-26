@@ -34,7 +34,7 @@ impl Database {
             let _commit = self.commit_ddl_gate.write().unwrap();
             let _persist = self.catalog_persist_lock.lock().unwrap();
             if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
-                return Err(Error::RecoveryRequired(tid));
+                return Err(Error::RecoveryRequired(Some(tid)));
             }
             let id = view.view_id();
             if !self.views.is_registered(view) {

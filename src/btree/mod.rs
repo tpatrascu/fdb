@@ -238,7 +238,7 @@ impl TableHandle {
 
     pub(crate) fn ensure_structure_ready(&self) -> Result<()> {
         if self.structure_failed.load(Ordering::Acquire) {
-            return Err(Error::RecoveryRequired(self.table_id));
+            return Err(Error::RecoveryRequired(Some(self.table_id)));
         }
         Ok(())
     }
@@ -2353,7 +2353,7 @@ mod tests {
         table.structure_failed.store(true, Ordering::Release);
         assert!(matches!(
             sweep_table_hints(&bp, &manager, &table, None),
-            Err(Error::RecoveryRequired(id)) if id == table.table_id
+            Err(Error::RecoveryRequired(Some(id))) if id == table.table_id
         ));
         assert_eq!(
             bp.stats().hits,

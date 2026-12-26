@@ -17,14 +17,15 @@ use crate::cdc::manifest::{
 };
 use crate::cdc::segment::{
     FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SanitizedSegment, SegmentReader, SegmentWriter,
-    parse_segment_filename, sanitize_active_segment, segment_filename, segment_has_no_valid_frame,
-    segment_prefix_through, truncate_segment,
+    parse_segment_filename, sanitize_active_segment, save_segment, segment_filename,
+    segment_has_no_valid_frame, segment_prefix_through, truncate_segment,
 };
 use crate::cdc::{
     CdcCaptureMode, CdcConfig, CdcDegradation, CdcRecordingScope, CdcSlot, CdcStats,
     CdcSubscription, system_wall_time_ms,
 };
 use crate::error::{Error, Result};
+use crate::storage::syncs::Syncs;
 use crate::storage::usage::{DiskUsage, Growth, Kind, UNNEEDED_SEGMENT_BYTES};
 use crate::types::{TableId, TableSchema, TxnId, ViewId};
 
@@ -290,6 +291,7 @@ pub struct CdcLog {
     bytes_appended: AtomicU64,
     /// Learns what is added to the files. Set by a database.
     usage: OnceLock<Arc<DiskUsage>>,
+    syncs: Arc<Syncs>,
     /// Whether the config limits how old anything gets, from or up to some age.
     has_age_retention: AtomicBool,
     /// Writers of durable view output, which follow the published commits.
@@ -307,8 +309,8 @@ impl CdcLog {
     /// Phase-1 catalog-free CDC open used by `Database::open`: sanitizes segments and loads
     /// `manifest.current` with default placeholder config, deferring GC and coverage reconciliation
     /// until `CatalogData::cdc_config` and cataloged views are loaded.
-    pub(crate) fn open_sanitized(cdc_dir: PathBuf) -> Result<Self> {
-        Self::open(cdc_dir, CdcConfig::default())
+    pub(crate) fn open_sanitized(cdc_dir: PathBuf, syncs: Arc<Syncs>) -> Result<Self> {
+        Self::open_with_syncs(cdc_dir, CdcConfig::default(), syncs)
     }
 
     /// Open or initialize `<db_dir>/cdc/`, reconciling whatever the directory actually holds:
@@ -341,6 +343,10 @@ impl CdcLog {
     /// data -- discarding it would be exactly the silent destruction this contract exists to
     /// prevent, so an operator is asked to look instead.
     pub fn open(cdc_dir: PathBuf, config: CdcConfig) -> Result<Self> {
+        Self::open_with_syncs(cdc_dir, config, Arc::default())
+    }
+
+    fn open_with_syncs(cdc_dir: PathBuf, config: CdcConfig, syncs: Arc<Syncs>) -> Result<Self> {
         config.validate()?;
         crate::private_fs::create_dir_all(&cdc_dir)?;
 
@@ -506,6 +512,11 @@ impl CdcLog {
         let mut active_writer: Option<SegmentWriter> = None;
         let seg_count = manifest.segments.len();
         let mut prev_max_ts = manifest.min_available_commit_ts.saturating_sub(1);
+        // Set after a sync, unless it is only a guess from what the files have.
+        let saved = match allocator_verified {
+            true => manifest.flushed_commit_ts,
+            false => 0,
+        };
         for (idx, seg) in manifest.segments.iter_mut().enumerate() {
             if seg.sealed {
                 prev_max_ts = prev_max_ts.max(seg.max_commit_ts);
@@ -514,6 +525,7 @@ impl CdcLog {
             let is_last = idx + 1 == seg_count;
             let path = cdc_dir.join(segment_filename(seg.seg_id));
             let sanitized = sanitize_active_segment(&path, seg.seg_id, prev_max_ts)?;
+            save_segment(&path, &sanitized, saved)?;
             let recorded_data_end = seg.data_end_offset;
             let mut info = sanitized;
 
@@ -537,7 +549,7 @@ impl CdcLog {
                     }));
                 }
                 match SegmentWriter::open_existing(path.clone(), info.clone())
-                    .and_then(|mut w| w.seal_and_sync())
+                    .and_then(|w| w.with_syncs(&syncs).seal_and_sync())
                 {
                     Ok((data_end, total_len)) => {
                         info.data_end_offset = data_end;
@@ -584,7 +596,7 @@ impl CdcLog {
             }
             prev_max_ts = prev_max_ts.max(info.max_commit_ts);
             if is_last && !info.sealed {
-                active_writer = Some(SegmentWriter::open_existing(path, info)?);
+                active_writer = Some(SegmentWriter::open_existing(path, info)?.with_syncs(&syncs));
             }
         }
 
@@ -663,6 +675,7 @@ impl CdcLog {
             closed: AtomicBool::new(false),
             bytes_appended: AtomicU64::new(0),
             usage: OnceLock::new(),
+            syncs,
             has_age_retention: AtomicBool::new(has_age_retention),
             view_writers: Writers::default(),
             clock_override_ms: AtomicU64::new(0),
@@ -1102,7 +1115,8 @@ impl CdcLog {
         self.sync_policy_locked(&guard);
         if let Some((path, info)) = tail {
             truncate_segment(&path, info.byte_len)?;
-            guard.active_writer = Some(SegmentWriter::open_existing(path, info)?);
+            guard.active_writer =
+                Some(SegmentWriter::open_existing(path, info)?.with_syncs(&self.syncs));
         }
         guard.last_commit_ts = guard.last_commit_ts.min(head);
         guard.observed_commit_ts = guard.observed_commit_ts.min(head);
@@ -1401,7 +1415,7 @@ impl CdcLog {
             CdcDegradation {
                 reason: format!("CDC append failed at commit_ts {commit_ts}: {err}"),
                 at_commit_ts: commit_ts,
-                retryable: matches!(err, Error::Io(_)),
+                retryable: matches!(err, Error::Io(_) | Error::RecoveryRequired(None)),
             },
         );
         guard.active_writer = None;
@@ -1599,7 +1613,7 @@ impl CdcLog {
         let seg_id = guard.manifest.next_seg_id;
         let path = self.cdc_dir.join(segment_filename(seg_id));
         let growth = self.count(SEGMENT_HEADER_LEN);
-        let writer = SegmentWriter::create(path, seg_id, first_commit_ts)?;
+        let writer = SegmentWriter::create(path, seg_id, first_commit_ts)?.with_syncs(&self.syncs);
         drop(growth);
         sync_dir(&self.cdc_dir)?;
         guard.manifest.next_seg_id = seg_id + 1;
@@ -1639,7 +1653,8 @@ impl CdcLog {
         let new_seg_id = guard.manifest.next_seg_id;
         let new_path = self.cdc_dir.join(segment_filename(new_seg_id));
         let growth = self.count(SEGMENT_HEADER_LEN);
-        let new_writer = SegmentWriter::create(new_path, new_seg_id, next_first_commit_ts)?;
+        let new_writer = SegmentWriter::create(new_path, new_seg_id, next_first_commit_ts)?
+            .with_syncs(&self.syncs);
         drop(growth);
         sync_dir(&self.cdc_dir)?;
         guard.manifest.next_seg_id = new_seg_id + 1;
@@ -1765,17 +1780,14 @@ impl CdcLog {
         Ok(guard.last_commit_ts)
     }
 
-    /// Make the frames up to now durable without keeping commits from appending more. See
-    /// [`WalManager::sync_without_blocking`](crate::wal::manager::WalManager) for why it opens the
-    /// file again.
+    /// Make the frames up to now durable without keeping commits from appending more.
     pub(crate) fn sync_without_blocking(&self) -> Result<()> {
         // Opened under the lock, because the segment can be deleted as soon as it is sealed.
         let active = match &self.lock_inner().active_writer {
             Some(writer) => File::open(writer.path())?,
             None => return Ok(()),
         };
-        active.sync_data()?;
-        Ok(())
+        self.syncs.run("a CDC segment", || active.sync_data())
     }
 
     pub(crate) fn create_slot_acked(&self, mut slot: CdcSlot, latest: u64) -> Result<CdcSlot> {

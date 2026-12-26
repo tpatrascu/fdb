@@ -83,6 +83,7 @@ use crate::sql::opt::stats::{CatalogStats, compute_meta};
 use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
 use crate::storage::disk::DiskManager;
+use crate::storage::syncs::Syncs;
 use crate::storage::usage::{
     DatabaseSize, DiskUsage, Need, RECORD_BYTES, Reserve, Room, may_use_reserve,
 };
@@ -604,19 +605,22 @@ impl Database {
         let usage = DiskUsage::new(&dir, config.page_size, config.max_database_bytes)?;
         spill_mgr.count_in(Arc::clone(&usage) as _);
 
+        let syncs = Arc::new(Syncs::default());
+
         // Phase 1: open and sanitize `<db_dir>/cdc/` without catalog config so any torn `.clog`
         // tail is truncated cleanly before WAL recovery and before GC or coverage reconciliation.
-        let cdc = Arc::new(CdcLog::open_sanitized(dir.join("cdc"))?);
+        let cdc = Arc::new(CdcLog::open_sanitized(dir.join("cdc"), Arc::clone(&syncs))?);
         cdc.count_in(&usage);
         let cdc_last_ts = cdc.last_commit_ts();
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
-        let disk = Arc::new(disk_raw);
-        let wal = Arc::new(WalManager::open_or_create_with_config(
+        let disk = Arc::new(disk_raw.with_syncs(Arc::clone(&syncs)));
+        let wal = WalManager::open_or_create_with_config(
             &wal_path,
             config.sync_on_commit,
             config.group_commit,
-        )?);
+        )?;
+        let wal = Arc::new(wal.with_syncs(syncs));
         disk.count_in(&usage);
         wal.count_in(&usage)?;
 
@@ -973,10 +977,6 @@ impl Database {
             test_stage3_view_applies: std::sync::atomic::AtomicU64::new(0),
             directory_lock: Arc::new(directory_lock),
         };
-        // What durable consumers were or are about to be given must not be lost after them.
-        if !db.cdc.list_slots().is_empty() {
-            db.wal.sync_recovered()?;
-        }
         db.load_rights()?;
         if db.knows_all_users() {
             // Left behind by a crash after `DROP USER`.

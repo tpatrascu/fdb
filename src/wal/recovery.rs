@@ -87,6 +87,11 @@ pub struct RecoveryResult {
 /// only truncates `wal.log` when no transaction is active, so chunks accumulate across
 /// checkpoints.
 ///
+/// Nothing that was only read counts as saved. After a failed sync, the page cache may have contents
+/// that are not on disk, and another sync does not write them (see
+/// [`Syncs`](crate::storage::syncs::Syncs)). It may have failed just before the crash. So this writes
+/// the log anew, then every page that a record names, even if it already has the change.
+///
 /// Pass the *live* CDC watermark, never `MetaPageData::cdc_flushed_commit_ts`: that persisted
 /// value can overstate what the CDC log actually holds (`CdcLog::open` reconciles a truncated
 /// segment tail *downwards* and deliberately ignores the persisted `flushed_commit_ts` so this
@@ -228,9 +233,6 @@ pub fn recover(
     }
     let valid_len = frames.valid_len();
     let had_corrupt_tail = frames.had_corrupt_tail();
-    if had_corrupt_tail {
-        wal.truncate_to(valid_len)?;
-    }
 
     let checkpoint = match &last_meta_image {
         Some((lsn, image)) => Some((image.as_slice(), validate_checkpoint_meta(image, *lsn)?)),
@@ -252,7 +254,10 @@ pub fn recover(
         }
         _ => (disk_meta?, None),
     };
+    let has_checkpoint = last_meta_image.is_some();
     drop(last_meta_image);
+    // Before any page that has a change of these records, and without a damaged tail.
+    wal.renew(valid_len)?;
     let next_txn_id = next_txn_id.max(meta.next_txn_id.0);
     let next_commit_ts = next_commit_ts.max(meta.next_commit_ts);
     let mut next_table_id = meta.next_table_id;
@@ -396,8 +401,14 @@ pub fn recover(
                 ..
             } => continue,
             WalRecord::PageImage { page_id, image } => {
-                if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
-                    dirty_pages.insert(*page_id);
+                if apply_page_image(
+                    disk,
+                    &mut page_cache,
+                    &mut dirty_pages,
+                    *page_id,
+                    image,
+                    frame.lsn,
+                )? {
                     replayed += 1;
                 }
                 // A `PageImage` carries no index id, but the image identifies its own owner.
@@ -420,8 +431,14 @@ pub fn recover(
                 image,
                 retired_overflow,
             } => {
-                if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
-                    dirty_pages.insert(*page_id);
+                if apply_page_image(
+                    disk,
+                    &mut page_cache,
+                    &mut dirty_pages,
+                    *page_id,
+                    image,
+                    frame.lsn,
+                )? {
                     replayed += 1;
                 }
                 max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
@@ -464,11 +481,11 @@ pub fn recover(
                 if apply_page_image(
                     disk,
                     &mut page_cache,
+                    &mut dirty_pages,
                     PageId::CATALOG,
                     catalog_image,
                     frame.lsn,
                 )? {
-                    dirty_pages.insert(PageId::CATALOG);
                     replayed += 1;
                 }
                 if frame.lsn > meta.lsn {
@@ -504,11 +521,11 @@ pub fn recover(
                 if apply_page_image(
                     disk,
                     &mut page_cache,
+                    &mut dirty_pages,
                     PageId::CATALOG,
                     catalog_image,
                     frame.lsn,
                 )? {
-                    dirty_pages.insert(PageId::CATALOG);
                     replayed += 1;
                 }
                 if frame.lsn > meta.lsn {
@@ -541,11 +558,11 @@ pub fn recover(
                 if apply_page_image(
                     disk,
                     &mut page_cache,
+                    &mut dirty_pages,
                     PageId::CATALOG,
                     catalog_image,
                     frame.lsn,
                 )? {
-                    dirty_pages.insert(PageId::CATALOG);
                     replayed += 1;
                 }
                 if frame.lsn > meta.lsn {
@@ -659,8 +676,14 @@ pub fn recover(
             _ => continue,
         };
         for (page_id, image) in images {
-            if apply_page_image(disk, &mut page_cache, *page_id, image, frame.lsn)? {
-                dirty_pages.insert(*page_id);
+            if apply_page_image(
+                disk,
+                &mut page_cache,
+                &mut dirty_pages,
+                *page_id,
+                image,
+                frame.lsn,
+            )? {
                 replayed += 1;
             }
             max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
@@ -758,6 +781,7 @@ pub fn recover(
                     .or_insert_with(|| IndexBuildTrace::new(*table_id))
                     .touch(*page_id, frame.lsn);
                 let buf = load_page(disk, &mut page_cache, *page_id)?;
+                dirty_pages.insert(*page_id);
                 if PageHeader::read_lsn(buf) >= frame.lsn {
                     continue;
                 }
@@ -780,7 +804,6 @@ pub fn recover(
                     stamp_page_checksum(b);
                     Ok(())
                 })?;
-                dirty_pages.insert(*page_id);
                 replayed += 1;
                 continue;
             }
@@ -837,6 +860,7 @@ pub fn recover(
             continue;
         }
         let buf = load_page(disk, &mut page_cache, page_id)?;
+        dirty_pages.insert(page_id);
         if PageHeader::read_lsn(buf) >= frame.lsn {
             continue;
         }
@@ -898,7 +922,6 @@ pub fn recover(
             stamp_page_checksum(b);
             Ok(())
         })?;
-        dirty_pages.insert(page_id);
         replayed += 1;
     }
 
@@ -936,6 +959,12 @@ pub fn recover(
     // their deletes are ignored. Vacuum reclaims their storage by transaction ID.
     // Replaying old slot addresses backwards could overwrite a later row version.
 
+    if !has_checkpoint {
+        // Nothing else has these pages if the sync failed that should have created the database.
+        load_page(disk, &mut page_cache, PageId::META)?;
+        dirty_pages.extend([PageId::META, PageId::CATALOG]);
+    }
+
     // Flush all dirty recovered pages to disk.
     for pid in dirty_pages {
         if let Some(buf) = page_cache.get_mut(&pid) {
@@ -951,13 +980,7 @@ pub fn recover(
     }
     wal.set_next_lsn(Lsn(max_lsn + 1));
     if !retired_pages.is_empty() || (!meta.free_list_head.is_none() && max_lsn > meta.lsn.0) {
-        recover_free_list(
-            disk,
-            wal,
-            final_next_page_id,
-            !meta.free_list_head.is_none(),
-            retired_pages,
-        )?;
+        recover_free_list(disk, wal, final_next_page_id, &meta, retired_pages)?;
     } else {
         disk.set_alloc_state(final_next_page_id, meta.free_list_head, meta.free_pages);
     }
@@ -1010,13 +1033,13 @@ fn recover_free_list(
     disk: &DiskManager,
     wal: &WalManager,
     next_page_id: u32,
-    had_checkpointed_free_pages: bool,
+    checkpoint: &MetaPageData,
     retired_pages: HashMap<PageId, (TableId, Lsn)>,
 ) -> Result<()> {
     // Redo may have overwritten the checkpoint's head (and its next link)
     // with an image for a later owner. Rebuild from surviving pages and WAL
     // retirements now that the final ownership of every page is known.
-    let mut free_pages = if had_checkpointed_free_pages {
+    let mut free_pages = if !checkpoint.free_list_head.is_none() {
         disk.find_free_pages(&retired_pages)?
     } else {
         Vec::new()
@@ -1057,7 +1080,10 @@ fn recover_free_list(
                     && read_free_page_next(&page) == free_list_head
             })
         });
-        if !link_matches {
+        // The last checkpoint has synced the older ones. A page without an LSN was given back before
+        // anything used it, maybe later than that.
+        let is_saved = lsn != Lsn::ZERO && lsn <= checkpoint.lsn;
+        if !link_matches || !is_saved {
             rewrites.push((page_id, free_list_head, lsn));
         }
         free_list_head = page_id;
@@ -1131,9 +1157,12 @@ fn load_page<'a>(
     })
 }
 
+/// Bring a page to the state of `image`, unless it is newer. Returns whether that changed it. It has
+/// to be written in any case.
 fn apply_page_image(
     disk: &DiskManager,
     cache: &mut HashMap<PageId, PageBuf>,
+    dirty: &mut HashSet<PageId>,
     page_id: PageId,
     image: &[u8],
     lsn: Lsn,
@@ -1145,6 +1174,7 @@ fn apply_page_image(
         });
     }
     PageHeader::read_from(image, Some(page_id))?;
+    dirty.insert(page_id);
     if let Ok(existing) = load_page(disk, cache, page_id)
         && PageHeader::read_lsn(existing) >= lsn
     {

@@ -270,6 +270,53 @@ fn run(seed: u64) -> usize {
     failed
 }
 
+/// Usually this copies the log. Without room for that, it has to be written in place.
+#[test]
+fn a_database_can_be_opened_while_the_disk_is_full() {
+    let dir = std::env::temp_dir().join(format!("fdb_full_disk_open_{}", std::process::id()));
+    let copy = dir.with_extension("copy");
+    for dir in [&dir, &copy] {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session
+        .execute("CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT)")
+        .unwrap();
+    for id in 0..50 {
+        session
+            .execute(&format!("INSERT INTO t VALUES ({id}, 1)"))
+            .unwrap();
+    }
+    session.execute("CHECKPOINT").unwrap();
+    session.execute("UPDATE t SET n = 2").unwrap();
+    crash_copy(&dir, &copy);
+    drop((session, db));
+
+    // Written only in part when the power failed.
+    let log = copy.join("wal.log");
+    let mut bytes = std::fs::read(&log).unwrap();
+    let len = bytes.len();
+    bytes.extend([7; 5000]);
+    std::fs::write(&log, bytes).unwrap();
+    set_full(&copy, true);
+    let refused = REFUSED.load(SeqCst);
+    let db = Database::open(&copy, DbConfig::default());
+    set_full(&copy, false);
+    assert!(REFUSED.load(SeqCst) > refused);
+    let mut session = SqlSession::new(Arc::new(db.unwrap()));
+    let rows: Rows = (0..50).map(|id| (id, 2)).collect();
+    assert_eq!(read(&mut session, "SELECT id, n FROM t").unwrap(), rows);
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), len as u64);
+    let names = std::fs::read_dir(&copy).unwrap();
+    let mut names = names.map(|entry| entry.unwrap().file_name());
+    assert!(!names.any(|name| name.to_str().unwrap().starts_with("wal.checkpoint")));
+    drop(session);
+    for dir in [&dir, &copy] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn a_full_disk_loses_no_commit_and_keeps_no_failed_one() {
     let env = |name, default| std::env::var(name).map_or(default, |v| v.parse().unwrap());

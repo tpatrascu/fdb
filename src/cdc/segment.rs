@@ -34,12 +34,14 @@
 //! ```
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::cdc::codec::{frame_table_bytes, merge_table_bytes};
 use crate::checksum::{crc32c, crc32c_update};
 use crate::error::{Error, Result};
+use crate::storage::syncs::{Syncs, copy_bytes};
 use crate::types::{TableId, TxnId};
 
 pub const SEGMENT_MAGIC: [u8; 4] = *b"FDBC";
@@ -176,9 +178,16 @@ pub struct SegmentWriter {
     /// it now takes `&mut self` so a failure leaves the writer (and the manifest meta) intact,
     /// and this flag preserves the "no appends after sealing" invariant the move gave for free.
     sealed: bool,
+    syncs: Arc<Syncs>,
 }
 
 impl SegmentWriter {
+    /// Share what is known about failed syncs with the other files of a database.
+    pub(super) fn with_syncs(mut self, syncs: &Arc<Syncs>) -> Self {
+        self.syncs = Arc::clone(syncs);
+        self
+    }
+
     /// Create a new `.clog` segment file, write and sync its 32-byte header.
     pub fn create(path: PathBuf, seg_id: u64, first_commit_ts: u64) -> Result<Self> {
         let mut file = crate::private_fs::create(&path)?;
@@ -199,6 +208,7 @@ impl SegmentWriter {
             last_indexed_offset: 0,
             poisoned: false,
             sealed: false,
+            syncs: Arc::default(),
         })
     }
 
@@ -239,6 +249,7 @@ impl SegmentWriter {
             last_indexed_offset,
             poisoned: false,
             sealed: false,
+            syncs: Arc::default(),
         })
     }
 
@@ -386,12 +397,11 @@ impl SegmentWriter {
 
     /// `fdatasync` the segment. Takes `&mut self` so a failure can poison the writer: an
     /// unreported durability failure must not be followed by appends at a trusted offset.
+    /// It is final, because another `fdatasync` would succeed without writing anything.
     pub fn sync_data(&mut self) -> Result<()> {
-        if let Err(err) = self.file.sync_data() {
-            self.poisoned = true;
-            return Err(err.into());
-        }
-        Ok(())
+        let synced = self.syncs.run("a CDC segment", || self.file.sync_data());
+        self.poisoned |= synced.is_err();
+        synced
     }
 
     /// Seal the segment by appending the sparse timestamp index + checksummed footer and `sync_data`.
@@ -441,10 +451,7 @@ impl SegmentWriter {
             self.poison_and_discard_partial_write();
             return Err(err.into());
         }
-        if let Err(err) = self.file.sync_data() {
-            self.poisoned = true;
-            return Err(err.into());
-        }
+        self.sync_data()?;
         self.sealed = true;
         let total_len = index_offset + trailer.len() as u64;
         Ok((index_offset, total_len))
@@ -583,6 +590,31 @@ pub fn sanitize_active_segment(
         sealed: false,
         table_bytes,
     })
+}
+
+/// Write what a segment has after the frames up to `saved` once more, and sync it. If a sync has
+/// failed before the crash, only the page cache may have it, see [`Syncs`].
+pub(super) fn save_segment(path: &Path, info: &SanitizedSegment, saved: u64) -> Result<()> {
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
+    let mut start = SEGMENT_HEADER_LEN;
+    let mut reader = BufReader::new(&file);
+    reader.seek(SeekFrom::Start(start))?;
+    let mut hdr = [0u8; FRAME_HEADER_LEN];
+    while start < info.data_end_offset {
+        reader.read_exact(&mut hdr)?;
+        if u64::from_le_bytes(hdr[8..16].try_into().unwrap()) > saved {
+            break;
+        }
+        let payload_len = u32::from_le_bytes(hdr[32..36].try_into().unwrap());
+        reader.seek_relative(payload_len.into())?;
+        start += FRAME_HEADER_LEN as u64 + u64::from(payload_len);
+    }
+    if start == info.byte_len {
+        return Ok(());
+    }
+    copy_bytes(&file, &file, start..info.byte_len)?;
+    file.sync_data()?;
+    Ok(())
 }
 
 /// Describe the prefix of an already verified segment that holds only frames at or below

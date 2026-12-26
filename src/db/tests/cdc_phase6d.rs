@@ -211,15 +211,16 @@ fn drop_view_fault_injection_wal_sync_and_manifest_write() {
             db.cdc.recording_policy().includes(t1),
             "uncertain WAL sync during drop must keep t1 conservatively recorded"
         );
-        // Subsequent writes still emit CDC frames (zero silent gap if the view recovers!).
-        let before = db.cdc_stats().total_batches_appended;
+        // No commit can leave a gap in case the view recovers.
         {
             let mut tx = db.begin_txn();
-            tx.insert(t1, vec![Value::Int64(1), Value::VarChar("k".into())])
-                .unwrap();
-            tx.commit().unwrap();
+            let row = vec![Value::Int64(1), Value::VarChar("k".into())];
+            let result = tx.insert(t1, row).and_then(|_| tx.commit());
+            assert!(
+                matches!(result, Err(Error::RecoveryRequired(None))),
+                "{result:?}"
+            );
         }
-        assert_eq!(db.cdc_stats().total_batches_appended, before + 1);
         drop(db);
 
         // Reopen: the WAL write actually reached OS cache before sync failed, so the drop

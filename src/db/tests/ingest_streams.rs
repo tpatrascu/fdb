@@ -180,8 +180,8 @@ fn a_crash_after_open_or_drop_keeps_the_epoch_and_the_position() {
 fn a_failed_commit_leaves_the_number_free() {
     let fx = Fixture::new("failed_commit");
     let mut stream = fx.stream("s");
-    *fx.db.wal.test_sync_hook.lock().unwrap() =
-        Some(Box::new(|| Err(std::io::Error::other("sync failed"))));
+    *fx.db.wal.test_write_hook.lock().unwrap() =
+        Some(Box::new(|| Err(std::io::Error::other("write failed"))));
     let failed = stream.push(1, &insert(&fx.db, 1));
     assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
     assert_eq!(last_seq(&stream), 0);
@@ -198,12 +198,8 @@ fn a_stream_with_an_unknown_outcome_is_unusable_until_the_database_is_reopened()
     let mut stream = fx.stream("s");
     let mut other = fx.stream("other");
     stream.push(1, &insert(&fx.db, 1)).unwrap();
-    let wal = Arc::clone(&fx.db.wal);
-    *fx.db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
-        *wal.test_sync_hook.lock().unwrap() =
-            Some(Box::new(|| Err(std::io::Error::other("abort sync failed"))));
-        Err(std::io::Error::other("commit sync failed"))
-    }));
+    *fx.db.wal.test_sync_hook.lock().unwrap() =
+        Some(Box::new(|| Err(std::io::Error::other("sync failed"))));
     let unknown = stream.push(2, &insert(&fx.db, 2));
     assert!(
         matches!(unknown, Err(Error::CommitOutcomeUnknown { .. })),
@@ -217,7 +213,7 @@ fn a_stream_with_an_unknown_outcome_is_unusable_until_the_database_is_reopened()
     unusable(fx.db.drop_ingest_stream("s").unwrap_err());
     unusable(fx.db.list_ingest_streams().unwrap_err());
     assert_eq!(last_seq(&other), 0);
-    let _ = other.push(1, &insert(&fx.db, 10));
+    unusable(other.push(1, &insert(&fx.db, 10)).unwrap_err());
 
     drop((stream, other));
     let Fixture { dir, db } = fx;

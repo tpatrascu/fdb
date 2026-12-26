@@ -59,6 +59,7 @@ impl Database {
         }
         // The last moment to cancel. From here on, whether it commits is up to the log.
         stop::check()?;
+        self.wal.syncs().check()?;
         let _shield = stop::shield();
         let mut assign_guard = Some(self.commit_assign_lock.lock().unwrap());
         let commit_ts = self.txn_mgr.reserve_commit_ts(txn_id)?;

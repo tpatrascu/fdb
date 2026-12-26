@@ -103,6 +103,7 @@ impl Database {
         max_pages: usize,
         stats: &mut VacuumStats,
     ) -> Result<()> {
+        self.wal.syncs().check()?;
         let mut left = max_pages;
         let mut checkpointed = false;
         loop {
@@ -319,7 +320,11 @@ impl Database {
     /// If the database is full, views may keep their last checkpoint, and the history after it stays
     /// in `cdc/`. [`ViewCheckpointStats`](crate::ViewCheckpointStats) tells. Otherwise this fails
     /// with [`Error::DatabaseFull`] only if the log cannot be truncated.
+    ///
+    /// If a sync fails that this relies on, the database can only be read from then on, see
+    /// [`Error::RecoveryRequired`].
     pub fn checkpoint(&self) -> Result<Lsn> {
+        self.wal.syncs().check()?;
         // Held to the end, so that view checkpoints and this one take turns at the WAL.
         let pass = self.view_checkpoints.lock_pass();
         self.free_abandoned_index_builds()?;
@@ -334,7 +339,7 @@ impl Database {
         {
             let catalog = self.catalog.read().unwrap();
             if let Some(table_id) = catalog.incomplete_drop {
-                return Err(Error::RecoveryRequired(table_id));
+                return Err(Error::RecoveryRequired(Some(table_id)));
             }
             for table in catalog.tables_by_id.values() {
                 table.ensure_structure_ready()?;

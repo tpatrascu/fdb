@@ -12,6 +12,7 @@ use crate::page::{
     PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, init_free_page, read_free_page_next,
     stamp_page_checksum, verify_page_checksum,
 };
+use crate::storage::syncs::Syncs;
 use crate::storage::usage::{DiskUsage, Need, Room};
 use crate::types::{Lsn, PageId, TableId};
 
@@ -29,6 +30,7 @@ pub struct DiskManager {
     spill: Option<std::sync::Arc<crate::exec::spill::SpillFile>>,
     page_size: usize,
     alloc: Mutex<AllocState>,
+    syncs: Arc<Syncs>,
     /// Learns how many pages there are. Set for `data.pax` of an open database.
     usage: OnceLock<Arc<DiskUsage>>,
     bytes_written: AtomicU64,
@@ -96,6 +98,12 @@ impl Drop for SplitPages<'_> {
 }
 
 impl DiskManager {
+    /// Share what is known about failed syncs with the other files of a database.
+    pub(crate) fn with_syncs(mut self, syncs: Arc<Syncs>) -> Self {
+        self.syncs = syncs;
+        self
+    }
+
     pub(crate) fn split_pages(&self) -> SplitPages<'_> {
         SplitPages {
             disk: self,
@@ -128,6 +136,7 @@ impl DiskManager {
                     free_list_head: PageId::NONE,
                     free_pages: 0,
                 }),
+                syncs: Arc::default(),
                 usage: OnceLock::new(),
                 bytes_written: AtomicU64::new(0),
                 #[cfg(test)]
@@ -156,6 +165,7 @@ impl DiskManager {
                 free_list_head: PageId::NONE,
                 free_pages: 0,
             }),
+            syncs: Arc::default(),
             usage: OnceLock::new(),
             bytes_written: AtomicU64::new(0),
             #[cfg(test)]
@@ -182,6 +192,7 @@ impl DiskManager {
                 free_list_head: PageId::NONE,
                 free_pages: 0,
             }),
+            syncs: Arc::default(),
             usage: OnceLock::new(),
             bytes_written: AtomicU64::new(0),
             #[cfg(test)]
@@ -398,12 +409,15 @@ impl DiskManager {
         Ok(())
     }
 
+    /// An error is final: until the database is opened again, nobody knows which pages are on disk.
     pub fn sync(&self) -> Result<()> {
-        #[cfg(test)]
-        if let Some(hook) = self.test_sync_hook.lock().unwrap().take() {
-            hook()?;
-        }
-        self.file.sync_data()?;
+        self.syncs.run("data.pax", || {
+            #[cfg(test)]
+            if let Some(hook) = self.test_sync_hook.lock().unwrap().take() {
+                hook()?;
+            }
+            self.file.sync_data()
+        })?;
         #[cfg(test)]
         observe(&self.test_observer, IoEvent::DataSynced);
         Ok(())

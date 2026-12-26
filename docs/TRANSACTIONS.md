@@ -530,10 +530,23 @@ When Stage 1 or Stage 2 WAL I/O fails (or unwinds), `wal.log` may already contai
 1. Buffers `WalRecord::TxnAbort { txn_id }` (`wal.append_buffered`) and forces `wal.sync_up_to(abort_lsn)`.
 2. Calls `slot_guard.finish_err()`, which waits for its turn in `commit_publish_state` and calls `TxnManager::abort_committing(txn_id, commit_ts)` (advancing `publish_cursor` without advancing `published_commit_ts`).
 3. **If cancellation sync succeeds:** Calls `TxnManager::mark_aborted(txn_id)` and returns the original `commit_error`. Because `*finished` stays `false`, `Drop` runs `abort_internal()` to undo the row versions. Even if the earlier `TxnCommit` survived on disk, the later durable `TxnAbort` overrides it during WAL recovery (`wal/recovery.rs` applies `TxnCommit` and `TxnAbort` in frame order). **Outcome is definitely aborted.**
-4. **If cancellation sync also fails:** Sets `*finished = true` and returns `Error::CommitOutcomeUnknown { txn_id, commit_error, abort_error }`.
+4. **If cancellation also fails** (always after a [failed sync](#after-a-failed-sync), or if two writes fail): Sets `*finished = true` and returns `Error::CommitOutcomeUnknown { txn_id, commit_error, abort_error }`.
    - `Drop` does **not** physically undo the transaction's row versions (leaving storage intact for recovery).
    - `txn_id` remains in `TxnManagerState::active` with `TxnStatus::Active`: live snapshots continue to treat its writes as uncommitted (invisible to readers; `WriteConflict` to concurrent writers on the same rows), `oldest_active_read_ts()` stays pinned so vacuum cannot reclaim its slots, and `checkpoint()` cannot truncate `wal.log`.
    - **Required recovery action:** Drop all handles to `Database`, reopen the directory to run WAL recovery, and inspect application state (e.g., via an application-generated idempotency key) before deciding whether to retry.
+
+### After a failed sync
+
+If Linux cannot write a page of a file, it reports that with the next `fdatasync`, but only once. Then the page counts as clean although the disk has the old contents. Another `fdatasync` succeeds without writing it, and reading the file returns the new contents as long as they are cached. So nothing that the process does later can show what is on the disk.
+
+A failed sync of `wal.log`, its directory, `data.pax` or a CDC segment is therefore final until the database is opened again. `Syncs` ([syncs.rs](../src/storage/syncs.rs)) remembers it for all of these files:
+
+- Commits that waited for the sync return `CommitOutcomeUnknown`. A checkpoint or another statement returns `Error::Io` with the name of the file.
+- Everything later that would write fails with `Error::RecoveryRequired(None)`: commits, DDL, `VACUUM` and checkpoints. `wal.log` is not written, shortened or replaced any more.
+- Reading goes on. A changed page whose records are not durable stays in the buffer pool. If all frames have such pages or are pinned, reading fails with `RecoveryRequired(None)` too.
+- [Recovery](#crash-recovery-phases) writes the log and all pages that it names once more.
+
+Two failures are not final. A failed *write*, for example because the disk is full, is reported before anything relies on it. And if the new log of a checkpoint cannot be synced before it replaces the old one, it is deleted and the old one stays in use.
 
 ### `Error::CommittedWithDegradedCdc`
 
@@ -557,6 +570,7 @@ Returned pre-commit when a transaction mutated an unwatched table (skipping `pen
 | `Io` / `Unsupported` (from `commit()`, not wrapped) | No (cancellation synced) | Yes (new txn) | Transaction was durably cancelled and rolled back |
 | `CommittedWithDegradedCdc { commit_ts, .. }` | **Yes** | **No** | Treat write as committed at `commit_ts`; check `cdc_degradation()` and plan a reopen to heal CDC |
 | `CommitOutcomeUnknown { txn_id, .. }` | **Unknown** | **Check first** | Close `Database`, reopen for WAL recovery, verify state before retrying |
+| `RecoveryRequired(None)` | No | Yes, after reopening | An earlier sync has failed. Close `Database` and reopen it |
 
 ---
 
@@ -568,9 +582,10 @@ Whenever `Database::open` opens an existing database directory ([db.rs](../src/d
 flowchart TD
     Open["Database::open: acquire fdb.lock"] --> CdcOpen["CdcLog::open: truncate torn .clog tail, read cdc_last_ts"]
     CdcOpen --> Identity["Read Page 0 (Meta): fail closed on wrong magic or format version"]
-    Identity --> WalRead["WalManager::read_all_frames: stop at corrupt CRC32C, truncate tail"]
+    Identity --> WalRead["WalManager::read_all_frames: stop at corrupt CRC32C"]
     WalRead --> MetaCheck["Restore newer checkpoint PageImage(META) from WAL if disk Meta is older"]
-    MetaCheck --> P1["Phase 1 — Analysis: rebuild txn_statuses, watermarks, bounded CDC tail"]
+    MetaCheck --> Renew["WalManager::renew: valid frames to a new, synced wal.log"]
+    Renew --> P1["Phase 1 — Analysis: rebuild txn_statuses, watermarks, bounded CDC tail"]
     P1 --> P2a["Phase 2a — Redo Images: PageImage, LeafCompaction, TreeSplit, TreeUnlink, IndexTreeSplit, IndexTreeUnlink, Drop*, IndexBuildBegin + catalog roots"]
     P2a --> P2b["Phase 2b — Redo Slots: InsertSlot, UpdateColumns, MarkDeleted, ClearSlot, IndexInsert, IndexDelete (skip frame.lsn <= page.lsn)"]
     P2b --> P3["Phase 3 — Logical Undo: aborted/uncommitted txns stay Aborted in TxnManager"]
@@ -584,7 +599,7 @@ flowchart TD
 1. **Directory lock:** `acquire_directory_lock` acquires a non-blocking exclusive lock on `<db_dir>/fdb.lock`, failing with `Error::Io(WouldBlock)` if another writable handle is open.
 2. **CDC open first:** `CdcLog::open` truncates any torn `.clog` tail and returns the live `cdc_last_ts = cdc.last_commit_ts()`. Recovery uses this live value as `cdc_projected_through`, **never** `MetaPageData::cdc_flushed_commit_ts` (which is diagnostic only and can overstate what survived on disk after a truncated `.clog` tail).
 3. **Fail-closed format identity:** `recover` reads `PageId::META` and checks `FILE_MAGIC` / `FORMAT_VERSION` *before* touching `wal.log`, immediately returning `UnsupportedFileFormat` or `UnsupportedFormatVersion` without truncating a foreign WAL. Other meta read errors (torn page, bad checksum) remain recoverable via a checkpoint `PageImage(META)` backup in `wal.log`.
-4. **WAL tail sanitization:** `wal.read_all_frames()` verifies the CRC32C checksum of every frame; if a torn or corrupt tail is found, `wal.truncate_to(valid_len)` truncates `wal.log` cleanly and sets `RecoveryResult::truncated_corrupt_tail = true`.
+4. **A new log:** `wal.read_all_frames()` verifies the CRC32C checksum of every frame, and a torn or corrupt tail sets `RecoveryResult::truncated_corrupt_tail = true`. Then `wal.renew(valid_len)` copies the valid frames to a new file, syncs it and replaces `wal.log`, before any page is written. What was read may only be in the page cache, because a sync [may have failed](#after-a-failed-sync) before the crash, and syncing the old file would not show that. If there is no room for a copy, the same bytes are written over the old ones.
 5. **Checkpoint meta backup:** `checkpoint_meta(&frames)` finds the last `PageImage(META)` in the WAL; if `disk_meta` is missing/corrupt or has `meta.lsn < backup.lsn`, recovery adopts the WAL backup and writes it back to `PageId::META` in Phase 4.
 
 ### Phase 1: Analysis
@@ -615,8 +630,8 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 
 ### Phase 4: Finalization and post-recovery (`Database::open`)
 
-1. Writes all `dirty_pages` from `page_cache` to `data.pax`, restores `PageId::META` if a newer WAL backup was adopted, and sets `wal.set_next_lsn(Lsn(max_lsn + 1))`.
-2. **Free-list reconstruction (`recover_free_list`):** Runs if `retired_pages` is non-empty or if `meta.free_list_head != PageId::NONE && max_lsn > meta.lsn`. Scans surviving free pages and verified retired pages (skipping any page whose on-disk LSN is newer than `drop_lsn`), relinks them in ascending `PageId` order (logging `FreePages` before rewriting checkpointed free pages that no other record names), syncs WAL, writes free-page headers, and updates `DiskManager` allocation state.
+1. Writes all `dirty_pages` from `page_cache` to `data.pax`. These are all pages that a record names, also those that already have the change, because only the page cache may have it. If the log has no checkpoint yet, the meta and catalog pages are written too. Restores `PageId::META` if a newer WAL backup was adopted, and sets `wal.set_next_lsn(Lsn(max_lsn + 1))`.
+2. **Free-list reconstruction (`recover_free_list`):** Runs if `retired_pages` is non-empty or if `meta.free_list_head != PageId::NONE && max_lsn > meta.lsn`. Scans surviving free pages and verified retired pages (skipping any page whose on-disk LSN is newer than `drop_lsn`), relinks them in ascending `PageId` order (logging `FreePages` before rewriting checkpointed free pages that no other record names), syncs WAL, writes the headers of free pages that are newer than the last checkpoint or not linked like this yet, and updates `DiskManager` allocation state.
 3. Calls `disk.sync()`.
 4. Back in `Database::open`: projects `rec.recovered_cdc_frames` with `commit_ts > cdc_last_ts` into `CdcLog` via `append_recovered` and calls `cdc.flush_and_sync()`. A projection failure never blocks `Database::open`: `Error::Io` marks CDC retryably degraded and stops projection (preserving the tail in `wal.log` for a later reopen); non-I/O errors mark a non-blocking permanent degradation and skip the single defective frame.
 5. Descends to each table's rightmost leaf (`find_max_row_id_in_tree`) and initializes `next_row_id = max(catalog_next_row_id, max_existing + 1, 1)`.
@@ -629,12 +644,12 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 
 `Database::checkpoint()` ([checkpoint.rs](../src/db/checkpoint.rs)) first does most of the writing while everything else goes on (`write_before_checkpoint`): it syncs `wal.log` and the active CDC segment without their locks, and calls `bp.flush_all()` up to three times while more than 64 pages are dirty. Nothing relies on this part. Everything up to step 5 then runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
 
-1. Verifies no table has `incomplete_drop` or `structure_failed` (returns `Error::RecoveryRequired` otherwise).
+1. Verifies that no sync has failed and that no table has `incomplete_drop` or `structure_failed` (returns `Error::RecoveryRequired` otherwise).
 2. **CDC-first flush:** Calls `self.cdc.flush_and_sync()?` to obtain `cdc_flushed_commit_ts` so logical frames are durable in `<db_dir>/cdc/` before any WAL truncation.
 3. Persists `CatalogPage` (`persist_catalog()`), syncs WAL (`wal.flush_sync()`), and flushes + fsyncs every dirty buffer-pool frame (`bp.flush_all()`).
 4. [Forgets settled transactions](#how-transactions-are-forgotten) and captures `txn_mgr.checkpoint_snapshot()` (`settled_before`, the transactions that are still listed, `next_txn_id` and `next_commit_ts`), builds `WalRecord::Checkpoint` at `approx_lsn = current_lsn + 1`, and formats `MetaPageData` at `lsn = approx_lsn + 1`.
 5. **WAL persistence branch:**
-   - **Truncating replacement (`oldest_active_read_ts() >= next_commit_ts && !cdc_retryably_degraded`):** Calls `WalManager::reset_with_checkpoint` ([manager.rs](../src/wal/manager.rs)), which writes `Checkpoint` + `PageImage(META)` to a temporary file `wal.checkpoint.<pid>.<id>`, calls `sync_all()` on the temp file, sets `dir_sync_pending = true`, atomically renames it over `wal.log`, and calls `sync_all()` on the parent directory (`publish_durable_lsn`) before clearing `dir_sync_pending`. If the directory sync fails, `dir_sync_pending` stays `true` so even a subsequent sync for an older LSN retries the directory barrier before reporting durability.
+   - **Truncating replacement (`oldest_active_read_ts() >= next_commit_ts && !cdc_retryably_degraded`):** Calls `WalManager::reset_with_checkpoint` ([manager.rs](../src/wal/manager.rs)), which writes `Checkpoint` + `PageImage(META)` to a temporary file `wal.checkpoint.<pid>.<id>`, calls `sync_all()` on the temp file, sets `dir_sync_pending = true`, atomically renames it over `wal.log`, and calls `sync_all()` on the parent directory (`publish_durable_lsn`) before clearing `dir_sync_pending`. If the directory sync fails, that is [final](#after-a-failed-sync): `dir_sync_pending` stays `true`, so that not even an older LSN counts as durable.
    - **Non-truncating append (active transaction/historical scan OR retryable CDC degradation):** Appends `Checkpoint` + `PageImage(META)` to the existing `wal.log` and calls `wal.flush_sync()`. Truncating while retryably degraded would turn a transient CDC I/O failure into a permanent stream gap.
 6. Releases `checkpoint_gate`, closes the replaced log, writes `PageId::META` to `data.pax` and calls `disk.sync()`. Commits need not wait for this, because recovery prefers the copy of the page in `wal.log` as long as it is newer.
 
@@ -749,7 +764,7 @@ stateDiagram
 | `FetchHint::Oltp` | Point reads, writes, internal B+ tree nodes, overflow reads | Free list first, then Clock-Sweep (up to `2 * capacity` steps: first pass clears `ref_bit`, second pass evicts unpinned `Ready` frame). Sets `ref_bit = true` on hit/load. |
 | `FetchHint::BulkScan` | Arrow PAX leaf scans (`PaxRangeCursor`) | Free list first (recording up to `bulk_ring_cap = max(capacity / 8, 2)` frames in `bulk_ring`), then reuses unpinned `ref_bit == false` frames from `bulk_ring` without sweeping hot OLTP pages. Frames promoted by an OLTP hit (`ref_bit == true`) graduate out of `bulk_ring`. Falls back to Clock-Sweep only if all ring frames are pinned. |
 
-If every frame in the pool is pinned (`pin_count > 0` or not `Ready`), `acquire_victim_frame` returns `Error::BufferPoolFull`. `BufferPool::replace_page` handles `Error::BufferPoolFull` for non-resident pages by falling back to a **write-through** (`wal.sync_up_to(lsn)` + `disk.write_page_prechecksummed`).
+If every frame in the pool is pinned (`pin_count > 0` or not `Ready`), `acquire_victim_frame` returns `Error::BufferPoolFull`. After a [failed sync](#after-a-failed-sync), it also passes over changed pages whose records are not durable, and returns `Error::RecoveryRequired(None)` if nothing else is left. `BufferPool::replace_page` handles `Error::BufferPoolFull` for non-resident pages by falling back to a **write-through** (`wal.sync_up_to(lsn)` + `disk.write_page_prechecksummed`).
 
 ### WAL-before-data rule and dual-LSN separation
 

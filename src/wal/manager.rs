@@ -7,7 +7,7 @@
 //! 3. `append_buf` (leaf lock held only for nanoseconds to encode frames or swap buffers)
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +18,7 @@ use crate::error::{Error, Result};
 use crate::private_fs;
 #[cfg(test)]
 use crate::storage::disk::IoEvent;
+use crate::storage::syncs::{Syncs, copy_bytes};
 use crate::storage::usage::DiskUsage;
 use crate::types::{Lsn, PageId, TxnId};
 use crate::wal::record::{
@@ -33,7 +34,8 @@ pub struct GroupCommitConfig {
     /// Enable batching concurrent durable `fdatasync` calls into a single disk sync per epoch.
     /// When `false`, commits serialize their WAL syncs (useful for A/B benchmarking).
     /// A failed epoch reports the error to callers already waiting on WAL durability,
-    /// including callers whose frames arrived after its drain. Later callers can retry.
+    /// including callers whose frames arrived after its drain. Later callers can retry after a
+    /// failed write. A failed `fdatasync` is final until the database is opened again.
     pub enabled: bool,
     /// Optional leader coalescing window in microseconds before calling `write_all` + `fdatasync`.
     /// - `0` (default): Zero added latency for single-threaded commits; concurrent committers
@@ -138,6 +140,7 @@ pub struct WalManager {
     /// set, see [`Self::flush_commit_unsynced`]. `0` if there was none.
     unsynced_commit: AtomicU64,
     dir_sync_pending: AtomicBool,
+    syncs: Arc<Syncs>,
     /// Learns the length of the log, with what is still pending. Set by a database.
     usage: OnceLock<Arc<DiskUsage>>,
     records_appended: AtomicU64,
@@ -263,6 +266,7 @@ impl WalManager {
             durable_lsn: AtomicU64::new(0),
             unsynced_commit: AtomicU64::new(0),
             dir_sync_pending: AtomicBool::new(false),
+            syncs: Arc::default(),
             usage: OnceLock::new(),
             records_appended: AtomicU64::new(0),
             bytes_written: AtomicU64::new(0),
@@ -285,6 +289,16 @@ impl WalManager {
             #[cfg(test)]
             test_directory_sync_hook: Mutex::new(None),
         })
+    }
+
+    /// Share what is known about failed syncs with the other files of a database.
+    pub(crate) fn with_syncs(mut self, syncs: Arc<Syncs>) -> Self {
+        self.syncs = syncs;
+        self
+    }
+
+    pub(crate) fn syncs(&self) -> &Syncs {
+        &self.syncs
     }
 
     /// Count the log as a file of a database. Called before anything is appended.
@@ -338,13 +352,6 @@ impl WalManager {
         self.durable_lsn.store(last, Ordering::Release);
     }
 
-    /// Sync what recovery read. A process that crashed before its last sync leaves records that
-    /// only the page cache may have, although the watermarks now call them durable.
-    pub(crate) fn sync_recovered(&self) -> Result<()> {
-        self.io_file.lock().unwrap().file.sync_data()?;
-        Ok(())
-    }
-
     pub fn current_lsn(&self) -> Lsn {
         let app = self.append_buf.lock().unwrap();
         Lsn(app.next_lsn.saturating_sub(1))
@@ -371,8 +378,10 @@ impl WalManager {
     }
 
     /// Write the buffer to the OS page cache if it has reached its limit, without forcing a
-    /// premature mid-transaction `fdatasync`.
+    /// premature mid-transaction `fdatasync`. Fails if the log cannot be used anymore because a sync
+    /// has failed.
     pub(crate) fn make_room(&self) -> Result<()> {
+        self.syncs.check()?;
         if self.buffer_full.load(Ordering::Acquire) {
             self.flush_write_only(self.current_lsn())?;
         }
@@ -547,6 +556,7 @@ impl WalManager {
             self.synced_waiters.fetch_add(1, Ordering::Relaxed);
             return Ok(());
         }
+        self.syncs.check()?;
 
         if !self.group_commit.enabled {
             return self.with_file_lock(|file_state| {
@@ -643,15 +653,15 @@ impl WalManager {
 
     fn with_file_lock<T>(&self, io: impl FnOnce(&mut WalFileState) -> T) -> T {
         let mut file_state = self.io_file.lock().unwrap();
-        // The write helper restores an interrupted drain. A sync unwind leaves
-        // the written prefix available for retry. Release the file lock before
+        // The write helper restores an interrupted drain. Only tests let a sync unwind, before it
+        // begins, so the written prefix stays available for retry. Release the file lock before
         // the leader unwinds and notifies followers.
         let result = catch_unwind(AssertUnwindSafe(|| io(&mut file_state)));
         drop(file_state);
         result.unwrap_or_else(|payload| resume_unwind(payload))
     }
 
-    fn is_durable(&self, target: Lsn) -> bool {
+    pub(crate) fn is_durable(&self, target: Lsn) -> bool {
         self.durable_lsn.load(Ordering::Acquire) >= target.0
             && !self.dir_sync_pending.load(Ordering::Acquire)
     }
@@ -663,14 +673,16 @@ impl WalManager {
     ) -> Result<Lsn> {
         self.drain_and_write_locked(file_state)?;
         if file_state.synced_lsn < file_state.written_lsn {
-            #[cfg(test)]
-            {
-                let hook = self.test_sync_hook.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook()?;
+            self.syncs.run("wal.log", || {
+                #[cfg(test)]
+                {
+                    let hook = self.test_sync_hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook()?;
+                    }
                 }
-            }
-            file_state.file.sync_data()?;
+                file_state.file.sync_data()
+            })?;
             #[cfg(test)]
             self.observe(IoEvent::LogSynced);
             // Nobody else writes while this holds the file.
@@ -693,14 +705,16 @@ impl WalManager {
 
     fn publish_durable_lsn(&self, file_state: &mut WalFileState) -> Result<()> {
         let directory_was_pending = if let Some(directory) = &file_state.pending_dir_sync {
-            #[cfg(test)]
-            {
-                let hook = self.test_directory_sync_hook.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook()?;
+            self.syncs.run("the directory of wal.log", || {
+                #[cfg(test)]
+                {
+                    let hook = self.test_directory_sync_hook.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook()?;
+                    }
                 }
-            }
-            directory.sync_all()?;
+                directory.sync_all()
+            })?;
             file_state.pending_dir_sync = None;
             true
         } else {
@@ -717,6 +731,7 @@ impl WalManager {
     /// Drain currently buffered WAL frames under a brief `append_buf` lock and write them
     /// sequentially to `wal.log` while `append_buf` remains unlocked for concurrent appenders.
     fn drain_and_write_locked(&self, file_state: &mut WalFileState) -> Result<Lsn> {
+        self.syncs.check()?;
         Self::repair_write_cursor(file_state)?;
         let start = file_state.file.stream_position()?;
         let (mut write_buf, drained_lsn, drained_commits) = {
@@ -819,13 +834,12 @@ impl WalManager {
     /// commits that do not wait for theirs.
     ///
     /// `durable_lsn` stays as it is, so whoever needs it syncs again, which is then short. That
-    /// also makes it harmless if a checkpoint replaces the file meanwhile. The file is opened once
-    /// more for this, because the kernel reports a failed sync once for each time that a file was
-    /// opened. The other syncs still have to see it.
+    /// also makes it harmless if a checkpoint replaces the file meanwhile.
     pub(crate) fn sync_without_blocking(&self) -> Result<()> {
         self.flush_write_only(self.current_lsn())?;
         let written = self.bytes_written.load(Ordering::Relaxed);
-        File::open(&self.path)?.sync_data()?;
+        let file = File::open(&self.path)?;
+        self.syncs.run("wal.log", || file.sync_data())?;
         #[cfg(test)]
         self.observe(IoEvent::LogSynced);
         self.bytes_synced.fetch_max(written, Ordering::Relaxed);
@@ -856,17 +870,104 @@ impl WalManager {
         Ok((frames, iter.valid_len(), iter.had_corrupt_tail()))
     }
 
-    /// Truncate `wal.log` to `valid_len` bytes (used to remove torn tail after crash recovery).
-    pub fn truncate_to(&self, valid_len: u64) -> Result<()> {
+    /// Replace the log by a copy of its first `valid_len` bytes that is certain to be on disk.
+    /// Recovery calls this before it uses what it has read: after a failed sync, only the page cache
+    /// may have it, and another sync would not write it. See [`Syncs`].
+    pub(crate) fn renew(&self, valid_len: u64) -> Result<()> {
         let mut file_state = self.io_file.lock().unwrap();
-        file_state.file.set_len(valid_len)?;
+        self.remove_abandoned_replacements()?;
+        let source = File::open(&self.path)?;
+        let copy = |to: &File| copy_bytes(&source, to, 0..valid_len);
+        match self.replace_file(&mut file_state, |new| copy(new)) {
+            // Give the page cache the same bytes again, which makes it write them. That needs no
+            // space, so a database on a full disk can still be opened.
+            Err(Error::Io(err))
+                if matches!(
+                    err.kind(),
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+                ) =>
+            {
+                let file = &file_state.file;
+                file.set_len(valid_len)?;
+                copy(file)?;
+                self.syncs.run("wal.log", || file.sync_data())?;
+            }
+            replaced => drop(replaced?),
+        }
         file_state.file.seek(SeekFrom::End(0))?;
-        file_state.file.sync_data()?;
+        self.publish_durable_lsn(&mut file_state)?;
         if let Some(usage) = self.usage.get() {
             let pending = self.append_buf.lock().unwrap().pending.len();
             usage.set_log(valid_len + pending as u64);
         }
         Ok(())
+    }
+
+    fn directory(&self) -> &Path {
+        let parent = self.path.parent();
+        parent
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Delete what a crash during [`Self::replace_file`] has left.
+    fn remove_abandoned_replacements(&self) -> Result<()> {
+        let prefix = self.path.with_extension("checkpoint.");
+        let prefix = prefix.file_name().unwrap_or_default().as_encoded_bytes();
+        for entry in std::fs::read_dir(self.directory())? {
+            let entry = entry?;
+            if entry.file_name().as_encoded_bytes().starts_with(prefix) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a new file in place of the log, with what `write` writes to it, and return the old one.
+    /// It is synced, but its name is not yet: [`Self::publish_durable_lsn`] has to follow. An error
+    /// changes nothing, not even if it is one of the sync, because nobody relies on the new file.
+    fn replace_file(
+        &self,
+        file_state: &mut WalFileState,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> Result<File> {
+        self.syncs.check()?;
+        let directory = File::open(self.directory())?;
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+        let (temp_path, mut replacement) = loop {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let path =
+                self.path
+                    .with_extension(format!("checkpoint.{}.{}", std::process::id(), id));
+            match private_fs::create_new(&path) {
+                Ok(file) => break (path, file),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err.into()),
+            }
+        };
+
+        let install = (|| -> std::io::Result<()> {
+            private_fs::keep_mode(&replacement, &self.path)?;
+            write(&mut replacement)?;
+            replacement.sync_all()
+        })();
+        if let Err(err) = install {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+
+        // Publish the flag before rename so a sync of an older LSN cannot bypass
+        // a replacement whose directory entry still needs to reach disk.
+        self.dir_sync_pending.store(true, Ordering::Release);
+        if let Err(err) = std::fs::rename(&temp_path, &self.path) {
+            self.dir_sync_pending.store(false, Ordering::Release);
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(err.into());
+        }
+        #[cfg(test)]
+        self.observe(IoEvent::LogReplaced);
+        file_state.pending_dir_sync = Some(directory);
+        Ok(std::mem::replace(&mut file_state.file, replacement))
     }
 
     /// Atomically replace the fully flushed WAL with the checkpoint and its meta page backup.
@@ -899,47 +1000,7 @@ impl WalManager {
             &mut frame_bytes,
         )?;
 
-        let parent = self
-            .path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let directory = File::open(parent)?;
-        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-        let (temp_path, mut replacement) = loop {
-            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-            let path =
-                self.path
-                    .with_extension(format!("checkpoint.{}.{}", std::process::id(), id));
-            match private_fs::create_new(&path) {
-                Ok(file) => break (path, file),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err.into()),
-            }
-        };
-
-        let install = (|| -> std::io::Result<()> {
-            private_fs::keep_mode(&replacement, &self.path)?;
-            replacement.write_all(&frame_bytes)?;
-            replacement.sync_all()
-        })();
-        if let Err(err) = install {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err.into());
-        }
-
-        // Publish the flag before rename so a sync of an older LSN cannot bypass
-        // a replacement whose directory entry still needs to reach disk.
-        self.dir_sync_pending.store(true, Ordering::Release);
-        if let Err(err) = std::fs::rename(&temp_path, &self.path) {
-            self.dir_sync_pending.store(false, Ordering::Release);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(err.into());
-        }
-        #[cfg(test)]
-        self.observe(IoEvent::LogReplaced);
-        let old = std::mem::replace(&mut file_state.file, replacement);
-        file_state.pending_dir_sync = Some(directory);
+        let old = self.replace_file(&mut file_state, |new| new.write_all(&frame_bytes))?;
         self.records_appended.fetch_add(2, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
@@ -1082,6 +1143,7 @@ impl WalFrameIter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
     use std::sync::{Arc, Barrier};
     use std::thread;
 
@@ -1566,7 +1628,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_of_old_lsn_retries_a_failed_checkpoint_directory_barrier() {
+    fn sync_of_old_lsn_fails_after_a_failed_checkpoint_directory_barrier() {
         for enabled in [true, false] {
             let dir = temp_wal_dir(if enabled { "dir_grouped" } else { "dir_serial" });
             let wal = WalManager::open_or_create_with_config(
@@ -1602,12 +1664,14 @@ mod tests {
             );
             assert_eq!(wal.durable_lsn(), old);
             assert_eq!(wal.flushed_lsn(), Lsn(old.0 + 2));
-            *wal.test_directory_sync_hook.lock().unwrap() = Some(Box::new(fail));
-            assert!(wal.flush_up_to(old).is_err());
+            // Another sync could not tell whether the directory has the new log.
+            for lsn in [old, Lsn(old.0 + 2)] {
+                assert!(matches!(
+                    wal.flush_up_to(lsn),
+                    Err(Error::RecoveryRequired(None))
+                ));
+            }
             assert_eq!(wal.durable_lsn(), old);
-            wal.flush_up_to(old).unwrap();
-            assert_eq!(wal.durable_lsn(), wal.flushed_lsn());
-            assert_eq!(wal.stats().sync_epochs, 1);
             let (frames, file_bytes, corrupt) = wal.read_all_frames().unwrap();
             assert_eq!(wal.stats().records_appended - before.records_appended, 2);
             assert_eq!(wal.stats().bytes_written - before.bytes_written, file_bytes);
@@ -1835,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_error_propagates_to_followers_and_subsequent_epoch_recovers() {
+    fn sync_error_propagates_to_followers_and_is_final() {
         let dir = temp_wal_dir("sync_err");
         let wal = Arc::new(
             WalManager::open_or_create_with_config(
@@ -1881,10 +1945,24 @@ mod tests {
         }
         assert_eq!(wal.durable_lsn(), Lsn::ZERO);
 
-        // Next sync retries `sync_data` and persists everything already written!
-        wal.flush_sync().unwrap();
-        assert_eq!(wal.durable_lsn(), Lsn(2));
-        assert_eq!(wal.stats().synced_commits, 2);
+        // The next sync would succeed without writing what this one has not written.
+        for result in [wal.flush_sync().map(drop), wal.make_room()] {
+            assert!(matches!(result, Err(Error::RecoveryRequired(None))));
+        }
+        assert_eq!(wal.durable_lsn(), Lsn::ZERO);
+        assert_eq!(wal.stats().synced_commits, 0);
+        drop(wal);
+
+        // Recovery writes it once more, to a new file.
+        let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
+        let (frames, len, corrupt) = wal.read_all_frames().unwrap();
+        assert!(!corrupt);
+        assert_eq!(frames.len(), 2);
+        let ino = || std::fs::metadata(&wal.path).unwrap().ino();
+        let before = ino();
+        wal.renew(len).unwrap();
+        assert_ne!(ino(), before);
+        assert_eq!(wal.read_all_frames().unwrap().0.len(), 2);
 
         drop(wal);
         let _ = std::fs::remove_dir_all(&dir);

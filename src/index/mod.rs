@@ -92,7 +92,7 @@ impl IndexHandle {
 
     pub(crate) fn ensure_structure_ready(&self) -> Result<()> {
         if self.structure_failed.load(Ordering::Acquire) {
-            return Err(Error::RecoveryRequired(self.def.table_id));
+            return Err(Error::RecoveryRequired(Some(self.def.table_id)));
         }
         Ok(())
     }

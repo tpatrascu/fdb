@@ -204,7 +204,8 @@ impl BufferPool {
             .map_or(Ok(Lsn::ZERO), |wal| wal.append(txn, make()))
     }
 
-    /// Write what the log has buffered, if that is much. Fails if the disk is full, for example.
+    /// Write what the log has buffered, if that is much. Fails if the disk is full, for example, or
+    /// if a sync has failed.
     #[inline]
     pub(crate) fn make_log_room(&self) -> Result<()> {
         self.wal.as_ref().map_or(Ok(()), |wal| wal.make_room())
@@ -461,6 +462,16 @@ impl BufferPool {
         Ok(())
     }
 
+    /// Whether nothing prevents the page of this frame from being written, if it has to be. After a
+    /// failed sync, the log cannot be synced up to its last change, and the page has to stay here.
+    fn can_evict(&self, frame: &Frame) -> bool {
+        let Some(wal) = self.wal.as_ref().filter(|wal| wal.syncs().have_failed()) else {
+            return true;
+        };
+        !frame.dirty.load(Ordering::Acquire)
+            || wal.is_durable(Lsn(frame.lsn.load(Ordering::Acquire)))
+    }
+
     fn acquire_victim_frame_with_hint(&self, st: &mut PoolState, hint: FetchHint) -> Result<usize> {
         if hint == FetchHint::Oltp {
             return self.acquire_victim_frame(st);
@@ -493,6 +504,7 @@ impl BufferPool {
             checked += 1;
             if st.frame_states[fid] == FrameState::Ready
                 && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
+                && self.can_evict(&self.frames[fid])
             {
                 return Ok(fid);
             }
@@ -523,11 +535,16 @@ impl BufferPool {
             if st.frame_states[fid] == FrameState::Ready
                 && self.frames[fid].pin_count.load(Ordering::Acquire) == 0
             {
-                if self.frames[fid].ref_bit.swap(false, Ordering::AcqRel) {
+                if self.frames[fid].ref_bit.swap(false, Ordering::AcqRel)
+                    || !self.can_evict(&self.frames[fid])
+                {
                     continue;
                 }
                 return Ok(fid);
             }
+        }
+        if let Some(wal) = &self.wal {
+            wal.syncs().check()?;
         }
         Err(Error::BufferPoolFull)
     }
@@ -885,6 +902,9 @@ impl BufferPool {
     /// Flush all dirty pages in the buffer pool to `data.pax` (enforcing WAL-before-data) and fsync.
     /// If the statement of this thread is cancelled, some pages stay dirty.
     pub fn flush_all(&self) -> Result<()> {
+        if let Some(wal) = &self.wal {
+            wal.syncs().check()?;
+        }
         let (entries, target_evict_seq): (Vec<(PageId, usize)>, u64) = {
             let st = self.state.lock().unwrap();
             let ready = st

@@ -4,7 +4,7 @@
 | --- | --- |
 | **Severity** | High: commits that were reported as saved are lost, partly without any error |
 | **Found** | 2026-12-26 at `66196af`, while checking [what FRT has to do after a failed write](../../../frt/specs/improvements_for_fdb1.md#5-a-failed-sync-can-lose-later-commits) |
-| **Status** | Open, reproduced with simulated failures |
+| **Status** | Fixed on 2026-12-26, see [Fix](#fix). Reproduced with simulated failures |
 | **Affected** | All versions with the current code for syncing. In the history, that is `6424f75` for the log and `8ae3d5c` for the data file, both of 2026-12-02. Only `66196af` was tested |
 
 ## Summary
@@ -53,6 +53,18 @@ Six of the seven fail until this is fixed. The number of rows in `log_many_threa
 4. **Recovery trusts what it reads.** [`recover`](../../src/wal/recovery.rs) (lines 761, 840 and 1149) skips a change if the page already has it. But the page may only be in memory and not on the disk.
 
 The change log does this correctly already: [`SegmentWriter::sync_data`](../../src/cdc/segment.rs) accepts nothing more after a failed sync.
+
+## Fix
+
+The fix is the one [proposed below](#proposed-fix). [`Syncs`](../../src/storage/syncs.rs) remembers a failed sync for all files of the database, and `RecoveryRequired(None)` is the error without a table. `WalManager::renew` writes the new log at opening. If there is no room for a second file, it writes the same bytes over the old ones, so that a database on a full disk can still be opened.
+
+**The change log was affected too,** other than stated above. `SegmentWriter::sync_data` noted the failure, but did not check it at the next sync. The next `CHECKPOINT` therefore succeeded and shortened `wal.log`. A failed sync of a segment is now final as well, and opening writes the end of an unsealed segment once more.
+
+**Opening takes longer** after a crash. With a log of 64 MB, the median went from about 147 ms to 345 ms (release build without LTO, ext4). About 160 ms of that are the new log, the rest are pages.
+
+`tests/failed_sync_tests.rs` has the cases of `failed_sync.rs` and a random test. For each part of the fix, at least one test fails if only that part is missing.
+
+**Still open: pages that are only partly written.** Recovery cannot repair a page of 32 KB of which only some 4 KB parts are old. Opening then fails with `CorruptPage`. The random test shows it with a power failure alone, without any failed sync, if it writes the parts of a page one by one. So this is a fault of its own.
 
 ## Proposed fix
 

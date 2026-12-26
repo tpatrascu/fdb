@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "truncate_to",
+        "WalManager::renew, recovery writes a new log",
+    ),
+    (
         "ExecContext::db",
         "a context has only its tables, through TableAccess",
     ),

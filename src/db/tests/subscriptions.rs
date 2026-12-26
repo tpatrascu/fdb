@@ -185,7 +185,7 @@ fn a_drop_with_an_unknown_outcome_is_not_taken_for_applied() {
     copy.catalog.write().unwrap().incomplete_drop = Some(id);
     for _ in 0..2 {
         let step = sub.step(std::time::Duration::ZERO);
-        assert!(matches!(step, Err(Error::RecoveryRequired(table)) if table == id));
+        assert!(matches!(step, Err(Error::RecoveryRequired(Some(table))) if table == id));
     }
     drop(sub);
     let attached = copy.attach_subscription("sub", from());

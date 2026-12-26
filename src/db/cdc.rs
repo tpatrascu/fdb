@@ -154,7 +154,7 @@ impl Database {
             let candidate = {
                 let cat = self.catalog.read().unwrap();
                 if let Some(tid) = cat.incomplete_drop {
-                    return Err(Error::RecoveryRequired(tid));
+                    return Err(Error::RecoveryRequired(Some(tid)));
                 }
                 let mut candidate = cat.cdc_config.clone();
                 mutate(&mut candidate, &cat)?;
@@ -521,6 +521,7 @@ impl Database {
         buf: &PageBuf,
         ddl: Option<CdcDdlEvent>,
     ) -> Result<(Lsn, Option<PendingDdlFrame<'_>>)> {
+        self.wal.syncs().check()?;
         let page_rec = WalRecord::PageImage {
             page_id: PageId::CATALOG,
             image: buf.as_slice().to_vec(),
@@ -578,7 +579,7 @@ impl Database {
                     "DDL catalog install failed after publishing CDC commit_ts {ddl_ts}: {err}"
                 ),
                 at_commit_ts: *ddl_ts,
-                retryable: matches!(err, Error::Io(_)),
+                retryable: matches!(err, Error::Io(_) | Error::RecoveryRequired(None)),
             });
         }
         err

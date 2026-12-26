@@ -405,6 +405,17 @@ impl Database {
         Ok((table_id, index_ids))
     }
 
+    /// Fails if a transaction is active, which `statement` cannot run next to.
+    pub(super) fn check_no_transactions(&self, statement: impl FnOnce() -> String) -> Result<()> {
+        // First, because a commit whose sync has failed stays active until the database is opened
+        // again. Waiting for it would not help.
+        self.wal.syncs().check()?;
+        match self.txn_mgr.has_active_txns() {
+            true => Err(Error::TransactionsActive(statement())),
+            false => Ok(()),
+        }
+    }
+
     /// Drop a secondary index, persist the updated catalog, and reclaim all its B+ tree pages.
     /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
     pub fn drop_index(&self, name: &str) -> Result<()> {
@@ -416,11 +427,9 @@ impl Database {
         let _reserve = may_use_reserve();
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
-        if self.txn_mgr.has_active_txns() {
-            return Err(Error::TransactionsActive(format!("drop index '{name}'")));
-        }
+        self.check_no_transactions(|| format!("drop index '{name}'"))?;
         if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(table_id));
+            return Err(Error::RecoveryRequired(Some(table_id)));
         }
 
         let (index_id, handle) = {
@@ -810,9 +819,7 @@ impl Database {
         if let Ok(handle) = self.table_id(name).and_then(|id| self.get_table_handle(id)) {
             self.check_ownership(&handle, caller.applier())?;
         }
-        if self.txn_mgr.has_active_txns() {
-            return Err(Error::TransactionsActive(format!("drop table '{name}'")));
-        }
+        self.check_no_transactions(|| format!("drop table '{name}'"))?;
         // `reserve_ddl_commit_ts_locked` below is only reached *inside*
         // `free_pages_with_wal`'s closure, after the in-memory catalog entry has already been
         // removed and `incomplete_drop` set -- an early return from there would leave the table
@@ -821,7 +828,7 @@ impl Database {
         // whole function, so no commit slot can appear in between.
         self.txn_mgr.ensure_commit_slots_drained()?;
         if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(table_id));
+            return Err(Error::RecoveryRequired(Some(table_id)));
         }
         let table_id = self.table_id(name)?;
         let handle = self.get_table_handle(table_id)?;
@@ -1039,14 +1046,10 @@ impl Database {
         {
             return Ok(false);
         }
-        if self.txn_mgr.has_active_txns() {
-            return Err(Error::TransactionsActive(format!(
-                "truncate table '{name}'"
-            )));
-        }
+        self.check_no_transactions(|| format!("truncate table '{name}'"))?;
         self.txn_mgr.ensure_commit_slots_drained()?;
         if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(tid));
+            return Err(Error::RecoveryRequired(Some(tid)));
         }
         let handle = self.get_table_handle(table_id)?;
         self.check_ownership(&handle, None)?;

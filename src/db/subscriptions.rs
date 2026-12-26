@@ -140,7 +140,7 @@ impl Database {
     /// Fail if a table was dropped in memory and nobody knows whether the log has it.
     pub(crate) fn check_no_incomplete_drop(&self) -> Result<()> {
         match self.catalog.read().unwrap().incomplete_drop {
-            Some(table_id) => Err(Error::RecoveryRequired(table_id)),
+            Some(table_id) => Err(Error::RecoveryRequired(Some(table_id))),
             None => Ok(()),
         }
     }
@@ -192,6 +192,7 @@ impl Database {
             self.check_no_index_build(table_id, || format!("drop table '{name}'"))?;
         }
         self.check_no_views_read(table_id, "drop", &name)?;
+        self.wal.syncs().check()?;
         let seeds = self.seed_admission.lock().unwrap();
         if self.txn_mgr.has_active_except(&seeds.pins) {
             return Err(Error::TransactionsActive(format!("drop table '{name}'")));

@@ -246,7 +246,10 @@ pub enum Error {
     BufferPoolFull,
     ScanCursorFailed,
     PagePinned(PageId),
-    RecoveryRequired(TableId),
+    /// Nobody knows what of a change to this table is in the log. `None` if a sync has failed, so
+    /// that nobody knows what is on the disk. Then nothing can be written anymore. Open the database
+    /// again.
+    RecoveryRequired(Option<TableId>),
     Unsupported(String),
     SqlParse(String),
     SqlPlan(String),
@@ -601,7 +604,11 @@ impl fmt::Display for Error {
             Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
             Error::ScanCursorFailed => write!(f, "scan cursor cannot resume after a failed read"),
             Error::PagePinned(page_id) => write!(f, "cannot free pinned page {}", page_id.0),
-            Error::RecoveryRequired(table) => write!(
+            Error::RecoveryRequired(None) => write!(
+                f,
+                "a sync has failed, so writing requires reopening the database for recovery"
+            ),
+            Error::RecoveryRequired(Some(table)) => write!(
                 f,
                 "table {} requires reopening the database for recovery",
                 table.0

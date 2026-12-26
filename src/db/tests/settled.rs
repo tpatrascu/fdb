@@ -521,16 +521,22 @@ impl Run {
                             }
                             // Neither the commit nor taking it back is certain to be on disk.
                             11 if sync && unknown.is_none() => {
-                                let wal = Arc::clone(&db.wal);
                                 let failed = || Err(std::io::Error::other("injected"));
-                                *db.wal.test_sync_hook.lock().unwrap() =
-                                    Some(Box::new(move || {
-                                        *wal.test_sync_hook.lock().unwrap() =
-                                            Some(Box::new(failed));
-                                        failed()
-                                    }));
+                                // Only after failed writes, one can go on.
+                                let is_final = self.rng.below(3) == 0;
+                                if is_final {
+                                    *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(failed));
+                                } else {
+                                    let wal = Arc::clone(&db.wal);
+                                    *db.wal.test_write_hook.lock().unwrap() =
+                                        Some(Box::new(move || {
+                                            *wal.test_write_hook.lock().unwrap() =
+                                                Some(Box::new(failed));
+                                            failed()
+                                        }));
+                                }
                                 let result = txn.commit();
-                                *db.wal.test_sync_hook.lock().unwrap() = None;
+                                *db.wal.test_write_hook.lock().unwrap() = None;
                                 assert!(
                                     matches!(result, Err(Error::CommitOutcomeUnknown { .. })),
                                     "{result:?}"
@@ -538,6 +544,10 @@ impl Run {
                                 self.count("unknown");
                                 locked.extend(changes.iter().map(|(t, id, _)| (*t, *id)));
                                 *unknown = Some(changes);
+                                if is_final {
+                                    self.count("failed sync");
+                                    break;
+                                }
                             }
                             _ => {
                                 let ts = txn.commit().unwrap();
@@ -657,6 +667,7 @@ fn random_histories_agree_with_a_model_while_transactions_are_forgotten() {
         "index",
         "failed rollback",
         "unknown",
+        "failed sync",
         "crash",
         "clean end",
     ] {

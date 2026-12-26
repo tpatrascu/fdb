@@ -510,7 +510,7 @@ mod tests {
         Error::BufferPoolFull => Withheld, Error::BufferPoolFull;
         Error::ScanCursorFailed => Withheld, Error::ScanCursorFailed;
         Error::PagePinned(_) => Withheld, Error::PagePinned(PageId(NUMBER as _));
-        Error::RecoveryRequired(_) => Withheld, Error::RecoveryRequired(TableId(NUMBER as _));
+        Error::RecoveryRequired(_) => Withheld, Error::RecoveryRequired(Some(TableId(NUMBER as _)));
         Error::Unsupported(_) => Withheld, Error::Unsupported(secret());
         Error::SqlParse(_) => Kept, Error::SqlParse("text of the user".into());
         Error::SqlPlan(_) => KeptOutsideViews, Error::SqlPlan(secret());

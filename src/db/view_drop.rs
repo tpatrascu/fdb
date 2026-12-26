@@ -159,6 +159,7 @@ impl CatalogWriter {
 
     /// [`Self::log`] for a caller that has set aside the room.
     pub(super) fn log_admitted(&self, buf: &PageBuf) -> Result<Lsn> {
+        self.wal.syncs().check()?;
         self.wal.append_buffered(
             TxnId::NONE,
             WalRecord::PageImage {

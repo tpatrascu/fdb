@@ -242,7 +242,7 @@ fn stage_one_and_two_failures_release_view_reservations_and_publish_slots() {
             },
             ..Default::default()
         };
-        let db = Database::open(&dir, config).unwrap();
+        let mut db = Database::open(&dir, config.clone()).unwrap();
         let table = db
             .create_table(
                 "t",
@@ -250,7 +250,7 @@ fn stage_one_and_two_failures_release_view_reservations_and_publish_slots() {
             )
             .unwrap();
         let base_ts = db.latest_commit_ts();
-        let view = db
+        let mut view = db
             .create_materialized_view("counts", "SELECT n FROM t", ViewRefreshMode::Sync)
             .unwrap();
         let mut failed = db.begin_txn();
@@ -270,17 +270,38 @@ fn stage_one_and_two_failures_release_view_reservations_and_publish_slots() {
             Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
         }));
 
-        assert!(matches!(failed.commit(), Err(Error::Io(_))));
+        let result = failed.commit();
+        match fail_spill {
+            true => assert!(matches!(result, Err(Error::Io(_))), "{result:?}"),
+            // The sync that would make taking it back certain cannot be trusted either.
+            false => assert!(
+                matches!(result, Err(Error::CommitOutcomeUnknown { .. })),
+                "{result:?}"
+            ),
+        }
         assert_eq!(db.wal_stats().sync_epoch_errors, u64::from(!fail_spill));
         assert_eq!(db.latest_commit_ts(), base_ts);
         assert_eq!(view.in_flight_reservations(), 0);
         assert!(view.materialize_rows().unwrap().is_empty());
 
+        if !fail_spill {
+            assert!(matches!(
+                db.begin_txn().commit(),
+                Err(Error::RecoveryRequired(None))
+            ));
+            drop(view);
+            drop(db);
+            db = Database::open(&dir, config).unwrap();
+            view = db.get_view("counts").unwrap();
+        }
+        let steps = view.steps();
         let mut writer = db.begin_txn();
         writer.insert(table, vec![Value::Int64(22)]).unwrap();
         assert_eq!(writer.commit().unwrap(), base_ts + 2);
-        assert_eq!(view.steps(), 1);
-        assert!(db.begin_txn().get(table, failed_row).unwrap().is_none());
+        assert_eq!(view.steps(), steps + 1);
+        // The log had the commit, although nobody could promise that.
+        let found = db.begin_txn().get(table, failed_row).unwrap().is_some();
+        assert_eq!(found, !fail_spill);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -338,9 +359,10 @@ fn reopen_keeps_an_aborted_tail_slot_out_of_the_commit_frontier() {
 
 #[test]
 fn failed_commit_is_canceled_durably_or_reports_an_unknown_outcome() {
-    for double_failure in [false, true] {
+    // A failed write can be followed by a sync, a failed sync cannot.
+    for sync_failure in [false, true] {
         let dir = std::env::temp_dir().join(format!(
-            "fdb_cancel_commit_{double_failure}_{}",
+            "fdb_cancel_commit_{sync_failure}_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -348,7 +370,7 @@ fn failed_commit_is_canceled_durably_or_reports_an_unknown_outcome() {
             sync_on_commit: true,
             ..Default::default()
         };
-        let db = Database::open(&dir, config.clone()).unwrap();
+        let mut db = Database::open(&dir, config.clone()).unwrap();
         let table = db
             .create_table(
                 "t",
@@ -359,14 +381,11 @@ fn failed_commit_is_canceled_durably_or_reports_an_unknown_outcome() {
         let mut failed = db.begin_txn();
         let failed_id = failed.txn_id();
         let failed_row = failed.insert(table, vec![Value::Int64(11)]).unwrap();
-        let wal = Arc::clone(&db.wal);
-        *db.wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
-            if double_failure {
-                *wal.test_sync_hook.lock().unwrap() =
-                    Some(Box::new(|| Err(std::io::Error::other("abort sync failed"))));
-            }
-            Err(std::io::Error::other("commit sync failed"))
-        }));
+        let hook = match sync_failure {
+            true => &db.wal.test_sync_hook,
+            false => &db.wal.test_write_hook,
+        };
+        *hook.lock().unwrap() = Some(Box::new(|| Err(std::io::Error::other("commit failed"))));
 
         let err = failed.commit().unwrap_err();
         let (frames, _, corrupt) = db.wal.read_all_frames().unwrap();
@@ -381,21 +400,28 @@ fn failed_commit_is_canceled_durably_or_reports_an_unknown_outcome() {
                 )
             })
             .collect::<Vec<_>>();
-        assert_eq!(outcomes.len(), 2);
         assert!(matches!(outcomes[0].record, WalRecord::TxnCommit { .. }));
-        assert!(matches!(outcomes[1].record, WalRecord::TxnAbort { .. }));
-        if double_failure {
+        if sync_failure {
+            // Nothing is written after it.
+            assert_eq!(outcomes.len(), 1);
             assert!(
                 matches!(err, Error::CommitOutcomeUnknown { txn_id, .. } if txn_id == failed_id)
             );
-            assert!(db.wal.durable_lsn() < outcomes[1].lsn);
+            assert!(db.wal.durable_lsn() < outcomes[0].lsn);
             assert!(db.txn_mgr.has_active_txns());
         } else {
             assert!(matches!(err, Error::Io(_)));
+            assert_eq!(outcomes.len(), 2);
+            assert!(matches!(outcomes[1].record, WalRecord::TxnAbort { .. }));
             assert!(db.wal.durable_lsn() >= outcomes[1].lsn);
             assert!(!db.txn_mgr.has_active_txns());
         }
         assert_eq!(db.latest_commit_ts(), base_ts);
+        assert!(db.begin_txn().get(table, failed_row).unwrap().is_none());
+        if sync_failure {
+            drop(db);
+            db = Database::open(&dir, config.clone()).unwrap();
+        }
         let mut next = db.begin_txn();
         let next_row = next.insert(table, vec![Value::Int64(22)]).unwrap();
         assert_eq!(next.commit().unwrap(), base_ts + 2);
@@ -403,7 +429,9 @@ fn failed_commit_is_canceled_durably_or_reports_an_unknown_outcome() {
 
         let reopened = Database::open(&dir, config).unwrap();
         let reader = reopened.begin_txn();
-        assert!(reader.get(table, failed_row).unwrap().is_none());
+        // The log had the commit, although nobody could promise that.
+        let found = reader.get(table, failed_row).unwrap().is_some();
+        assert_eq!(found, sync_failure);
         assert!(reader.get(table, next_row).unwrap().is_some());
         drop(reader);
         drop(reopened);
@@ -1031,6 +1059,12 @@ fn failed_catalog_wal_write_keeps_its_published_index_pages() {
         // Keep the publication and its pages so a later flush cannot resurrect freed roots.
         assert!(db.index_exists("i"));
         let iid = db.all_indexes()[0].index_id;
+        let db = if sync_failure {
+            drop(db);
+            Database::open(&dir, cfg.clone()).unwrap()
+        } else {
+            db
+        };
         let mut txn = db.begin_txn();
         let rid = txn.insert(tid, vec![Value::Int64(7)]).unwrap();
         txn.commit().unwrap();
@@ -5673,6 +5707,18 @@ fn event_time_sync_failure_arms_writers_but_defers_reclamation() {
     assert_eq!(stats.floor_micros, 10);
     assert_eq!(stats.reclaimed_floor_micros, None);
     assert_eq!(stats.trace_rows, [1]);
+    let write_late = |db: &Database| {
+        let mut tx = db.begin_txn();
+        tx.insert(tid, vec![Value::Timestamp(9)])?;
+        tx.commit()
+    };
+    assert!(write_late(&db).is_err());
+    assert!(matches!(
+        db.advance_view_event_time("v", 10),
+        Err(Error::RecoveryRequired(None))
+    ));
+    drop(db);
+    let db = Database::open(&dir, DbConfig::default()).unwrap();
     check_late(&db);
     db.advance_view_event_time("v", 10).unwrap();
     let stats = db.view_event_time("v").unwrap().unwrap();
@@ -5693,7 +5739,7 @@ fn event_time_sync_failure_arms_writers_but_defers_reclamation() {
     );
     fail_sync(&db);
     assert!(db.drop_view("v").is_err());
-    check_late(&db);
+    assert!(write_late(&db).is_err());
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }
