@@ -471,7 +471,8 @@ fn expression_depth_is_bounded_with_and_without_parentheses_on_two_mib() {
                 (chain(8_000, " + "), "expression nesting too deep"),
                 // Long enough that dropping the syntax tree alone overflowed.
                 (chain(50_000, " + "), "statement syntax too deep"),
-                (intersect(50_000), "set operation chain too long"),
+                (intersect(10_000), "set operation chain too long"),
+                (intersect(50_000), "statement syntax too deep"),
                 // The parser does not count these against its own limit.
                 (joins(2_000), "query nesting too deep"),
                 // Each expression is within its own budget, the path is not.

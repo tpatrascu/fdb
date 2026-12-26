@@ -1,0 +1,1595 @@
+//! Random SQL. An app can send any text, and nothing of it may make fdb panic or end the process.
+//!
+//! - **Broken text:** statements from the other tests with some words changed, as a user with few
+//!   rights. Most fail in the parser or the binder.
+//! - **Valid queries:** built from the types of the columns. Each one runs with and without the
+//!   optimizer and as a view in memory, which then follows some commits. All must give the same rows.
+//!
+//! `FDB_SQL_STEPS` is the number of statements of each kind, `FDB_SQL_SEED` the first seed, and
+//! `FDB_SQL_THREADS` the number of threads. Each thread has a seed and a database of its own. With
+//! `FDB_SQL_LAST=<directory>`, every statement is written to a file there before it runs, to find the
+//! one that ends the process, and a script for each view with wrong contents. For example:
+//! `FDB_SQL_STEPS=1000000 cargo test --release --test random_sql_tests -- --nocapture`
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use fdb::{CancelToken, Error, SqlResult, SqlSession};
+use support::{Rng, TestDb, config};
+
+fn number(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |value| value.parse().unwrap())
+}
+
+// ============================================================================
+// Running statements
+// ============================================================================
+
+/// The longest time between cancelling a statement and its end, and the statements that took longer
+/// than [`LATE`].
+#[derive(Default)]
+struct Cancelled {
+    count: u64,
+    slowest: Duration,
+    late: Vec<(Duration, String)>,
+    /// Those that may wait for the disk, which cancelling does not end.
+    slowest_write: Duration,
+}
+
+/// The aim on an idle computer.
+const LATE: Duration = Duration::from_millis(50);
+
+/// Cancels statements that take too long. One thread for all threads of a test.
+#[derive(Default)]
+struct Watch {
+    running: Mutex<BTreeMap<usize, (Instant, CancelToken)>>,
+}
+
+impl Watch {
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(2));
+                    let now = Instant::now();
+                    for (at, token) in self.running.lock().unwrap().values() {
+                        if *at <= now {
+                            token.cancel();
+                        }
+                    }
+                }
+            });
+            struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Done<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let _done = Done(&done);
+            work()
+        })
+    }
+}
+
+/// What one thread needs to run statements.
+struct Runner<'a> {
+    thread: usize,
+    watch: &'a Watch,
+    last: Option<PathBuf>,
+    cancelled: Cancelled,
+}
+
+impl<'a> Runner<'a> {
+    fn new(thread: usize, watch: &'a Watch) -> Self {
+        let last = std::env::var_os("FDB_SQL_LAST");
+        Self {
+            thread,
+            watch,
+            last: last.map(|dir| PathBuf::from(dir).join(format!("last_{thread}.sql"))),
+            cancelled: Cancelled::default(),
+        }
+    }
+
+    /// Run `work` for `sql` and cancel it after `limit`. `Err` is the text of a panic.
+    fn run<T>(
+        &mut self,
+        session: &mut SqlSession,
+        sql: &str,
+        limit: Duration,
+        work: impl FnOnce(&mut SqlSession) -> T,
+    ) -> std::result::Result<T, String> {
+        if let Some(path) = &self.last {
+            std::fs::write(path, sql).unwrap();
+        }
+        let token = CancelToken::new();
+        session.set_cancel_token(Some(token.clone()));
+        let at = Instant::now() + limit;
+        (self.watch.running.lock().unwrap()).insert(self.thread, (at, token.clone()));
+        let result = catch_unwind(AssertUnwindSafe(|| work(session)));
+        let after = Instant::now().saturating_duration_since(at);
+        self.watch.running.lock().unwrap().remove(&self.thread);
+        if !after.is_zero() {
+            let seen = &mut self.cancelled;
+            seen.count += 1;
+            let first = sql.trim_start().split(' ').next().unwrap_or_default();
+            if [
+                "CREATE", "INSERT", "UPDATE", "DELETE", "DROP", "MERGE", "TRUNCATE", "ALTER",
+            ]
+            .contains(&first)
+            {
+                seen.slowest_write = seen.slowest_write.max(after);
+            } else {
+                seen.slowest = seen.slowest.max(after);
+            }
+            if after > LATE && seen.slowest == after {
+                seen.late.push((after, sql.chars().take(1500).collect()));
+            }
+        }
+        result.map_err(|panic| {
+            let text = panic.downcast_ref::<String>().cloned();
+            text.or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()))
+                .unwrap_or_default()
+        })
+    }
+}
+
+/// Split `steps` among threads, and add up what they return.
+fn in_threads<T: Send>(
+    default_steps: u64,
+    work: impl Fn(u64, u64, &mut Runner<'_>) -> T + Sync,
+) -> Vec<(T, Cancelled)> {
+    let threads = number("FDB_SQL_THREADS", 4) as usize;
+    let steps = number("FDB_SQL_STEPS", default_steps).div_ceil(threads as u64);
+    let first = number("FDB_SQL_SEED", 1);
+    let watch = Watch::default();
+    watch.during(|| {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|thread| {
+                    let (work, watch) = (&work, &watch);
+                    scope.spawn(move || {
+                        let mut runner = Runner::new(thread, watch);
+                        let result = work(first + thread as u64, steps, &mut runner);
+                        (result, runner.cancelled)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    })
+}
+
+fn report(kind: &str, cancelled: impl IntoIterator<Item = Cancelled>) {
+    let mut sum = Cancelled::default();
+    for one in cancelled {
+        sum.count += one.count;
+        sum.slowest = sum.slowest.max(one.slowest);
+        sum.slowest_write = sum.slowest_write.max(one.slowest_write);
+        sum.late.extend(one.late);
+    }
+    sum.late.sort();
+    println!(
+        "{kind}: {} statements were cancelled, the slowest ended after {:?}, and after {:?} if it writes",
+        sum.count, sum.slowest, sum.slowest_write,
+    );
+    for (time, sql) in sum.late.iter().rev().take(10) {
+        println!("  {time:?}: {sql}");
+    }
+    // Generous, because other tests run at the same time.
+    assert!(sum.slowest < Duration::from_secs(5), "{:?}", sum.slowest);
+}
+
+// ============================================================================
+// Broken text
+// ============================================================================
+
+/// The words of all SQL statements in the tests.
+fn statements() -> Vec<Vec<String>> {
+    const FIRST: [&str; 16] = [
+        "SELECT ",
+        "INSERT ",
+        "UPDATE ",
+        "DELETE ",
+        "CREATE ",
+        "DROP ",
+        "WITH ",
+        "MERGE ",
+        "EXPLAIN ",
+        "ALTER ",
+        "GRANT ",
+        "REVOKE ",
+        "VALUES ",
+        "SHOW ",
+        "TRUNCATE ",
+        "SET ",
+    ];
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut files: Vec<_> = (std::fs::read_dir(dir).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    files.sort();
+    let mut found = Vec::new();
+    for file in files {
+        for text in literals(&std::fs::read_to_string(file).unwrap()) {
+            let text = text.trim_start();
+            if FIRST.iter().any(|first| text.starts_with(first)) {
+                found.push(words(text));
+            }
+        }
+    }
+    found.retain(|words| words.len() < 400);
+    assert!(found.len() > 2000, "{}", found.len());
+    found
+}
+
+/// The string literals of Rust code, roughly. A wrong one does no harm here.
+fn literals(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut rest = code;
+    while let Some(start) = rest.find('"') {
+        let mut text = String::new();
+        let mut chars = rest[start + 1..].char_indices();
+        let mut end = rest.len();
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '"' => {
+                    end = start + at + 2;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some((_, 'n' | '\n')) => text.push(' '),
+                    Some((_, c)) => text.push(c),
+                    None => {}
+                },
+                c => text.push(c),
+            }
+        }
+        found.push(text);
+        rest = &rest[end..];
+    }
+    found
+}
+
+/// Words, strings and single other characters. Together they are the text again.
+fn words(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let in_word = |c: &char| c.is_alphanumeric() || *c == '_';
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        let len = match chars[at] {
+            c if in_word(&c) => chars[at..].iter().take_while(|c| in_word(c)).count(),
+            '\'' => match chars[at + 1..].iter().position(|c| *c == '\'') {
+                Some(len) => len + 2,
+                None => chars.len() - at,
+            },
+            _ => 1,
+        };
+        words.push(chars[at..at + len].iter().collect());
+        at += len;
+    }
+    words
+}
+
+const WORDS: [&str; 88] = [
+    "NULL",
+    "0",
+    "-1",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "18446744073709551616",
+    "1e308",
+    "1e-400",
+    "''",
+    "'a'",
+    "TRUE",
+    "(",
+    ")",
+    ",",
+    "*",
+    "/",
+    "%",
+    "+",
+    "-",
+    "||",
+    "&&",
+    "@>",
+    "LIKE",
+    "IN",
+    "BETWEEN",
+    "AND",
+    "OR",
+    "NOT",
+    "CASE WHEN",
+    "END",
+    "CAST(",
+    "AS",
+    "BIGINT",
+    "DECIMAL(38,10)",
+    "VARCHAR",
+    "DATE",
+    "TIMESTAMP",
+    "OVER (",
+    "PARTITION BY",
+    "ORDER BY",
+    "LIMIT",
+    "OFFSET",
+    "GROUP BY",
+    "HAVING",
+    "UNION ALL",
+    "EXCEPT",
+    "INTERSECT",
+    "JOIN",
+    "LEFT JOIN",
+    "FULL JOIN",
+    "LATERAL",
+    "ON",
+    "USING (id)",
+    "t",
+    "u",
+    "id",
+    "a",
+    "b",
+    "c",
+    "s",
+    "d",
+    "m",
+    "$1",
+    "$0",
+    "$99999999999",
+    "ROWS BETWEEN",
+    "INTERVAL",
+    "WITH RECURSIVE",
+    "DISTINCT",
+    "ARRAY[",
+    "]",
+    "::",
+    ";",
+    "--",
+    "/*",
+    "\"",
+    "'",
+    "X'0",
+    "E'\\",
+    "\u{1F600}",
+    "\u{0}",
+    "é",
+    "e\u{301}",
+    "\u{202E}",
+    "\u{FEFF}",
+    "ß",
+    "İ",
+    "\u{10FFFF}",
+];
+
+fn break_statement(rng: &mut Rng, all: &[Vec<String>]) -> String {
+    let mut text = rng.pick(all);
+    // Names of the tests become names that exist.
+    for word in &mut text {
+        if word.chars().next().is_some_and(char::is_lowercase) && rng.below(3) == 0 {
+            *word = rng
+                .pick(&["t", "u", "id", "a", "b", "c", "s", "d", "m"])
+                .into();
+        }
+    }
+    for _ in 0..rng.below(5) {
+        if text.is_empty() {
+            break;
+        }
+        let at = rng.below(text.len());
+        match rng.below(8) {
+            0 => {
+                text.remove(at);
+            }
+            1 => text.insert(at, text[at].clone()),
+            2 => {
+                let other = rng.below(text.len());
+                text.swap(at, other);
+            }
+            3..=5 => text[at] = format!(" {} ", rng.pick(&WORDS)),
+            6 => {
+                let other = &all[rng.below(all.len())];
+                let from = rng.below(other.len());
+                let to = (from + 1 + rng.below(12)).min(other.len());
+                text.splice(at..at, other[from..to].iter().cloned());
+            }
+            _ => text[at] = strange(rng, &text[at]),
+        }
+    }
+    text.concat()
+}
+
+/// Something deep, long or cut off around `word`.
+fn strange(rng: &mut Rng, word: &str) -> String {
+    // It can be the result of an earlier call.
+    let word: &str = &word.chars().take(60).collect::<String>();
+    let times = rng.pick(&[2, 60, 130, 1000, 20_000]);
+    match rng.below(9) {
+        0 => format!("{}{word}{}", "(".repeat(times), ")".repeat(times)),
+        1 => format!("{}{word}", "NOT ".repeat(times)),
+        2 => format!("{}{word}", "- ".repeat(times)),
+        3 => format!("{word}{}", " + 1".repeat(times)),
+        4 => format!("{}{word}{}", "(SELECT ".repeat(times), ")".repeat(times)),
+        5 => format!(
+            "{}{word}{}",
+            "CASE WHEN ".repeat(times),
+            " THEN 1 END".repeat(times)
+        ),
+        6 => word.repeat(times.min(1000)),
+        7 => format!("\"{}\"", "é".repeat(times)),
+        _ => word
+            .chars()
+            .take(rng.below(word.chars().count() + 1))
+            .collect(),
+    }
+}
+
+/// Counts of statements, and each kind of panic with the shortest statement.
+#[derive(Default)]
+struct Broken {
+    ran: u64,
+    succeeded: u64,
+    panics: BTreeMap<String, String>,
+}
+
+fn store(name: &str) -> TestDb {
+    let mut config = config();
+    config.max_database_bytes = Some(128 << 20);
+    config.exec.memory_limit_bytes = 64 << 20;
+    config.exec.max_spill_bytes = Some(64 << 20);
+    config.exec.worker_threads = 2;
+    let db = TestDb::with_config(name, config);
+    let row = |id: u64| {
+        let s = if id.is_multiple_of(5) {
+            "NULL"
+        } else {
+            "'text'"
+        };
+        let (a, m, k) = (id % 7, id.is_multiple_of(2), id % 3);
+        format!("({id}, {a}, {id}.5, 'c{id}', {s}, {m}, {k})")
+    };
+    let rows: Vec<_> = (1..=100).map(row).collect();
+    db.sql(&format!(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b DOUBLE, c VARCHAR, s VARCHAR,
+                         d TIMESTAMP, m BOOLEAN, k BIGINT);
+         CREATE TABLE u (id BIGINT PRIMARY KEY, a BIGINT, c VARCHAR);
+         INSERT INTO t (id, a, b, c, s, m, k) VALUES {};
+         INSERT INTO u VALUES (1, 1, 'x'), (2, NULL, 'c2'), (3, 9223372036854775807, 'é');
+         CREATE INDEX ta ON t (a)",
+        rows.join(", ")
+    ));
+    db.sql(
+        "CREATE USER app;
+         GRANT SELECT, INSERT, UPDATE, DELETE ON t TO app WHERE k <> 2;
+         GRANT SELECT ON u TO app;
+         GRANT CREATE TABLE, CREATE VIEW ON DATABASE TO app",
+    );
+    db
+}
+
+fn broken(seed: u64, steps: u64, all: &[Vec<String>], runner: &mut Runner<'_>) -> Broken {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut seen = Broken::default();
+    let mut round = 0;
+    while seen.ran < steps {
+        // Tables and views pile up, so begin again from time to time.
+        round += 1;
+        let db = store(&format!("broken_{seed}_{}", round % 2));
+        let user = || {
+            let mut session = SqlSession::new(Arc::clone(&db));
+            session.set_user(Some("app")).unwrap();
+            session
+        };
+        let mut session = user();
+        for _ in 0..5000.min(steps - seen.ran) {
+            let sql = break_statement(&mut rng, all);
+            seen.ran += 1;
+            // Some are cancelled right away.
+            let limit = Duration::from_millis([0, 20, 100, 100][rng.below(4)]);
+            match runner.run(&mut session, &sql, limit, |s| s.execute(&sql).is_ok()) {
+                Ok(ok) => seen.succeeded += u64::from(ok),
+                Err(panic) => {
+                    let shortest = seen.panics.entry(panic).or_insert_with(|| sql.clone());
+                    if sql.len() < shortest.len() {
+                        *shortest = sql;
+                    }
+                    session = user();
+                }
+            }
+        }
+        drop(session);
+    }
+    seen
+}
+
+#[test]
+fn broken_statements_only_fail() {
+    let all = statements();
+    let results = in_threads(3000, |seed, steps, runner| {
+        broken(seed, steps, &all, runner)
+    });
+    let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+    let ran: u64 = seen.iter().map(|seen| seen.ran).sum();
+    let succeeded: u64 = seen.iter().map(|seen| seen.succeeded).sum();
+    println!("broken text: {ran} statements, {succeeded} succeeded");
+    report("broken text", cancelled);
+    let mut failed = false;
+    for (panic, sql) in seen.iter().flat_map(|seen| &seen.panics) {
+        failed = true;
+        println!(
+            "PANIC {panic}\n  {}",
+            sql.chars().take(3000).collect::<String>()
+        );
+    }
+    assert!(!failed);
+}
+
+// ============================================================================
+// Valid queries
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Type {
+    Big,
+    Int,
+    Double,
+    Text,
+    Bool,
+    Time,
+}
+use Type::*;
+
+const TYPES: [Type; 6] = [Big, Int, Double, Text, Bool, Time];
+
+impl Type {
+    fn name(self) -> &'static str {
+        match self {
+            Big => "BIGINT",
+            Int => "INT",
+            Double => "DOUBLE",
+            Text => "VARCHAR",
+            Bool => "BOOLEAN",
+            Time => "TIMESTAMP",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Column {
+    name: String,
+    of: Type,
+}
+
+/// Builds queries whose rows do not depend on the plan. Wherever an order matters, all columns are
+/// part of it, so that only equal rows are left without one.
+struct Builder<'a> {
+    rng: &'a mut Rng,
+    names: usize,
+    /// What may still be added. Keeps queries small.
+    fuel: i32,
+}
+
+const TABLES: [(&str, &[(&str, Type)]); 3] = [
+    (
+        "t",
+        &[
+            ("id", Big),
+            ("a", Big),
+            ("i", Int),
+            ("f", Double),
+            ("s", Text),
+            ("m", Bool),
+            ("d", Time),
+            ("x", Big),
+        ],
+    ),
+    ("u", &[("id", Big), ("a", Big), ("s", Text), ("f", Double)]),
+    ("e", &[("id", Big), ("a", Big), ("s", Text)]),
+];
+
+impl Builder<'_> {
+    fn one_in(&mut self, n: usize) -> bool {
+        self.rng.below(n) == 0
+    }
+
+    fn name(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
+    fn literal(&mut self, of: Type) -> String {
+        if self.one_in(12) {
+            return format!("CAST(NULL AS {})", of.name());
+        }
+        let extreme = self.one_in(25);
+        let small = self.rng.below(12) as i64 - 3;
+        match of {
+            Big if extreme => self
+                .rng
+                .pick(&["9223372036854775807", "-9223372036854775807", "4294967296"])
+                .into(),
+            Big => format!("CAST({small} AS BIGINT)"),
+            Int if extreme => "2147483647".into(),
+            Int => format!("({small})"),
+            Double if extreme => (self.rng)
+                .pick(&[
+                    "1e308",
+                    "-0.0",
+                    "CAST('NaN' AS DOUBLE)",
+                    "CAST('-Infinity' AS DOUBLE)",
+                ])
+                .into(),
+            Double => format!("({small}.5)"),
+            Text => self
+                .rng
+                .pick(&["''", "'a'", "'b'", "'ab'", "'%a_'", "'é'", "'7'"])
+                .into(),
+            Bool => self.rng.pick(&["TRUE", "FALSE"]).into(),
+            Time => {
+                let day = 1 + self.rng.below(5);
+                format!("TIMESTAMP '2026-01-0{day} 12:00:00'")
+            }
+        }
+    }
+
+    fn leaf(&mut self, of: Type, scope: &[Column]) -> String {
+        let fits: Vec<_> = scope.iter().filter(|column| column.of == of).collect();
+        if fits.is_empty() || self.one_in(5) {
+            return self.literal(of);
+        }
+        fits[self.rng.below(fits.len())].name.clone()
+    }
+
+    fn expr(&mut self, of: Type, scope: &[Column], depth: usize) -> String {
+        self.fuel -= 1;
+        if depth == 0 || self.fuel < 0 || self.one_in(3) {
+            return self.leaf(of, scope);
+        }
+        let d = depth - 1;
+        // For every type.
+        match self.rng.below(12) {
+            0 => {
+                let (when, a, b) = (
+                    self.expr(Bool, scope, d),
+                    self.expr(of, scope, d),
+                    self.expr(of, scope, d),
+                );
+                return format!("CASE WHEN {when} THEN {a} ELSE {b} END");
+            }
+            1 => {
+                let function = self.rng.pick(&["COALESCE", "NULLIF", "GREATEST", "LEAST"]);
+                let (a, b) = (self.expr(of, scope, d), self.expr(of, scope, d));
+                return format!("{function}({a}, {b})");
+            }
+            2 if self.fuel > 10 => {
+                let (sql, _) = self.aggregate_query(of, scope);
+                return format!("({sql})");
+            }
+            _ => {}
+        }
+        match of {
+            Big | Int => match self.rng.below(8) {
+                0..=2 => {
+                    let op = self.rng.pick(&["+", "-", "&", "|", "#"]);
+                    format!(
+                        "({} {op} {})",
+                        self.expr(of, scope, d),
+                        self.expr(of, scope, d)
+                    )
+                }
+                3 => {
+                    let small = self.rng.below(4);
+                    format!("({} * {small})", self.expr(Int, scope, d)).to_typed(of)
+                }
+                4 => {
+                    let op = self.rng.pick(&["/", "%"]);
+                    let (a, b) = (self.expr(of, scope, d), self.expr(of, scope, d));
+                    format!("({a} {op} NULLIF({b}, 0))").to_typed(of)
+                }
+                5 => format!("LENGTH({})", self.expr(Text, scope, d)).to_typed(of),
+                6 => format!("SIGN({})", self.expr(of, scope, d)),
+                _ => format!("CAST({} AS {})", self.leaf(Int, scope), of.name()),
+            },
+            Double => match self.rng.below(6) {
+                0..=2 => {
+                    let op = self.rng.pick(&["+", "-", "*"]);
+                    let (a, b) = (self.expr(Double, scope, d), self.expr(Double, scope, d));
+                    format!("({a} {op} {b})")
+                }
+                3 => format!("CAST({} AS DOUBLE)", self.expr(Big, scope, d)),
+                4 => {
+                    let function = self.rng.pick(&["FLOOR", "CEIL", "ROUND", "ABS", "SIGN"]);
+                    format!("{function}({})", self.expr(Double, scope, d))
+                }
+                _ => format!("SQRT(ABS({}))", self.expr(Double, scope, d)),
+            },
+            Text => match self.rng.below(5) {
+                0 => format!(
+                    "({} || {})",
+                    self.expr(Text, scope, d),
+                    self.expr(Text, scope, d)
+                ),
+                1 => {
+                    let function = self.rng.pick(&["UPPER", "LOWER", "TRIM"]);
+                    format!("{function}({})", self.expr(Text, scope, d))
+                }
+                2 => {
+                    let (from, len) = (self.rng.below(5) as i64 - 1, self.rng.below(4));
+                    format!("SUBSTRING({}, {from}, {len})", self.expr(Text, scope, d))
+                }
+                3 => {
+                    let of = self.rng.pick(&TYPES);
+                    format!("CAST({} AS VARCHAR)", self.expr(of, scope, d))
+                }
+                _ => {
+                    let (a, b) = (self.expr(Text, scope, d), self.expr(Big, scope, d));
+                    format!("CONCAT({a}, {b})")
+                }
+            },
+            Bool => self.condition(scope, d),
+            Time => {
+                let interval = self.rng.pick(&["1 hour", "-2 days", "30 minutes"]);
+                format!("({} + INTERVAL '{interval}')", self.leaf(Time, scope))
+            }
+        }
+    }
+
+    fn condition(&mut self, scope: &[Column], depth: usize) -> String {
+        let of = self.rng.pick(&TYPES);
+        match self.rng.below(14) {
+            0..=3 => {
+                let op = self.rng.pick(&["=", "=", "<>", "<", "<=", ">", ">="]);
+                // Numbers of different types can be compared.
+                let other = match of {
+                    Big | Int | Double => self.rng.pick(&[Big, Int, Double]),
+                    of => of,
+                };
+                let (a, b) = (self.expr(of, scope, depth), self.expr(other, scope, depth));
+                format!("({a} {op} {b})")
+            }
+            4 => format!(
+                "({} AND {})",
+                self.both(scope, depth),
+                self.both(scope, depth)
+            ),
+            5 => format!(
+                "({} OR {})",
+                self.both(scope, depth),
+                self.both(scope, depth)
+            ),
+            6 => format!("(NOT {})", self.both(scope, depth)),
+            7 => {
+                let not = self.rng.pick(&["", "NOT "]);
+                format!("({} IS {not}NULL)", self.expr(of, scope, depth))
+            }
+            8 => {
+                let (x, lo, hi) = (
+                    self.expr(of, scope, depth),
+                    self.leaf(of, scope),
+                    self.literal(of),
+                );
+                let not = self.rng.pick(&["", "NOT "]);
+                format!("({x} {not}BETWEEN {lo} AND {hi})")
+            }
+            9 => {
+                let list: Vec<_> = (0..1 + self.rng.below(4))
+                    .map(|_| self.literal(of))
+                    .collect();
+                let not = self.rng.pick(&["", "NOT "]);
+                format!(
+                    "({} {not}IN ({}))",
+                    self.expr(of, scope, depth),
+                    list.join(", ")
+                )
+            }
+            10 => {
+                let like = self.rng.pick(&["LIKE", "NOT LIKE", "ILIKE"]);
+                let pattern = self
+                    .rng
+                    .pick(&["'%a%'", "'a_'", "'%'", "''", "'_'", "'%1'"]);
+                format!("({} {like} {pattern})", self.expr(Text, scope, depth))
+            }
+            11 => {
+                let not = self.rng.pick(&["", "NOT "]);
+                let (a, b) = (self.expr(of, scope, depth), self.leaf(of, scope));
+                format!("({a} IS {not}DISTINCT FROM {b})")
+            }
+            _ if self.fuel < 10 => self.leaf(Bool, scope),
+            12 => {
+                let not = self.rng.pick(&["", "NOT "]);
+                let sql = self.query(&[of], scope, 1);
+                format!("({not}EXISTS ({sql}))")
+            }
+            _ => {
+                let test = self
+                    .rng
+                    .pick(&["IN", "NOT IN", "= ANY", "< ALL", ">= ANY", "<> ALL"]);
+                let left = self.expr(of, scope, depth);
+                let sql = self.query(&[of], scope, 1);
+                format!("({left} {test} ({sql}))")
+            }
+        }
+    }
+
+    fn both(&mut self, scope: &[Column], depth: usize) -> String {
+        self.expr(Bool, scope, depth)
+    }
+
+    /// The columns that a subquery sees of the query around it.
+    fn outer(&mut self, scope: &[Column]) -> Vec<Column> {
+        if self.one_in(3) {
+            scope.to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// One row with one value.
+    fn aggregate_query(&mut self, of: Type, scope: &[Column]) -> (String, Type) {
+        let mut inner = self.outer(scope);
+        let (from, columns) = self.from(1);
+        inner.extend(columns.iter().cloned());
+        let value = self.aggregate(of, &columns);
+        let filter = self.where_clause(&inner);
+        (format!("SELECT {value} FROM {from}{filter}"), of)
+    }
+
+    /// An aggregate that returns `of`.
+    fn aggregate(&mut self, of: Type, scope: &[Column]) -> String {
+        let distinct = if self.one_in(5) { "DISTINCT " } else { "" };
+        let filter = if self.one_in(5) {
+            format!(" FILTER (WHERE {})", self.expr(Bool, scope, 1))
+        } else {
+            String::new()
+        };
+        let value = match (of, self.rng.below(4)) {
+            (Big, 0) => "COUNT(*)".into(),
+            (Big, 1) => {
+                let any = self.rng.pick(&TYPES);
+                format!("COUNT({distinct}{})", self.expr(any, scope, 1))
+            }
+            (Big, 2) => format!("SUM({distinct}{})", self.expr(Int, scope, 1)),
+            (Double, 0) => format!("SUM({distinct}{})", self.expr(Double, scope, 1)),
+            (Double, 1) => format!("AVG({distinct}{})", self.expr(Big, scope, 1)),
+            (Text, 0) => {
+                let (value, by) = (self.leaf(Text, scope), self.leaf(Big, scope));
+                format!("STRING_AGG({value}, ',' ORDER BY {by}, {value})")
+            }
+            (Bool, 0 | 1) => {
+                let function = self.rng.pick(&["BOOL_AND", "BOOL_OR"]);
+                format!("{function}({})", self.expr(Bool, scope, 1))
+            }
+            (of, 3) => {
+                let function = self.rng.pick(&["ARG_MIN", "ARG_MAX"]);
+                let (value, by) = (self.expr(of, scope, 1), self.leaf(Big, scope));
+                format!("{function}({value}, {by})")
+            }
+            (of, _) => {
+                let function = self.rng.pick(&["MIN", "MAX"]);
+                format!("{function}({distinct}{})", self.expr(of, scope, 1))
+            }
+        };
+        format!("{value}{filter}")
+    }
+
+    fn source(&mut self, depth: usize) -> (String, Vec<Column>) {
+        self.fuel -= 2;
+        let alias = self.name("r");
+        let named = |of: &[(String, Type)]| {
+            (of.iter())
+                .map(|(name, of)| Column {
+                    name: format!("{alias}.{name}"),
+                    of: *of,
+                })
+                .collect::<Vec<_>>()
+        };
+        match self.rng.below(12) {
+            0..=2 if depth > 0 && self.fuel > 10 => {
+                let types = self.types();
+                let sql = self.query(&types, &[], depth - 1);
+                let columns: Vec<_> = (types.iter().enumerate())
+                    .map(|(i, of)| (format!("c{i}"), *of))
+                    .collect();
+                (format!("({sql}) AS {alias}"), named(&columns))
+            }
+            3 => {
+                let to = self.rng.below(6);
+                (
+                    format!("generate_series(1, {to}) AS {alias}(n)"),
+                    named(&[("n".into(), Big)]),
+                )
+            }
+            4 => {
+                let (a, b) = (self.literal(Big), self.literal(Text));
+                (
+                    format!("(VALUES ({a}, {b}), (2, 'a')) AS {alias}(v, w)"),
+                    named(&[("v".into(), Big), ("w".into(), Text)]),
+                )
+            }
+            _ => {
+                let (table, columns) = self.rng.pick(&[TABLES[0], TABLES[0], TABLES[1], TABLES[2]]);
+                let columns: Vec<_> = (columns.iter())
+                    .map(|(name, of)| (name.to_string(), *of))
+                    .collect();
+                (format!("{table} AS {alias}"), named(&columns))
+            }
+        }
+    }
+
+    fn from(&mut self, depth: usize) -> (String, Vec<Column>) {
+        let (mut sql, mut columns) = self.source(depth);
+        for _ in 0..[0, 0, 0, 1, 1, 2][self.rng.below(6)] {
+            if self.fuel < 0 {
+                break;
+            }
+            let (right, more) = self.source(depth);
+            let kind = self
+                .rng
+                .pick(&["JOIN", "JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"]);
+            // An equality first, as most joins have.
+            let keys: Vec<_> = (columns.iter())
+                .flat_map(|left| more.iter().map(move |right| (left, right)))
+                .filter(|(left, right)| left.of == right.of && left.of != Bool)
+                .map(|(left, right)| format!("{} = {}", left.name, right.name))
+                .collect();
+            let mut on = match keys.is_empty() {
+                true => "TRUE".into(),
+                false => self.rng.pick(&keys),
+            };
+            columns.extend(more);
+            // Subqueries are not supported there.
+            let inner = !kind.starts_with("RIGHT") && !kind.starts_with("FULL");
+            if inner && self.one_in(4) {
+                on = format!("{on} AND {}", self.expr(Bool, &columns, 1));
+            }
+            sql = format!("{sql} {kind} {right} ON {on}");
+        }
+        (sql, columns)
+    }
+
+    fn where_clause(&mut self, scope: &[Column]) -> String {
+        match self.one_in(3) {
+            true => String::new(),
+            false => format!(" WHERE {}", self.expr(Bool, scope, 2)),
+        }
+    }
+
+    fn types(&mut self) -> Vec<Type> {
+        (0..1 + self.rng.below(3))
+            .map(|_| self.rng.pick(&TYPES))
+            .collect()
+    }
+
+    fn select(&mut self, values: &[String]) -> String {
+        let columns: Vec<_> = (values.iter().enumerate())
+            .map(|(i, value)| format!("{value} AS c{i}"))
+            .collect();
+        columns.join(", ")
+    }
+
+    /// A query with the columns `c0`, `c1` and so on, of these types.
+    fn query(&mut self, types: &[Type], scope: &[Column], depth: usize) -> String {
+        self.fuel -= 1;
+        if depth > 0 && self.fuel > 20 && self.one_in(8) {
+            let (a, b) = (
+                self.query(types, scope, depth - 1),
+                self.query(types, scope, depth - 1),
+            );
+            let op = self.rng.pick(&[
+                "UNION",
+                "UNION ALL",
+                "EXCEPT",
+                "INTERSECT",
+                "EXCEPT ALL",
+                "INTERSECT ALL",
+            ]);
+            return format!("({a}) {op} ({b})");
+        }
+        if depth > 0 && self.one_in(20) && types == [Big] {
+            let name = self.name("w");
+            let to = 3 + self.rng.below(20);
+            let union = self.rng.pick(&["UNION", "UNION ALL"]);
+            return format!(
+                "WITH RECURSIVE {name}(n) AS (SELECT id FROM u WHERE id < 5 {union}
+                 SELECT n + 1 FROM {name} WHERE n < {to}) SELECT n AS c0 FROM {name}"
+            );
+        }
+        let mut seen = self.outer(scope);
+        let (from, columns) = self.from(depth);
+        seen.extend(columns.iter().cloned());
+        let filter = self.where_clause(&seen);
+        let all: Vec<_> = columns.iter().map(|column| column.name.clone()).collect();
+        match self.rng.below(6) {
+            0 | 1 => {
+                let keys: Vec<_> = (0..self.rng.below(3))
+                    .map(|_| {
+                        let of = self.rng.pick(&TYPES);
+                        (self.leaf(of, &columns), of)
+                    })
+                    .filter(|(key, _)| all.contains(key))
+                    .collect();
+                let values: Vec<_> = (types.iter())
+                    .map(|of| match keys.iter().find(|(_, key)| key == of) {
+                        Some((key, _)) if !self.one_in(3) => key.clone(),
+                        _ => self.aggregate(*of, &columns),
+                    })
+                    .collect();
+                let mut sql = format!("SELECT {} FROM {from}{filter}", self.select(&values));
+                if !keys.is_empty() {
+                    let keys: Vec<_> = keys.iter().map(|(key, _)| key.as_str()).collect();
+                    sql += &format!(" GROUP BY {}", keys.join(", "));
+                    if self.one_in(3) {
+                        let count = self.rng.below(3);
+                        sql += &format!(" HAVING COUNT(*) > {count}");
+                    }
+                }
+                sql
+            }
+            2 => {
+                // Only one window: which of two equal rows comes first can differ between windows.
+                let at = self.rng.below(types.len());
+                let mut values = Vec::new();
+                for (i, of) in types.iter().enumerate() {
+                    values.push(match i == at {
+                        true => self.window(*of, &columns),
+                        false => self.expr(*of, &columns, 1),
+                    });
+                }
+                format!("SELECT {} FROM {from}{filter}", self.select(&values))
+            }
+            kind => {
+                let values: Vec<_> = types.iter().map(|of| self.expr(*of, &seen, 2)).collect();
+                let distinct = if self.one_in(6) { "DISTINCT " } else { "" };
+                let columns = self.select(&values);
+                let mut sql = format!("SELECT {distinct}{columns} FROM {from}{filter}");
+                if kind == 3 {
+                    let direction = self.rng.pick(&["", " DESC", " NULLS FIRST"]);
+                    let order: Vec<_> = (1..=types.len())
+                        .map(|i| format!("{i}{direction}"))
+                        .collect();
+                    let limit = self.rng.below(8);
+                    sql += &format!(" ORDER BY {} LIMIT {limit}", order.join(", "));
+                    if self.one_in(3) {
+                        sql += &format!(" OFFSET {}", self.rng.below(4));
+                    }
+                }
+                sql
+            }
+        }
+    }
+
+    fn window(&mut self, of: Type, scope: &[Column]) -> String {
+        let all: Vec<_> = scope.iter().map(|column| column.name.as_str()).collect();
+        let partition = match self.one_in(2) {
+            true => {
+                let of = self.rng.pick(&TYPES);
+                format!("PARTITION BY {} ", self.leaf(of, scope))
+            }
+            false => String::new(),
+        };
+        let direction = self.rng.pick(&["", " DESC"]);
+        let first = self.leaf(Big, scope);
+        let order = format!("ORDER BY {first}{direction}, {}", all.join(", "));
+        let value = self.expr(of, scope, 1);
+        let number = self.rng.below(3);
+        let frame = match self.rng.below(4) {
+            0 => format!(" ROWS BETWEEN {number} PRECEDING AND 1 FOLLOWING"),
+            1 => " ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING".into(),
+            _ => String::new(),
+        };
+        match (of, self.rng.below(5)) {
+            (Big, 0) => {
+                let function =
+                    self.rng
+                        .pick(&["ROW_NUMBER()", "RANK()", "DENSE_RANK()", "NTILE(3)"]);
+                format!("{function} OVER ({partition}{order})")
+            }
+            (Big, 1) => {
+                let value = self.leaf(Int, scope);
+                format!("SUM({value}) OVER ({partition}{order}{frame})")
+            }
+            (Double, 0) => format!("AVG({value}) OVER ({partition}{order}{frame})"),
+            (_, 2) => {
+                let function = self.rng.pick(&["LAG", "LEAD"]);
+                format!("{function}({value}, {number}) OVER ({partition}{order})")
+            }
+            (_, 3) => {
+                let function = self.rng.pick(&["FIRST_VALUE", "LAST_VALUE"]);
+                format!("{function}({value}) OVER ({partition}{order}{frame})")
+            }
+            _ => {
+                let function = self.rng.pick(&["MIN", "MAX"]);
+                format!("{function}({value}) OVER ({partition}{order}{frame})")
+            }
+        }
+    }
+}
+
+trait ToTyped {
+    /// `BIGINT` results also where `INT` is needed.
+    fn to_typed(self, of: Type) -> String;
+}
+
+impl ToTyped for String {
+    fn to_typed(self, of: Type) -> String {
+        format!("CAST({self} AS {})", of.name())
+    }
+}
+
+/// Rows with their number, independent of the order.
+type Bag = BTreeMap<String, usize>;
+
+fn bag(result: Result<SqlResult, Error>) -> Result<Bag, Error> {
+    let SqlResult::Query { rows, .. } = result? else {
+        panic!("expected rows")
+    };
+    let mut bag = Bag::new();
+    for row in rows {
+        *bag.entry(format!("{row:?}")).or_default() += 1;
+    }
+    Ok(bag)
+}
+
+fn row_of_t(rng: &mut Rng, id: usize) -> String {
+    let mut value = |of: usize| {
+        if rng.below(6) == 0 {
+            return "NULL".into();
+        }
+        match of {
+            0 => format!("{}", rng.below(8)),
+            1 => format!("{}", rng.below(5) as i64 - 2),
+            2 => (rng.pick(&[
+                "0.0",
+                "-0.0",
+                "1.5",
+                "2.0",
+                "-3.25",
+                "1e300",
+                "CAST('NaN' AS DOUBLE)",
+            ]))
+            .into(),
+            3 => rng
+                .pick(&["''", "'a'", "'b'", "'ab'", "'é'", "'A'", "'7'"])
+                .into(),
+            4 => rng.pick(&["TRUE", "FALSE"]).to_string(),
+            5 => format!("TIMESTAMP '2026-01-0{} 12:00:00'", 1 + rng.below(6)),
+            _ => (rng.pick(&[
+                "0",
+                "1",
+                "-1",
+                "9223372036854775807",
+                "-9223372036854775807",
+            ]))
+            .into(),
+        }
+    };
+    let values: Vec<String> = (0..7).map(&mut value).collect();
+    format!("({id}, {})", values.join(", "))
+}
+
+fn change(rng: &mut Rng, next: &mut usize) -> String {
+    let id = 1 + rng.below(*next);
+    match rng.below(5) {
+        0 | 1 => {
+            *next += 1;
+            format!("INSERT INTO t VALUES {}", row_of_t(rng, *next))
+        }
+        2 => format!("UPDATE t SET a = {}, i = 1 WHERE id = {id}", rng.below(8)),
+        3 => format!(
+            "UPDATE u SET a = {}, s = 'b' WHERE id = {}",
+            rng.below(8),
+            rng.below(8)
+        ),
+        _ => format!("DELETE FROM t WHERE id = {id}"),
+    }
+}
+
+#[derive(Default)]
+struct Valid {
+    ran: u64,
+    succeeded: u64,
+    /// Compared as a view after commits.
+    views: u64,
+    errors: BTreeMap<String, u64>,
+    wrong: Vec<(String, String)>,
+}
+
+fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
+    const LIMIT: Duration = Duration::from_millis(300);
+    const VIEWS: usize = 6;
+    const QUERIES: usize = 24;
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut seen = Valid::default();
+    let mut round = 0;
+    while seen.ran < steps && seen.wrong.len() < 20 {
+        round += 1;
+        let mut config = config();
+        config.exec.worker_threads = 1 + round % 2;
+        let db = TestDb::with_config(&format!("valid_{seed}_{}", round % 2), config);
+        let mut next = 25;
+        let rows: Vec<_> = (1..=next).map(|id| row_of_t(&mut rng, id)).collect();
+        // Everything that changed the tables, to repeat a wrong result.
+        let mut history = vec![format!(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, i INT, f DOUBLE, s VARCHAR, m BOOLEAN,
+                             d TIMESTAMP, x BIGINT);
+             CREATE TABLE u (id BIGINT PRIMARY KEY, a BIGINT, s VARCHAR, f DOUBLE);
+             CREATE TABLE e (id BIGINT PRIMARY KEY, a BIGINT, s VARCHAR);
+             INSERT INTO t VALUES {};
+             INSERT INTO u VALUES (1, 1, 'a', 1.5), (2, 2, 'b', NULL), (3, NULL, 'ab', -0.0),
+                                  (4, 2, NULL, 0.0), (5, 7, 'é', 2.0), (6, 1, 'a', 1.5);",
+            rows.join(", ")
+        )];
+        if rng.below(2) == 0 {
+            history.push("CREATE INDEX ta ON t (a); CREATE INDEX us ON u (s, a)".into());
+        }
+        history.iter().for_each(|sql| db.sql(sql));
+        let mut session = SqlSession::new(Arc::clone(&db));
+        for _ in 0..100 {
+            let mut views = Vec::new();
+            for number in 0..QUERIES {
+                let mut builder = Builder {
+                    rng: &mut rng,
+                    names: 0,
+                    fuel: 60,
+                };
+                let types = builder.types();
+                let sql = builder.query(&types, &[], 2);
+                seen.ran += 1;
+                match both_plans(runner, &mut session, &sql, LIMIT) {
+                    Ok(Ok(_)) => seen.succeeded += 1,
+                    Ok(Err(error)) if error.to_string().contains("PlanGraph") => {
+                        seen.wrong.push((sql, error.to_string()));
+                        continue;
+                    }
+                    Ok(Err(error)) => {
+                        let text: String = error.to_string().chars().take(70).collect();
+                        *seen.errors.entry(text).or_default() += 1;
+                        continue;
+                    }
+                    Err(wrong) => {
+                        seen.wrong.push((sql, wrong));
+                        session = SqlSession::new(Arc::clone(&db));
+                        continue;
+                    }
+                }
+                if number >= VIEWS {
+                    continue;
+                }
+                let create = format!(
+                    "CREATE MATERIALIZED VIEW v{number} IN MEMORY (limit_bytes = 33554432) AS {sql}"
+                );
+                match runner.run(&mut session, &create, LIMIT, |s| s.execute(&create)) {
+                    Ok(Ok(_)) => views.push((number, sql)),
+                    Ok(Err(
+                        Error::ViewNotIncremental(_)
+                        | Error::Unsupported(_)
+                        | Error::ViewMemoryExceeded { .. }
+                        | Error::Cancelled
+                        // Another order of the conditions.
+                        | Error::SqlExec(_),
+                    )) => {}
+                    Ok(Err(error)) => seen.wrong.push((create, error.to_string())),
+                    Err(panic) => {
+                        seen.wrong.push((create, format!("PANIC {panic}")));
+                        session = SqlSession::new(Arc::clone(&db));
+                    }
+                }
+            }
+            let before = history.len();
+            for _ in 0..3 {
+                let sql = change(&mut rng, &mut next);
+                db.sql(&sql);
+                history.push(sql);
+            }
+            for (number, sql) in views {
+                let name = format!("SELECT * FROM v{number}");
+                let read = runner.run(&mut session, &name, LIMIT, |s| bag(s.execute(&name)));
+                let query = runner.run(&mut session, &sql, LIMIT, |s| bag(s.execute(&sql)));
+                match (read, query) {
+                    (Ok(Ok(view)), Ok(Ok(query))) if view != query => {
+                        let after = history[before..].join("; ");
+                        if let Some(path) = &runner.last {
+                            let (old, new) = history.split_at(before);
+                            let (old, new) = (old.join(";\n"), new.join(";\n"));
+                            let view = format!("CREATE MATERIALIZED VIEW v IN MEMORY AS {sql}");
+                            let read = format!("SELECT * FROM v;\n{sql}");
+                            let script = format!("{old};\n{view};\n{new};\n{read};\n");
+                            let number = seen.wrong.len();
+                            std::fs::write(path.with_extension(format!("wrong{number}")), script)
+                                .unwrap();
+                        }
+                        let wrong =
+                            format!("after {after}\n    view {view:?}\n    query {query:?}");
+                        seen.wrong.push((sql, wrong));
+                    }
+                    (Ok(Ok(_)), Ok(Ok(_))) => seen.views += 1,
+                    (Err(panic), _) | (_, Err(panic)) => {
+                        seen.wrong.push((sql, format!("PANIC {panic}")));
+                        session = SqlSession::new(Arc::clone(&db));
+                    }
+                    (Ok(Err(Error::ViewEvicted { reason, .. })), _)
+                        if matches!(reason, fdb::EvictionReason::Panicked(_)) =>
+                    {
+                        seen.wrong.push((sql, format!("evicted: {reason}")));
+                    }
+                    // A new row can make either of them fail.
+                    _ => {}
+                }
+                db.sql(&format!("DROP MATERIALIZED VIEW v{number}"));
+            }
+            if seen.ran >= steps {
+                break;
+            }
+        }
+        drop(session);
+    }
+    seen
+}
+
+/// The rows of `sql`, or how the two plans disagree. If only one of them fails, that is allowed: the
+/// optimizer may change the order in which conditions are evaluated.
+fn both_plans(
+    runner: &mut Runner<'_>,
+    session: &mut SqlSession,
+    sql: &str,
+    limit: Duration,
+) -> Result<Result<Bag, Error>, String> {
+    let mut run = |optimized: bool| {
+        runner.run(session, sql, limit, |session| {
+            let plan = match optimized {
+                true => session.prepare(sql)?,
+                false => session.prepare_unoptimized(sql)?,
+            };
+            bag(session.execute_prepared(&plan, &[]))
+        })
+    };
+    let optimized = run(true).map_err(|panic| format!("PANIC {panic}"))?;
+    let plain = run(false).map_err(|panic| format!("PANIC without the optimizer {panic}"))?;
+    match (optimized, plain) {
+        (Ok(a), Ok(b)) if a != b => Err(format!("\n    optimized {a:?}\n    plain {b:?}")),
+        (Ok(a), Ok(_)) => Ok(Ok(a)),
+        (Err(error), _) | (_, Err(error)) => Ok(Err(error)),
+    }
+}
+
+#[test]
+fn valid_queries_give_the_same_rows_with_every_plan_and_as_views() {
+    let results = in_threads(1300, valid);
+    let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+    let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
+    let (ran, succeeded, views) = (sum(|s| s.ran), sum(|s| s.succeeded), sum(|s| s.views));
+    println!("valid queries: {ran}, {succeeded} succeeded, {views} compared as views");
+    let mut errors = BTreeMap::<&str, u64>::new();
+    for (error, count) in seen.iter().flat_map(|seen| &seen.errors) {
+        *errors.entry(error).or_default() += count;
+    }
+    let mut errors: Vec<_> = errors.into_iter().collect();
+    errors.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    for (error, count) in errors.iter().take(12) {
+        println!("  {count} {error}");
+    }
+    report("valid queries", cancelled);
+    let mut wrong: Vec<_> = seen.iter().flat_map(|seen| &seen.wrong).collect();
+    wrong.sort_by_key(|(sql, _)| sql.len());
+    // The shortest ones of each kind.
+    let mut kinds = BTreeMap::<String, usize>::new();
+    for (sql, how) in &wrong {
+        let kind = how.chars().filter(|c| c.is_alphabetic() || *c == ' ');
+        let shown = kinds.entry(kind.take(40).collect()).or_default();
+        *shown += 1;
+        if *shown <= 4 {
+            let how: String = how.chars().take(1500).collect();
+            println!("WRONG {sql}\n  {how}");
+        }
+    }
+    assert!(wrong.is_empty(), "{} queries", wrong.len());
+    assert!(succeeded * 2 > ran, "{succeeded} of {ran}");
+    assert!(views * 8 > ran, "{views} of {ran}");
+}
+
+// ============================================================================
+// What these tests have found
+// ============================================================================
+
+/// `sql` with and without the optimizer, as text without order.
+#[track_caller]
+fn expect(db: &TestDb, sql: &str, rows: &[&str]) {
+    let mut session = SqlSession::new(Arc::clone(db));
+    let optimized = session.prepare(sql).unwrap();
+    let plain = session.prepare_unoptimized(sql).unwrap();
+    for plan in [optimized, plain] {
+        let SqlResult::Query { rows: found, .. } = session.execute_prepared(&plan, &[]).unwrap()
+        else {
+            panic!("expected rows")
+        };
+        let text = |row: &Vec<fdb::Value>| {
+            let values: Vec<_> = row.iter().map(fdb::sql::types::format_value).collect();
+            values.join(" ")
+        };
+        let mut found: Vec<_> = found.iter().map(text).collect();
+        found.sort();
+        assert_eq!(found, rows, "{sql}");
+    }
+}
+
+/// Tables of very different size, so that the optimizer changes the order of joins.
+fn small_and_big(name: &str) -> TestDb {
+    let db = TestDb::new(name);
+    db.sql(
+        "CREATE TABLE small (id BIGINT PRIMARY KEY, a BIGINT, m BOOLEAN);
+         CREATE TABLE big (id BIGINT PRIMARY KEY, v BIGINT);
+         INSERT INTO small VALUES (1, -1, TRUE), (2, NULL, FALSE), (3, -3, NULL);
+         INSERT INTO big SELECT n, n * 100 FROM generate_series(1, 3000) AS g(n)",
+    );
+    db
+}
+
+/// Copying the argument of a function overflowed the stack, which ended the whole process.
+#[test]
+fn a_very_long_chain_of_operators_is_an_error() {
+    let db = TestDb::new("random_sql_long_chain");
+    let mut session = SqlSession::new(Arc::clone(&db));
+    for count in [9000, 40_000] {
+        for op in [" + 1", " IS NULL"] {
+            let chain = format!("1{}", op.repeat(count));
+            // The binder doesn't know the first two, and copies them before it refuses them.
+            for sql in [
+                format!("SELECT abs({chain} AS a)"),
+                format!("SELECT COUNT({chain} IS TRUE)"),
+                format!("SELECT abs({chain})"),
+                format!("CREATE TABLE t (a INT DEFAULT ({chain}))"),
+            ] {
+                assert!(session.execute(&sql).is_err(), "{count} {op}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_union_keeps_the_columns_of_a_reordered_join() {
+    let db = small_and_big("union_order");
+    expect(
+        &db,
+        "SELECT small.id, a, big.id, v FROM small JOIN big ON small.id = big.id
+         UNION ALL SELECT 0, 0, 0, 0",
+        &["0 0 0 0", "1 -1 1 100", "2 NULL 2 200", "3 -3 3 300"],
+    );
+    // The filter stays between the union and the join.
+    expect(
+        &db,
+        "SELECT * FROM (SELECT DISTINCT small.id, a, big.id AS b, v FROM small, big
+                        WHERE small.id = big.id AND a + v > 100) AS r
+         UNION ALL SELECT 0, 0, 0, 0",
+        &["0 0 0 0", "3 -3 3 300"],
+    );
+    expect(
+        &db,
+        "WITH RECURSIVE r(a, b, c, d) AS (
+           SELECT small.id, a, big.id, v FROM small JOIN big ON small.id = big.id
+           UNION SELECT a - 10, b, c, d FROM r WHERE a > 2)
+         SELECT * FROM r",
+        &["-7 -3 3 300", "1 -1 1 100", "2 NULL 2 200", "3 -3 3 300"],
+    );
+}
+
+#[test]
+fn set_operations_can_be_correlated_on_one_side() {
+    let db = small_and_big("correlated_sets");
+    for (set, rows) in [
+        (
+            "(SELECT v FROM big WHERE big.id = small.id) INTERSECT ALL (SELECT v FROM big)",
+            "1 2 3",
+        ),
+        (
+            "(SELECT v FROM big) INTERSECT ALL (SELECT v FROM big WHERE small.m)",
+            "1",
+        ),
+        ("(SELECT v FROM big WHERE small.m) EXCEPT (SELECT 100)", "1"),
+        (
+            "(SELECT 100) EXCEPT (SELECT v FROM big WHERE small.m)",
+            "2 3",
+        ),
+        (
+            "(SELECT 100) EXCEPT ALL (SELECT v FROM big WHERE small.m)",
+            "2 3",
+        ),
+    ] {
+        let sql = format!("SELECT id FROM small WHERE EXISTS ({set})");
+        expect(&db, &sql, &rows.split(' ').collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn nothing_except_something_is_nothing() {
+    let db = small_and_big("except");
+    let except = "(SELECT id, a FROM small WHERE FALSE) EXCEPT (SELECT id, a FROM small)";
+    expect(
+        &db,
+        &format!("SELECT * FROM ({except}) AS r WHERE a < 0"),
+        &[],
+    );
+    expect(
+        &db,
+        &format!("SELECT COUNT(*) FROM ({except}) AS r WHERE a + id < 9"),
+        &["0"],
+    );
+}
+
+#[test]
+fn not_between_with_one_null_bound_can_be_true() {
+    let db = small_and_big("between");
+    expect(
+        &db,
+        "SELECT v FROM (VALUES (1), (-1)) AS r(v) LEFT JOIN small ON small.id = v + 100
+         WHERE v NOT BETWEEN a AND 0",
+        &["1"],
+    );
+    expect(
+        &db,
+        "SELECT v FROM (VALUES (1), (-1)) AS r(v) LEFT JOIN small ON small.id = v + 100
+         WHERE v NOT BETWEEN 0 AND a",
+        &["-1"],
+    );
+}
+
+#[test]
+fn values_can_be_null_without_a_bare_null() {
+    let db = small_and_big("values");
+    for null in ["CAST(NULL AS VARCHAR)", "NULLIF('a', 'a')", "NULL"] {
+        let sql =
+            format!("SELECT v FROM (VALUES (1, {null}), (2, 'a')) AS r(v, w) WHERE w IS NULL");
+        expect(&db, &sql, &["1"]);
+    }
+}
+
+#[test]
+fn grouping_twice_by_the_same_column_is_grouping_once() {
+    let db = small_and_big("group_twice");
+    let sql = "SELECT m, COUNT(*) FROM small GROUP BY m, m HAVING m";
+    expect(&db, sql, &["true 1"]);
+    let sql = "SELECT id % 2, COUNT(*) FROM big GROUP BY id % 2, id % 2";
+    expect(&db, sql, &["0 1500", "1 1500"]);
+}
+
+/// The branches of a `CASE` can have different types, and a batch of rows can contain only one of
+/// them.
+#[test]
+fn distinct_values_of_different_types_count_once() {
+    let db = TestDb::new("distinct_types");
+    db.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, i INT, n BIGINT, f DOUBLE);
+         CREATE MATERIALIZED VIEW v IN MEMORY AS
+           SELECT COUNT(DISTINCT CASE WHEN id > 30000 THEN i ELSE n END) AS a,
+                  COUNT(DISTINCT CASE WHEN id > 30000 THEN n ELSE f END) AS b,
+                  AVG(DISTINCT CASE WHEN id > 30000 THEN i ELSE n END) AS c,
+                  AVG(DISTINCT CASE WHEN id > 30000 THEN n ELSE f END) AS d,
+                  VAR_POP(DISTINCT CASE WHEN id > 30000 THEN n ELSE f END) AS e,
+                  BIT_XOR(DISTINCT CASE WHEN id > 30000 THEN i ELSE n END) AS f
+           FROM t",
+    );
+    for from in [1, 30_001] {
+        db.sql(&format!(
+            "INSERT INTO t SELECT n, CAST(n % 3 AS INT), n % 3, CAST(n % 3 AS DOUBLE)
+             FROM generate_series({from}, {from} + 29999) AS g(n)"
+        ));
+    }
+    let view = "3 3 1 1 0.6666666666666666 3";
+    expect(&db, "SELECT * FROM v", &[view]);
+    expect(
+        &db,
+        "SELECT COUNT(DISTINCT CASE WHEN id > 30000 THEN i ELSE n END),
+                COUNT(DISTINCT CASE WHEN id > 30000 THEN n ELSE f END),
+                AVG(DISTINCT CASE WHEN id > 30000 THEN i ELSE n END),
+                AVG(DISTINCT CASE WHEN id > 30000 THEN n ELSE f END),
+                VAR_POP(DISTINCT CASE WHEN id > 30000 THEN n ELSE f END),
+                BIT_XOR(DISTINCT CASE WHEN id > 30000 THEN i ELSE n END) FROM t",
+        &[view],
+    );
+}

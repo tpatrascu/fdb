@@ -1206,7 +1206,7 @@ or ordered aggregates, has to free what it collected, which takes up to 30 ms wi
 | Work | What bounds it |
 | --- | --- |
 | Undoing rows that the statement wrote | Their number: about 30 ms for 20,000 inserted rows with one index |
-| Parsing the SQL text | Its length: about 7 ms per 100 KB. For large imports use parameters or [Z-sets](#z-sets-of-a-user) |
+| Parsing the SQL text | Its length: usually 10 to 30 ms per 100 KB, and up to 80 ms if it consists of very short words. So limit the length of what untrusted users send. For large imports use parameters or [Z-sets](#z-sets-of-a-user) |
 | Waiting for a lock | Whoever holds it: a commit that is being written, a `CHECKPOINT` or `VACUUM` of a page or batch, or a view that is being registered. A `CREATE MATERIALIZED VIEW` holds up other DDL while it reads its tables, but it can be cancelled itself |
 | Waiting for the disk while a temporary file is written or deleted | The disk. While another program kept a virtual disk busy, cancelling the creation of a large view took up to 1 s instead of 20 ms. Another thread closes the deleted files of a cancelled statement, which takes longest |
 | `CREATE TABLE AS` while another transaction is active | The rest of its rows. The new table could not be dropped then, so the statement succeeds |

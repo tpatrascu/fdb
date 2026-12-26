@@ -14,10 +14,12 @@ pub(super) const MAX_PATH_EXPR_DEPTH: usize = 512;
 const MAX_RELATION_NESTING_DEPTH: usize = 64;
 const MAX_SET_OP_BRANCHES: usize = 65;
 
-/// Limit for [`SyntaxDepth::levels`]. The exact budgets below are
-/// much tighter but need an AST, and dropping the AST of a long enough flat chain already
-/// exhausts the stack.
-const MAX_SYNTAX_LEVELS: usize = 64 * 1024;
+/// Limit for [`SyntaxDepth::levels`]. The exact budgets below are tighter but need an AST, and
+/// every walk over the AST of a long flat chain needs [stack for each level](with_syntax_headroom).
+/// One expression can have [`MAX_EXPR_NODES`] at most, so this only refuses what they would.
+///
+/// [with_syntax_headroom]: crate::stack::with_syntax_headroom
+const MAX_SYNTAX_LEVELS: usize = 2 * MAX_EXPR_NODES;
 
 /// Upper bounds for the AST the parser can build from a statement.
 #[derive(Clone, Copy, Default)]
@@ -50,7 +52,7 @@ impl SyntaxDepth {
 /// Tokens of one open bracket group. A run is the part since the last comma.
 #[derive(Default)]
 struct Group {
-    /// Tokens the parser consumes in a loop, see [`is_flat`].
+    /// Tokens the parser consumes in a loop, see [`is_flat`], without operands.
     flat: usize,
     /// Precedence classes of the binary operators in the run, as bits of [`precedence_class`].
     /// The parser recurses only into an operator that binds tighter than the enclosing one,
@@ -83,6 +85,21 @@ impl Group {
             levels: self.chained,
             recursive: 0,
         })
+    }
+}
+
+/// Whether `token` is an operand or a part of one. These add no level to a tree by themselves.
+fn is_operand(token: &Token) -> bool {
+    match token {
+        Token::Word(w) => matches!(
+            w.keyword,
+            Keyword::NoKeyword | Keyword::NULL | Keyword::TRUE | Keyword::FALSE
+        ),
+        Token::Number(..)
+        | Token::SingleQuotedString(_)
+        | Token::Placeholder(_)
+        | Token::Period => true,
+        _ => false,
     }
 }
 
@@ -202,7 +219,7 @@ fn is_flat(token: &Token, after_operand: bool) -> bool {
 
 /// Bound the depth of the AST the parser can build, before it recurses over `tokens`.
 ///
-/// Within a run, a tree gains at most one level per token on top of the deepest bracket
+/// Within a run, a tree gains at most one level per token that is no operand, on top of the deepest bracket
 /// group in that run, whichever comes first in the text. Wide lists and bulk `VALUES`
 /// stay shallow because every comma starts a new run.
 ///
@@ -239,7 +256,7 @@ pub fn check_token_budget<'a>(tokens: impl Iterator<Item = &'a Token>) -> Result
             }
             _ => {
                 if is_flat(token, after_operand) {
-                    group.flat += 1;
+                    group.flat += usize::from(!is_operand(token));
                     group.classes |= precedence_class(token);
                 } else {
                     group.recursive += 1;
@@ -650,7 +667,7 @@ mod tests {
         for op in ["AND", "+", "= 1 OR", "|| 'x' ||", "&", "|", "#", "<<", ">>"] {
             let short = depth(&format!("SELECT a{}", format!(" {op} a").repeat(50)));
             let long = depth(&format!("SELECT a{}", format!(" {op} a").repeat(500)));
-            assert!(long.levels >= short.levels + 900, "{op}");
+            assert!(long.levels >= short.levels + 450, "{op}");
             assert_eq!(long.recursive, short.recursive, "{op}");
         }
     }
@@ -681,6 +698,38 @@ mod tests {
         ] {
             let sql = format!("SELECT {}a{}", open.repeat(100), close.repeat(100));
             assert!(depth(&sql).recursive >= 100, "{open}");
+        }
+    }
+    /// The binder copies, compares and prints syntax trees before it checks how deep they are.
+    /// Without enough stack, this ends the process.
+    #[test]
+    fn a_chain_of_any_length_is_refused_or_has_enough_stack() {
+        for op in [" + 1", " AND a", "::INT", " IS NULL", " -> 'a'", " IN (1)"] {
+            let mut accepted = 0;
+            for count in [100, 5000, 16_300, 100_000] {
+                let sql = format!("a{}", op.repeat(count));
+                let tokens = Tokenizer::new(&PostgreSqlDialect {}, &sql)
+                    .tokenize()
+                    .unwrap();
+                let Ok(depth) = check_token_budget(tokens.iter()) else {
+                    assert!(count > 5000, "{op}");
+                    continue;
+                };
+                accepted = count;
+                crate::stack::with_syntax_headroom(depth.recursive, depth.levels, || {
+                    let ast = Parser::new(&PostgreSqlDialect {})
+                        .with_tokens(tokens)
+                        .parse_expr()
+                        .unwrap();
+                    let copy = ast.clone();
+                    assert!(copy == ast);
+                    assert!(ast.to_string().len() >= count);
+                    assert!(format!("{ast:?}").len() >= count);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert!(accepted >= 5000, "{op}");
         }
     }
 }

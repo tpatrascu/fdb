@@ -504,11 +504,14 @@ pub fn is_null_rejecting(pred: &MirExpr, nullable_cols: &BTreeSet<ColId>) -> boo
             }
         },
         MirExpr::Between {
-            expr, low, high, ..
+            expr,
+            low,
+            high,
+            negated,
         } => {
-            expr_is_null_when_all_null(expr, nullable_cols)
-                || expr_is_null_when_all_null(low, nullable_cols)
-                || expr_is_null_when_all_null(high, nullable_cols)
+            let null = |e| expr_is_null_when_all_null(e, nullable_cols);
+            // `x NOT BETWEEN NULL AND 0` is true for `x = 1`.
+            null(expr) || (null(low) && null(high)) || (!negated && (null(low) || null(high)))
         }
         MirExpr::InList { expr, .. } => expr_is_null_when_all_null(expr, nullable_cols),
         MirExpr::Like { expr, pattern, .. } => {
@@ -1716,13 +1719,7 @@ pub fn eliminate_redundant(
                 }
             }
             RelNode::Distinct { input } => {
-                let is_negated = matches!(graph.node(input), RelNode::Negate { .. })
-                    || matches!(
-                        graph.node(input),
-                        RelNode::Project { input: inner, .. }
-                            if matches!(graph.node(*inner), RelNode::Negate { .. })
-                    );
-                if matches!(graph.node(input), RelNode::Empty { .. }) || is_negated {
+                if matches!(graph.node(input), RelNode::Empty { .. }) || is_negated(graph, input) {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
                     step_changed = true;
                 } else if is_unique_on(
@@ -2025,6 +2022,19 @@ fn hides_rows(graph: &PlanGraph, mut id: NodeId) -> bool {
             | RelNode::RecursiveOutput { .. }
             | RelNode::RecursiveSelfRef { .. }
             | RelNode::Apply { .. } => return true,
+        }
+    }
+}
+
+/// Whether `id` returns nothing but negated rows, as is left of `EXCEPT` with an empty left side.
+fn is_negated(graph: &PlanGraph, mut id: NodeId) -> bool {
+    loop {
+        match graph.node(id) {
+            RelNode::Negate { .. } => return true,
+            RelNode::Project { input, .. }
+            | RelNode::Filter { input, .. }
+            | RelNode::Boundary { input } => id = *input,
+            _ => return false,
         }
     }
 }

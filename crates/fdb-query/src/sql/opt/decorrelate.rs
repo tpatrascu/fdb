@@ -631,8 +631,11 @@ fn push_dependent_join(
                     continue;
                 }
 
-                // Base case: subtree has zero references to correlated outer columns.
-                if !subtree_needs_domain(graph, node_id, &corr_keys, &lifted) {
+                // Base case: subtree has zero references to correlated outer columns. The join must
+                // be below a `Negate`, because no join accepts negated rows.
+                if !matches!(graph.node(node_id), RelNode::Negate { .. })
+                    && !subtree_needs_domain(graph, node_id, &corr_keys, &lifted)
+                {
                     let (d_ref, d_fresh) = clone_domain_ref(graph, d_node, d_cols);
                     let joined = graph.add_node(RelNode::Join {
                         left: d_ref,

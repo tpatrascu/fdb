@@ -42,9 +42,14 @@ const MAX_SYNTAX_STACK: usize = if cfg!(debug_assertions) {
 } else {
     16 * 1024 * 1024
 };
-/// Upper bound for one level of a chain the parser builds in a loop. Such a level only costs
-/// the frame that drops it, about 80 bytes.
-const BYTES_PER_CHAINED_LEVEL: usize = 256;
+/// Upper bound for one level of a chain the parser builds in a loop. The parser needs nothing for
+/// it, but the walks over the finished tree do: copying a level takes 1 KiB in release builds,
+/// and printing one, for an error message, takes 11 KiB in debug builds.
+const BYTES_PER_CHAINED_LEVEL: usize = if cfg!(debug_assertions) {
+    14 * 1024
+} else {
+    1536
+};
 
 thread_local! {
     static ACCOUNT: RefCell<Option<Arc<MemoryManager>>> = const { RefCell::new(None) };

@@ -1139,11 +1139,7 @@ impl<'a> PhysicalLowerer<'a> {
                 let mut vec_aggs = Vec::with_capacity(aggs.len());
                 let mut out_cols = group_by.clone();
                 for (cid, a) in aggs {
-                    let args = a
-                        .args
-                        .iter()
-                        .map(|e| VecExpr::from_mir(e, &slots, &self.graph.cols))
-                        .collect::<Result<Vec<_>>>()?;
+                    let args = VecAggSpec::compile_args(a, &slots, &self.graph.cols)?;
                     let filter = a
                         .filter
                         .as_ref()

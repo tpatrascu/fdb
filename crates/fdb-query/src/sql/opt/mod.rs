@@ -9,7 +9,7 @@ pub mod wcoj;
 
 use crate::error::Result;
 use crate::sql::ir::validate::validate;
-use crate::sql::ir::{PlanGraph, RelNode};
+use crate::sql::ir::{ColId, MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::stats::TableStatsProvider;
 
 #[derive(Debug, Clone)]
@@ -141,6 +141,57 @@ pub fn optimize_with_config(
     }
 
     Ok(graph)
+}
+
+/// The columns of all inputs that are matched by position: those of unions and recursive queries.
+/// Everything else finds columns by their id.
+///
+/// A pass that changes the order of a node's columns records them before and calls
+/// [`Self::restore`] at the end, before it renumbers the nodes.
+struct PositionalInputs(Vec<(NodeId, Vec<Vec<ColId>>)>);
+
+impl PositionalInputs {
+    /// `schemas` are the output columns of all nodes.
+    fn record(graph: &PlanGraph, schemas: &[Vec<ColId>]) -> Self {
+        let positional = |(id, node): (usize, &RelNode)| match node {
+            RelNode::UnionAll { .. } | RelNode::RecursiveGroup { .. } => {
+                let inputs = node.children().into_iter();
+                let columns = inputs.map(|input| schemas[input.0 as usize].clone());
+                Some((NodeId(id as u32), columns.collect()))
+            }
+            _ => None,
+        };
+        Self(
+            graph
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(positional)
+                .collect(),
+        )
+    }
+
+    /// Put a projection above each input whose columns are now in another order.
+    fn restore(self, graph: &mut PlanGraph) -> Result<()> {
+        let schemas = graph.compute_output_schemas()?;
+        for (id, inputs) in self.0 {
+            for (index, columns) in inputs.into_iter().enumerate() {
+                let input = graph.node(id).children()[index];
+                // Nodes that are no longer used have no columns, and a new projection has the
+                // right ones.
+                let Some(now) = schemas.get(input.0 as usize) else {
+                    continue;
+                };
+                if now.is_empty() || *now == columns {
+                    continue;
+                }
+                let exprs = columns.into_iter().map(|c| (c, MirExpr::Col(c))).collect();
+                let ordered = graph.add_node(RelNode::Project { input, exprs });
+                graph.node_mut(id).replace_child(input, ordered);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Run only Phase 1 decorrelation (no pushdown, pruning, join reordering, or index hints),

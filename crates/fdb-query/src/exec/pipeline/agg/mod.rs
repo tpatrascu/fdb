@@ -9,6 +9,7 @@ mod stat;
 mod wide_sum;
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +55,8 @@ use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::encode_row_key_columns;
 use crate::index::key::{encode_value_ordered, encoded_sort_key_column_total_bytes};
 use crate::sql::binder::AggKind;
-use crate::sql::types::{ColumnReader, coerce_value};
+use crate::sql::ir::{ColId, ColInfo, MirAggExpr, MirExpr};
+use crate::sql::types::{ColumnReader, SqlNumber, coerce_value};
 use crate::types::{DataType, Value, read_slice, read_u32};
 
 /// Vectorized aggregate specification for `HashAggregateSink`.
@@ -71,7 +73,54 @@ pub struct VecAggSpec {
     pub order_by: Vec<SortKeySpec>,
 }
 
+/// Whether all values of `expr` have its declared type, in every batch.
+fn has_one_type(expr: &MirExpr) -> bool {
+    matches!(
+        expr,
+        MirExpr::Col(_) | MirExpr::Cast { .. } | MirExpr::Literal(_)
+    )
+}
+
 impl VecAggSpec {
+    /// Compile the arguments of `agg`.
+    ///
+    /// `DISTINCT` keeps its values across batches. A `CASE` of `INT` and `BIGINT` may return either
+    /// of them in one batch, so such an argument is cast to its declared type. If it has none, see
+    /// [`Self::distinct_value`].
+    pub(crate) fn compile_args(
+        agg: &MirAggExpr,
+        slots: &BTreeMap<ColId, usize>,
+        cols: &[ColInfo],
+    ) -> Result<Vec<VecExpr>> {
+        let compile = |arg: &MirExpr| match arg.inferred_type(cols) {
+            Some(target) if agg.distinct && !has_one_type(arg) => {
+                let expr = Box::new(arg.clone());
+                VecExpr::from_mir(&MirExpr::Cast { expr, target }, slots, cols)
+            }
+            _ => VecExpr::from_mir(arg, slots, cols),
+        };
+        agg.args.iter().map(compile).collect()
+    }
+
+    /// Whether `DISTINCT` gets an argument without a declared type, as `CASE` of `BIGINT` and
+    /// `DOUBLE`. Other aggregates than these convert their arguments to the type of the result.
+    fn mixes_types(&self) -> bool {
+        matches!(self.kind, AggKind::Count | AggKind::Avg)
+            && !matches!(
+                self.args.first(),
+                Some(VecExpr::Column { .. } | VecExpr::Cast { .. } | VecExpr::Literal(_)) | None
+            )
+    }
+
+    /// `value` as `DISTINCT` stores it. Values that `=` treats as equal must have the same encoding:
+    /// `1` and `1.0` are one value.
+    pub(crate) fn distinct_value(&self, value: Value) -> Value {
+        match SqlNumber::from_value(&value) {
+            Some(number) if self.mixes_types() => number.canonical_value(),
+            _ => value,
+        }
+    }
+
     fn needs_distinct_set(&self) -> bool {
         self.distinct
             && matches!(

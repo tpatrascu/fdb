@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log) and [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view) and [FI-22](#23-fi-22--random-sql-as-a-permanent-test), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1571,3 +1571,53 @@ A panic while a view is computed becomes an error of its own, `Error::Panicked`.
 - **A panic while a finished step is installed is not covered.** That part computes nothing and allocates nothing, but if it panicked, later commits to this view would fail.
 - **Ordinary queries can still panic in the thread of the caller,** as before. This ends the statement and not the writes of others.
 - **A durable view of an app can still make commits fail,** with a panic as with any other error. The host decides who may create one.
+
+## 23. FI-22 — Random SQL as a permanent test
+
+[`tests/random_sql_tests.rs`](../tests/random_sql_tests.rs) has two kinds of random statements:
+
+- **Broken text:** statements that are cut, mixed, repeated or nested deeply. They may only fail.
+- **Valid queries:** they are built from the tables, so that 98 % of them succeed. Each must return the same rows with and without the optimizer, and as a view if it can be one.
+
+Some statements of both kinds are cancelled, and the time until they end is measured.
+
+### What it found
+
+All of this is fixed, and each has a test of its own.
+
+| Statement | What happened |
+| --- | --- |
+| A chain of about 10,000 operators as an argument that the binder does not know, such as `abs(1 + 1 + … AS a)` | **The stack overflowed, which ends the whole process.** An app could do this with 40 KB of text |
+| `SELECT small.*, big.* … JOIN … UNION ALL …`, also in recursive queries and in a correlated `INTERSECT ALL` | **Wrong rows:** the columns were swapped if the optimizer changed the order of the join. With other types, an internal error |
+| `x NOT BETWEEN <nullable> AND 0` over an outer join | **Rows were missing** |
+| `VALUES` with an expression that can be `NULL`, filtered with `IS NULL` | **Rows were missing** |
+| `COUNT` or `AVG(DISTINCT …)` over a `CASE` with `INT` and `BIGINT`, and `BIT_XOR` in views | **Wrong result:** equal values counted twice |
+| `(nothing) EXCEPT (rows)` with a filter above | **Returned the rows** |
+| `GROUP BY x, x` | Internal error |
+| Correlated `EXCEPT` whose right side is not correlated | Internal error |
+
+**The overflow.** The stack for a statement was reserved for parsing and for dropping its syntax tree. Copying the tree takes ten times as much, and the binder copies some arguments before it checks how deep they are. Now each level gets what the most expensive walk over it needs, which was measured. A chain may have 16,384 levels instead of 65,536. One expression can have 8,192 nodes anyway.
+
+### Tests and runs
+
+| Run | Result |
+| --- | --- |
+| Valid queries, about 2 million, of which 336,000 also as views | No difference |
+| Broken statements, 1.2 million | No panic |
+| Broken statements, 6 million in a release build | **The first run ended with the overflow above.** The second, with the fix, had no panic and did not crash. 142,000 of the statements succeeded |
+| All tests of both crates | 1,883 passed, 11 ignored, 3 failed. All three pass now. One expected the message of the old limit, one has limits for an ordinary debug build, and one waits for threads to sleep and ran on a busy computer |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+The tests use 4 threads and take 10 to 12 seconds on a busy computer. The long runs had 6 to 9.
+
+### Differences from the proposal
+
+- **Ten million statements of each kind were not reached.** The table has the real numbers. `FDB_SQL_STEPS`, `FDB_SQL_SEED` and `FDB_SQL_THREADS` run more.
+- **Cancelling took longer than 50 ms in some cases.** The slowest valid query ended after 121 ms, the slowest broken statement, of 420 KB, after 1.8 s, and the slowest write, which waits for the disk, after 6.3 s. All of this was with low priority on a computer with about twice as many busy threads as cores. Parsing such a statement takes about 50 ms of CPU time.
+- **Parsing cannot be cancelled.** It takes up to 80 ms for each 100 KB, so [the documentation](../docs/OPERATIONS.md) now advises to limit the length of what untrusted users send.
+
+### Remaining risks
+
+- **The comparison only finds what differs between two ways to run a query.** A mistake that both have stays hidden.
+- **The queries only have the tables, types and functions that the test knows.** A new function has to be added there.

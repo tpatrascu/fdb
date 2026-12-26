@@ -561,6 +561,7 @@ impl HashAggregateSink {
                         let (key, memory) = encode_distinct_key(
                             groups.columns(),
                             arg,
+                            &self.aggs[index],
                             index_u32,
                             group_row,
                             pos,

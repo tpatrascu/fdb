@@ -148,6 +148,7 @@ pub fn select_multiway_joins(
         return Ok(false);
     }
     let meta = compute_meta(graph, provider)?;
+    let positional = super::PositionalInputs::record(graph, &meta.output_schema);
     let topo = graph.topological_order()?;
     let variant = graph.all_recursive_dependent_nodes()?;
     let mut visited: BTreeSet<NodeId> = BTreeSet::new();
@@ -201,6 +202,7 @@ pub fn select_multiway_joins(
         changed = true;
     }
     if changed {
+        positional.restore(graph)?;
         graph.compact()?;
     }
     Ok(changed)

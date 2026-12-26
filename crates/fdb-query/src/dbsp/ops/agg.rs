@@ -1112,9 +1112,10 @@ fn normalize_distinct_arg(val: Value, spec: &VecAggSpec) -> Result<Value> {
         return Ok(Value::Null);
     }
     match spec.kind {
-        AggKind::Sum | AggKind::Variance { .. } => coerce_value(val, spec.output_type),
-        AggKind::Count | AggKind::Avg => Ok(val),
-        _ => Ok(val),
+        AggKind::Sum | AggKind::BitXor | AggKind::Variance { .. } => {
+            coerce_value(val, spec.output_type)
+        }
+        _ => Ok(spec.distinct_value(val)),
     }
 }
 

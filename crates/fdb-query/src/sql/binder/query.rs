@@ -1744,9 +1744,7 @@ fn bind_set_expr_inner(
                 for (i, e) in exprs.iter().enumerate() {
                     let b = bind_hir_expr(ctx, e, &empty_scope, outer_scopes, ExprFlags::VALUES)?;
                     let inferred = b.inferred_type();
-                    if inferred.is_none() || matches!(b, HirExpr::Literal(Value::Null)) {
-                        col_nullable[i] = true;
-                    }
+                    col_nullable[i] |= inferred.is_none() || empty_scope.hir_expr_is_nullable(&b);
                     if let Some(ty) = inferred {
                         col_types[i] = Some(match col_types[i] {
                             None => ty,
@@ -1909,15 +1907,13 @@ fn bind_select_inner(
             return Err(Error::SqlPlan("GROUP BY ALL is not supported".into()));
         }
     };
-    let mut group_by = Vec::with_capacity(group_by_asts.len());
+    let mut group_by: Vec<HirExpr> = Vec::with_capacity(group_by_asts.len());
     for g in group_by_asts {
-        group_by.push(bind_hir_expr(
-            ctx,
-            g,
-            &scope,
-            outer_scopes,
-            ExprFlags::SCALAR_ONLY,
-        )?);
+        let key = bind_hir_expr(ctx, g, &scope, outer_scopes, ExprFlags::SCALAR_ONLY)?;
+        // In `GROUP BY x, x`, the second key changes nothing, and a plan has each column once.
+        if !group_by.contains(&key) {
+            group_by.push(key);
+        }
     }
 
     // Validate AST expression depth/complexity budgets upfront before any inspection

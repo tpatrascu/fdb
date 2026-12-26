@@ -18,6 +18,7 @@ const DPCCP_MAX_RELATIONS: usize = 10;
 /// estimated side is on the right (build side of `HashJoin`).
 pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
     let meta = compute_meta(graph, provider)?;
+    let positional = super::PositionalInputs::record(graph, &meta.output_schema);
     let topo = graph.topological_order()?;
     let variant = graph.all_recursive_dependent_nodes()?;
     let mut visited_in_hypergraph: BTreeSet<NodeId> = BTreeSet::new();
@@ -145,6 +146,7 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
     }
 
     if changed {
+        positional.restore(graph)?;
         graph.compact()?;
     }
     Ok(changed)

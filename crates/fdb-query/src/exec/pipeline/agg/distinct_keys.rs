@@ -331,6 +331,7 @@ pub(super) fn columnar_is_valid(value: &ColumnarValue, row: usize) -> bool {
 pub(super) fn encode_distinct_key(
     group_columns: &[ArrayRef],
     argument: &ColumnarValue,
+    spec: &VecAggSpec,
     index: u32,
     group_row: usize,
     arg_row: usize,
@@ -361,6 +362,10 @@ pub(super) fn encode_distinct_key(
     key[..4].copy_from_slice(&group_bytes.to_le_bytes());
     key.extend_from_slice(&index.to_le_bytes());
     match argument {
+        _ if spec.mixes_types() => {
+            let value = argument.value_at(arg_row)?;
+            spec.distinct_value(value).encode(&mut key);
+        }
         ColumnarValue::Array(array) => encode_array_value(array.as_ref(), arg_row, &mut key)?,
         ColumnarValue::Scalar(value) => value.encode(&mut key),
         ColumnarValue::Dynamic(values) => values[arg_row].encode(&mut key),
