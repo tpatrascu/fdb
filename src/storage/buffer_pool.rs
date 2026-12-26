@@ -190,6 +190,9 @@ impl BufferPool {
         self.wal.as_ref()
     }
 
+    /// Add a record to the log. An error means that it is not there and will not get there, so
+    /// call this before the change that it describes. For a change that has to come first, call
+    /// [`Self::make_log_room`] before it and [`Self::append_wal_buffered`] after it.
     #[inline]
     pub(crate) fn append_wal(
         &self,
@@ -201,6 +204,13 @@ impl BufferPool {
             .map_or(Ok(Lsn::ZERO), |wal| wal.append(txn, make()))
     }
 
+    /// Write what the log has buffered, if that is much. Fails if the disk is full, for example.
+    #[inline]
+    pub(crate) fn make_log_room(&self) -> Result<()> {
+        self.wal.as_ref().map_or(Ok(()), |wal| wal.make_room())
+    }
+
+    /// Add a record to the log without writing to the disk, see [`WalManager::append_buffered`].
     #[inline]
     pub(crate) fn append_wal_buffered(
         &self,

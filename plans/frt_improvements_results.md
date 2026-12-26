@@ -1,10 +1,10 @@
 # FRT improvements — implementation results
 
 - **Snapshot** — 2026-12-24, plan written at `7017bb2`
-- **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md) and [part 4](../specs/frt_improvements_4.md)
+- **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order) and [FI-19](#20-fi-19--a-view-without-contents), except that builds with ordered keys can take 10 % longer. F12 is a specification only: the [split into crates](../specs/crates.md) has no code yet. The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of the new specification are determined as recommended, but not implemented.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents) and [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1481,10 +1481,54 @@ The specification had not checked these:
 | All tests of both crates, debug build | 1,858 passed, 11 ignored |
 | `concurrency_tests`, release build | 36 passed |
 | `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
-| `cargo check --all-targets` in FRT | No errors |
+| `cargo check --all-targets` in FRT | No errors, but it used an older fdb, see below |
 
 ### Remaining risks
 
 - **100 of these views still cost each commit about 1 ms,** because each one looks at every changed row. The store plans one view per query instead of one per list.
 - **`latest_commit_ts()` can wait now.** Nothing in fdb calls it from within a commit. A host that calls it very often while large commits run will notice.
-- **The tests of FRT were not run.** It compiles without changes.
+- **FRT does not compile with this version until it handles `Error::ViewWithoutContents`** in two places. The check above did not show this, because the `Cargo.lock` of FRT names an older commit. Its tests were not run.
+
+## 21. FI-20 — What could not be logged is not in the log
+
+An error of `WalManager::append` now always means that the record is not in the log and will not get there. As proposed, it writes the buffer first if that has reached its limit, and only then adds the record.
+
+### What the callers do
+
+- **Code that changes a page before it logs the change** calls `BufferPool::make_log_room` before the change and `append_wal_buffered` after it. The second does not write to the disk, so it cannot fail because of it.
+- **Code that logs first** uses `append_wal`.
+- **A split gives back its new pages if it fails.** They are published only once its record is in the log.
+- **Compacting a leaf had the same defect.** This was not in the specification. After a failed write, slots of the leaf had been renumbered in the log only. Later changes then went to the wrong rows, and in a test, recovery reported a corrupt page.
+- **A rollback goes on after an error.** It still removes the index entries, and reports the first error at the end.
+- **`DROP` and `TRUNCATE` need `RecoveryRequired` as before** if they fail after their record is in the log.
+
+### Tests
+
+- **`src/db/tests/failed_log_writes.rs`** lets each single write of the log fail, once per run, for `INSERT`, a large `INSERT`, `UPDATE`, `DELETE` with `VACUUM`, a rollback, building and dropping an index, `TRUNCATE` and `DROP TABLE`. Then it commits something, opens the database again and compares. With the old code, 6 of these 10 tests fail, among them those for the split and for compacting.
+- **`tests/full_disk_tests.rs`** runs random statements while the disk is full now and then. It replaces `write`, `pwrite` and `ftruncate` of the C library in the test program. It has 24 runs normally.
+
+### Measurements
+
+40,000 commits of one row into a table with an index, without syncs. Old and new code took turns, eight runs each on a busy computer:
+
+| Threads | Before, best and median | After, best and median |
+| --- | --- | --- |
+| 1 | 48 and 61 µs per commit | 47 and 60 µs |
+| 8 | 33 and 36 µs | 31 and 39 µs |
+
+The difference is smaller than the noise.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| Full disk, 1,000 runs, seeds 1001 to 2000 | Passed |
+| Full disk, 200 runs, seeds 1 to 200 | Passed, 8,419 statements failed as they should |
+| All tests of both crates | 1,868 tests, 11 more are ignored. The full run had 3 failures, and all three tests pass now: one expected the old behaviour of the log buffer and was adapted. One has limits for an ordinary debug build, and this run was optimised. One missed a limit of 500 ms on the busy computer |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+### Remaining risks
+
+- **The random test alone would hardly have found this.** 60 runs of it passed with the old code. The tests with single failed writes are what guards the fix.
+- **The full disk is simulated.** Real file systems can behave differently, for example report the error only at the sync. fdb treats a failed sync as an unknown outcome.

@@ -442,6 +442,8 @@ impl Database {
         let catalog_page = self.catalog_page(Some(index_id))?;
         let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
+            // Before the catalog changes, so that an error leaves everything as it is.
+            self.wal.make_room()?;
             {
                 let mut cat = self.catalog.write().unwrap();
                 cat.incomplete_drop = Some(table_id);
@@ -451,7 +453,7 @@ impl Database {
                     list.retain(|&id| id != index_id);
                 }
             }
-            self.wal.append(
+            self.wal.append_buffered(
                 TxnId::NONE,
                 WalRecord::DropIndex {
                     table_id,
@@ -841,9 +843,11 @@ impl Database {
         let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
         let mut updated_cdc_cfg: Option<CdcConfig> = None;
         let lsn = self.bp.free_pages_with_wal(&pages, || {
+            // Before the catalog changes, so that an error leaves everything as it is.
+            self.wal.make_room()?;
             {
                 let mut cat = self.catalog.write().unwrap();
-                // A failed append or fsync can leave an intact DROP in the WAL.
+                // A failed fsync can leave an intact DROP in the WAL.
                 // Keep the table inaccessible and preserve the log until reopen
                 // if publication or reclamation does not complete.
                 cat.incomplete_drop = Some(table_id);
@@ -884,7 +888,7 @@ impl Database {
                     ddl_ts,
                     payload: frame_payload,
                 });
-                self.wal.append_batch(
+                self.wal.append_batch_buffered(
                     TxnId::NONE,
                     &[
                         WalRecord::LogicalDdl {
@@ -895,7 +899,7 @@ impl Database {
                     ],
                 )
             } else {
-                self.wal.append(TxnId::NONE, drop_rec)
+                self.wal.append_buffered(TxnId::NONE, drop_rec)
             }
         })?;
         if let Err(err) = self.install_catalog_page(catalog_page, lsn) {
@@ -1084,6 +1088,8 @@ impl Database {
             &staged,
         )?;
         let lsn = self.bp.free_pages_with_wal(&old_pages, || {
+            // Before the catalog changes, so that an error leaves everything as it is.
+            self.wal.make_room()?;
             {
                 let mut cat = self.catalog.write().unwrap();
                 cat.incomplete_drop = Some(table_id);
@@ -1093,7 +1099,7 @@ impl Database {
                     cat.indexes_by_id.insert(ih.index_id(), Arc::clone(ih));
                 }
             }
-            self.wal.append(
+            self.wal.append_buffered(
                 TxnId::NONE,
                 WalRecord::TruncateTable {
                     table_id,

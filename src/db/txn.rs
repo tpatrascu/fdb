@@ -1280,13 +1280,16 @@ impl TxnState {
         let txn_id = self.snapshot.own_txn_id;
         db.txn_mgr.abort(txn_id, &db.wal)?;
         let mut undone_pages = HashSet::new();
+        let mut result = Ok(());
         for (table_id, rows) in by_table(&mut self.written_rows) {
-            let handle = db.any_table_handle(table_id)?;
-            match undo_rows(&db.bp, &handle, rows, txn_id) {
+            let undone = (db.any_table_handle(table_id))
+                .and_then(|handle| undo_rows(&db.bp, &handle, rows, txn_id));
+            match undone {
                 Ok(pages) => undone_pages.extend(pages),
                 // Nobody sees the rest anyway, as after a crash. A vacuum removes it.
                 Err(Error::DatabaseFull { .. }) => {}
-                Err(err) => return Err(err),
+                // Go on, because the entries of the rows that are gone have to go too.
+                Err(err) => result = result.and(Err(err)),
             }
         }
         // Undo only removes slots and index entries, never introduces a prefix, so it needs no
@@ -1311,7 +1314,7 @@ impl TxnState {
         db.hint_sweeper.enqueue_pages(undone_pages);
         self.pending_deltas.clear();
         self.room = None;
-        Ok(())
+        result
     }
 }
 

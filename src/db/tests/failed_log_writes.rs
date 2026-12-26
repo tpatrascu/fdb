@@ -1,0 +1,381 @@
+//! A failed write of the log at every moment of an operation, for each kind of record.
+//!
+//! The operation either happens or does not. What is committed after it is there when the database
+//! is opened again, together with everything that was committed before.
+
+use std::sync::Weak;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+use super::crash_copy::crash_copy;
+use super::maintenance::{Fixture, Rows, check_index, check_pages, config, read};
+use super::*;
+use crate::SqlSession;
+
+/// Let the write of the log after the next `skip` ones fail, unless [`FailWrite::came`] was called
+/// before it.
+fn fail_write(wal: &Arc<WalManager>, skip: usize) -> FailWrite<'_> {
+    let failed = Arc::new(AtomicBool::new(false));
+    set_hook(Arc::downgrade(wal), skip, Arc::clone(&failed));
+    FailWrite { wal, failed }
+}
+
+fn set_hook(wal: Weak<WalManager>, skip: usize, failed: Arc<AtomicBool>) {
+    let Some(this) = wal.upgrade() else { return };
+    // Each write takes the hook out, so it sets the next one.
+    *this.test_write_hook.lock().unwrap() = Some(Box::new(move || {
+        if skip > 0 {
+            set_hook(wal.clone(), skip - 1, Arc::clone(&failed));
+            return Ok(());
+        }
+        failed.store(true, SeqCst);
+        Err(std::io::Error::other("injected"))
+    }));
+}
+
+struct FailWrite<'a> {
+    wal: &'a WalManager,
+    failed: Arc<AtomicBool>,
+}
+
+impl FailWrite<'_> {
+    /// Whether the write came. It does not come later either.
+    fn came(&self) -> bool {
+        *self.wal.test_write_hook.lock().unwrap() = None;
+        self.failed.load(SeqCst)
+    }
+}
+
+fn row(k: i64, width: usize) -> Vec<Value> {
+    vec![Value::Int64(k), Value::VarChar("v".repeat(width))]
+}
+
+/// Inserts rows, changes some and deletes some, in one transaction.
+fn write(db: &Database, table: TableId, rows: &mut Rows, from: i64, count: i64, width: usize) {
+    let mut txn = db.begin_txn();
+    for k in from..from + count {
+        let id = txn.insert(table, row(k, width)).unwrap();
+        rows.insert(id.0, (k, "v".repeat(width)));
+    }
+    let ids: Vec<u64> = rows.keys().copied().collect();
+    for &id in ids.iter().step_by(7) {
+        let k = rows[&id].0 + 1000;
+        assert!(
+            txn.update(table, RowId(id), &[(0, Value::Int64(k))])
+                .unwrap()
+        );
+        rows.get_mut(&id).unwrap().0 = k;
+    }
+    for id in ids.iter().skip(3).step_by(11) {
+        assert!(txn.delete(table, RowId(*id)).unwrap());
+        rows.remove(id);
+    }
+    txn.commit().unwrap();
+}
+
+/// An operation that changes `rows` if it succeeds.
+type Operation = fn(&Arc<Database>, TableId, &mut Rows) -> Result<()>;
+
+/// Run `operation` once for each write of the log that it makes, and let that one fail. Then
+/// commit more, open a copy of the files as after a crash, and compare.
+fn at_every_write(name: &str, width: usize, operation: Operation) {
+    let writes = at_every_write_of(name, width, |context, fx, table, rows, failed| {
+        let before = rows.clone();
+        let result = operation(&fx.db, table, rows);
+        let failed = failed();
+        match result {
+            Ok(()) => {}
+            Err(Error::Io(_)) if failed => *rows = before,
+            Err(err) => panic!("{context}: {err}"),
+        }
+        assert!(read(&fx.db, table) == *rows, "{context}: before the crash");
+        // Small ones still fit into a leaf that was too full for the row that failed.
+        write(&fx.db, table, rows, 5000, 4, 1);
+
+        let db = crash(fx);
+        check_pages(&db);
+        assert!(read(&db, table) == *rows, "{context}: after the crash");
+        check_index(&db, table, rows);
+        while !db.vacuum_step(table, 100).unwrap().done {}
+        assert!(read(&db, table) == *rows, "{context}: after a vacuum");
+        check_index(&db, table, rows);
+    });
+    assert!(writes > 0, "{name} did not write the log");
+}
+
+/// Like [`at_every_write`] for a statement that ends the rows of the table. Once its record is in
+/// the log, only opening the database again shows whether it has happened, and until then nobody
+/// can use the table.
+fn ends_rows_at_every_write(name: &str, statement: fn(&Database) -> Result<()>) {
+    let mut unchanged = 0;
+    let mut open = 0;
+    at_every_write_of(name, 200, |context, fx, table, rows, failed| {
+        let gone = |db: &Database| match db.table_id("t") {
+            Ok(_) => read(db, table).is_empty(),
+            Err(_) => true,
+        };
+        let result = statement(&fx.db);
+        let failed = failed();
+        if result.is_ok() {
+            assert!(gone(&fx.db), "{context}");
+        } else {
+            assert!(matches!(result, Err(Error::Io(_))) && failed, "{context}");
+            if fx.db.catalog.read().unwrap().incomplete_drop.is_none() {
+                assert!(read(&fx.db, table) == *rows, "{context}: before the crash");
+                write(&fx.db, table, rows, 5000, 4, 1);
+                unchanged += 1;
+            } else {
+                open += 1;
+            }
+        }
+        let certain = fx.db.catalog.read().unwrap().incomplete_drop.is_none();
+        let db = crash(fx);
+        check_pages(&db);
+        if result.is_ok() || (!certain && gone(&db)) {
+            assert!(gone(&db), "{context}: after the crash");
+        } else {
+            assert!(read(&db, table) == *rows, "{context}: after the crash");
+            check_index(&db, table, rows);
+        }
+    });
+    assert!(unchanged > 0 && open > 0, "{unchanged} {open}");
+}
+
+/// Call `check` with a new database, and let one write of the log fail that comes after the start.
+/// Its last argument ends that and says whether the write came. Goes on until it does not come, and
+/// returns how many came.
+fn at_every_write_of(
+    name: &str,
+    width: usize,
+    mut check: impl FnMut(&str, &Fixture, TableId, &mut Rows, &dyn Fn() -> bool),
+) -> usize {
+    let mut config = config(true);
+    // Every record comes after a write of those before it, because this is the smallest limit.
+    config.group_commit.auto_flush_bytes = 4096;
+    for skip in 0.. {
+        let fx = Fixture::with(&format!("failed_log_{name}_{skip}"), config.clone());
+        let table = fx.table("t");
+        let mut rows = Rows::new();
+        for i in 0..3 {
+            write(&fx.db, table, &mut rows, i * 100, 30, width);
+        }
+        // So that the first record of the operation has to write as well.
+        fill_log(&fx.db);
+        let fail = fail_write(&fx.db.wal, skip);
+        let context = format!("{name}, write {skip}");
+        check(&context, &fx, table, &mut rows, &|| fail.came());
+        let came = fail.failed.load(SeqCst);
+        fx.close();
+        if !came {
+            println!("{name}: {skip} writes");
+            return skip;
+        }
+    }
+    unreachable!()
+}
+
+/// Open a copy of the files as a crash would leave them now.
+fn crash(fx: &Fixture) -> Database {
+    let copy = fx.dir.with_extension("copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    crash_copy(&fx.dir, &copy);
+    Database::open(&copy, fx.db.config.clone()).unwrap()
+}
+
+/// Add so much to the log that the next record has to write it first.
+fn fill_log(db: &Database) {
+    db.wal.append_buffered(TxnId::NONE, page(db)).unwrap();
+}
+
+/// A record that changes nothing: the catalog as it is.
+fn page(db: &Database) -> WalRecord {
+    WalRecord::PageImage {
+        page_id: PageId::CATALOG,
+        image: db.bp.fetch_read(PageId::CATALOG).unwrap().to_vec(),
+    }
+}
+
+/// `InsertSlot`, `IndexInsert`, `TreeSplit` and `IndexTreeSplit`.
+#[test]
+fn an_insert() {
+    at_every_write("insert", 200, |db, table, rows| {
+        let mut txn = db.begin_txn();
+        let mut added = Vec::new();
+        for k in 0..150 {
+            added.push((txn.insert(table, row(k, 200))?.0, (k, "v".repeat(200))));
+        }
+        txn.commit()?;
+        rows.extend(added);
+        Ok(())
+    });
+}
+
+/// Also `PageImage` for the values outside of the leaf.
+#[test]
+fn an_insert_of_large_values() {
+    at_every_write("large", 3000, |db, table, rows| {
+        let mut txn = db.begin_txn();
+        let mut added = Vec::new();
+        for k in 0..8 {
+            added.push((
+                txn.insert(table, row(k, 20_000))?.0,
+                (k, "v".repeat(20_000)),
+            ));
+        }
+        txn.commit()?;
+        rows.extend(added);
+        Ok(())
+    });
+}
+
+/// `MarkDeleted` and `UpdateColumns`, and `LeafCompaction` to make room for the new versions.
+#[test]
+fn an_update() {
+    for (name, width) in [("update", 200), ("update_large", 3000)] {
+        at_every_write(name, width, |db, table, rows| {
+            let mut txn = db.begin_txn();
+            let mut new = rows.clone();
+            for round in 0..2 {
+                for (&id, value) in new.iter_mut().take(25) {
+                    let k = value.0 + 10 + round;
+                    txn.update(table, RowId(id), &[(0, Value::Int64(k))])?;
+                    value.0 = k;
+                }
+            }
+            txn.commit()?;
+            *rows = new;
+            Ok(())
+        });
+    }
+}
+
+/// `MarkDeleted`, then `LeafCompaction`, `TreeUnlink`, `IndexDelete` and `IndexTreeUnlink`.
+#[test]
+fn a_delete_and_a_vacuum() {
+    for (name, width) in [("vacuum", 200), ("vacuum_large", 3000)] {
+        at_every_write(name, width, |db, table, rows| {
+            let mut txn = db.begin_txn();
+            for &id in rows.keys() {
+                if id > 20 {
+                    txn.delete(table, RowId(id))?;
+                }
+            }
+            txn.commit()?;
+            // Only the vacuum can fail from here on, and that changes no rows.
+            rows.retain(|&id, _| id <= 20);
+            for _ in 0..2 {
+                while !matches!(db.vacuum_step(table, 100), Ok(step) if step.done) {}
+            }
+            Ok(())
+        });
+    }
+}
+
+/// `TxnAbort`, and `LeafCompaction` and `IndexDelete` for the rows that go.
+#[test]
+fn a_rollback() {
+    for (name, width) in [("rollback", 200), ("rollback_large", 3000)] {
+        at_every_write(name, width, |db, table, rows| {
+            let mut txn = db.begin_txn();
+            let ids: Vec<_> = rows.keys().copied().collect();
+            let written = (|| {
+                for k in 0..10 {
+                    txn.insert(table, row(k, 3000))?;
+                }
+                for &id in ids.iter().take(15) {
+                    txn.update(table, RowId(id), &[(0, Value::Int64(-1))])?;
+                }
+                Ok(())
+            })();
+            written.and(txn.abort())
+        });
+    }
+}
+
+/// `IndexBuildBegin`, `PageImage`, `IndexTreeSplit` and `DropIndex`.
+#[test]
+fn an_index_that_is_built_and_dropped() {
+    at_every_write("index", 200, |db, table, _| {
+        db.create_index("other", table, vec![1], false)?;
+        db.drop_index("other")
+    });
+}
+
+/// `TruncateTable`, and the empty tree that replaces the old one.
+#[test]
+fn a_truncate() {
+    ends_rows_at_every_write("truncate", |db| db.truncate_table("t"));
+}
+
+/// `DropTable`.
+#[test]
+fn a_drop() {
+    ends_rows_at_every_write("drop", |db| db.drop_table("t"));
+}
+
+/// The pages that a failed split has allocated are used by the next one.
+#[test]
+fn a_split_that_was_not_logged_loses_no_page() {
+    let mut config = config(true);
+    config.group_commit.auto_flush_bytes = 4096;
+    let fx = Fixture::with("failed_split", config);
+    let table = fx.table("t");
+    let mut rows = Rows::new();
+    write(&fx.db, table, &mut rows, 0, 300, 200);
+    let mut failures = 0;
+    for k in 0..300 {
+        fill_log(&fx.db);
+        let fail = fail_write(&fx.db.wal, (k % 3) as usize);
+        let mut txn = fx.db.begin_txn();
+        let result = txn.insert(table, row(k, 200));
+        fail.came();
+        match result {
+            Ok(id) => {
+                txn.commit().unwrap();
+                rows.insert(id.0, (k, "v".repeat(200)));
+            }
+            Err(_) => {
+                failures += 1;
+                drop(txn);
+            }
+        }
+        assert_eq!(check_pages(&fx.db).1, 0, "row {k}");
+    }
+    assert!(failures > 100, "{failures}");
+    assert!(read(&fx.db, table) == rows);
+    fx.close();
+}
+
+/// An error of a statement is the last that one hears of it, and a later flush adds nothing.
+#[test]
+fn a_record_that_failed_is_not_written_later() {
+    let mut config = config(true);
+    config.group_commit.auto_flush_bytes = 4096;
+    let fx = Fixture::with("failed_record", config);
+    let wal = &fx.db.wal;
+    fill_log(&fx.db);
+    let last = wal.current_lsn();
+    let abort = |id| WalRecord::TxnAbort { txn_id: TxnId(id) };
+    for batch in [false, true] {
+        let fail = fail_write(wal, 0);
+        let result = match batch {
+            false => wal.append(TxnId(900), abort(900)),
+            true => wal.append_batch(TxnId(900), &[abort(900), abort(901)]),
+        };
+        assert!(matches!(result, Err(Error::Io(_))), "{result:?}");
+        assert!(fail.came());
+        assert_eq!(wal.current_lsn(), last);
+    }
+    wal.append(TxnId(902), abort(902)).unwrap();
+    wal.flush_sync().unwrap();
+    let (frames, _, _) = wal.read_all_frames().unwrap();
+    let aborted: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame.txn_id.0 >= 900)
+        .map(|frame| frame.txn_id.0)
+        .collect();
+    assert_eq!(aborted, [902]);
+    let mut session = SqlSession::new(Arc::clone(&fx.db));
+    session.execute("CHECKPOINT").unwrap();
+    drop(session);
+    fx.close();
+}

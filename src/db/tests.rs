@@ -3,6 +3,7 @@ mod adversarial;
 mod cdc_phase6d;
 #[path = "../../tests/support/crash_copy.rs"]
 mod crash_copy;
+mod failed_log_writes;
 mod in_memory_views;
 mod index_build;
 mod ingest_streams;
@@ -612,6 +613,12 @@ fn failed_compaction_wal_append_preserves_slots_deletes_and_overflow_chains() {
         let leaf = PaxLeafRef::new(&original).unwrap();
         assert_eq!(leaf.active_delete_count(), 2);
         let overflow = leaf.var_slots(0)[0].overflow_page();
+        // Enough that the log has to be written before it takes another record.
+        let image = db.bp.fetch_read(PageId::CATALOG).unwrap().to_vec();
+        let page_id = PageId::CATALOG;
+        (db.wal)
+            .append_buffered(TxnId::NONE, WalRecord::PageImage { page_id, image })
+            .unwrap();
         *db.wal.test_write_hook.lock().unwrap() = Some(Box::new(|| {
             Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
         }));

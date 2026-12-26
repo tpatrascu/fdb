@@ -284,6 +284,8 @@ pub fn init_empty_table_root(
     avg_varlen_budget: u32,
 ) -> Result<PageId> {
     let layout = PaxLayout::compute(bp.page_size(), schema, avg_varlen_budget)?;
+    // Otherwise an error would lose the page.
+    bp.make_log_room()?;
     let root_id = bp.disk().allocate_page()?;
     let mut buf = PageBuf::new(bp.page_size());
     buf.with_mut(|b| {
@@ -300,7 +302,7 @@ pub fn init_empty_table_root(
         );
         stamp_page_checksum(b);
     });
-    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::PageImage {
         page_id: root_id,
         image: buf.as_slice().to_vec(),
     })?;
@@ -889,20 +891,19 @@ pub(crate) fn row_has_live_key(
 /// allocated with nothing referencing them and nothing able to reclaim them, and a retirement
 /// that installs without the image leaves the live leaf pointing at free pages.
 ///
-/// The record is buffered rather than appended, since an ordinary `append` can spill the WAL
-/// buffer and fail *after* queuing — reporting that error while abandoning the publication
-/// would leave a queued image a later flush can still make durable. Instead the record is made
-/// durable first, so a failure leaves the live leaf and its chains untouched while the queued
-/// record stays consistent whenever it does reach the log, and only then is the compacted
-/// image published and the eager reclamation run.
+/// Once the record is in the log, the leaf gets the image whatever happens next. The image gives
+/// the rows new slots, and later records name slots, so a leaf that stayed as it was would no
+/// longer match the log. Only then is the record made durable, which the reclamation needs.
 ///
-/// A failure in that reclamation is an uncertain outcome the caller must surface without
-/// undoing the publication: the pages are retired in the log, so recovery returns them to the
-/// free list (a checkpoint before that happens is the one case that leaks them).
+/// A failure of that is an error, although the leaf is compacted. The pages are retired in the
+/// log, so recovery returns them to the free list (a checkpoint before that happens is the one
+/// case that leaks them).
+///
+/// The caller holds `smo_lock` for writing.
 fn publish_compacted_leaf(
     bp: &BufferPool,
     guard: &mut PageWriteGuard<'_>,
-    table_id: TableId,
+    table: &TableHandle,
     page_id: PageId,
     compacted: PageBuf,
     freed_chain_heads: &[PageId],
@@ -911,14 +912,14 @@ fn publish_compacted_leaf(
     for &head in freed_chain_heads {
         bp.collect_overflow_chain(head, &mut retired_overflow)?;
     }
-    publish_leaf_image(bp, guard, table_id, page_id, compacted, retired_overflow)
+    publish_leaf_image(bp, guard, table, page_id, compacted, retired_overflow)
 }
 
 /// The part of [`publish_compacted_leaf`] after the abandoned pages are known.
 fn publish_leaf_image(
     bp: &BufferPool,
     guard: &mut PageWriteGuard<'_>,
-    table_id: TableId,
+    table: &TableHandle,
     page_id: PageId,
     mut compacted: PageBuf,
     mut retired: Vec<PageId>,
@@ -927,25 +928,20 @@ fn publish_leaf_image(
     retired.sort_unstable();
     retired.dedup();
     let _room = bp.admit(0, 1, page_list_bytes(&retired))?;
-    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::LeafCompaction {
-        table_id,
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::LeafCompaction {
+        table_id: table.table_id,
         page_id,
         image: compacted.as_slice().to_vec(),
         retired_overflow: retired.clone(),
     })?;
-    if !retired.is_empty() {
-        // Reclamation needs this record durable anyway (it frees pages the log must already
-        // describe as retired), so paying for it here costs no extra sync and keeps a WAL
-        // failure determinate. A compaction that retires nothing stays out of the sync path
-        // entirely rather than turning every vacuumed leaf into an `fdatasync`.
-        bp.sync_wal_up_to(lsn)?;
-    }
     compacted.with_mut(|b| {
         PageHeader::write_lsn(b, lsn);
         stamp_page_checksum(b);
     });
     guard.replace_buf(compacted, lsn);
+    table.bump_smo_epoch();
     if !retired.is_empty() {
+        // Syncs the log first. A compaction that retires nothing stays out of that.
         bp.free_pages(&retired, lsn)?;
     }
     Ok(lsn)
@@ -983,6 +979,8 @@ pub fn insert_row(
 ) -> Result<InsertOutcome> {
     let schema = table.schema_snapshot();
     schema.validate_row(values)?;
+    // The row is written before its record.
+    bp.make_log_room()?;
 
     // Fast path: optimistic shared SMO lock + exclusive leaf latch.
     {
@@ -1033,6 +1031,7 @@ pub fn insert_row(
     insert_row_under_smo_write(bp, txn_mgr, table, &schema, row_id, values, txn_id)
 }
 
+/// Log a row that is in the page already. The caller has made room in the log before.
 #[allow(clippy::too_many_arguments)]
 fn log_inserted_slot(
     bp: &BufferPool,
@@ -1047,20 +1046,20 @@ fn log_inserted_slot(
 ) -> Result<()> {
     if row_has_overflow(bp.page_size(), schema, values) {
         // Log undo anchor with txn_id first, then full page image with exact overflow VarSlot pointers.
-        let _undo_lsn = bp.append_wal(txn_id, || WalRecord::InsertSlot {
+        let _undo_lsn = bp.append_wal_buffered(txn_id, || WalRecord::InsertSlot {
             table_id,
             page_id,
             slot,
             row_id,
             values: Vec::new(),
         })?;
-        let img_lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+        let img_lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::PageImage {
             page_id,
             image: guard.to_vec(),
         })?;
         guard.set_lsn(img_lsn);
     } else {
-        let lsn = bp.append_wal(txn_id, || WalRecord::InsertSlot {
+        let lsn = bp.append_wal_buffered(txn_id, || WalRecord::InsertSlot {
             table_id,
             page_id,
             slot,
@@ -1181,15 +1180,7 @@ fn insert_row_under_smo_write(
                         Ok(())
                     })?;
                 }
-                publish_compacted_leaf(
-                    bp,
-                    &mut guard,
-                    table.table_id,
-                    leaf_id,
-                    compacted,
-                    &freed_ovfs,
-                )?;
-                table.bump_smo_epoch();
+                publish_compacted_leaf(bp, &mut guard, table, leaf_id, compacted, &freed_ovfs)?;
 
                 // Retry insert after compaction!
                 let mut ovf = bp.overflow_store();
@@ -1267,12 +1258,12 @@ fn insert_row_under_smo_write(
             &mut pages,
             &mut allocations,
         )?;
-        allocations.publish();
         let split_lsn = bp.append_wal(TxnId::NONE, || WalRecord::TreeSplit {
             table_id: table.table_id,
             new_root,
             pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
         })?;
+        allocations.publish();
         for (page_id, mut buf) in pages {
             buf.with_mut(|bytes| {
                 PageHeader::write_lsn(bytes, split_lsn);
@@ -1380,6 +1371,8 @@ pub fn update_row(
         }
         val.validate_for_column(&schema.columns[col_idx])?;
     }
+    // The row is written before its record.
+    bp.make_log_room()?;
 
     let (old_values, new_values) = {
         let _smo = table.smo_lock.read().unwrap();
@@ -1421,7 +1414,7 @@ pub fn update_row(
                 leaf.update_in_place(&schema, found_slot, updates, &mut ovf_writer)
             });
             if inplace_res.is_ok() {
-                let lsn = bp.append_wal(snap.own_txn_id, || WalRecord::UpdateColumns {
+                let lsn = bp.append_wal_buffered(snap.own_txn_id, || WalRecord::UpdateColumns {
                     table_id: table.table_id,
                     page_id: leaf_id,
                     slot: found_slot,
@@ -1448,7 +1441,7 @@ pub fn update_row(
             leaf.mark_deleted(found_slot, snap.own_txn_id);
             Ok(())
         })?;
-        let del_lsn = bp.append_wal(snap.own_txn_id, || WalRecord::MarkDeleted {
+        let del_lsn = bp.append_wal_buffered(snap.own_txn_id, || WalRecord::MarkDeleted {
             table_id: table.table_id,
             page_id: leaf_id,
             slot: found_slot,
@@ -1509,6 +1502,8 @@ pub fn delete_row(
     snap: &Snapshot,
     capture_old_values: bool,
 ) -> Result<Option<DeleteOutcome>> {
+    // The row is marked before its record is written.
+    bp.make_log_room()?;
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
     let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
@@ -1545,7 +1540,7 @@ pub fn delete_row(
         leaf.mark_deleted(found_slot, snap.own_txn_id);
         Ok(())
     })?;
-    let lsn = bp.append_wal(snap.own_txn_id, || WalRecord::MarkDeleted {
+    let lsn = bp.append_wal_buffered(snap.own_txn_id, || WalRecord::MarkDeleted {
         table_id: table.table_id,
         page_id: leaf_id,
         slot: found_slot,
@@ -1605,15 +1600,7 @@ pub(crate) fn undo_rows(
             }
             Ok(())
         })?;
-        publish_compacted_leaf(
-            bp,
-            &mut guard,
-            table.table_id,
-            page_id,
-            image,
-            &freed_overflows,
-        )?;
-        table.bump_smo_epoch();
+        publish_compacted_leaf(bp, &mut guard, table, page_id, image, &freed_overflows)?;
         undone.push(page_id);
     }
     Ok(undone)
@@ -1844,15 +1831,7 @@ fn vacuum_leaf<'a>(
             stats.pages_hinted += 1;
             stats.hints_stamped += hint_plan.slots_hinted;
         }
-        publish_compacted_leaf(
-            bp,
-            &mut guard,
-            table.table_id,
-            page_id,
-            compacted,
-            &freed_ovfs,
-        )?;
-        table.bump_smo_epoch();
+        publish_compacted_leaf(bp, &mut guard, table, page_id, compacted, &freed_ovfs)?;
         stats.slots_reclaimed += reclaimed;
         stats.overflow_chains_freed += freed_ovfs.len();
         stats.pages_compacted += 1;
@@ -2017,9 +1996,7 @@ fn unlink_run(
 
     retired.sort_unstable();
     let _room = bp.admit(0, pages.len(), page_list_bytes(&retired))?;
-    // Buffered, so that an error means that the record is not in the log, see
-    // `publish_compacted_leaf`.
-    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::TreeUnlink {
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::TreeUnlink {
         table_id: table.table_id,
         pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
         retired: retired.clone(),
@@ -2114,9 +2091,7 @@ pub(crate) fn collapse_tree(bp: &BufferPool, table: &TableHandle) -> Result<bool
     let mut retired = collect_table_pages_locked(bp, table)?;
     retired.retain(|&page| page != root);
     let mut guard = bp.fetch_write(root)?;
-    let published = publish_leaf_image(bp, &mut guard, table.table_id, root, image, retired);
-    table.bump_smo_epoch();
-    published.map(|_| true)
+    publish_leaf_image(bp, &mut guard, table, root, image, retired).map(|_| true)
 }
 
 /// Synchronously sweep all PAX leaf pages of `table`, stamping committed `xmin_committed_hint`

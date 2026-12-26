@@ -436,7 +436,8 @@ impl TxnManager {
     /// Abort `txn_id` and log `WalRecord::TxnAbort`.
     pub fn abort(&self, txn_id: TxnId, wal: &WalManager) -> Result<()> {
         if self.mark_aborted(txn_id) {
-            wal.append(txn_id, WalRecord::TxnAbort { txn_id })?;
+            // Without I/O, because the transaction has ended already.
+            wal.append_buffered(txn_id, WalRecord::TxnAbort { txn_id })?;
         }
         Ok(())
     }

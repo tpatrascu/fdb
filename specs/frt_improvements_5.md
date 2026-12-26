@@ -1,6 +1,6 @@
 # Improvements for FRT, part 5: what is left
 
-**Status:** proposed on 2026-12-26, not implemented. The numbers continue those of [part 4](frt_improvements_4.md).
+**Status:** proposed on 2026-12-26. Implemented so far: FI-20 ([results](../plans/frt_improvements_results.md#21-fi-20--what-could-not-be-logged-is-not-in-the-log)). The numbers continue those of [part 4](frt_improvements_4.md).
 **Based on:** commit `9f8750c`, its code and documentation, and trials in a copy of it ([appendix A](#appendix-a-trials)).
 
 FI-1 to FI-19 are implemented. This part collects what they left open, after checking it against the code. The results had listed three things as never examined: random SQL, a panic during a commit, and a full disk. I tried all three now, and **two of them found defects.** The first loses data.

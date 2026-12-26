@@ -76,12 +76,11 @@ pub(crate) struct SplitPages<'a> {
 impl SplitPages<'_> {
     pub fn allocate(&mut self) -> Result<PageId> {
         let id = self.disk.allocate_page()?;
-        if self.disk.spill.is_some() {
-            self.pending.push(id);
-        }
+        self.pending.push(id);
         Ok(id)
     }
 
+    /// The log names the pages now, so they stay whatever happens.
     pub fn publish(mut self) {
         self.pending.clear();
     }
@@ -89,8 +88,9 @@ impl SplitPages<'_> {
 
 impl Drop for SplitPages<'_> {
     fn drop(&mut self) {
-        for &id in &self.pending {
-            let _ = self.disk.free_page(id, Lsn::ZERO);
+        // The newest first, because only that one can be taken off the end.
+        for &id in self.pending.iter().rev() {
+            self.disk.unallocate_page(id);
         }
     }
 }
@@ -365,6 +365,21 @@ impl DiskManager {
         guard.next_page_id += 1;
         self.count(&guard);
         Ok(pid)
+    }
+
+    /// Give back a page that nothing has been written to and that the log does not name. If this
+    /// fails, the page is lost.
+    fn unallocate_page(&self, page_id: PageId) {
+        {
+            let mut guard = self.alloc.lock().unwrap();
+            // Needs no write, which may be what has just failed.
+            if self.spill.is_none() && guard.next_page_id == page_id.0 + 1 {
+                guard.next_page_id -= 1;
+                self.count(&guard);
+                return;
+            }
+        }
+        let _ = self.free_page(page_id, Lsn::ZERO);
     }
 
     /// Push a freed page onto the on-disk free list.

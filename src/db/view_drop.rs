@@ -147,10 +147,9 @@ impl CatalogWriter {
         Ok(buf)
     }
 
-    /// Queue a serialized catalog image without auto-spilling the WAL. An ordinary append may
-    /// fail after queuing its record, so reclaiming staged pages on that error would leave a
-    /// future flush able to publish a catalog referencing those freed pages. Publish first and
-    /// report any I/O failure from [`Self::install_logged`] as an uncertain outcome.
+    /// Queue a serialized catalog image without writing the log. Once it is queued, a later flush
+    /// can make it durable, so publish it then and report any I/O failure from
+    /// [`Self::install_logged`] as an uncertain outcome.
     ///
     /// If the database is full, this fails before anything is queued.
     pub(super) fn log(&self, buf: &PageBuf) -> Result<Lsn> {

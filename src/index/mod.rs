@@ -142,7 +142,7 @@ fn init_empty_index_root_at(
         stamp_page_checksum(b);
         Ok(())
     })?;
-    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
+    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::PageImage {
         page_id: root_id,
         image: buf.as_slice().to_vec(),
     })?;
@@ -158,8 +158,10 @@ fn init_empty_index_root_at(
 /// never inherit this incarnation's split records), and to reclaim the pages of a build that
 /// never reached the durable catalog.
 pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) -> Result<PageId> {
+    // Otherwise an error would lose the page.
+    bp.make_log_room()?;
     let root_id = bp.disk().allocate_page()?;
-    bp.append_wal(TxnId::NONE, || WalRecord::IndexBuildBegin {
+    bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexBuildBegin {
         table_id,
         index_id,
         root_page_id: root_id,
@@ -216,6 +218,9 @@ pub fn index_insert(
         });
     }
 
+    // The entry is written before its record.
+    bp.make_log_room()?;
+
     // Fast path: optimistic shared SMO lock + exclusive leaf latch.
     {
         let _smo = index.smo_lock.read().unwrap();
@@ -230,7 +235,7 @@ pub fn index_insert(
                 });
             }
             Ok(true) => {
-                let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexInsert {
+                let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexInsert {
                     table_id: index.table_id(),
                     index_id: index.index_id(),
                     page_id: leaf_id,
@@ -274,7 +279,7 @@ fn insert_under_smo_write(
                 });
             }
             Ok(true) => {
-                let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexInsert {
+                let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexInsert {
                     table_id: index.table_id(),
                     index_id: index.index_id(),
                     page_id: leaf_id,
@@ -313,7 +318,7 @@ fn insert_under_smo_write(
                     });
                 }
                 Ok(true) => {
-                    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexInsert {
+                    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexInsert {
                         table_id: index.table_id(),
                         index_id: index.index_id(),
                         page_id: leaf_id,
@@ -364,13 +369,13 @@ fn insert_under_smo_write(
         &mut pages,
         &mut allocations,
     )?;
-    allocations.publish();
     let split_lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexTreeSplit {
         table_id: index.table_id(),
         index_id: index.index_id(),
         new_root,
         pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
     })?;
+    allocations.publish();
     for (page_id, mut buf) in pages {
         buf.with_mut(|bytes| {
             PageHeader::write_lsn(bytes, split_lsn);
@@ -447,6 +452,8 @@ fn plan_parent_insert(
 
 /// Delete an exact physical entry `(indexed_cols || row_id_be)` from `index` (idempotent).
 pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> Result<bool> {
+    // The entry is removed before its record is written.
+    bp.make_log_room()?;
     let _smo = index.smo_lock.read().unwrap();
     let (leaf_id, _) = descend_to_leaf(bp, index, entry_key)?;
     let mut guard = bp.fetch_write(leaf_id)?;
@@ -454,7 +461,7 @@ pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> R
     if !deleted {
         return Ok(false);
     }
-    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
+    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexDelete {
         table_id: index.table_id(),
         index_id: index.index_id(),
         page_id: leaf_id,
@@ -482,8 +489,9 @@ pub(crate) fn index_delete_all(
         let mut next = keys.next();
         while let Some(key) = next {
             let _room = bp.admit(0, 0, key.len() as u64)?;
+            bp.make_log_room()?;
             if guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(&key))? {
-                let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
+                let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexDelete {
                     table_id: index.table_id(),
                     index_id: index.index_id(),
                     page_id: leaf_id,
@@ -782,11 +790,12 @@ pub(crate) fn prune_index_entries(
             .sum(),
     )?;
     for key in dead_keys {
+        bp.make_log_room()?;
         let (leaf_id, _) = descend_to_leaf(bp, index, key)?;
         let mut guard = bp.fetch_write(leaf_id)?;
         let deleted = guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(key))?;
         if deleted {
-            let lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexDelete {
+            let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexDelete {
                 table_id: index.table_id(),
                 index_id: index.index_id(),
                 page_id: leaf_id,
@@ -997,8 +1006,7 @@ fn unlink_leaves(
     retired.append(&mut inner);
     retired.sort_unstable();
     let _room = bp.admit(0, pages.len(), page_list_bytes(&retired))?;
-    // Buffered, so that an error means that the record is not in the log.
-    let unlink_lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexTreeUnlink {
+    let unlink_lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexTreeUnlink {
         table_id: index.table_id(),
         index_id: index.index_id(),
         pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),

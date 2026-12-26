@@ -43,7 +43,8 @@ pub struct GroupCommitConfig {
     pub max_delay_us: u64,
     /// Early-exit waiter count threshold when `max_delay_us > 0`.
     pub max_batch_size: usize,
-    /// Pending WAL buffer byte threshold that triggers a write-only spill to the OS page cache.
+    /// Pending WAL buffer byte threshold. Whoever adds a record after it has been reached first
+    /// writes the buffer to the OS page cache.
     pub auto_flush_bytes: usize,
 }
 
@@ -128,6 +129,9 @@ pub struct WalManager {
     sync_cv: Condvar,
     io_file: Mutex<WalFileState>,
     append_buf: Mutex<AppendState>,
+    /// Whether `pending` has reached [`GroupCommitConfig::auto_flush_bytes`]. Only changes while
+    /// `append_buf` is locked.
+    buffer_full: AtomicBool,
     flushed_lsn: AtomicU64,
     durable_lsn: AtomicU64,
     /// The last commit that was published without waiting for a sync although `sync_on_flush` is
@@ -254,6 +258,7 @@ impl WalManager {
                 pending_commits: 0,
                 spare: Vec::with_capacity(64 * 1024),
             }),
+            buffer_full: AtomicBool::new(false),
             flushed_lsn: AtomicU64::new(0),
             durable_lsn: AtomicU64::new(0),
             unsynced_commit: AtomicU64::new(0),
@@ -354,84 +359,49 @@ impl WalManager {
     }
 
     /// Append a record to the WAL buffer and return its assigned monotonic `Lsn`.
-    /// Buffering can proceed during `fdatasync`. At the configured spill threshold,
-    /// the write-only drain waits for the file lock if a sync is in progress.
+    /// Buffering can proceed during `fdatasync`. If the buffer has reached its limit, it is
+    /// written first, which waits for the file lock if a sync is in progress.
+    ///
+    /// An error means that the record is not in the log and will not get there. So the caller must
+    /// not have changed anything yet that the record describes, or call [`Self::make_room`] before
+    /// the change and [`Self::append_buffered`] after it.
     pub fn append(&self, txn_id: TxnId, record: WalRecord) -> Result<Lsn> {
-        let (lsn, auto_flush_target) = self.buffer_record(txn_id, record)?;
-        // Auto-spill pending bytes to the OS page cache when the buffer grows large,
-        // without forcing premature mid-transaction `fdatasync` calls.
-        if let Some(target) = auto_flush_target {
-            self.flush_write_only(target)?;
-        }
-        Ok(lsn)
+        self.make_room()?;
+        self.append_buffered(txn_id, record)
     }
 
-    /// Append without I/O so catalog publication has an unambiguous in-memory commit point.
-    /// Unlike `append`, this cannot report a spill failure while leaving its record queued for
-    /// a later flush. The caller must install/publish the change before explicitly flushing it,
-    /// and retain that publication if the flush fails.
+    /// Write the buffer to the OS page cache if it has reached its limit, without forcing a
+    /// premature mid-transaction `fdatasync`.
+    pub(crate) fn make_room(&self) -> Result<()> {
+        if self.buffer_full.load(Ordering::Acquire) {
+            self.flush_write_only(self.current_lsn())?;
+        }
+        Ok(())
+    }
+
+    /// Append without I/O, for a caller that has already changed what the record describes, or
+    /// that needs an unambiguous point at which a change counts as made. Unless
+    /// [`Self::make_room`] was called or a flush follows, the buffer can grow beyond its limit. If
+    /// that flush fails, the record stays queued, so the caller must keep its change.
+    ///
     /// An unencodable record is rejected without mutating any append-buffer state (no LSN is
     /// consumed and `pending` is unchanged), so the call is atomic and leaves no LSN gap.
     pub(crate) fn append_buffered(&self, txn_id: TxnId, record: WalRecord) -> Result<Lsn> {
-        Ok(self.buffer_record(txn_id, record)?.0)
+        self.buffer_records(txn_id, std::iter::once(&record))
+            .map(|(lsn, _)| lsn)
     }
 
     /// Atomically buffer a sequence of records under one `append_buf` acquisition and return
-    /// the last assigned `Lsn`. An empty `records` slice is an error (R43): see
-    /// [`Self::buffer_records`].
+    /// the last assigned `Lsn`. An empty `records` slice is an error (R43).
+    ///
+    /// There is no LSN that honestly describes "nothing was appended": returning `Lsn::ZERO` is
+    /// indistinguishable from a real LSN, so a caller that fed the result to
+    /// [`Self::flush_up_to`] would believe it had made durable records that were never written.
     pub(crate) fn append_batch_buffered(
         &self,
         txn_id: TxnId,
         records: &[WalRecord],
     ) -> Result<Lsn> {
-        Ok(self.buffer_records(txn_id, records)?.0)
-    }
-
-    /// Atomically append a sequence of records under one `append_buf` acquisition (with optional
-    /// write-only auto-spill), returning the last assigned `Lsn`. An empty `records` slice is an
-    /// error (R43): see [`Self::buffer_records`].
-    pub fn append_batch(&self, txn_id: TxnId, records: &[WalRecord]) -> Result<Lsn> {
-        let (lsn, auto_flush_target) = self.buffer_records(txn_id, records)?;
-        if let Some(target) = auto_flush_target {
-            self.flush_write_only(target)?;
-        }
-        Ok(lsn)
-    }
-
-    /// Buffer one record under the `append_buf` lock. An encode failure restores every piece
-    /// of state mutated here (`next_lsn`, `pending`, `pending_commits`) to its entry value, so
-    /// the rejected append consumes no LSN and leaves no gap for recovery to trip over.
-    fn buffer_record(&self, txn_id: TxnId, record: WalRecord) -> Result<(Lsn, Option<Lsn>)> {
-        let mut app = self.append_buf.lock().unwrap();
-        let entry_next_lsn = app.next_lsn;
-        let entry_pending_len = app.pending.len();
-        let lsn = Lsn(app.next_lsn);
-        app.next_lsn += 1;
-        if let Err(err) = encode_wal_frame(lsn, txn_id, &record, &mut app.pending) {
-            app.next_lsn = entry_next_lsn;
-            app.pending.truncate(entry_pending_len);
-            return Err(err);
-        }
-        if matches!(record, WalRecord::TxnCommit { .. }) {
-            app.pending_commits += 1;
-        }
-        self.count(app.pending.len() - entry_pending_len);
-        self.records_appended.fetch_add(1, Ordering::Relaxed);
-        let threshold = self.group_commit.auto_flush_bytes.max(4096);
-        let target = (app.pending.len() >= threshold).then_some(lsn);
-        Ok((lsn, target))
-    }
-
-    /// Buffer a record sequence atomically. As with [`Self::buffer_record`], a failure part-way
-    /// through rolls `next_lsn`, `pending` and `pending_commits` back to their entry values so
-    /// the whole batch is either fully buffered or not buffered at all.
-    ///
-    /// An empty batch is rejected (R43). There is no LSN that honestly describes "nothing was
-    /// appended": returning `Lsn::ZERO` is indistinguishable from a real LSN, so a caller that
-    /// fed the result to [`Self::flush_up_to`] would believe it had made durable records that
-    /// were never written. Every call site appends at least a `TxnCommit`/`LogicalDdl`, so an
-    /// empty slice is a caller bug rather than a legitimate no-op.
-    fn buffer_records(&self, txn_id: TxnId, records: &[WalRecord]) -> Result<(Lsn, Option<Lsn>)> {
         if records.is_empty() {
             return Err(Error::Unsupported(
                 "WAL batch append requires at least one record; an empty batch has no LSN to \
@@ -439,11 +409,33 @@ impl WalManager {
                     .into(),
             ));
         }
+        self.buffer_records(txn_id, records.iter())
+            .map(|(lsn, _)| lsn)
+    }
+
+    /// [`Self::append`] for a sequence of records under one `append_buf` acquisition, returning
+    /// the last assigned `Lsn`. An empty `records` slice is an error (R43): see
+    /// [`Self::append_batch_buffered`].
+    pub fn append_batch(&self, txn_id: TxnId, records: &[WalRecord]) -> Result<Lsn> {
+        self.make_room()?;
+        self.append_batch_buffered(txn_id, records)
+    }
+
+    /// Buffer a record sequence under one `append_buf` acquisition, without any I/O. An encode
+    /// failure restores `next_lsn`, `pending` and `pending_commits` to their entry values, so the
+    /// whole sequence is either buffered or not at all, and a rejected one consumes no LSN and
+    /// leaves no gap for recovery to trip over.
+    ///
+    /// Returns the last LSN, and once more if the buffer has reached its limit.
+    fn buffer_records<'a>(
+        &self,
+        txn_id: TxnId,
+        records: impl Iterator<Item = &'a WalRecord>,
+    ) -> Result<(Lsn, Option<Lsn>)> {
         let mut app = self.append_buf.lock().unwrap();
         let entry_next_lsn = app.next_lsn;
         let entry_pending_len = app.pending.len();
         let entry_pending_commits = app.pending_commits;
-        let mut last_lsn = Lsn::ZERO;
         for record in records {
             let lsn = Lsn(app.next_lsn);
             app.next_lsn += 1;
@@ -456,14 +448,20 @@ impl WalManager {
             if matches!(record, WalRecord::TxnCommit { .. }) {
                 app.pending_commits += 1;
             }
-            last_lsn = lsn;
         }
         self.count(app.pending.len() - entry_pending_len);
         self.records_appended
-            .fetch_add(records.len() as u64, Ordering::Relaxed);
-        let threshold = self.group_commit.auto_flush_bytes.max(4096);
-        let target = (app.pending.len() >= threshold).then_some(last_lsn);
+            .fetch_add(app.next_lsn - entry_next_lsn, Ordering::Relaxed);
+        let last_lsn = Lsn(app.next_lsn - 1);
+        let target = self.note_pending(&app).then_some(last_lsn);
         Ok((last_lsn, target))
+    }
+
+    /// Update [`Self::buffer_full`] after a change of `pending`.
+    fn note_pending(&self, app: &AppendState) -> bool {
+        let full = app.pending.len() >= self.group_commit.auto_flush_bytes.max(4096);
+        self.buffer_full.store(full, Ordering::Release);
+        full
     }
 
     /// Buffer `records` followed by `tail` under **one** `append_buf` acquisition, encoding
@@ -474,42 +472,13 @@ impl WalManager {
     /// target, which the caller must hand to [`Self::flush_write_only`] *after* releasing
     /// whatever lock it buffered under, so Stage 1's `commit_assign_lock` hold time stays
     /// independent of transaction size.
-    ///
-    /// Same all-or-nothing contract as [`Self::buffer_records`]: a failure part-way through
-    /// restores `next_lsn`, truncates `pending` to its entry length and restores
-    /// `pending_commits`, so the rejected append consumes no LSN and leaves no gap for recovery
-    /// to trip over. `records_appended` counts `records.len() + 1` and only on success.
     pub(crate) fn buffer_batch_with_tail(
         &self,
         txn_id: TxnId,
         records: &[WalRecord],
         tail: WalRecord,
     ) -> Result<(Lsn, Option<Lsn>)> {
-        let mut app = self.append_buf.lock().unwrap();
-        let entry_next_lsn = app.next_lsn;
-        let entry_pending_len = app.pending.len();
-        let entry_pending_commits = app.pending_commits;
-        let mut last_lsn = Lsn::ZERO;
-        for record in records.iter().chain(std::iter::once(&tail)) {
-            let lsn = Lsn(app.next_lsn);
-            app.next_lsn += 1;
-            if let Err(err) = encode_wal_frame(lsn, txn_id, record, &mut app.pending) {
-                app.next_lsn = entry_next_lsn;
-                app.pending.truncate(entry_pending_len);
-                app.pending_commits = entry_pending_commits;
-                return Err(err);
-            }
-            if matches!(record, WalRecord::TxnCommit { .. }) {
-                app.pending_commits += 1;
-            }
-            last_lsn = lsn;
-        }
-        self.count(app.pending.len() - entry_pending_len);
-        self.records_appended
-            .fetch_add(records.len() as u64 + 1, Ordering::Relaxed);
-        let threshold = self.group_commit.auto_flush_bytes.max(4096);
-        let target = (app.pending.len() >= threshold).then_some(last_lsn);
-        Ok((last_lsn, target))
+        self.buffer_records(txn_id, records.iter().chain(std::iter::once(&tail)))
     }
 
     /// Ensure all records up to and including `target` are written (and fsynced if enabled).
@@ -761,6 +730,7 @@ impl WalManager {
             std::mem::swap(&mut app.pending, &mut buf);
             let commits = app.pending_commits;
             app.pending_commits = 0;
+            self.note_pending(&app);
             (buf, drained_lsn, commits)
         };
 
@@ -777,6 +747,7 @@ impl WalManager {
             }
             std::mem::swap(&mut app.pending, &mut write_buf);
             app.pending_commits += drained_commits;
+            self.note_pending(&app);
             drop(app);
             let write_err = write_res
                 .unwrap_or_else(|payload| resume_unwind(payload))
@@ -1429,7 +1400,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_spill_writes_an_ordered_suffix_without_syncing_it() {
+    fn a_full_buffer_is_written_in_order_and_not_synced_before_the_next_record() {
         let dir = temp_wal_dir("auto_spill");
         let wal = WalManager::open_or_create_with_config(
             dir.join("wal.log"),
@@ -1457,26 +1428,30 @@ mod tests {
         let second = thread::scope(|scope| {
             let leader = scope.spawn(|| wal.flush_up_to(first).unwrap());
             syncing.recv_timeout(Duration::from_secs(5)).unwrap();
-            let spilling = scope.spawn(|| {
-                wal.append(
+            // Fills the buffer, but does not wait for the sync.
+            let large = wal
+                .append(
                     TxnId::NONE,
                     WalRecord::PageImage {
                         page_id: PageId::META,
                         image: vec![0; 8192],
                     },
                 )
-                .unwrap()
-            });
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while wal.current_lsn() == first {
-                assert!(Instant::now() < deadline, "append must proceed during sync");
-                thread::yield_now();
-            }
-            assert!(!spilling.is_finished());
+                .unwrap();
+            let next = scope.spawn(|| wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap());
+            thread::sleep(Duration::from_millis(50));
+            assert!(!next.is_finished());
+            assert_eq!(
+                wal.current_lsn(),
+                large,
+                "nothing is added before the write"
+            );
             release.send(()).unwrap();
             leader.join().unwrap();
-            spilling.join().unwrap()
+            assert_eq!(next.join().unwrap(), Lsn(large.0 + 1));
+            large
         });
+        let third = wal.current_lsn();
         assert_eq!(wal.durable_lsn(), first);
         assert_eq!(wal.flushed_lsn(), second);
         assert_eq!(wal.stats().write_flushes, 1);
@@ -1486,8 +1461,8 @@ mod tests {
             frames.iter().map(|frame| frame.lsn).collect::<Vec<_>>(),
             [first, second]
         );
-        wal.flush_up_to(second).unwrap();
-        assert_eq!(wal.durable_lsn(), second);
+        wal.flush_up_to(third).unwrap();
+        assert_eq!(wal.durable_lsn(), third);
         drop(wal);
         std::fs::remove_dir_all(dir).unwrap();
     }
