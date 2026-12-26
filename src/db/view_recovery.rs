@@ -611,7 +611,7 @@ impl Database {
         let manifest = v.manifest.as_ref().expect("restored from a manifest");
         let slots: Vec<_> = v
             .view
-            .with_private_circuit(|c| c.slots().into_iter().map(|(id, _)| id).collect());
+            .with_private_circuit(|c| Ok(c.slots().into_iter().map(|(id, _)| id).collect()))?;
         let runs = v.store.open_runs(
             manifest,
             &slots,

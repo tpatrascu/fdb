@@ -35,6 +35,7 @@ const QUERY: &[&str] = &[
     "lib.rs",
     "local.rs",
     "local/",
+    "panics.rs",
     "private_fs.rs",
     "sql/binder/",
     "sql/expr.rs",

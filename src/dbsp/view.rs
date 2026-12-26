@@ -39,6 +39,7 @@ use crate::exec::spill::{
 };
 use crate::exec::{AtomicExecutionStats, stop};
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
+use crate::panics::contained;
 use crate::rights::rights_changed;
 use crate::sql::ir::PlanGraph;
 use crate::sql::types::ColumnMeta;
@@ -102,6 +103,8 @@ enum ViewTerminalErrorKind {
         limit: u64,
     },
     Io(std::io::ErrorKind),
+    /// The text of the panic.
+    Panicked(String),
     /// An in-memory view that gave up its contents.
     Evicted(Arc<EvictionInfo>),
     /// Any other variant: surfaced as [`Error::SqlExec`] naming the view, as before.
@@ -162,6 +165,9 @@ fn evicts(err: &Error) -> bool {
         | Error::DuplicateRecursiveKey { .. }
         | Error::RecursionLimitExceeded { .. }
         | Error::ViewNotIncremental(_) => true,
+
+        // A bug, but only this query is known to trigger it.
+        Error::Panicked(_) => true,
 
         // Storage, and a full disk, database or spill limit.
         Error::Io(_)
@@ -231,6 +237,11 @@ fn evicts(err: &Error) -> bool {
     }
 }
 
+/// [`Error::Panicked`] with the name of the view, for the host.
+fn panicked_in(view_name: &str, text: &str) -> Error {
+    Error::Panicked(format!("materialized view '{view_name}': {text}"))
+}
+
 impl ViewTerminalError {
     fn evicted(info: Arc<EvictionInfo>) -> Self {
         Self {
@@ -297,6 +308,7 @@ impl ViewTerminalError {
                 limit: *limit,
             },
             Error::Io(e) => ViewTerminalErrorKind::Io(e.kind()),
+            Error::Panicked(text) => ViewTerminalErrorKind::Panicked(text.clone()),
             _ => ViewTerminalErrorKind::Other,
         };
         Self {
@@ -364,6 +376,7 @@ impl ViewTerminalError {
                     self.message
                 ),
             )),
+            ViewTerminalErrorKind::Panicked(text) => panicked_in(view_name, text),
             ViewTerminalErrorKind::Other => Error::SqlExec(format!(
                 "async materialized view '{view_name}' failed: {}",
                 self.message
@@ -1787,7 +1800,7 @@ impl MaterializedView {
             let Some(circuit) = &mut state.circuit else {
                 return Ok(());
             };
-            let retired = circuit.reclaim(floor)?;
+            let retired = contained(|| circuit.reclaim(floor))?;
             *self.reclaimed.lock().unwrap() = Some(floor);
             let mut req = self.event_request.lock().unwrap();
             if *req == Some((floor, cut)) {
@@ -1841,7 +1854,7 @@ impl MaterializedView {
             };
             // Runs that only the published snapshot shares go once they are merged.
             let result = timer.run(self.control.exact(), || {
-                circuit.flush_all_spines_to_disk(sync_data)
+                contained(|| circuit.flush_all_spines_to_disk(sync_data))
             });
             // Republish even after a partial failure: the spines may already reference new runs.
             let new_snap = self.readable(circuit.snapshot_output());
@@ -2076,8 +2089,12 @@ impl MaterializedView {
 
     /// Seed, restore or replay into the circuit of a view that nothing else can step yet.
     /// [`Self::finish_seeding`] publishes the result.
-    pub(crate) fn with_private_circuit<T>(&self, f: impl FnOnce(&mut DbspCircuit) -> T) -> T {
-        f(self.circuit.lock().unwrap().reserved_mut())
+    pub(crate) fn with_private_circuit<T>(
+        &self,
+        f: impl FnOnce(&mut DbspCircuit) -> Result<T>,
+    ) -> Result<T> {
+        let mut st = self.circuit.lock().unwrap();
+        contained(|| f(st.reserved_mut()))
     }
 
     /// Copy the view's state together with the cut it reflects. A `Sync` view is copied at
@@ -2291,7 +2308,7 @@ impl MaterializedView {
             let mut st = self.circuit.lock().unwrap();
             // `stop` is this view's cancellation token, which the circuit polls throughout.
             // Only this thread releases the state of an async view.
-            let step = st.reserved().prepare_step(&table_deltas, &empty_views)?;
+            let step = contained(|| st.reserved().prepare_step(&table_deltas, &empty_views))?;
             // Release input burst batches and their `ViewCdc` reservation before publishing so
             // waiters waking from `wait_for_view_commit_ts` observe the charge already freed.
             drop(table_deltas);
@@ -2389,7 +2406,7 @@ impl MaterializedView {
         // Lock-free evaluation & standalone MemSpineRun construction outside all view locks!
         let step = self.control.begin_fast();
         let cancelled = step.flag().polled();
-        let built = timer.run(step.flag(), || {
+        let build = || {
             let out_eb = match eval.eval_table_deltas(table_deltas, &self.memory, cancelled)? {
                 LinearEvalOutcome::Output(eb) => eb,
                 LinearEvalOutcome::Empty => return Ok(Err(OptimisticReserveOutcome::Empty)),
@@ -2409,7 +2426,8 @@ impl MaterializedView {
                 }
                 Err(err) => Err(err),
             }
-        });
+        };
+        let built = timer.run(step.flag(), || contained(build));
         drop(step);
         // Only the exact path gives up a view.
         if timer.exceeded().is_some() {
@@ -2532,7 +2550,7 @@ impl MaterializedView {
         let step = {
             let st = self.circuit.lock().unwrap();
             timer.run(self.control.exact(), || {
-                st.reserved().prepare_step(table_deltas, view_deltas)
+                contained(|| st.reserved().prepare_step(table_deltas, view_deltas))
             })?
         };
         Ok(PreparedExactViewDelta {
@@ -2934,14 +2952,22 @@ pub(crate) fn park_async_view_worker(
             if started.recv().is_ok() {
                 let _reserve = Reserve::Views.enter();
                 let view = Arc::clone(&view_worker);
-                async_view_worker_loop(
-                    view_worker,
-                    Arc::clone(&cdc),
-                    reader,
-                    stop_worker,
-                    &gate,
-                    &spill,
-                );
+                // Each step reports its own panic. Without this, a panic elsewhere would end the
+                // thread, and whoever waits for the view would wait for ever.
+                let worked = contained(|| {
+                    async_view_worker_loop(
+                        view_worker,
+                        Arc::clone(&cdc),
+                        reader,
+                        stop_worker,
+                        &gate,
+                        &spill,
+                    );
+                    Ok(())
+                });
+                if let Err(err) = worked {
+                    view.record_async_error(&err);
+                }
                 if view.is_gone() {
                     // No commit may decide to record for this view and then find its pin gone.
                     let _order = commit_ddl_gate.write().unwrap_or_else(|e| e.into_inner());
@@ -4206,6 +4232,7 @@ impl ViewRegistry {
                 }
                 // `begin_drop` stopped it. The drop can no longer fail, so this commit skips it.
                 Err(Error::Cancelled) if view.dropping.load(Ordering::Acquire) => {}
+                Err(Error::Panicked(text)) => return Err(panicked_in(view.name(), &text)),
                 Err(err) => return Err(err),
             }
         }
@@ -4321,6 +4348,7 @@ impl ViewRegistry {
                 // `begin_drop` cancelled the view mid-step. The drop can no longer fail and no
                 // view depends on it, so this commit simply skips it.
                 Err(Error::Cancelled) if view.dropping.load(Ordering::Acquire) => continue,
+                Err(Error::Panicked(text)) => return Err(panicked_in(view.name(), &text)),
                 Err(err) => return Err(err),
             };
             match &prep {

@@ -67,6 +67,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::ViewTooSlow { .. }
         | Error::ViewEvicted { .. }
         | Error::ViewWithoutContents(_)
+        | Error::Panicked(_)
         | Error::SpillCorrupt { .. }
         | Error::CdcCorrupt { .. }
         | Error::ViewCheckpointCorrupt { .. }

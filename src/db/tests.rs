@@ -14,6 +14,7 @@ mod subscriptions;
 mod unsynced_commits;
 mod view_checkpoint;
 mod view_errors;
+mod view_panics;
 mod view_pools;
 mod view_replication;
 mod view_ttl;

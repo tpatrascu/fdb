@@ -18,6 +18,8 @@ pub mod exec;
 pub mod index;
 pub mod local;
 #[doc(hidden)]
+pub mod panics;
+#[doc(hidden)]
 pub mod private_fs;
 pub mod sql;
 #[doc(hidden)]

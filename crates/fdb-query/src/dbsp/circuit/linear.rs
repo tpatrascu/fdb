@@ -376,6 +376,7 @@ fn eval_stateless_batch(
 ) -> Result<()> {
     let _scope = admission_scope("dbsp_circuit", "stateless");
     op_ctx.check_cancelled()?;
+    crate::panics::point();
     let n = batch.num_rows();
     if n == 0 {
         return Ok(());

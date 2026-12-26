@@ -6,6 +6,7 @@ use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::error::EvictionReason;
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
 use crate::page::meta::{RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding};
+use crate::panics::contained;
 use crate::rights::ViewSources;
 use crate::types::UserId;
 
@@ -518,7 +519,11 @@ impl Database {
             graph
         };
         let table_bindings = self.view_table_bindings(&table_stamps)?;
-        let meta = check_view_graph(&effective_graph, &CatalogStats(self), self, refresh_mode)?;
+        // Here and below, a panic must not end this function while it holds the gate, because then
+        // no commit could take it any more.
+        let meta = contained(|| {
+            check_view_graph(&effective_graph, &CatalogStats(self), self, refresh_mode)
+        })?;
         let user = creator.map(|creator| creator.user);
         let storage = self.resolve_storage(options, user)?;
         let (pool, step_limit) = match storage {
@@ -547,13 +552,15 @@ impl Database {
         };
         // Every circuit of this creation keeps its state in the same pool.
         let lower = || {
-            let circuit = self.lower_view_circuit(
-                &effective_graph,
-                &meta,
-                refresh_mode,
-                &table_stamps,
-                pool.as_ref(),
-            )?;
+            let circuit = contained(|| {
+                self.lower_view_circuit(
+                    &effective_graph,
+                    &meta,
+                    refresh_mode,
+                    &table_stamps,
+                    pool.as_ref(),
+                )
+            })?;
             let link = SeedLink::connect(&circuit, &self.memory_mgr);
             Ok::<_, Error>((circuit, link))
         };
@@ -705,7 +712,7 @@ impl Database {
                     hook();
                 }
             }
-            self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream, false)
+            contained(|| self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream, false))
                 .map_err(out_of_memory)?;
             drop(upstream);
             pin.finish_txn();
@@ -745,14 +752,16 @@ impl Database {
                     let (_, gap) = self.cdc.observed_frontier().resolve(applied_ts);
                     complete = gap.is_none() && !self.cdc.is_degraded();
                     if complete {
-                        match self.replay_view_seed_tail(
-                            name,
-                            &mut circuit,
-                            &mut reader,
-                            &table_stamps,
-                            cut,
-                            &mut subscriptions,
-                        ) {
+                        match contained(|| {
+                            self.replay_view_seed_tail(
+                                name,
+                                &mut circuit,
+                                &mut reader,
+                                &table_stamps,
+                                cut,
+                                &mut subscriptions,
+                            )
+                        }) {
                             Ok(_) => {
                                 applied_ts = cut;
                                 applied_bytes = logged_bytes;
@@ -986,7 +995,7 @@ impl Database {
         )?;
         // Plan the stored form as a reopen would, and refuse a view it could not bring back.
         let layout = circuit.describe_layout(graph)?;
-        let saved = self.plan_saved_view(&entry, creator.map(|creator| creator.user));
+        let saved = contained(|| self.plan_saved_view(&entry, creator.map(|creator| creator.user)));
         // Bound with the rights of now, so with others it is a different view.
         self.check_view_creator(&entry_sources(&entry), name, creator)?;
         if saved?.layout != layout {
@@ -1267,6 +1276,8 @@ impl Database {
         limits: Option<&StepLimit>,
         work: impl FnOnce(&mut DbspCircuit) -> Result<T>,
     ) -> Result<T> {
+        // The caller holds the gate that every commit needs.
+        let work = |circuit: &mut _| contained(|| work(circuit));
         if limits.is_none() {
             return work(circuit);
         }

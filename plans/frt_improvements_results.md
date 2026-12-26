@@ -4,7 +4,7 @@
 - **Specification** — [Improvements for FRT](../specs/frt_improvements.md), [part 2](../specs/frt_improvements_2.md), [part 3](../specs/frt_improvements_3.md), [part 4](../specs/frt_improvements_4.md) and [part 5](../specs/frt_improvements_5.md)
 - **Plan** — [Phases F1–F12](frt_improvements_plan.md)
 
-**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents) and [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
+**Current status.** F1 to F12 are done, and so are [FI-14](#17-fi-14--long-values-and-the-memory-limit), [FI-15 to FI-17](#18-fi-15-to-fi-17--what-the-first-step-of-the-store-found), [FI-18](#19-fi-18--create-index-adds-its-entries-in-order), [FI-19](#20-fi-19--a-view-without-contents), [FI-20](#21-fi-20--what-could-not-be-logged-is-not-in-the-log) and [FI-21](#22-fi-21--a-panic-in-a-view-ends-only-this-view), except that builds with ordered keys can take 10 % longer. F12 was only a specification. The [split into crates](../specs/crates.md) was done afterwards, see [its results](crates_results.md). The target of 10 ms for F8 and F9 is not met reliably on the disk of the test computer, see [section 12](#12-f8--checkpoint-and-vacuum-in-steps) and [section 13](#13-f9--create-index-without-blocking). D1 to D6 are determined and implemented. C1 to C5 of that specification are determined as recommended.
 
 ## 1. Progress
 
@@ -1532,3 +1532,42 @@ The difference is smaller than the noise.
 
 - **The random test alone would hardly have found this.** 60 runs of it passed with the old code. The tests with single failed writes are what guards the fix.
 - **The full disk is simulated.** Real file systems can behave differently, for example report the error only at the sync. fdb treats a failed sync as an unknown outcome.
+
+## 22. FI-21 — A panic in a view ends only this view
+
+A panic while a view is computed becomes an error of its own, `Error::Panicked`. `contained` ([panics.rs](../crates/fdb-query/src/panics.rs)) catches it inside of the locks, so none of them is poisoned.
+
+| View | The commit | Afterwards |
+| --- | --- | --- |
+| In memory | Succeeds | The view is evicted and its memory is free. Reading it fails with `ViewEvicted` |
+| Durable, `REFRESH SYNC` | Fails and is rolled back | The next commit succeeds if it does not trigger the bug |
+| `REFRESH ASYNC` | Succeeds | Whoever waits for the view gets the error. Before, they waited for ever. A durable one goes on when the database is opened again |
+
+- **A user reads only "internal error".** The host finds the text of the panic in the reason of the eviction or in `last_original_error`, with the name of the view. The place of the panic is on `stderr` as usual.
+- **State that is not finished is never used.** A step only reads the state. Merging runs and removing old rows computes the new runs first and then swaps them in.
+
+### Differences from the proposal
+
+- **The reason of the eviction is `EvictionReason::Panicked` and not `Failed`.** The text of `Failed` is shown to the user, and this one must not be. Statistics count it as `evicted_failed`.
+- **Creating a view is covered as well.** Its last steps hold the lock that every commit needs. A panic there would have stopped all commits, also to other tables.
+- **So are merging runs, removing old rows and the thread of an asynchronous view.**
+- **Views give no work to other threads,** so nothing was needed for that.
+
+### Tests
+
+`src/db/tests/view_panics.rs` counts the points where a view asks for memory or starts a part of its work, and panics at one after the other, for ten kinds of queries. A view of a user stands between two others, whose contents and readers have to be right after each round. The same is done for durable views, for creating views and for merging runs. Without `contained`, all five tests fail.
+
+### Runs
+
+| Run | Result |
+| --- | --- |
+| All tests of both crates | 1,874 passed, 11 ignored. One failed, `a_new_view_holds_up_commits_no_longer_than_its_limit`: its number of rows is meant for a build without optimisation, and there it passes |
+| `concurrency_tests`, release build | 36 passed |
+| `cargo clippy`, with and without `--all-targets`, and `cargo fmt --check` | No warnings |
+
+### Remaining risks
+
+- **What aborts the process still does:** `panic = "abort"`, a stack overflow, or memory that the system refuses.
+- **A panic while a finished step is installed is not covered.** That part computes nothing and allocates nothing, but if it panicked, later commits to this view would fail.
+- **Ordinary queries can still panic in the thread of the caller,** as before. This ends the statement and not the writes of others.
+- **A durable view of an app can still make commits fail,** with a panic as with any other error. The host decides who may create one.

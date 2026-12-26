@@ -174,7 +174,7 @@ impl ViewMemoryBudget {
     pub fn note_eviction(&self, reason: &EvictionReason) {
         match reason {
             EvictionReason::OutOfMemory { .. } => &self.evicted_out_of_memory,
-            EvictionReason::Failed(_) => &self.evicted_failed,
+            EvictionReason::Failed(_) | EvictionReason::Panicked(_) => &self.evicted_failed,
             EvictionReason::TooSlow { .. } | EvictionReason::UserTooSlow { .. } => {
                 &self.evicted_too_slow
             }
@@ -680,6 +680,7 @@ impl MemoryManager {
     ) -> Result<MemoryPressure> {
         #[cfg(test)]
         self.res_ops.fetch_add(1, Ordering::Relaxed);
+        crate::panics::point();
         if delta == 0 {
             return Ok(if self.should_spill() {
                 MemoryPressure::ShouldSpill

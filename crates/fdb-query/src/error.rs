@@ -23,6 +23,9 @@ pub enum EvictionReason {
     /// The text of the error that its query failed with, for example a division by zero. Cut off
     /// after 1,000 bytes, because it can quote a value.
     Failed(String),
+    /// Computing it panicked, which is a bug in fdb or a library. With the text of the panic. It is
+    /// empty for a user, because it can contain a value that only the host may see.
+    Panicked(String),
     /// Its work in one commit needed at least this much computing time.
     TooSlow {
         limit: Duration,
@@ -38,20 +41,33 @@ pub enum EvictionReason {
 impl EvictionReason {
     #[doc(hidden)]
     pub fn of(err: &Error) -> Self {
-        const MAX_TEXT: usize = 1000;
-        if let Error::MemoryLimitExceeded { requested, limit } = err {
-            return Self::OutOfMemory {
+        match err {
+            Error::MemoryLimitExceeded { requested, limit } => Self::OutOfMemory {
                 requested: *requested,
                 limit: *limit,
-            };
+            },
+            Error::Panicked(text) => Self::Panicked(text.clone()),
+            err => Self::Failed(shorten(err.to_string())),
         }
-        let mut text = err.to_string();
-        if text.len() > MAX_TEXT {
-            text.truncate(text.floor_char_boundary(MAX_TEXT));
-            text.push('…');
-            text.shrink_to_fit();
-        }
-        Self::Failed(text)
+    }
+}
+
+/// Cut off a text after 1,000 bytes.
+pub(crate) fn shorten(mut text: String) -> String {
+    const MAX_TEXT: usize = 1000;
+    if text.len() > MAX_TEXT {
+        text.truncate(text.floor_char_boundary(MAX_TEXT));
+        text.push('…');
+        text.shrink_to_fit();
+    }
+    text
+}
+
+/// For the text of a panic, which is empty for a user.
+fn fmt_panic(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
+    match text {
+        "" => write!(f, "internal error"),
+        text => write!(f, "internal error: {text}"),
     }
 }
 
@@ -63,6 +79,11 @@ impl fmt::Display for EvictionReason {
                 "ran out of memory (requested {requested} bytes, limit {limit} bytes)"
             ),
             Self::Failed(text) => write!(f, "failed ({text})"),
+            Self::Panicked(text) => {
+                write!(f, "failed (")?;
+                fmt_panic(f, text)?;
+                write!(f, ")")
+            }
             Self::TooSlow { limit } => write!(
                 f,
                 "was too slow (limit_step_ms {})",
@@ -335,6 +356,9 @@ pub enum Error {
     /// Only the host may see why a call of a session with a user failed, with
     /// `SqlSession::last_original_error`.
     Withheld,
+    /// Computing a view panicked, which is a bug in fdb or a library. Nothing was changed. With the
+    /// text of the panic, which is empty for a user.
+    Panicked(String),
     SubscriptionAlreadyExists(String),
     /// The subscription cannot be created or continued like this.
     SubscriptionInvalid(String),
@@ -720,6 +744,7 @@ impl fmt::Display for Error {
                 "{what} was made with other rights than those that apply now, make it again"
             ),
             Error::Withheld => write!(f, "the statement failed, only the host can see why"),
+            Error::Panicked(text) => fmt_panic(f, text),
             Error::SubscriptionNotFound(name) => write!(f, "subscription '{name}' not found"),
             Error::SubscriptionAlreadyExists(name) => {
                 write!(f, "subscription '{name}' already exists")

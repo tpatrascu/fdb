@@ -709,7 +709,7 @@ measured. The largest commits count, so include imports, or lift the limit for t
 `Transaction::set_view_step_limit`.
 
 `db.stats().in_memory_views` counts evicted views, in `evicted_out_of_memory` if they ran out of
-memory, in `evicted_failed` if their query failed, and in `evicted_too_slow` if they exceeded their
+memory, in `evicted_failed` if their query failed or panicked, and in `evicted_too_slow` if they exceeded their
 time limit or that of their user. To bring one back:
 
 1. Read `cause` and `reason` in the `Error::ViewEvicted` error. The view named by `cause` needs the

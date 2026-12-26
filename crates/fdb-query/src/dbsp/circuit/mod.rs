@@ -549,6 +549,7 @@ impl DbspCircuit {
             if cancelled.load(Ordering::Acquire) {
                 return Err(Error::Cancelled);
             }
+            crate::panics::point();
             let sid = StreamId(idx);
             let out_snap = match op {
                 CircuitOp::Scan { .. } if let Some(inputs) = bootstrap.as_mut() => {
@@ -784,6 +785,7 @@ impl DbspCircuit {
             .as_ref()
             .map(|spine| spine.prepare_delta_snapshot(&root_delta, true))
             .transpose()?;
+        crate::panics::point();
         // One slot per operator spine plus the output spine, admitted before WAL.
         let retired_cap = op_steps
             .iter()

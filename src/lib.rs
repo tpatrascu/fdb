@@ -24,7 +24,7 @@ pub mod storage;
 pub mod wal;
 
 pub use fdb_query::{checksum, error, types};
-pub(crate) use fdb_query::{private_fs, stack};
+pub(crate) use fdb_query::{panics, private_fs, stack};
 
 /// Counts for the hooks of both crates.
 #[cfg(test)]

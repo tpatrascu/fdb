@@ -231,7 +231,10 @@ impl ErrorScope<'_> {
                 at_commit_ts: 0,
                 cause: view.clone(),
                 reason: match cause == view {
-                    true => reason.clone(),
+                    true => match reason {
+                        EvictionReason::Panicked(_) => EvictionReason::Panicked(String::new()),
+                        reason => reason.clone(),
+                    },
                     false => EvictionReason::Failed("a view that it reads from was evicted".into()),
                 },
             },
@@ -244,6 +247,8 @@ impl ErrorScope<'_> {
             // What was refused is in the statement of the user.
             // The numbers would tell how much others store.
             Error::DatabaseFull { .. } => Error::DatabaseFull { used: 0, limit: 0 },
+            // The text can contain a value from a hidden row.
+            Error::Panicked(_) => Error::Panicked(String::new()),
             Error::TransactionsActive(_) => Error::TransactionsActive("run this statement".into()),
             // Whoever is told about an index by its name knows only this name.
             Error::IndexBeingBuilt { .. } => Error::IndexBeingBuilt {
@@ -450,6 +455,7 @@ mod tests {
                 cause: secret(),
                 reason: EvictionReason::Failed(secret()),
             };
+        Error::Panicked(_) => Cleaned, Error::Panicked(secret());
         Error::SpillLimitExceeded { .. } => Kept,
             Error::SpillLimitExceeded { requested: 1, active: 2, limit: 3 };
         Error::DatabaseFull { .. } => Cleaned,
@@ -686,6 +692,17 @@ mod tests {
             text("below"),
             "in-memory view 'mine' was evicted because view 'mine' failed (a view that it reads \
              from was evicted); drop it and create it again"
+        );
+        let panicked = Error::ViewEvicted {
+            view: "mine".into(),
+            at_commit_ts: NUMBER,
+            cause: "mine".into(),
+            reason: EvictionReason::Panicked(secret()),
+        };
+        assert_eq!(
+            shown(&db, &panicked, Call::ViewReader).to_string(),
+            "in-memory view 'mine' was evicted because view 'mine' failed (internal error); drop \
+             it and create it again"
         );
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
