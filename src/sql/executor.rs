@@ -315,8 +315,21 @@ impl<'a> SqlBatchStream<'a> {
         match &mut self.inner {
             StreamInner::Done => None,
             StreamInner::Static(iter) => match iter.next() {
-                Some(b) => Some(Ok(b)),
-                None => self.finish(None),
+                Some(b) => {
+                    if self.cancelled.is_cancelled_by_session() {
+                        return self.finish(Some(Error::Cancelled));
+                    }
+                    if self.cancelled.own.is_cancelled() {
+                        return self.finish(None);
+                    }
+                    Some(Ok(b))
+                }
+                None => {
+                    if self.cancelled.is_cancelled_by_session() {
+                        return self.finish(Some(Error::Cancelled));
+                    }
+                    self.finish(None)
+                }
             },
             StreamInner::Pipeline { iter, query_id } => {
                 let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&self.stmt_state);
@@ -337,11 +350,24 @@ impl<'a> SqlBatchStream<'a> {
                 );
                 let account = Some(Arc::clone(&self.memory));
                 match crate::stack::charging(account, || iter.next_batch(&ctx)) {
-                    Ok(Some(batch)) => match align_batch_schema(batch, &self.schema) {
-                        Ok(aligned) => Some(Ok(aligned)),
-                        Err(e) => self.finish(Some(e)),
-                    },
-                    Ok(None) => self.finish(None),
+                    Ok(Some(batch)) => {
+                        if self.cancelled.is_cancelled_by_session() {
+                            return self.finish(Some(Error::Cancelled));
+                        }
+                        if self.cancelled.own.is_cancelled() {
+                            return self.finish(None);
+                        }
+                        match align_batch_schema(batch, &self.schema) {
+                            Ok(aligned) => Some(Ok(aligned)),
+                            Err(e) => self.finish(Some(e)),
+                        }
+                    }
+                    Ok(None) => {
+                        if self.cancelled.is_cancelled_by_session() {
+                            return self.finish(Some(Error::Cancelled));
+                        }
+                        self.finish(None)
+                    }
                     // Only its own token ends a stream without an error.
                     Err(Error::Cancelled)
                         if self.cancelled.own.is_cancelled()

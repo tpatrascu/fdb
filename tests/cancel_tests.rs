@@ -1233,3 +1233,106 @@ fn equal_rows_have_the_same_order_whether_or_not_a_query_can_be_cancelled() {
         }
     });
 }
+
+/// FI-30: cancelling a session's `CancelToken` concurrently while pulling from a `SqlBatchStream`
+/// never returns `Ok(None)` or partial post-cancellation rows without `Error::Cancelled`.
+#[test]
+fn cancelled_session_stream_never_ends_with_partial_none() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = std::env::temp_dir().join(format!("fdb_fi30_post_cancel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    cfg.exec.target_batch_size = 64;
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut setup = SqlSession::new(Arc::clone(&db));
+    setup
+        .execute(
+            "CREATE TABLE items (id BIGINT PRIMARY KEY, g BIGINT NOT NULL, pad VARCHAR NOT NULL)",
+        )
+        .unwrap();
+    for base in (0..4000).step_by(500) {
+        let vals: Vec<_> = (base..base + 500)
+            .map(|i| format!("({i}, {}, 'payload_{i:020}')", i % 37))
+            .collect();
+        setup
+            .execute(&format!("INSERT INTO items VALUES {}", vals.join(", ")))
+            .unwrap();
+    }
+    drop(setup);
+
+    let queries = [
+        ("scan", "SELECT id, pad FROM items", 4000usize),
+        (
+            "filter_scan",
+            "SELECT id, pad FROM items WHERE g >= 0",
+            4000usize,
+        ),
+        ("agg", "SELECT g, COUNT(*) FROM items GROUP BY g", 37usize),
+    ];
+
+    let mut cancelled_count = 0usize;
+    let mut completed_count = 0usize;
+    let mut s = SqlSession::new(Arc::clone(&db));
+
+    for round in 0..1200 {
+        let (name, sql, expected_rows) = queries[round % queries.len()];
+        let token = CancelToken::new();
+        s.set_cancel_token(Some(token.clone()));
+
+        let trigger = token.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let delay_us = (round % 40) as u64 * 15;
+        let canceller = std::thread::spawn(move || {
+            if delay_us > 0 {
+                std::thread::sleep(Duration::from_micros(delay_us));
+            }
+            if !done_bg.load(Ordering::Acquire) {
+                trigger.cancel();
+            }
+        });
+
+        let mut rows_seen = 0usize;
+        let mut saw_cancelled = false;
+        match s.execute_stream(sql) {
+            Ok(mut stream) => {
+                while let Some(res) = stream.next_batch() {
+                    match res {
+                        Ok(batch) => rows_seen += batch.num_rows(),
+                        Err(Error::Cancelled) => {
+                            saw_cancelled = true;
+                            break;
+                        }
+                        Err(err) => panic!("{name} round {round}: unexpected error {err:?}"),
+                    }
+                }
+            }
+            Err(Error::Cancelled) => saw_cancelled = true,
+            Err(err) => panic!("{name} round {round}: unexpected open error {err:?}"),
+        }
+        done.store(true, Ordering::Release);
+        canceller.join().unwrap();
+
+        if saw_cancelled {
+            cancelled_count += 1;
+        } else {
+            // If the stream ended with `Ok(None)`, it MUST have delivered every single row —
+            // never a truncated result after session cancellation!
+            assert_eq!(
+                rows_seen, expected_rows,
+                "{name} round {round}: stream returned Ok(None) with {rows_seen}/{expected_rows} rows"
+            );
+            completed_count += 1;
+        }
+    }
+    assert!(
+        cancelled_count > 50,
+        "expected substantial cancellations (got {cancelled_count} cancelled, {completed_count} completed)"
+    );
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
