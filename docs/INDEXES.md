@@ -354,7 +354,7 @@ flowchart TD
 - **Adaptive leaf split ratio (`IndexLeafRef::split_with_insert`):**
   - **Right-edge sequential append** (`insert_pos == all.len() - 1 && all.len() >= 4`): **80/20** left-heavy byte split, keeping leaves ~80% full on monotonic keys (e.g., timestamps or sequential IDs).
   - **Interior / random insert:** **50/50** balanced byte split.
-- **Atomic multi-level split:** All modified pages (left leaf, right leaf, old right sibling if `prev_leaf` changed, parent/ancestor splits, and new root if height grew) are assembled in memory and logged in a single `WalRecord::IndexTreeSplit` frame before installing them via `bp.replace_page`. If `bp.replace_page` fails partway through, `index.structure_failed` is set to `true` and all subsequent operations on that index return `Error::RecoveryRequired(table_id)` until reopen/recovery.
+- **Atomic multi-level split:** All modified pages (left leaf, right leaf, old right sibling if `prev_leaf` changed, parent/ancestor splits, and new root if height grew) are assembled in memory and logged in a single `WalRecord::IndexTreeSplit` frame before installing them via `bp.replace_page`. If `bp.replace_page` fails partway through, `index.structure_failed` is set to `true` and all subsequent operations on that index return `Error::RecoveryRequired(RecoveryCause::Table(table_id))` until reopen/recovery.
 
 ### 3.3 Bounded range scanning (`IndexRangeCursor`)
 

@@ -16,7 +16,7 @@ use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, RecoveryCause, Result};
 
 /// Shared by all files of a database that are written more than once.
 #[derive(Debug, Default)]
@@ -32,7 +32,7 @@ impl Syncs {
     /// Fails if a sync has failed. Call it before a change that needs one later.
     pub(crate) fn check(&self) -> Result<()> {
         match self.have_failed() {
-            true => Err(Error::RecoveryRequired(None)),
+            true => Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure)),
             false => Ok(()),
         }
     }
@@ -42,8 +42,10 @@ impl Syncs {
         self.check()?;
         if let Err(err) = sync() {
             self.failed.store(true, Ordering::Release);
-            let message = format!("cannot sync {name}, reopen the database: {err}");
-            return Err(std::io::Error::new(err.kind(), message).into());
+            return Err(Error::RecoveryRequired(RecoveryCause::SyncFailed {
+                file: name.to_string(),
+                message: err.to_string(),
+            }));
         }
         // Another one that failed meanwhile may have been told about the pages of this one.
         self.check()

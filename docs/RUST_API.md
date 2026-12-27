@@ -111,6 +111,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `memory_manager` | `(&self) -> &Arc<MemoryManager>` | Shared execution memory tracker. |
 | `spill_manager` | `(&self) -> &Arc<SpillManager>` | Shared temporary spill file manager. |
 | `last_recovery` | `(&self) -> Option<&RecoveryResult>` | Recovery report from `Database::open` (`None` for a freshly created database). |
+| `needs_recovery` | `(&self) -> bool` | `true` if a sync failed, a table or index suffered a structural failure, or a `DROP` left an incomplete catalog state (reopen required for recovery). |
 | `latest_commit_ts` | `(&self) -> u64` | The latest commit. All readers of `REFRESH SYNC` views have its changes by then: if a commit is just handing them out, this waits for it. |
 | `hint_sweeper_stats` | `(&self) -> HintSweeperStats` | Cumulative hint-bit stamping counters. |
 | `wal_stats` | `(&self) -> WalStats` | Cumulative WAL and group-commit counters. |
@@ -1626,8 +1627,9 @@ flowchart TD
 | `ReplicatedTableReadOnly { table, subscription }` | Active, nothing was written | Write at the source, or end the subscription with `OnDrop::Keep`. |
 | `SubscriptionNotReady(name)` | Active | Wait until `create_subscription` or `attach_subscription` returns, then begin a new transaction. |
 | `SubscriptionInvalid(reason)` | N/A | The subscription cannot be created or continued like this. Fix what the reason names. |
-| `RecoveryRequired(None)` | No (an earlier sync has failed, see [Transactions](TRANSACTIONS.md#after-a-failed-sync)) | Reading still works. Drop all handles to `Database` and reopen for recovery, then retry. |
-| `RecoveryRequired(Some(table_id))` | N/A (table/catalog left in incomplete drop or structural failure, or an ingest stream whose last commit has an unknown outcome) | Drop all handles to `Database` and reopen for recovery. |
+| `RecoveryRequired(RecoveryCause::SyncFailed { file, message })` | No (a sync just failed, see [Transactions](TRANSACTIONS.md#after-a-failed-sync)) | Reading still works; `db.needs_recovery()` is `true`. Check storage, drop all handles to `Database`, and reopen for recovery. |
+| `RecoveryRequired(RecoveryCause::PriorSyncFailure)` | No (an earlier sync failed) | Reading still works; `db.needs_recovery()` is `true`. Drop all handles to `Database` and reopen for recovery, then retry. |
+| `RecoveryRequired(RecoveryCause::Table(table_id))` | N/A (table/catalog left in incomplete drop or structural failure, or an ingest stream whose last commit has an unknown outcome) | `db.needs_recovery()` is `true`. Drop all handles to `Database` and reopen for recovery. |
 | `CdcSlotExpired { slot, requested_ts, min_available_ts }` | N/A | Consumer fell behind `cdc.max_retention_bytes` (or used an unpinned ad-hoc reader). Re-bootstrap via `create_cdc_slot_with_snapshot`. |
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |
 | `Cancelled` | Active, unless the statement had already changed rows (then only `ROLLBACK` is left) or was `COMMIT` (then rolled back) | [Set a new token](#cancel-a-statement) and go on. |

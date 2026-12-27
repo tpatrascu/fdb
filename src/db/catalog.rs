@@ -429,7 +429,7 @@ impl Database {
         let _persist = self.catalog_persist_lock.lock().unwrap();
         self.check_no_transactions(|| format!("drop index '{name}'"))?;
         if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(Some(table_id)));
+            return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
         }
 
         let (index_id, handle) = {
@@ -828,7 +828,7 @@ impl Database {
         // whole function, so no commit slot can appear in between.
         self.txn_mgr.ensure_commit_slots_drained()?;
         if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(Some(table_id)));
+            return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
         }
         let table_id = self.table_id(name)?;
         let handle = self.get_table_handle(table_id)?;
@@ -1049,7 +1049,7 @@ impl Database {
         self.check_no_transactions(|| format!("truncate table '{name}'"))?;
         self.txn_mgr.ensure_commit_slots_drained()?;
         if let Some(tid) = self.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(Some(tid)));
+            return Err(Error::RecoveryRequired(RecoveryCause::Table(tid)));
         }
         let handle = self.get_table_handle(table_id)?;
         self.check_ownership(&handle, None)?;

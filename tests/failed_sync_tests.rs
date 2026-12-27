@@ -411,7 +411,12 @@ fn is_read_only(session: &mut SqlSession, saved: &Rows) {
     ] {
         let result = session.execute(sql);
         assert!(
-            matches!(result, Err(Error::RecoveryRequired(None))),
+            matches!(
+                result,
+                Err(Error::RecoveryRequired(
+                    fdb::RecoveryCause::PriorSyncFailure
+                ))
+            ),
             "{sql}: {result:?}"
         );
         assert!(!session.in_transaction(), "{sql}");
@@ -439,12 +444,20 @@ fn commits_after_a_failed_one(name: &str, len: usize, group: bool) {
         insert(&mut session, id, 10).unwrap();
         saved.insert(id, 1);
     }
+    assert!(!session.db().needs_recovery());
     test.fail("wal.log", 0);
     let failed = insert(&mut session, 100, len);
     let Err(Error::CommitOutcomeUnknown { commit_error, .. }) = failed else {
         panic!("{failed:?}");
     };
-    assert!(commit_error.to_string().contains("wal.log"));
+    assert!(
+        matches!(
+            &*commit_error,
+            Error::RecoveryRequired(fdb::RecoveryCause::SyncFailed { file, .. }) if file == "wal.log"
+        ),
+        "{commit_error:?}"
+    );
+    assert!(session.db().needs_recovery());
     is_read_only(&mut session, &saved);
     // Only the database could know that it was not committed.
     for power in [false, true] {
@@ -455,6 +468,7 @@ fn commits_after_a_failed_one(name: &str, len: usize, group: bool) {
 
     drop(session);
     let mut session = test.open().unwrap();
+    assert!(!session.db().needs_recovery());
     let mut saved = read(&mut session, "SELECT id, n FROM t").unwrap();
     test.check(&saved);
     for id in 3..11 {
@@ -492,7 +506,7 @@ fn threads_lose_no_commit_after_a_failed_sync() {
                     let id = thread * 100 + n;
                     match insert(&mut session, id, 300) {
                         Ok(()) => drop(saved.lock().unwrap().insert(id, 1)),
-                        Err(Error::CommitOutcomeUnknown { .. } | Error::RecoveryRequired(None)) => {
+                        Err(Error::CommitOutcomeUnknown { .. } | Error::RecoveryRequired(_)) => {
                             failures.fetch_add(1, SeqCst);
                         }
                         Err(err) => panic!("{err:?}"),
@@ -524,8 +538,14 @@ fn checkpoint_that_fails(test: &Test, mut session: SqlSession, name: &'static st
     test.fail(name, 0);
     let failed = session.execute("CHECKPOINT").map(drop);
     assert!(test.has_failed(), "{name} was not synced");
+    assert!(session.db().needs_recovery());
     assert!(
-        matches!(&failed, Err(Error::Io(err)) if err.to_string().contains("reopen")),
+        matches!(
+            &failed,
+            Err(Error::RecoveryRequired(
+                fdb::RecoveryCause::SyncFailed { .. }
+            ))
+        ) && failed.as_ref().unwrap_err().to_string().contains("reopen"),
         "{failed:?}"
     );
     is_read_only(&mut session, saved);
@@ -661,7 +681,15 @@ fn the_change_log_loses_nothing() {
         }
         test.fail("seg_", skip);
         let failed = session.execute("CHECKPOINT").map(drop);
-        assert!(matches!(failed, Err(Error::Io(_))), "{failed:?}");
+        assert!(
+            matches!(
+                &failed,
+                Err(Error::RecoveryRequired(fdb::RecoveryCause::SyncFailed { file, .. }))
+                    if file == "a CDC segment"
+            ),
+            "{failed:?}"
+        );
+        assert!(db.needs_recovery());
         is_read_only(&mut session, &saved);
         drop(db);
         drop(session);
@@ -842,7 +870,11 @@ fn run(seed: u64) -> usize {
             Ok(()) if writes => states = vec![next],
             Ok(()) => index = next_index,
             Err(Error::CommitOutcomeUnknown { .. }) => states.push(next),
-            Err(Error::RecoveryRequired(None)) => {}
+            Err(Error::RecoveryRequired(cause)) if cause.is_sync_failure() => {
+                if next_index != index {
+                    index = None;
+                }
+            }
             // Of a statement, which is then rolled back, or of a checkpoint or DDL.
             Err(Error::Io(_)) => {
                 if next_index != index {
@@ -856,7 +888,7 @@ fn run(seed: u64) -> usize {
         }
         let failed = insert(&mut session, PROBE, 0);
         let is_final = match failed {
-            Err(Error::RecoveryRequired(None) | Error::CommitOutcomeUnknown { .. }) => true,
+            Err(Error::RecoveryRequired(_) | Error::CommitOutcomeUnknown { .. }) => true,
             // Not final, or this is what has failed now. The row stays out of `states`.
             _ => {
                 let _ = session.execute("DELETE FROM t WHERE id = -1");

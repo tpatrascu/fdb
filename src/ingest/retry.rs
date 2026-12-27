@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::error::Error;
+use crate::error::{Error, RecoveryCause};
 
 const FIRST_DELAY: Duration = Duration::from_millis(10);
 const LAST_DELAY: Duration = Duration::from_secs(5);
@@ -40,7 +40,10 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         // may be in doubt.
         Error::Io(_) => of_source,
         // The source repairs its log, at the latest when it is opened again.
-        Error::CdcRepairRequired { .. } | Error::RecoveryRequired(None) => of_source,
+        Error::CdcRepairRequired { .. }
+        | Error::RecoveryRequired(
+            RecoveryCause::SyncFailed { .. } | RecoveryCause::PriorSyncFailure,
+        ) => of_source,
         // Others use the memory. What exceeds the limit alone never fits.
         Error::MemoryLimitExceeded { requested, limit } => requested <= limit,
         Error::SpillLimitExceeded {
@@ -93,7 +96,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::TxnNeedsAbort(_)
         | Error::PageFull { .. }
         | Error::ScanCursorFailed
-        | Error::RecoveryRequired(Some(_))
+        | Error::RecoveryRequired(RecoveryCause::Table(_))
         | Error::Unsupported(_)
         | Error::SqlParse(_)
         | Error::SqlPlan(_)

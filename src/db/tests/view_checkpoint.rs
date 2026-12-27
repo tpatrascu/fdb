@@ -541,8 +541,12 @@ fn a_failed_drop_is_either_undone_or_recoverable() {
     assert!(db.get_view("g").is_none());
     assert!(db.cdc.test_view_pins(id).1.is_some());
     assert!(!run_files(&db, id).is_empty());
+    assert!(db.needs_recovery());
     let create = db.create_materialized_view("g", SUMS, ViewRefreshMode::Sync);
-    assert!(matches!(create, Err(Error::RecoveryRequired(None))));
+    assert!(matches!(
+        create,
+        Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure))
+    ));
     drop(create);
     let db = reopen(&dir, db);
     // The log had the record. The name is free and the new view gets its own ID.

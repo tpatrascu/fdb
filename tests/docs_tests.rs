@@ -33,6 +33,14 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
         "replaced by TxnOps::set_view_step_limits(per_view, per_user)",
     ),
     (
+        "RecoveryRequired(None)",
+        "Error::RecoveryRequired now carries RecoveryCause",
+    ),
+    (
+        "RecoveryRequired(Some(",
+        "Error::RecoveryRequired now carries RecoveryCause",
+    ),
+    (
         "PAX_COL_DIR_OFFSET",
         "PaxLayout::col_dir_off, the directory comes after the xmin hints",
     ),

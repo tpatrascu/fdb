@@ -1454,7 +1454,8 @@ impl CdcLog {
             CdcDegradation {
                 reason: format!("CDC append failed at commit_ts {commit_ts}: {err}"),
                 at_commit_ts: commit_ts,
-                retryable: matches!(err, Error::Io(_) | Error::RecoveryRequired(None)),
+                retryable: matches!(err, Error::Io(_))
+                    || matches!(err, Error::RecoveryRequired(c) if c.is_sync_failure()),
             },
         );
         guard.active_writer = None;

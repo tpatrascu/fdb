@@ -231,7 +231,7 @@ impl<'a> IndexBuild<'a> {
             let index_id = {
                 let mut catalog = db.catalog.write().unwrap();
                 if let Some(table_id) = catalog.incomplete_drop {
-                    return Err(Error::RecoveryRequired(Some(table_id)));
+                    return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
                 }
                 catalog.check_index_name(&name)?;
                 // Reserve the identity before any page of the build is allocated or logged, and
@@ -473,7 +473,7 @@ impl<'a> IndexBuild<'a> {
         stop::check()?;
         let _shield = stop::shield();
         if let Some(table_id) = db.catalog.read().unwrap().incomplete_drop {
-            return Err(Error::RecoveryRequired(Some(table_id)));
+            return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
         }
         self.index.ensure_structure_ready()?;
 

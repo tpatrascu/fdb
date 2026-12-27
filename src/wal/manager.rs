@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, RecoveryCause, Result};
 use crate::private_fs;
 #[cfg(test)]
 use crate::storage::disk::IoEvent;
@@ -118,6 +118,7 @@ struct SyncEpochError {
     kind: std::io::ErrorKind,
     message: String,
     durable_through: Lsn,
+    sync_failed: bool,
 }
 
 #[cfg(test)]
@@ -176,13 +177,20 @@ struct LeaderGuard<'a> {
 impl LeaderGuard<'_> {
     fn finish(&mut self, res: &Result<Lsn>) {
         let error = res.as_ref().err().map(|err| match err {
-            Error::Io(err) => (err.kind(), err.to_string()),
-            other => (std::io::ErrorKind::Other, other.to_string()),
+            Error::Io(err) => (err.kind(), err.to_string(), false),
+            Error::RecoveryRequired(cause) if cause.is_sync_failure() => {
+                (std::io::ErrorKind::Other, err.to_string(), true)
+            }
+            other => (
+                std::io::ErrorKind::Other,
+                other.to_string(),
+                self.wal.syncs.have_failed(),
+            ),
         });
         self.complete(error);
     }
 
-    fn complete(&mut self, error: Option<(std::io::ErrorKind, String)>) {
+    fn complete(&mut self, error: Option<(std::io::ErrorKind, String, bool)>) {
         self.finished = true;
         let mut coord = self
             .wal
@@ -193,7 +201,7 @@ impl LeaderGuard<'_> {
         coord.leader_active = false;
         coord.lingering = false;
         coord.waiting_syncers = coord.waiting_syncers.saturating_sub(1);
-        if let Some((kind, message)) = error {
+        if let Some((kind, message, sync_failed)) = error {
             let durable_through = if self.wal.dir_sync_pending.load(Ordering::Acquire) {
                 Lsn::ZERO
             } else {
@@ -206,6 +214,7 @@ impl LeaderGuard<'_> {
                 kind,
                 message,
                 durable_through,
+                sync_failed,
             });
             self.wal.sync_epoch_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -219,6 +228,7 @@ impl Drop for LeaderGuard<'_> {
             self.complete(Some((
                 std::io::ErrorKind::Other,
                 "WAL group commit leader panicked".into(),
+                self.wal.syncs.have_failed(),
             )));
         }
     }
@@ -603,6 +613,12 @@ impl WalManager {
             if let Some(err) = next_error.get() {
                 if target > err.durable_through {
                     coord.waiting_syncers -= 1;
+                    if err.sync_failed {
+                        return Err(Error::RecoveryRequired(RecoveryCause::SyncFailed {
+                            file: "wal.log".into(),
+                            message: format!("WAL sync epoch {}: {}", err.epoch, err.message),
+                        }));
+                    }
                     return Err(std::io::Error::new(
                         err.kind,
                         format!("WAL sync epoch {}: {}", err.epoch, err.message),
@@ -1683,7 +1699,7 @@ mod tests {
             for lsn in [old, Lsn(old.0 + 2)] {
                 assert!(matches!(
                     wal.flush_up_to(lsn),
-                    Err(Error::RecoveryRequired(None))
+                    Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure))
                 ));
             }
             assert_eq!(wal.durable_lsn(), old);
@@ -1956,13 +1972,20 @@ mod tests {
             }));
         }
         for h in handles {
-            assert!(h.join().unwrap().is_err());
+            let res = h.join().unwrap();
+            assert!(
+                matches!(res, Err(Error::RecoveryRequired(ref c)) if c.is_sync_failure()),
+                "{res:?}"
+            );
         }
         assert_eq!(wal.durable_lsn(), Lsn::ZERO);
 
         // The next sync would succeed without writing what this one has not written.
         for result in [wal.flush_sync().map(drop), wal.make_room()] {
-            assert!(matches!(result, Err(Error::RecoveryRequired(None))));
+            assert!(matches!(
+                result,
+                Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure))
+            ));
         }
         assert_eq!(wal.durable_lsn(), Lsn::ZERO);
         assert_eq!(wal.stats().synced_commits, 0);

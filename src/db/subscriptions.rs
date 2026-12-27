@@ -140,7 +140,7 @@ impl Database {
     /// Fail if a table was dropped in memory and nobody knows whether the log has it.
     pub(crate) fn check_no_incomplete_drop(&self) -> Result<()> {
         match self.catalog.read().unwrap().incomplete_drop {
-            Some(table_id) => Err(Error::RecoveryRequired(Some(table_id))),
+            Some(table_id) => Err(Error::RecoveryRequired(RecoveryCause::Table(table_id))),
             None => Ok(()),
         }
     }

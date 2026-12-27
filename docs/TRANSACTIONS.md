@@ -541,9 +541,9 @@ If Linux cannot write a page of a file, it reports that with the next `fdatasync
 
 A failed sync of `wal.log`, its directory, `data.pax` or a CDC segment is therefore final until the database is opened again. `Syncs` ([syncs.rs](../src/storage/syncs.rs)) remembers it for all of these files:
 
-- Commits that waited for the sync return `CommitOutcomeUnknown`. A checkpoint or another statement returns `Error::Io` with the name of the file.
-- Everything later that would write fails with `Error::RecoveryRequired(None)`: commits, DDL, `VACUUM` and checkpoints. `wal.log` is not written, shortened or replaced any more.
-- Reading goes on. A changed page whose records are not durable stays in the buffer pool. If all frames have such pages or are pinned, reading fails with `RecoveryRequired(None)` too.
+- Commits that waited for the sync return `CommitOutcomeUnknown` (whose `commit_error` carries `RecoveryRequired(RecoveryCause::SyncFailed { .. })`). A checkpoint, CDC sync, or other non-commit sync returns `Error::RecoveryRequired(RecoveryCause::SyncFailed { file, message })` directly, and `Database::needs_recovery()` becomes `true`.
+- Everything later that would write fails with `Error::RecoveryRequired(RecoveryCause::PriorSyncFailure)`: commits, DDL, `VACUUM` and checkpoints. `wal.log` is not written, shortened or replaced any more.
+- Reading goes on. A changed page whose records are not durable stays in the buffer pool. If all frames have such pages or are pinned, reading fails with `RecoveryRequired(RecoveryCause::PriorSyncFailure)` too.
 - [Recovery](#crash-recovery-phases) writes the log and all pages that it names once more.
 
 Two failures are not final. A failed *write*, for example because the disk is full, is reported before anything relies on it. And if the new log of a checkpoint cannot be synced before it replaces the old one, it is deleted and the old one stays in use.
@@ -570,7 +570,7 @@ Returned pre-commit when a transaction mutated an unwatched table (skipping `pen
 | `Io` / `Unsupported` (from `commit()`, not wrapped) | No (cancellation synced) | Yes (new txn) | Transaction was durably cancelled and rolled back |
 | `CommittedWithDegradedCdc { commit_ts, .. }` | **Yes** | **No** | Treat write as committed at `commit_ts`; check `cdc_degradation()` and plan a reopen to heal CDC |
 | `CommitOutcomeUnknown { txn_id, .. }` | **Unknown** | **Check first** | Close `Database`, reopen for WAL recovery, verify state before retrying |
-| `RecoveryRequired(None)` | No | Yes, after reopening | An earlier sync has failed. Close `Database` and reopen it |
+| `RecoveryRequired(RecoveryCause::SyncFailed { .. })` / `RecoveryRequired(RecoveryCause::PriorSyncFailure)` | No | Yes, after reopening | A sync has failed (`db.needs_recovery() == true`). Close `Database` and reopen it |
 
 ---
 
@@ -780,7 +780,7 @@ stateDiagram
 | `FetchHint::Oltp` | Point reads, writes, internal B+ tree nodes, overflow reads | Free list first, then Clock-Sweep (up to `2 * capacity` steps: first pass clears `ref_bit`, second pass evicts unpinned `Ready` frame). Sets `ref_bit = true` on hit/load. |
 | `FetchHint::BulkScan` | Arrow PAX leaf scans (`PaxRangeCursor`) | Free list first (recording up to `bulk_ring_cap = max(capacity / 8, 2)` frames in `bulk_ring`), then reuses unpinned `ref_bit == false` frames from `bulk_ring` without sweeping hot OLTP pages. Frames promoted by an OLTP hit (`ref_bit == true`) graduate out of `bulk_ring`. Falls back to Clock-Sweep only if all ring frames are pinned. |
 
-If every frame in the pool is pinned (`pin_count > 0` or not `Ready`), `acquire_victim_frame` returns `Error::BufferPoolFull`. After a [failed sync](#after-a-failed-sync), it also passes over changed pages whose records are not durable, and returns `Error::RecoveryRequired(None)` if nothing else is left. `BufferPool::replace_page` handles `Error::BufferPoolFull` for non-resident pages by falling back to a **write-through** (`wal.sync_up_to(lsn)` + `disk.write_page_prechecksummed`).
+If every frame in the pool is pinned (`pin_count > 0` or not `Ready`), `acquire_victim_frame` returns `Error::BufferPoolFull`. After a [failed sync](#after-a-failed-sync), it also passes over changed pages whose records are not durable, and returns `Error::RecoveryRequired(RecoveryCause::PriorSyncFailure)` if nothing else is left. `BufferPool::replace_page` handles `Error::BufferPoolFull` for non-resident pages by falling back to a **write-through** (`wal.sync_up_to(lsn)` + `disk.write_page_prechecksummed`).
 
 ### WAL-before-data rule and dual-LSN separation
 

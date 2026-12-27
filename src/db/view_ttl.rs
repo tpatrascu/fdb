@@ -205,7 +205,7 @@ impl Database {
         if !view.is_in_memory()
             && let Some(tid) = self.catalog.read().unwrap().incomplete_drop
         {
-            return Err(Error::RecoveryRequired(Some(tid)));
+            return Err(Error::RecoveryRequired(RecoveryCause::Table(tid)));
         }
         // `begin` of a drop takes the persist lock too, so the view stays until this is logged.
         if self.views.is_being_dropped(view)

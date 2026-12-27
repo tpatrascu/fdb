@@ -354,7 +354,7 @@ impl Database {
         {
             let catalog = self.catalog.read().unwrap();
             if let Some(table_id) = catalog.incomplete_drop {
-                return Err(Error::RecoveryRequired(Some(table_id)));
+                return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
             }
             for table in catalog.tables_by_id.values() {
                 table.ensure_structure_ready()?;

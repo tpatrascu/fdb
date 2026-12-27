@@ -293,7 +293,14 @@ fn an_unsynced_change_is_not_put_into_effect() {
         Some(Box::new(|| Err(std::io::Error::other("sync failed"))));
     let version = fx.db.rights().version();
     let err = fx.db.change_rights(CHANGE).unwrap_err();
-    assert!(matches!(err, Error::Io(_)), "{err}");
+    assert!(
+        matches!(
+            err,
+            Error::RecoveryRequired(crate::RecoveryCause::SyncFailed { .. })
+        ),
+        "{err}"
+    );
+    assert!(fx.db.needs_recovery());
     assert_eq!(fx.db.rights().version(), version);
     assert_eq!(fx.db.rights().user_id("two"), Some(2));
     assert!(fx.db.change_rights(&["CREATE USER four"]).is_err());

@@ -38,7 +38,7 @@ use crate::dbsp::view::{
     estimate_burst_concat_bytes, park_async_view_worker,
 };
 use crate::dbsp::view_plan::{check_view_graph, view_circuit};
-use crate::error::{Error, Result};
+use crate::error::{Error, RecoveryCause, Result};
 use crate::exec::batch::ExecBatch;
 use crate::exec::cursor::{
     OwnedPaxCursor, PaxCursorTable, scan_arrow_batches_streaming_with_sweeper,
@@ -723,7 +723,8 @@ impl Database {
                 match outcome {
                     Ok(()) => projected = true,
                     Err(err) => {
-                        let retryable = matches!(err, Error::Io(_));
+                        let retryable = matches!(err, Error::Io(_))
+                            || matches!(&err, Error::RecoveryRequired(c) if c.is_sync_failure());
                         if !retryable {
                             cdc.record_permanent_gap(commit_ts)?;
                         }
@@ -1053,6 +1054,26 @@ impl Database {
 
     pub fn last_recovery(&self) -> Option<&RecoveryResult> {
         self.last_recovery.as_ref()
+    }
+
+    /// Whether this open database handle can no longer accept writes and must be reopened for
+    /// recovery (for example after a failed file sync, an incomplete table drop, or a failed
+    /// structural tree split).
+    pub fn needs_recovery(&self) -> bool {
+        if self.wal.syncs().have_failed() {
+            return true;
+        }
+        let cat = self.catalog.read().unwrap();
+        if cat.incomplete_drop.is_some() {
+            return true;
+        }
+        cat.tables_by_id
+            .values()
+            .any(|t| t.ensure_structure_ready().is_err())
+            || cat
+                .indexes_by_id
+                .values()
+                .any(|i| i.ensure_structure_ready().is_err())
     }
 
     /// The latest commit. A transaction that begins now reads at it or at a later one, and every

@@ -98,7 +98,9 @@ impl State {
         match *self {
             State::At(row_id, value) => Ok(Some((row_id, value))),
             State::Dropped => Ok(None),
-            State::Unknown => Err(Error::RecoveryRequired(Some(TableId::POSITIONS))),
+            State::Unknown => Err(Error::RecoveryRequired(crate::error::RecoveryCause::Table(
+                TableId::POSITIONS,
+            ))),
         }
     }
 }

@@ -1879,8 +1879,15 @@ fn execute_plan_inner(
                         Ok(result)
                     }
                     Err(err) => {
-                        txn.abort()?;
-                        Err(err)
+                        let abort_err = txn.abort().err();
+                        // Preserve an existing `RecoveryRequired` (e.g. `SyncFailed`) rather than
+                        // masking it with a secondary `PriorSyncFailure` or `Table` failure from
+                        // rolling back the aborted rows.
+                        match (&err, abort_err) {
+                            (Error::RecoveryRequired(_), _) => Err(err),
+                            (_, Some(abort_err)) => Err(abort_err),
+                            (_, None) => Err(err),
+                        }
                     }
                 }
             }

@@ -173,7 +173,7 @@ impl Database {
             let candidate = {
                 let cat = self.catalog.read().unwrap();
                 if let Some(tid) = cat.incomplete_drop {
-                    return Err(Error::RecoveryRequired(Some(tid)));
+                    return Err(Error::RecoveryRequired(RecoveryCause::Table(tid)));
                 }
                 let mut candidate = cat.cdc_config.clone();
                 mutate(&mut candidate, &cat)?;
@@ -598,7 +598,8 @@ impl Database {
                     "DDL catalog install failed after publishing CDC commit_ts {ddl_ts}: {err}"
                 ),
                 at_commit_ts: *ddl_ts,
-                retryable: matches!(err, Error::Io(_) | Error::RecoveryRequired(None)),
+                retryable: matches!(err, Error::Io(_))
+                    || matches!(&err, Error::RecoveryRequired(c) if c.is_sync_failure()),
             });
         }
         err

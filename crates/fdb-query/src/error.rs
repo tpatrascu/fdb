@@ -13,6 +13,35 @@ pub enum RecursionLimitKind {
     Rows,
 }
 
+/// Why an open database requires reopening for recovery, see [`Error::RecoveryRequired`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryCause {
+    /// A structural change or drop on this table failed mid-flight.
+    Table(TableId),
+    /// Syncing `file` failed on this call; the page cache may no longer match disk.
+    SyncFailed { file: String, message: String },
+    /// An earlier file sync failed in this database session.
+    PriorSyncFailure,
+}
+
+impl RecoveryCause {
+    /// Whether this cause is a failed file sync (either the initial failure or a subsequent
+    /// refusal in the same session).
+    #[inline]
+    pub fn is_sync_failure(&self) -> bool {
+        matches!(self, Self::SyncFailed { .. } | Self::PriorSyncFailure)
+    }
+
+    /// The affected table, if this cause is a table structural or drop failure.
+    #[inline]
+    pub fn table_id(&self) -> Option<TableId> {
+        match self {
+            Self::Table(id) => Some(*id),
+            Self::SyncFailed { .. } | Self::PriorSyncFailure => None,
+        }
+    }
+}
+
 /// Why an in-memory view gave up its contents, see [`Error::ViewEvicted`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvictionReason {
@@ -246,10 +275,10 @@ pub enum Error {
     BufferPoolFull,
     ScanCursorFailed,
     PagePinned(PageId),
-    /// Nobody knows what of a change to this table is in the log. `None` if a sync has failed, so
-    /// that nobody knows what is on the disk. Then nothing can be written anymore. Open the database
-    /// again.
-    RecoveryRequired(Option<TableId>),
+    /// The open database can no longer accept writes and must be reopened for recovery, either
+    /// because a file sync failed (so nobody knows what is on disk) or because a structural change
+    /// or drop on a table failed mid-flight.
+    RecoveryRequired(RecoveryCause),
     Unsupported(String),
     SqlParse(String),
     SqlPlan(String),
@@ -604,11 +633,15 @@ impl fmt::Display for Error {
             Error::BufferPoolFull => write!(f, "buffer pool has no unpinned frames to evict"),
             Error::ScanCursorFailed => write!(f, "scan cursor cannot resume after a failed read"),
             Error::PagePinned(page_id) => write!(f, "cannot free pinned page {}", page_id.0),
-            Error::RecoveryRequired(None) => write!(
+            Error::RecoveryRequired(RecoveryCause::SyncFailed { file, message }) => write!(
+                f,
+                "cannot sync {file}, reopen the database for recovery: {message}"
+            ),
+            Error::RecoveryRequired(RecoveryCause::PriorSyncFailure) => write!(
                 f,
                 "a sync has failed, so writing requires reopening the database for recovery"
             ),
-            Error::RecoveryRequired(Some(table)) => write!(
+            Error::RecoveryRequired(RecoveryCause::Table(table)) => write!(
                 f,
                 "table {} requires reopening the database for recovery",
                 table.0

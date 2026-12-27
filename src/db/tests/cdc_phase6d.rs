@@ -217,7 +217,10 @@ fn drop_view_fault_injection_wal_sync_and_manifest_write() {
             let row = vec![Value::Int64(1), Value::VarChar("k".into())];
             let result = tx.insert(t1, row).and_then(|_| tx.commit());
             assert!(
-                matches!(result, Err(Error::RecoveryRequired(None))),
+                matches!(
+                    result,
+                    Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure))
+                ),
                 "{result:?}"
             );
         }

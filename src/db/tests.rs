@@ -285,9 +285,10 @@ fn stage_one_and_two_failures_release_view_reservations_and_publish_slots() {
         assert!(view.materialize_rows().unwrap().is_empty());
 
         if !fail_spill {
+            assert!(db.needs_recovery());
             assert!(matches!(
                 db.begin_txn().commit(),
-                Err(Error::RecoveryRequired(None))
+                Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure))
             ));
             drop(view);
             drop(db);
@@ -927,7 +928,17 @@ fn failed_checkpoint_io_preserves_committed_indexed_rows_on_reopen() {
         *hook.lock().unwrap() = Some(Box::new(|| {
             Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
         }));
-        assert!(matches!(db.checkpoint(), Err(Error::Io(_))));
+        if sync_failure {
+            assert!(matches!(
+                db.checkpoint(),
+                Err(Error::RecoveryRequired(
+                    crate::RecoveryCause::SyncFailed { .. }
+                ))
+            ));
+            assert!(db.needs_recovery());
+        } else {
+            assert!(matches!(db.checkpoint(), Err(Error::Io(_))));
+        }
         drop(db);
 
         let reopened = Database::open(&dir, cfg).unwrap();
@@ -1051,10 +1062,20 @@ fn failed_catalog_wal_write_keeps_its_published_index_pages() {
         *hook.lock().unwrap() = Some(Box::new(|| {
             Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
         }));
-        assert!(matches!(
-            db.create_index("i", tid, vec![0], true),
-            Err(Error::Io(_))
-        ));
+        if sync_failure {
+            assert!(matches!(
+                db.create_index("i", tid, vec![0], true),
+                Err(Error::RecoveryRequired(
+                    crate::RecoveryCause::SyncFailed { .. }
+                ))
+            ));
+            assert!(db.needs_recovery());
+        } else {
+            assert!(matches!(
+                db.create_index("i", tid, vec![0], true),
+                Err(Error::Io(_))
+            ));
+        }
         // Once the catalog record is queued, an I/O failure has an uncertain outcome.
         // Keep the publication and its pages so a later flush cannot resurrect freed roots.
         assert!(db.index_exists("i"));
@@ -5713,9 +5734,10 @@ fn event_time_sync_failure_arms_writers_but_defers_reclamation() {
         tx.commit()
     };
     assert!(write_late(&db).is_err());
+    assert!(db.needs_recovery());
     assert!(matches!(
         db.advance_view_event_time("v", 10),
-        Err(Error::RecoveryRequired(None))
+        Err(Error::RecoveryRequired(RecoveryCause::PriorSyncFailure))
     ));
     drop(db);
     let db = Database::open(&dir, DbConfig::default()).unwrap();

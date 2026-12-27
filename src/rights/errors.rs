@@ -417,7 +417,7 @@ impl UserErrors {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::RecursionLimitKind;
+    use crate::error::{RecoveryCause, RecursionLimitKind};
     use crate::ingest::{ConflictKind, RowConflict};
     use crate::types::{IndexId, PageId, TableId};
 
@@ -549,7 +549,15 @@ mod tests {
         Error::BufferPoolFull => Withheld, Error::BufferPoolFull;
         Error::ScanCursorFailed => Withheld, Error::ScanCursorFailed;
         Error::PagePinned(_) => Withheld, Error::PagePinned(PageId(NUMBER as _));
-        Error::RecoveryRequired(_) => Withheld, Error::RecoveryRequired(Some(TableId(NUMBER as _)));
+        Error::RecoveryRequired(RecoveryCause::Table(_)) => Withheld,
+            Error::RecoveryRequired(RecoveryCause::Table(TableId(NUMBER as _)));
+        Error::RecoveryRequired(
+            RecoveryCause::SyncFailed { .. } | RecoveryCause::PriorSyncFailure,
+        ) => Withheld,
+            Error::RecoveryRequired(RecoveryCause::SyncFailed {
+                file: secret(),
+                message: secret(),
+            });
         Error::Unsupported(_) => Withheld, Error::Unsupported(secret());
         Error::SqlParse(_) => Kept, Error::SqlParse("text of the user".into());
         Error::SqlPlan(_) => KeptOutsideViews, Error::SqlPlan(secret());
