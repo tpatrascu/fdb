@@ -1,14 +1,16 @@
 # Specification for user-defined functions in machine code
 
-**Status** — Decided on 2026-12-27, based on `77c7afb`. Nothing is implemented. Throwaway prototypes
-tested the parts that are new ([appendix A](#appendix-a-measurements)). This replaces a draft with a
-WebAssembly VM.
+**Status** — Based on `77c7afb`. The author interface and single worker are implemented.
+See the [implementation plan](../plans/native_udfs_plan.md) for database integration and
+[appendix A](#appendix-a-measurements) for the earlier prototypes.
 
 **Scope** — Scalar functions, stored in the database, called from SQL and allowed in materialized views.
 The goals are **security, low latency and low power usage**. Vectorized execution is required.
 
 ## 1. Summary
 
+- **Native functions are optional and off by default.** The host opts in through
+  `DbConfig.udf.enabled`. A database without function definitions starts no UDF machinery.
 - **Functions are ordinary machine code**, for example from Rust. There is no VM and no interpreter.
 - **They run in a worker**, a separate process that may not make a single useful system call. The database
   process never runs or parses their code.
@@ -23,8 +25,6 @@ The goals are **security, low latency and low power usage**. Vectorized executio
   170 times slower for this purpose ([section 5](#5-the-channel)).
 
 ## 2. Decisions
-
-You confirmed all of these on 2026-12-27.
 
 | # | Question | Decision |
 | --- | --- | --- |
@@ -41,6 +41,7 @@ You confirmed all of these on 2026-12-27.
 | D11 | A function fails while the database opens? | The database opens, and the view is unreadable (NU-27) |
 | D12 | `LocalView`? | Supported if the host provides the functions (NU-23) |
 | D13 | FRT? | `fdb` only prepares for it, with a replaceable way to start workers (NU-13). FRT stays unchanged until this part works. |
+| D14 | When are native functions available? | The host enables them per open through `DbConfig`. Only databases with definitions can start UDF machinery (NU-28). |
 
 ### 2.1 Threat model
 
@@ -55,6 +56,31 @@ mistakes that a user exploits with the right arguments. It must not
 It can return wrong values, or fail.
 
 ## 3. The worker
+
+**NU-28. Optional per database.** The host sets `udf.enabled` on the
+[`DbConfig`](../src/db/mod.rs) passed to `Database::open`. The default is `false`.
+The setting lasts for that open. SQL and stored definitions cannot enable it.
+
+```rust
+let mut config = DbConfig::default();
+config.udf.enabled = true;
+let db = Database::open(dir, config)?;
+```
+
+| Setting and catalog state | Behavior |
+| --- | --- |
+| Disabled, with or without definitions | No UDF runtime. Refuse creation and authorized calls with `UdfUnavailable`. Preserve definitions, rights and dependencies. Allow metadata inspection and host drop under the usual rules. |
+| Enabled, no definitions | No UDF runtime. An absent catalog, an empty table and a table with only the next-ID row all count as empty. |
+| Enabled, definitions present | Reading metadata alone starts nothing. Start execution machinery on demand for an authorized call, pre-wake or recovery step that needs a committed function. |
+
+With no runtime, do not locate or probe the executable, start processes or threads,
+construct a pool, schedule timers, poll, map channels or reserve function memory.
+Opening and work unrelated to UDFs require no installed worker. A first
+definition follows NU-14. On dropping the last definition, prevent new leases,
+finish or cancel outstanding work, reap workers, join UDF threads and release all
+runtime resources before returning. Do not wait for the idle timeout. Stale plans
+cannot restart the runtime. These rules apply to database workers. NU-23 still
+allows an independent provider for local queries.
 
 **NU-1. A program of its own.** `fdb-udf-worker` is a small program next to the host. A worker serves one
 function file for **one set of rights**, that is one user or the host. A function can remember arguments, and
@@ -74,7 +100,7 @@ order:
 | First filter (`seccomp`) | Only managing its own memory is still allowed. **Now it reads the file.** |
 | Second filter | **Only `futex` is still allowed. Now foreign code runs for the first time.** |
 
-A thread that starts workers must live as long as the database, because `PR_SET_PDEATHSIG` belongs to it.
+The spawning thread must outlive the workers it starts because `PR_SET_PDEATHSIG` belongs to it.
 
 **NU-3. The file** is a shared library (ELF) for Linux on x86-64, at most 4 MiB, that needs nothing else. The
 worker loads it itself, without the loader of the system. It accepts only segments, relocations relative to the start of the
@@ -282,8 +308,12 @@ impl Database {
 
 The parser that `fdb` uses, `sqlparser` 0.64, accepts all of these statements.
 
-- **NU-14. Creating** needs an unrestricted session and runs outside explicit transactions, like DDL. Its
-  `StatementKind` is `Admin`.
+- **NU-14. Creating** needs an unrestricted session, NU-28 enabled and no explicit transaction.
+  Its `StatementKind` is `Admin`. For both SQL and Rust, check the request and stage the
+  definition privately in the database's catalog transaction before starting a disposable
+  validator. Only that validator may use the staged definition. Reap it before publishing
+  the definition. Failure rolls back the definition. Creating the first function therefore
+  needs no execution pool or background thread.
 - **NU-15. Names.** Functions have a namespace of their own. Names of built-in functions are refused. There is
   no overloading and no `OR REPLACE`. IDs are never used again, so nothing that refers to a function
   silently gets other code. `DROP FUNCTION` fails while a view uses the function.
@@ -370,6 +400,12 @@ opening fail today. A function must not have this power. If it fails during this
 started, the database opens anyway, and the view and those above it are unreadable. Commits to its tables
 fail with an error that names the view, until the host drops it.
 
+When the host disables UDFs, use stored dependencies to make affected views and their
+dependents unavailable for that open without attempting execution. Apply the same write
+restrictions to affected stored views. Unrelated work continues. Disabling alone must
+never persist a recovery failure. On a later enabled open, resume normal recovery while
+honoring any previously recorded failures.
+
 ## 8. Limits and errors
 
 | Limit | Default | If reached |
@@ -384,7 +420,7 @@ fail with an error that names the view, until the host drops it.
 | --- | --- |
 | `UdfFailed { function, reason }` | The function reported a row, crashed, took too long or returned invalid data |
 | `InvalidFunction { function, reason }` | The file was refused |
-| `UdfUnavailable { reason }` | No worker could be started, or the platform is not supported |
+| `UdfUnavailable { reason }` | Native functions are disabled, no worker could be started, or the platform is unsupported |
 
 Reasons are fixed texts and numbers. Nothing from a worker appears in an error. `DatabaseStats` counts
 calls, rows, starts, crashes and the time spent waiting for a free worker.
@@ -393,6 +429,7 @@ calls, rows, starts, crashes and the time spent waiting for a free worker.
 
 | Change | Place |
 | --- | --- |
+| Per-open opt-in (NU-28) | `DbConfig.udf: UdfConfig` in [src/db/mod.rs](../src/db/mod.rs), with `enabled: bool` defaulting to `false` |
 | Program for the worker, with loader and restrictions. Channel and pool of workers. | New crate `crates/fdb-udf-worker`, program and library |
 | Macros and allocator for authors, `no_std` | New crate `crates/fdb-udf` |
 | Storing and looking up functions | New `src/udf/`, entry in `tests/layer_tests.rs` |
@@ -412,6 +449,10 @@ Every `unsafe` block of the channel names the rule of NU-12 that it relies on. U
 `AGENTS.md`, which speaks of two crates, and the line on functions in [graph_reqs.md](graph_reqs.md).
 
 ## 10. Delivery and acceptance tests
+
+Test NU-28 with both settings and both empty and populated catalogs. Verify zero
+UDF runtime resources when disabled or empty, including after failed first creation,
+last drop and reopen. Check that a later opt-in can use preserved definitions.
 
 | Milestone | Required observations |
 | --- | --- |

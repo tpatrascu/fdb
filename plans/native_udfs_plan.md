@@ -1,6 +1,6 @@
 # Implementation plan for native scalar functions
 
-- **Specification** — [Native UDFs](../specs/native_udfs.md), D1–D13, NU-1–NU-27 and M1–M5
+- **Specification** — [Native UDFs](../specs/native_udfs.md), D1–D14, NU-1–NU-28 and M1–M5
 - **Starting point** — `2cdef81` (the specification on top of `77c7afb`)
 - **Status** — N1 and N2 implemented. The 10 µs polling bound remains unverified.
   N3–N9 pending. Record completed phases, deviations, test seeds and measurements in
@@ -12,13 +12,13 @@
 | --- | --- | --- | --- |
 | N1 | V1 batch contract, author crate and query interfaces | §4.1, NU-7, 9, 10, 23, §8 | — |
 | N2 | Isolated worker, loader and channel for one worker | NU-2–5, 8–13 | N1 |
-| N3 | Bounded worker pool, cancellation, accounting and isolation tests | NU-1, 4–6, 12–13, §8, **M1** | N2 |
-| N4 | Durable function catalog, host API and SQL administration | NU-3, 14–15 | N3 |
-| N5 | Binding, optimizer rules and vectorized query execution | NU-5, 7–10, 12, 15, 17–18, **M2** | N1, N4 |
+| N3 | Per-open opt-in, lazy worker pool, cancellation, accounting and isolation tests | NU-1, 4–6, 12–13, 28, §8, **M1** | N2 |
+| N4 | Durable function catalog, host API and SQL administration | NU-3, 14–15, 28 | N3 |
+| N5 | Binding, optimizer rules and vectorized query execution | NU-5, 7–10, 12, 15, 17–18, 28, **M2** | N1, N4 |
 | N6 | EXECUTE, creator rights, ordinary views and invalidation | NU-1, 15–18, 24, **M3** | N5 |
 | N7 | Incremental operators, checkpoint identity and local views | NU-19–24 | N5 |
-| N8 | Database views, commit failure, time limits and recovery | NU-5, 15–16, 19–22, 24–27, **M4** | N6, N7 |
-| N9 | Latency, idle cost, documentation and release checks | NU-5, 8–9, 22, §§8–11, **M5** | N8 |
+| N8 | Database views, commit failure, time limits and recovery | NU-5, 15–16, 19–22, 24–28, **M4** | N6, N7 |
+| N9 | Latency, idle cost, documentation and release checks | NU-5, 8–9, 22, 28, §§8–11, **M5** | N8 |
 
 Keep each phase buildable and split large phases at their numbered steps. N5 exposes calls
 only to the host. N6 enables authorized users and ordinary views. Keep UDFs out of database
@@ -131,11 +131,15 @@ writes. Confirm invalid files never enter host parsing and no partial result esc
 
 ## 5. N3 — Lifecycle, limits and M1
 
-1. Add `UdfConfig` to [DbConfig](../src/db/mod.rs) and the pool adapter in `src/udf/`.
-   Default to half the available cores, minimum one, 10 µs polling, 16 MiB function
-   memory and 100 ms per part. Allow the last two overrides on `FunctionSpec`. Start
-   lazily on a database-lifetime launcher thread so the thread owning parent-death
-   semantics survives a query. Avoid a thread or polling loop in databases without UDFs.
+1. Add `pub udf: UdfConfig` to [DbConfig](../src/db/mod.rs). Use `config.udf.enabled`
+   as the sole switch, default `false`, fixed for that open. Keep it out of persisted
+   metadata. Default to half the available cores, minimum one, 10 µs polling, 16 MiB
+   function memory and 100 ms per part. Allow the last two overrides on `FunctionSpec`.
+   In `src/udf/`, defer pool creation until an authorized use of a live definition.
+   Check enablement and the definition ID before discovery, reservation or launch.
+   Start the launcher thread with the pool and keep it alive until its workers are
+   reaped. Make shutdown and later lazy recreation safe under concurrent requests.
+   Use test definitions for M1 until N4 supplies the catalog.
 2. Reserve function memory and shared mappings with `MemoryManager` before launch.
    Account for host staging and retained buffers. Keep charges until disposal. Bound
    concurrent starts and leases globally within the database, including validation.
@@ -160,6 +164,9 @@ files and racing results per §10. Verify the host can execute a known-good call
 each failure. Kill a disposable host and verify no child remains. Check resource release,
 throttling, idle retirement, startup failure and a fake replacement launcher. Record any
 unsupported protection as a missing test prerequisite, never a successful isolation run.
+Test disabled with and without definitions, and enabled with none. Instrument discovery,
+pool creation, threads, timers, mappings, memory reservations and launcher calls. Assert
+zero activity in all three cases, including during ordinary queries, commits and close.
 
 ## 6. N4 — Durable catalog and host administration
 
@@ -176,15 +183,20 @@ unsupported protection as a missing test prerequisite, never a successful isolat
    code. Never reconstruct the next ID from live rows alone. Refuse ambiguous identities
    and fail closed on damaged metadata.
 3. Build an immutable lookup snapshot before [open](../src/db/mod.rs) calls
-   `load_rights`, `validate_ordinary_views` and `recover_views`. Opening the catalog alone
-   must neither launch a worker nor require a supported platform. Avoid a strong ownership
+   `load_rights`, `validate_ordinary_views` and `recover_views`. Count live definitions,
+   excluding the next-ID row. Keep metadata available while disabled. Reading it must
+   work without worker discovery or runtime setup on every platform. Avoid a strong ownership
    cycle from the database through a stored plan and its callable back to the database.
 4. Implement `Database::create_function(&FunctionSpec, &[u8])` and share validation and
-   publication with SQL. Validate in a disposable worker outside the DDL critical section.
-   Serialize catalog changes, recheck names and dependencies under the DDL gate, write
-   definition and next ID in one system transaction, sync WAL, then publish. Coordinate
-   drop, rights cleanup and worker retirement by ID. Document lock order alongside the
-   rights store. No worker-pool wait may need a DDL lock to release a lease.
+   publication with SQL. Check authorization, enablement and metadata first. Stage the
+   definition privately in a system transaction before starting a disposable validator
+   on the creating thread. Count it against the worker limit without constructing an
+   execution pool. Reap it outside the DDL critical section. Roll back on failure.
+   Serialize publication, recheck names, IDs and dependencies under the DDL gate,
+   commit the definition and next ID together, sync WAL, then publish. Coordinate
+   drop, rights cleanup and retirement by ID. On last drop prevent stale acquisitions,
+   drain or cancel leases and tear down the pool before returning. Release locks
+   before waiting or joining. Document lock order alongside the rights store.
 5. The locked `sqlparser` 0.64 PostgreSQL dialect accepts all five §6 forms, including
    the optional export. Bind only the specified subset in
    [statement handling](../src/sql/statement/). Reject overloading, built-in names and
@@ -198,14 +210,19 @@ unsupported protection as a missing test prerequisite, never a successful isolat
 smallest page size, refusal at the ID limit, concurrent creates and failure between
 validation and publication. Reopen after normal shutdown and injected crashes around WAL
 sync, drop and recreation. Verify monotone IDs, no ghost definitions or public CDC rows,
-and successful open without the worker executable.
+and successful open without the worker executable. Exercise first create, failed validation,
+last drop and recreation, including races with leases and concurrent DDL. Verify the
+validator starts only after staging and leaves no resources. Reopen with only the next-ID
+row. While disabled, check creation fails before launch and metadata inspection and
+dependency-checked drop still work.
 
 ## 7. N5 — Expressions, execution and M2
 
 1. Add required lookup to [RelationCatalog](../crates/fdb-query/src/sql/binder/catalog.rs).
    Update `Database`, `SessionCatalog`, `SavedCatalog`, `OrdinaryCatalog`, local `Tables`,
    `MemoryTables` and test catalogs explicitly. At this stage only enabled host query
-   contexts resolve a function. Use the same built-in registry for collision checking
+   contexts receive an executable handle. Keep metadata lookup separate so disabled
+   databases can validate saved bindings. Use the same built-in registry for collision checking
    and lookup. A malformed built-in call must retain its own error.
 2. Handle the two scalar resolution paths in [expr.rs](../crates/fdb-query/src/sql/binder/expr.rs)
    and [aggregate.rs](../crates/fdb-query/src/sql/binder/aggregate.rs). Today
@@ -236,9 +253,11 @@ and successful open without the worker executable.
    inputs, unpack Boolean bits and rebuild variable-width offsets. Never send excluded
    payloads or unused Arrow backing bytes. Scatter owned values, NULLs and error indices
    through the host row map. Send a batch of one from `eval_expr`, including point reads.
-6. Carry pre-wake and last-use hints from statement execution to the pool. Pre-wake only
-   already authorized calls, without reserving workers across operators. Treat uncertainty
-   about another batch as a reason to use the normal bounded wait. Clean up after early
+6. Carry pre-wake and last-use hints from statement execution to the pool. Check NU-28
+   before pre-wake and execution, including prepared, nested and indirect calls. Return
+   `UdfUnavailable` when an authorized caller requests a disabled function and preserve
+   masking for hidden names. Pre-wake only live authorized calls, without reserving workers
+   across operators. When another batch may follow, use the normal bounded wait. Clean up after early
    stream drop, limits, errors and cancellation.
 
 **M2 exit check.** Differentially compare the recording provider, compiled worker and
@@ -367,6 +386,13 @@ concurrent commits where only one times out. Extend
 
 ### N8c. Recover healthy views independently
 
+After catalog and rights checks, handle disabled UDFs from stored bindings alone.
+For this open, block affected views, descendants and writes to affected base tables
+without launching workers or writing new failure markers. Preserve existing durable
+blocks. Test enabled → disabled → enabled reopens with a healthy sibling and ensure
+the temporarily unavailable views can catch up again. Apply the persistent failure
+path below to actual recovery failures.
+
 1. [recover_views](../src/db/view_recovery.rs) orders by ID, registers planned views,
    checks slots, restores checkpoints, replays synchronous views together, reseeds and
    starts workers. `replan_view` wraps most errors as `InvalidSchema`. Preserve the failing
@@ -422,6 +448,7 @@ channel-only numbers separately from integrated execution.
 | One-row commit with one such view | ≤ 50 µs added versus the matched baseline |
 | One call per millisecond | ≤ 5% of one core, both processes combined |
 | No calls | Zero worker CPU and spontaneous wakeups until host retirement |
+| Disabled, or enabled with no definitions | Zero UDF processes, threads, timers, pool, mappings and runtime reservations from open through close |
 | Queries and commits without functions | No measured regression against the starting revision |
 
 Repeat dense and sparse selections with `poll = 0` and the default, one and several workers,
@@ -432,8 +459,10 @@ acceptance open. CPU time is the specified proxy for power.
 Update [AGENTS.md](../AGENTS.md), [README](../README.md), the procedural languages line in
 [graph_reqs.md](../specs/graph_reqs.md) and the relevant [docs](../docs/). Cover installation
 of the worker, compiling and registering a Rust and C function, platform and CPU limits,
-SQL and Rust APIs, configuration, statistics, execution, security and rights, DBSP failures,
-recovery and host drop, CDC and V1 storage changes. Explain why violating `IMMUTABLE` can
+SQL and Rust APIs, [configuration](../docs/CONFIGURATION.md) including the per-open
+`DbConfig.udf.enabled` opt-in and empty-catalog behavior, statistics, execution, security
+and rights, DBSP failures, recovery and host drop, CDC and V1 storage changes.
+Explain why violating `IMMUTABLE` can
 leave incorrect retractions and requires recreating affected views. Keep V1 formats and
 APIs current without compatibility shims. Register removed public names in
 [docs_tests.rs](../tests/docs_tests.rs).
