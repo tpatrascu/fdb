@@ -924,13 +924,117 @@ impl BufferPool {
         self.frames.iter().filter(dirty).count()
     }
 
+    /// Flush dirty pages in ascending `PageId` order in bounded `chunk_bytes` windows, pipelining
+    /// kernel writeback across chunks so large flushes (checkpoints, index builds) do not create a
+    /// single multi-second `fdatasync` burst.
+    ///
+    /// Intended for off-gate pre-checkpoint writeback and index-build pacing; callers that need a
+    /// full durability barrier must still run [`Self::flush_all`] under `checkpoint_gate.write()`.
+    pub(crate) fn flush_dirty_paced(&self, chunk_bytes: usize) -> Result<usize> {
+        if let Some(wal) = &self.wal {
+            wal.syncs().check()?;
+        }
+        let mut entries: Vec<(PageId, usize)> = {
+            let st = self.state.lock().unwrap();
+            st.page_table
+                .iter()
+                .filter(|&(_, &f)| {
+                    st.frame_states[f] == FrameState::Ready
+                        && self.frames[f].dirty.load(Ordering::Acquire)
+                })
+                .map(|(&p, &f)| (p, f))
+                .collect()
+        };
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        entries.sort_unstable_by_key(|&(pid, _)| pid);
+
+        let pages_per_chunk = (chunk_bytes / self.page_size()).max(1);
+        const MAX_RUN_GAP_PAGES: u32 = 64;
+        let mut prev_runs: Vec<(PageId, u32)> = Vec::new();
+        let mut flushed = 0usize;
+
+        for (chunk_idx, chunk) in entries.chunks(pages_per_chunk).enumerate() {
+            stop::check()?;
+            let mut max_dirty_lsn = Lsn::ZERO;
+            for &(_, fid) in chunk {
+                if self.frames[fid].dirty.load(Ordering::Acquire) {
+                    let lsn = Lsn(self.frames[fid].lsn.load(Ordering::Acquire));
+                    if lsn > max_dirty_lsn {
+                        max_dirty_lsn = lsn;
+                    }
+                }
+            }
+            if max_dirty_lsn > Lsn::ZERO {
+                self.sync_wal_up_to(max_dirty_lsn)?;
+            }
+
+            let mut cur_runs: Vec<(PageId, u32)> = Vec::new();
+            for &(pid, fid) in chunk {
+                stop::check()?;
+                if self.frames[fid].page_id.load(Ordering::Acquire) != pid.0 {
+                    continue;
+                }
+                if !self.frames[fid].dirty.load(Ordering::Acquire) {
+                    continue;
+                }
+                let mut guard = self.frames[fid].data.write().unwrap();
+                if self.frames[fid].page_id.load(Ordering::Acquire) == pid.0
+                    && self.frames[fid].dirty.load(Ordering::Acquire)
+                {
+                    self.sync_wal_up_to(Lsn(self.frames[fid].lsn.load(Ordering::Acquire)))?;
+                    self.disk.write_page(pid, &mut guard)?;
+                    self.frames[fid].dirty.store(false, Ordering::Release);
+                    flushed += 1;
+                    match cur_runs.last_mut() {
+                        Some((start, len))
+                            if pid.0
+                                <= start
+                                    .0
+                                    .saturating_add(*len)
+                                    .saturating_add(MAX_RUN_GAP_PAGES) =>
+                        {
+                            *len = pid.0.saturating_sub(start.0).saturating_add(1);
+                        }
+                        _ => cur_runs.push((pid, 1)),
+                    }
+                }
+            }
+
+            if self.wal.is_some() && !cur_runs.is_empty() {
+                // Start async writeback on the newly written chunk before waiting on the previous
+                // chunk so disk I/O stays pipelined without accumulating unbounded dirty cache.
+                for &(start, len) in &cur_runs {
+                    self.disk.initiate_writeback(start, len)?;
+                }
+                for &(start, len) in &prev_runs {
+                    stop::check()?;
+                    self.disk.wait_writeback(start, len)?;
+                }
+                prev_runs = cur_runs;
+            }
+            if chunk_idx + 1 < entries.len().div_ceil(pages_per_chunk) {
+                crate::btree::let_others_in();
+            }
+        }
+
+        if self.wal.is_some() {
+            for &(start, len) in &prev_runs {
+                stop::check()?;
+                self.disk.wait_writeback(start, len)?;
+            }
+        }
+        Ok(flushed)
+    }
+
     /// Flush all dirty pages in the buffer pool to `data.pax` (enforcing WAL-before-data) and fsync.
     /// If the statement of this thread is cancelled, some pages stay dirty.
     pub fn flush_all(&self) -> Result<()> {
         if let Some(wal) = &self.wal {
             wal.syncs().check()?;
         }
-        let (entries, target_evict_seq): (Vec<(PageId, usize)>, u64) = {
+        let (mut entries, target_evict_seq): (Vec<(PageId, usize)>, u64) = {
             let st = self.state.lock().unwrap();
             let ready = st
                 .page_table
@@ -940,6 +1044,7 @@ impl BufferPool {
                 .collect();
             (ready, st.next_evict_seq)
         };
+        entries.sort_unstable_by_key(|&(pid, _)| pid);
 
         // First flush WAL up to the max LSN across all dirty frames.
         let mut max_dirty_lsn = Lsn::ZERO;
@@ -2123,5 +2228,72 @@ mod tests {
 
         drop(pool);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flush_dirty_paced_flushes_in_chunks_and_respects_cancellation() {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_bp_paced_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = BufferPool::new(64, Arc::clone(&disk), Arc::clone(&wal));
+
+        // Allocate 20 dirty pages across two separate PageId clusters (simulating sparse runs).
+        let mut pids = Vec::new();
+        for i in 0..20u32 {
+            let pid = disk.allocate_page().unwrap();
+            let mut buf = PageBuf::new(8192);
+            buf.with_mut(|b| {
+                write_overflow_page(b, pid, TableId(1), PageId::NONE, Lsn(i as u64 + 1), b"hi")
+                    .unwrap();
+            });
+            let lsn = wal
+                .append(
+                    crate::types::TxnId::NONE,
+                    WalRecord::PageImage {
+                        page_id: pid,
+                        image: buf.as_slice().to_vec(),
+                    },
+                )
+                .unwrap();
+            pool.replace_page(pid, buf, lsn).unwrap();
+            pids.push(pid);
+        }
+        assert_eq!(pool.dirty_pages(), 20);
+
+        // Pre-cancelled token stops immediately without clearing dirty pages.
+        let token = crate::sql::CancelToken::new();
+        token.cancel();
+        let err = stop::cancellable(Some(token.cancellation()), || {
+            pool.flush_dirty_paced(32 * 1024)
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert_eq!(pool.dirty_pages(), 20);
+
+        // Uncancelled paced flush in small 32 KiB (4-page) chunks flushes every dirty page.
+        let flushed = pool.flush_dirty_paced(32 * 1024).unwrap();
+        assert_eq!(flushed, 20);
+        assert_eq!(pool.dirty_pages(), 0);
+        // Second call is a fast no-op.
+        assert_eq!(pool.flush_dirty_paced(32 * 1024).unwrap(), 0);
+
+        // All 20 pages are readable from disk with valid checksums.
+        for pid in pids {
+            let page = disk.read_page(pid).unwrap();
+            assert_eq!(PageHeader::read_page_id(&page), pid);
+        }
+
+        drop(pool);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

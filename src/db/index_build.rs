@@ -314,6 +314,11 @@ impl<'a> IndexBuild<'a> {
             self.db.index_build_step(BuildStep::Sorted);
             self.add_portion(&entries)?;
             entries.clear();
+            // Pace dirty index pages out of the buffer pool between sorted portions (off-gate) so
+            // large builds do not hand a 100%-dirty buffer pool to the next checkpoint.
+            if self.db.bp.dirty_pages() > self.db.bp.capacity_pages() / 2 {
+                self.db.bp.flush_dirty_paced(8 << 20)?;
+            }
         }
         #[cfg(test)]
         self.db.index_build_step(BuildStep::Filled);

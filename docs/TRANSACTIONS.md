@@ -658,7 +658,7 @@ Not covered is a leaf of which only hints have changed, if the disk does not eve
 
 ### Checkpoint semantics (`Database::checkpoint`)
 
-`Database::checkpoint()` ([checkpoint.rs](../src/db/checkpoint.rs)) first does most of the writing while everything else goes on (`write_before_checkpoint`): it syncs `wal.log` and the active CDC segment without their locks, and calls `bp.flush_all()` up to three times while more than 64 pages are dirty. Nothing relies on this part. Everything up to step 5 then runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
+`Database::checkpoint()` ([checkpoint.rs](../src/db/checkpoint.rs)) first does most of the writing while everything else goes on (`write_before_checkpoint`): it syncs `wal.log` and the active CDC segment without their locks, and calls `bp.flush_dirty_paced(8 MiB)` up to three times while more than 64 pages are dirty — sorting dirty pages by `PageId` and pipelining chunked kernel writeback (`sync_file_range` on Linux, chunked `fdatasync` elsewhere) so dirty pages do not burst into a multi-second stall. Nothing relies on this part for durability. Everything up to step 5 then runs under `checkpoint_gate.write()`, excluding new transactions, writes, commits, aborts, vacuum, hint sweeps, and DDL:
 
 1. Verifies that no sync has failed and that no table has `incomplete_drop` or `structure_failed` (returns `Error::RecoveryRequired` otherwise).
 2. **CDC-first flush:** Calls `self.cdc.flush_and_sync()?` to obtain `cdc_flushed_commit_ts` so logical frames are durable in `<db_dir>/cdc/` before any WAL truncation.

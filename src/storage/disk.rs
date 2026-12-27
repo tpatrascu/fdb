@@ -422,4 +422,87 @@ impl DiskManager {
         observe(&self.test_observer, IoEvent::DataSynced);
         Ok(())
     }
+
+    /// Initiate asynchronous kernel writeback for pages `[start_page, start_page + page_count)`
+    /// without blocking. Pacing hint only — durability still requires [`Self::sync`].
+    pub(crate) fn initiate_writeback(&self, start_page: PageId, page_count: u32) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ =
+                self.sync_file_range_checked(start_page, page_count, libc::SYNC_FILE_RANGE_WRITE)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (start_page, page_count);
+        }
+        Ok(())
+    }
+
+    /// Wait for previously initiated writeback on `[start_page, start_page + page_count)` to
+    /// finish so dirty page-cache writeback stays paced across chunks. Falls back to
+    /// [`Self::sync`] if `sync_file_range` is unsupported or on non-Linux platforms.
+    pub(crate) fn wait_writeback(&self, start_page: PageId, page_count: u32) -> Result<()> {
+        if page_count == 0 {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                | libc::SYNC_FILE_RANGE_WRITE
+                | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+            if self.sync_file_range_checked(start_page, page_count, flags)? {
+                return Ok(());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (start_page, page_count);
+        }
+        self.sync()
+    }
+
+    /// Invoke Linux `sync_file_range` on `[start_page, start_page + page_count)`. Returns
+    /// `Ok(true)` when executed, `Ok(false)` if unsupported on this filesystem/kernel, or
+    /// `Err(RecoveryRequired)` via `self.syncs` if a writeback I/O error occurred.
+    #[cfg(target_os = "linux")]
+    fn sync_file_range_checked(
+        &self,
+        start_page: PageId,
+        page_count: u32,
+        flags: libc::c_uint,
+    ) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+
+        if page_count == 0 {
+            return Ok(true);
+        }
+        let offset = self.page_offset(start_page);
+        let nbytes = u64::from(page_count).saturating_mul(self.page_size as u64);
+        let (Ok(offset), Ok(nbytes)) = (
+            libc::off64_t::try_from(offset),
+            libc::off64_t::try_from(nbytes),
+        ) else {
+            return Ok(false);
+        };
+        let mut supported = true;
+        self.syncs.run("data.pax", || {
+            // SAFETY: `self.file` owns an open file descriptor for the duration of this call;
+            // `offset` and `nbytes` are validated non-negative `off64_t` values; `sync_file_range`
+            // takes no pointers and reports errors via `-1` and `errno`.
+            let rc = unsafe { libc::sync_file_range(self.file.as_raw_fd(), offset, nbytes, flags) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) {
+                supported = false;
+                return Ok(());
+            }
+            Err(err)
+        })?;
+        Ok(supported)
+    }
 }

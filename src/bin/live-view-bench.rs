@@ -788,9 +788,9 @@ fn index(dir: &Path, rows: usize) -> Result<()> {
     let mut tasks = Tasks::with(dir, rows, config, random)?;
     tasks.sql("CHECKPOINT")?;
     println!(
-        "| Work | Took ms | CPU ms | Longest commit ms | Commits | Above 100 ms | MiB written to data.pax | MiB in wal.log |"
+        "| Work | Took ms | CPU ms | p50 commit ms | p99 commit ms | Longest commit ms | Commits | Above 100 ms | MiB written to data.pax | MiB in wal.log |"
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- |");
+    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     let mut build_time = Duration::ZERO;
     for (name, sql) in [
         ("CREATE INDEX, random keys", "CREATE INDEX i ON tasks (n)"),
@@ -827,13 +827,23 @@ fn index(dir: &Path, rows: usize) -> Result<()> {
         let (took, cpu) = (start.elapsed(), cpu_time() - cpu);
         let stats = tasks.db.stats();
         stop.store(true, Ordering::Relaxed);
-        let times = writer.join().expect("writer panicked")?;
+        let mut times = writer.join().expect("writer panicked")?;
         result?;
+        times.sort_unstable();
+        let pct = |num: usize, den: usize| -> Duration {
+            if times.is_empty() {
+                Duration::ZERO
+            } else {
+                times[((times.len() - 1) * num) / den]
+            }
+        };
         println!(
-            "| {name} | {:.0} | {:.0} | {:.0} | {} | {} | {} | {} |",
+            "| {name} | {:.0} | {:.0} | {:.2} | {:.2} | {:.0} | {} | {} | {} | {} |",
             ms(took),
             ms(cpu),
-            ms(times.iter().max().copied().unwrap_or_default()),
+            ms(pct(50, 100)),
+            ms(pct(99, 100)),
+            ms(times.last().copied().unwrap_or_default()),
             times.len(),
             times.iter().filter(|t| t.as_millis() >= 100).count(),
             (stats.data_bytes_written - written) >> 20,

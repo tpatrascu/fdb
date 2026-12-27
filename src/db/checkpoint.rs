@@ -6,6 +6,8 @@ use crate::mvcc::txn::CheckpointTxns;
 const CHECKPOINT_DIRTY_PAGES: usize = 64;
 /// How often it writes pages before that, while commits keep changing more.
 const CHECKPOINT_ROUNDS: usize = 3;
+/// Dirty-page writeback window size used during off-gate pre-checkpoint pacing (8 MiB).
+const CHECKPOINT_WRITEBACK_CHUNK_BYTES: usize = 8 << 20;
 
 /// How much long work writes to the log before it syncs it. That takes about two milliseconds.
 pub(super) const UNSYNCED_BYTES: u64 = 1 << 20;
@@ -534,8 +536,9 @@ impl Database {
     }
 
     /// Do most of the work of a checkpoint while commits go on: write the log, the CDC log and
-    /// the changed pages to disk. Evicting a page writes it in the same way. Nothing relies on
-    /// this, the checkpoint does all of it again for what has changed since.
+    /// dirty pages in sorted, paced chunks before taking `checkpoint_gate.write()`. Nothing relies
+    /// on this for durability; the checkpoint runs `flush_all()` under the gate for any remaining
+    /// dirty delta and the final authoritative `disk.sync()`.
     fn write_before_checkpoint(&self) -> Result<()> {
         self.wal.sync_without_blocking()?;
         self.cdc.sync_without_blocking()?;
@@ -543,7 +546,8 @@ impl Database {
             if self.bp.dirty_pages() <= CHECKPOINT_DIRTY_PAGES {
                 break;
             }
-            self.bp.flush_all()?;
+            self.bp
+                .flush_dirty_paced(CHECKPOINT_WRITEBACK_CHUNK_BYTES)?;
             self.wal.sync_without_blocking()?;
         }
         Ok(())
