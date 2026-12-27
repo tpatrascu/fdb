@@ -21,6 +21,7 @@ pub mod page;
 pub mod rights;
 pub mod sql;
 pub mod storage;
+pub mod udf;
 pub mod wal;
 
 pub use fdb_query::{checksum, error, types};
@@ -59,7 +60,8 @@ pub use dbsp::operator::{
 pub use dbsp::view::{MaterializedView, ViewMemoryStats};
 pub use dbsp::zset::{ArrowZSetBatch, IndexedZSet, ZSet};
 pub use error::{
-    Error, EvictionReason, MemoryLimitScope, RecoveryCause, RecursionLimitKind, Result,
+    Error, EvictionReason, InvalidFunctionReason, MemoryLimitScope, RecoveryCause,
+    RecursionLimitKind, Result, UdfFailure, UdfUnavailableReason,
 };
 pub use exec::spill::ViewPoolStats;
 pub use exec::telemetry::{
@@ -103,4 +105,5 @@ pub use types::{
     OrdValue, PageId, Row, RowId, RowTuple, ScalarType, SubscriptionId, TableId, TableSchema,
     TxnId, UserId, Value, ViewId, Weight, values_to_tuple,
 };
+pub use udf::{FunctionSpec, UdfConfig, UdfStats, WorkerHandles, WorkerLauncher, WorkerProcess};
 pub use wal::manager::{GroupCommitConfig, WalStats};

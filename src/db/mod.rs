@@ -93,6 +93,7 @@ use crate::types::{
     ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, Row, RowId, SubscriptionId,
     TableId, TableSchema, TxnId, Value, ViewId, Weight,
 };
+use crate::udf::{UdfConfig, UdfRuntime, UdfStats};
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::{RecoveredCdcFrame, RecoveryResult, checkpoint_meta, recover};
@@ -148,6 +149,8 @@ pub struct DbConfig {
     /// zero WAL `LogicalDeltaChunk` records and zero `.clog` bytes when no consumer needs them.
     /// Defaults to `false`.
     pub always_buffer_logical_deltas: bool,
+    /// Per-open native scalar function configuration (disabled by default; never persisted).
+    pub udf: UdfConfig,
 }
 
 impl Default for DbConfig {
@@ -163,6 +166,7 @@ impl Default for DbConfig {
             ingest: IngestConfig::default(),
             max_database_bytes: None,
             always_buffer_logical_deltas: false,
+            udf: UdfConfig::default(),
         }
     }
 }
@@ -237,6 +241,7 @@ pub struct DatabaseStats {
     pub view_checkpoints: ViewCheckpointStats,
     pub view_ttl: ViewTtlStats,
     pub in_memory_views: InMemoryViewStats,
+    pub udf: UdfStats,
     /// How large the files are, and the limit.
     pub size: DatabaseSize,
 }
@@ -366,6 +371,8 @@ pub struct Database {
     usage: Arc<DiskUsage>,
     /// Helper threads shared by every query's parallel stages. Joined by `Drop`.
     exec_pool: Arc<ExecThreadPool>,
+    /// Lazy native scalar function runtime (zero resources when disabled or empty, NU-28).
+    udf: Arc<UdfRuntime>,
     txn_mgr: Arc<TxnManager>,
     catalog: Arc<RwLock<CatalogState>>,
     catalog_persist_lock: Arc<Mutex<()>>,
@@ -501,6 +508,7 @@ impl Drop for Database {
         self.view_checkpoints.stop();
         self.view_dropper.wake_view_barriers();
         self.exec_pool.shutdown();
+        self.udf.close();
     }
 }
 
@@ -602,6 +610,7 @@ impl Database {
     pub fn open(dir: impl AsRef<Path>, mut config: DbConfig) -> Result<Self> {
         validate_page_size(config.page_size)?;
         config.exec.validate()?;
+        config.udf.validate()?;
         if config.exec.in_memory_view_default_limit_step_ms > 0
             || config.exec.in_memory_view_user_limit_step_ms > 0
         {
@@ -912,6 +921,7 @@ impl Database {
         ));
         let exec_pool =
             Arc::new(ExecThreadPool::new(config.exec.worker_threads).passing_on(Reserve::pass_on));
+        let udf = Arc::new(UdfRuntime::new(config.udf.clone(), Arc::clone(&memory_mgr)));
 
         let has_age_retention = catalog_data.cdc_config.has_age_retention();
         let has_view_ttl = !catalog_data.view_ttl.is_empty();
@@ -973,6 +983,7 @@ impl Database {
             spill_mgr,
             usage,
             exec_pool,
+            udf,
             txn_mgr,
             catalog,
             catalog_persist_lock,
@@ -1103,6 +1114,11 @@ impl Database {
     /// Helper threads shared by every query's parallel stages.
     pub fn exec_pool(&self) -> &Arc<ExecThreadPool> {
         &self.exec_pool
+    }
+
+    #[doc(hidden)]
+    pub fn udf_runtime(&self) -> &Arc<UdfRuntime> {
+        &self.udf
     }
 
     pub fn run_fd_pool(&self) -> &Arc<RunFdPool> {
@@ -1318,6 +1334,7 @@ impl Database {
             view_checkpoints: self.view_checkpoints.stats(),
             view_ttl: self.view_ttl.stats(),
             in_memory_views: self.in_memory_view_stats(),
+            udf: self.udf.stats(),
             size: self.usage.size(),
         }
     }

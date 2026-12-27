@@ -176,6 +176,7 @@ pub enum InvalidFunctionReason {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UdfUnavailableReason {
+    Disabled,
     UnsupportedPlatform,
     Launch,
     Confinement,
@@ -774,6 +775,7 @@ impl fmt::Display for Error {
             }
             Error::UdfUnavailable { reason } => {
                 let why = match reason {
+                    UdfUnavailableReason::Disabled => "native functions are disabled",
                     UdfUnavailableReason::UnsupportedPlatform => "unsupported platform",
                     UdfUnavailableReason::Launch => "launch failed",
                     UdfUnavailableReason::Confinement => "confinement failed",

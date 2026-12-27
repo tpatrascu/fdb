@@ -85,6 +85,7 @@ const FDB: &[&str] = &[
     "sql/view_write.rs",
     "sql/views.rs",
     "storage/",
+    "udf/",
     "wal/",
 ];
 

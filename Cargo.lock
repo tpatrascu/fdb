@@ -223,6 +223,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "fdb-query",
+ "fdb-udf-worker",
  "libc",
  "sqlparser",
 ]

@@ -265,6 +265,7 @@ pub struct Launcher {
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 mod unsupported {
     use super::*;
+    use std::time::Instant;
     pub const MAPPING_BYTES: usize = 0;
     pub enum WorkerHandles {}
     pub enum Worker {}
@@ -283,6 +284,16 @@ mod unsupported {
         ) -> Result<Self> {
             Err(Error::UdfUnavailable)
         }
+        pub fn start_until(
+            _: &dyn WorkerLauncher,
+            _: &[u8],
+            _: &str,
+            _: Config,
+            _: Option<Instant>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Self> {
+            Err(Error::UdfUnavailable)
+        }
         pub fn validate(
             _: &dyn WorkerLauncher,
             _: &[u8],
@@ -292,6 +303,19 @@ mod unsupported {
         ) -> Result<()> {
             Err(Error::UdfUnavailable)
         }
+        pub fn validate_until(
+            _: &dyn WorkerLauncher,
+            _: &[u8],
+            _: &str,
+            _: Config,
+            _: Option<Instant>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<()> {
+            Err(Error::UdfUnavailable)
+        }
+        pub fn is_alive(&mut self) -> bool {
+            false
+        }
         pub fn pre_wake(&mut self) -> Result<()> {
             Err(Error::UdfUnavailable)
         }
@@ -300,6 +324,16 @@ mod unsupported {
             _: usize,
             _: &[Input<'_>],
             _: bool,
+            _: &dyn Fn() -> bool,
+        ) -> Result<Output> {
+            Err(Error::UdfUnavailable)
+        }
+        pub fn call_until(
+            &mut self,
+            _: usize,
+            _: &[Input<'_>],
+            _: bool,
+            _: Option<Instant>,
             _: &dyn Fn() -> bool,
         ) -> Result<Output> {
             Err(Error::UdfUnavailable)

@@ -21,6 +21,7 @@ description = "OLTP/HTAP storage engine with Arrow-native mutable PAX pages in a
 
 [dependencies]
 fdb-query = { path = "crates/fdb-query" }
+fdb-udf-worker = { path = "crates/fdb-udf-worker" }
 arrow-array.workspace = true
 arrow-arith.workspace = true
 arrow-buffer.workspace = true

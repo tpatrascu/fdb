@@ -63,7 +63,26 @@ impl Worker {
         config: Config,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        Self::open(launcher, code, export, config, cancel, false)
+        Self::open(launcher, code, export, config, None, cancel, false)
+    }
+
+    pub fn start_until(
+        launcher: &dyn WorkerLauncher,
+        code: &[u8],
+        export: &str,
+        config: Config,
+        overall_deadline: Option<Instant>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        Self::open(
+            launcher,
+            code,
+            export,
+            config,
+            overall_deadline,
+            cancel,
+            false,
+        )
     }
 
     /// Check the file and requested export without invoking even the
@@ -75,7 +94,32 @@ impl Worker {
         config: Config,
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
-        Self::open(launcher, code, export, config, cancel, true).map(drop)
+        Self::open(launcher, code, export, config, None, cancel, true).map(drop)
+    }
+
+    pub fn validate_until(
+        launcher: &dyn WorkerLauncher,
+        code: &[u8],
+        export: &str,
+        config: Config,
+        overall_deadline: Option<Instant>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        Self::open(
+            launcher,
+            code,
+            export,
+            config,
+            overall_deadline,
+            cancel,
+            true,
+        )
+        .map(drop)
+    }
+
+    /// Nonblocking host-side OS liveness check, independent of shared memory.
+    pub fn is_alive(&mut self) -> bool {
+        self.process.as_mut().is_some_and(|p| !p.0.exited())
     }
 
     fn open(
@@ -83,13 +127,17 @@ impl Worker {
         code: &[u8],
         export: &str,
         config: Config,
+        overall_deadline: Option<Instant>,
         cancel: &dyn Fn() -> bool,
         validate: bool,
     ) -> Result<Self> {
         let now = Instant::now();
-        let deadline = now
+        let mut deadline = now
             .checked_add(config.startup_timeout)
             .ok_or(Error::InvalidInput)?;
+        if let Some(limit) = overall_deadline {
+            deadline = deadline.min(limit);
+        }
         if cancel() {
             return Err(Error::Cancelled);
         }
@@ -242,6 +290,17 @@ impl Worker {
         last_use: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Output> {
+        self.call_until(rows, inputs, last_use, None, cancel)
+    }
+
+    pub fn call_until(
+        &mut self,
+        rows: usize,
+        inputs: &[Input<'_>],
+        last_use: bool,
+        overall_deadline: Option<Instant>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Output> {
         if self.process.is_none() {
             return Err(Error::Crash);
         }
@@ -252,19 +311,42 @@ impl Worker {
         // The local guard terminates and reaps on every error, even
         // unwinding out of a host callback with requests outstanding.
         let mut process = self.process.take().unwrap();
-        let out = self.run(&mut process, rows, inputs, last_use, cancel)?;
-        self.process = Some(process);
-        Ok(out)
+        let mut clean_error = false;
+        let out = self.run(
+            &mut process,
+            rows,
+            inputs,
+            last_use,
+            overall_deadline,
+            cancel,
+            &mut clean_error,
+        );
+        match out {
+            Ok(output) => {
+                self.process = Some(process);
+                Ok(output)
+            }
+            Err(err) => {
+                if clean_error {
+                    self.process = Some(process);
+                }
+                Err(err)
+            }
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         process: &mut Process,
         rows: usize,
         inputs: &[Input<'_>],
         last_use: bool,
+        overall_deadline: Option<Instant>,
         cancel: &dyn Fn() -> bool,
+        clean_error: &mut bool,
     ) -> Result<Output> {
+        let clamp = |d: Instant| overall_deadline.map_or(d, |limit| d.min(limit));
         let kind = self.config.output;
         let mut out = Output {
             kind,
@@ -289,9 +371,11 @@ impl Worker {
             self.receive(
                 process,
                 self.next,
-                Instant::now()
-                    .checked_add(self.config.timeout)
-                    .ok_or(Error::InvalidInput)?,
+                clamp(
+                    Instant::now()
+                        .checked_add(self.config.timeout)
+                        .ok_or(Error::InvalidInput)?,
+                ),
                 cancel,
             )?;
             if self
@@ -346,10 +430,15 @@ impl Worker {
                 {
                     return Err(Error::Timeout);
                 }
+                if overall_deadline.is_some_and(|limit| now >= limit) {
+                    return Err(Error::Timeout);
+                }
                 queue[self.next as usize % SLOTS] = Some((
                     end - start,
-                    now.checked_add(self.config.timeout)
-                        .ok_or(Error::InvalidInput)?,
+                    clamp(
+                        now.checked_add(self.config.timeout)
+                            .ok_or(Error::InvalidInput)?,
+                    ),
                 ));
                 slot.publish(self.next, self.responses.slot(self.next));
                 start = end;
@@ -359,12 +448,19 @@ impl Worker {
             let oldest = self.next.wrapping_sub(pending as u32);
             let (len, deadline) = queue[oldest as usize % SLOTS].take().unwrap();
             self.receive(process, oldest, deadline, cancel)?;
-            memory::collect(
+            match memory::collect(
                 self.responses.slot(oldest),
                 len,
                 self.config.capacity,
                 &mut out,
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(err @ Error::Failed(_)) if pending == 1 && start == rows => {
+                    *clean_error = true;
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
             pending -= 1;
         }
         if cancel() {

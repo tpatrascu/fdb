@@ -1,8 +1,8 @@
 # Native scalar functions — implementation results
 
 The [plan](native_udfs_plan.md) starts at `2cdef81`. N1 is based on
-`01b7d7d`, which adds the plan. N2 builds on `70f2900`. N3–N9 and
-milestones M1–M5 remain open.
+`01b7d7d`, which adds the plan. N2 builds on `70f2900`. N3 builds on
+`55497a8` (after `8ff592a` added NU-28). N4–N9 and milestones M2–M5 remain open.
 
 ## N1 — V1 contracts and author tooling
 
@@ -190,3 +190,89 @@ descheduling. These measurements do not separate scheduling, clock cost
 and loop variation. Keep the host deadlines independent of worker
 progress and revisit the bound before accepting NU-5. These channel
 measurements do not establish M5.
+
+## N3 — Per-open opt-in, lazy worker pool, limits and M1
+
+N3 integrated `fdb-udf-worker` into `fdb` under [`src/udf/`](../src/udf/),
+added `DbConfig.udf: UdfConfig` (default `enabled = false`, never persisted),
+added `DatabaseStats.udf: UdfStats`, added `UdfUnavailableReason::Disabled`,
+and added `Worker::is_alive` plus deadline-bounded `start_until`/`validate_until`/`call_until`
+helpers in `crates/fdb-udf-worker`.
+
+- **Per-open opt-in and zero activity (NU-28):** `UdfRuntime` checks
+  `config.udf.enabled` and live definition identity before any executable
+  discovery, memory reservation, shared mapping, pool thread creation, timer,
+  or launcher call. `validate()` counts against `config.udf.workers` directly
+  on the creating thread without constructing pool threads.
+- **Lazy pool and isolation keys (NU-1, NU-4, NU-6):** Pooled workers are
+  partitioned by `WorkerKey` (`instance_id`, `function_id`, `effective`,
+  `invoker`, `rights_generation`). Background launcher and idle-reaper threads
+  start lazily on the first pooled worker launch and stop cleanly on
+  `shutdown_pool()` / `Database::drop` after reaping every worker without
+  holding `PoolInner` across worker drops or thread joins.
+- **Limits, accounting and cancellation (NU-4, NU-5, NU-12, §8):** Worker
+  function memory, both shared rings (`MAPPING_BYTES`), page-rounded code,
+  and host staging/output buffers are reserved in `MemoryManager` before launch
+  and released on disposal or error. Incompatible idle workers are evicted when
+  at worker capacity or under memory pressure. Waiters queue in strict FIFO
+  order with `stop::link` / `stop::check` cancellation across queue waits,
+  crash-throttle backoff, startup, and transfer. Single-part `Error::Failed(row)`
+  with no abandoned in-flight work preserves the healthy worker without
+  counting a crash; crashes, timeouts, invalid output, cancellation, and
+  multi-part errors retire and reap the process. Three consecutive crashes on
+  a `WorkerKey` throttle starts to at most one per second (resetting on
+  success) without blocking other functions.
+- **Stats definitions:** `calls` counts logical UDF batch attempts submitted
+  to a worker (independent of 512-row part splitting; empty/all-NULL batches
+  and disabled refusals are excluded); `rows` counts active input rows across
+  those attempts; `starts` counts launched workers; `crashes` counts observed
+  worker crashes; `wait_time` accumulates pool-queue and crash-throttle wait
+  durations including cancelled waits.
+- **Trust boundary note on racing results (NU-12):** Concurrent worker writes
+  that still leave a well-formed private copy are indistinguishable from an
+  arbitrary valid function result; M1 verifies bounded atomic decoding, safe
+  rejection of malformed private copies (`InvalidOutput`), and immunity of
+  returned owned Arrow arrays to post-reply shared-memory overwrites.
+
+### N3 / M1 verification
+
+Tested on Linux 7.0.0-56 x86-64 (KVM guest, 16 vCPUs, AMD Ryzen 7 1700X, no
+AVX-512), Rust 1.100.1, with build artifacts and test databases on local ext4
+under `/var/tmp`.
+
+- **M1 isolation & confinement ([`tests/udf_isolation_tests.rs`](../tests/udf_isolation_tests.rs) and [`sandbox.rs`](../crates/fdb-udf-worker/src/worker/sandbox.rs)):**
+  - Exhaustive BPF evaluator verifies both `loading=true` and `loading=false`
+    seccomp filters across syscalls `0..=1024`, x32 aliases (`0x4000_0000 | nr`),
+    non-x86-64 architectures, and futex operations `0..=512`.
+  - Isolated subprocess sweep over syscalls `0..=450` (excluding `SYS_futex`)
+    plus 9 disallowed `SYS_futex` operations in the real confined worker. Note:
+    on Linux 7.0, `__NR_uprobe` (336) is intercepted by the kernel entry
+    trampoline before seccomp and rejected with `-EPROTO` outside `[uprobes]`;
+    all other tested syscalls and disallowed futex ops terminated with `Crash`
+    (`SIGSYS`), and the BPF filter itself denies 336.
+  - Hostile fixtures exercised read-only argument writes, read-only code writes,
+    `rdtsc` and `rdtscp` (`PR_SET_TSC`), stack exhaustion, null dereference,
+    `ud2`, unsupported AVX-512 (`vpxord zmm0, zmm0, zmm0`), and non-return
+    infinite loop timeout; a known-good `gross` call succeeded after each.
+  - Seeded ELF damage fuzzing (160 mutated copies from `rust.so` and `c.so`,
+    xorshift64\* seed `0x5eed_f00d_2026_1228`), plus empty and `MAX_FILE + 1`
+    rejections before launch.
+  - Racing result writer (`RacingLauncher`) confirmed safe decoding, rejection
+    of malformed private copies, and immutable owned Arrow results.
+  - Abrupt `SIGKILL` of a disposable host confirmed the live worker exited via
+    `PR_SET_PDEATHSIG` with no orphan remaining.
+  - Lifecycle checks covered 1-worker capacity eviction, nested 1-worker calls,
+    crash throttling and reset, cancellation across pool wait / throttle /
+    in-flight execution, idle retirement via host deadline, startup and memory
+    failures, `FunctionSpec` memory/timeout overrides, fake replacement
+    launcher, concurrent `shutdown_pool` and lazy recreation, and NU-28
+    zero-activity counters across disabled-empty, disabled-with-definitions,
+    enabled-empty, and validate-only paths.
+- **Repository gates passed:** `cargo fmt --all -- --check`, `cargo build --locked`,
+  `cargo clippy --locked -- -D warnings`, `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked --all-targets` (note: `db::tests::size_limit::dropping_a_view_makes_room`
+  timed tightly under full parallel load once and passed on immediate re-run),
+  `cargo build --locked --release --bin fdb-udf-worker`, and all 36 tests in
+  `cargo test --locked --release --test concurrency_tests`.
+  Non-Linux / non-x86-64 execution was not run on this machine (Linux x86-64
+  host only).
