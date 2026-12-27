@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::spill::workspace::{active_loan_balance, refill_active_loans};
 
 /// Sort `batches` and write a run. Only empty input produces no run.
 pub(super) fn flush_sorted_run(
@@ -75,9 +76,11 @@ pub(super) fn flush_sorted_run(
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let block_target = (workspace.limit_bytes() / 8)
-            .min(workspace.available_bytes() / 3)
-            .max(1);
+        // If nothing is free, the protected workspace decides. Blocks of a single row would use it
+        // up, because each leaves an entry in the index. Larger blocks than these can be too large
+        // for merging the runs with what the workspace had.
+        let free = (workspace.available_bytes() / 3).max(active_loan_balance() / 4);
+        let block_target = (workspace.limit_bytes() / 8).min(free).max(1);
         let mut len = 0;
         let mut block_bytes = 0usize;
         for &idx in indices[offset..].iter().take(chunk) {
@@ -212,73 +215,65 @@ pub(super) fn flush_staged_runs_or_split(
     if staged.is_empty() {
         return Ok(());
     }
-    if staged.len() > 1 {
-        // Concatenate up front and retire the staged originals (and their exact reservations)
-        // before sorting, avoiding overlap between staged originals and encoded keys.
-        let total_bytes = staged_total_bytes(&staged);
-        let mut concat_res = ctx.reserve_memory("sort_run_concat");
-        let full = match concat_res.try_grow(total_bytes) {
-            Ok(_) => concat_staged_batches(schema, &staged).and_then(|full| {
-                concat_res.resize(exec_batch_memory_bytes(&full))?;
-                Ok(full)
-            }),
-            Err(error) => Err(error),
-        };
-        match full {
-            Ok(full) => {
-                drop(staged);
-                staged = vec![StagedBatch::from_parts(full, concat_res)];
-            }
-            Err(Error::MemoryLimitExceeded { .. }) => {
-                drop(concat_res);
-                let right = staged.split_off(staged.len() / 2);
-                flush_staged_runs_or_split(schema, keys, staged, runs, ctx)?;
-                return flush_staged_runs_or_split(schema, keys, right, runs, ctx);
-            }
-            Err(error) => {
-                drop(concat_res);
-                drop(staged);
-                return Err(error);
-            }
-        }
+    if staged.len() == 1 {
+        return flush_staged_batch(schema, keys, staged.pop().unwrap(), runs, ctx);
     }
-    let raw: Vec<ExecBatch> = staged.iter().map(|s| s.batch().clone()).collect();
-    match flush_sorted_run(schema, keys, &raw, ctx) {
-        Ok(run) => {
-            runs.extend(run);
-            drop(raw);
-            drop(staged);
-            reduce_live_runs(schema, keys, runs, ctx)
+    // Concatenate up front and retire the staged originals before sorting, avoiding overlap
+    // between staged originals and encoded keys.
+    let total_bytes = staged_total_bytes(&staged);
+    let mut concat_res = ctx.reserve_memory("sort_run_concat");
+    let full = match concat_res.try_grow(total_bytes) {
+        Ok(_) => concat_staged_batches(schema, &staged).and_then(|full| {
+            concat_res.resize(exec_batch_memory_bytes(&full))?;
+            Ok(full)
+        }),
+        Err(error) => Err(error),
+    };
+    match full {
+        Ok(full) => {
+            // The workspace covers one batch, and this one is larger. So the memory of the
+            // originals is kept for writing it.
+            let mut freed = concat_res.sibling("sort_flush_workspace");
+            for batch in staged {
+                drop(batch.absorb_into(&mut freed));
+            }
+            let mut workspace = SpillWorkspace::new(&freed, "sort_flush_workspace");
+            let bytes = freed.reserved();
+            workspace.fund_from(&mut freed, bytes)?;
+            let full = StagedBatch::from_parts(full, concat_res);
+            workspace.drain(|| flush_staged_batch(schema, keys, full, runs, ctx))
         }
-        Err(Error::MemoryLimitExceeded { .. }) if staged.len() > 1 => {
-            drop(raw);
+        Err(Error::MemoryLimitExceeded { .. }) => {
+            drop(concat_res);
             let right = staged.split_off(staged.len() / 2);
             flush_staged_runs_or_split(schema, keys, staged, runs, ctx)?;
             flush_staged_runs_or_split(schema, keys, right, runs, ctx)
         }
-        Err(Error::MemoryLimitExceeded { .. }) if staged[0].num_rows() > 1 => {
-            drop(raw);
-            let one = staged.pop().unwrap();
-            let batch = one.batch();
-            let half = batch.num_rows() / 2;
-            let result = flush_run_or_split(schema, keys, &[batch.slice(0, half)], runs, ctx)
-                .and_then(|()| {
-                    flush_run_or_split(
-                        schema,
-                        keys,
-                        &[batch.slice(half, batch.num_rows() - half)],
-                        runs,
-                        ctx,
-                    )
-                });
-            drop(one);
-            result
-        }
-        Err(error) => {
-            drop(raw);
-            drop(staged);
-            Err(error)
-        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Write a batch to runs, and give its memory to the workspace that is in use, for what the runs
+/// keep of it. The rest is free afterwards.
+fn flush_staged_batch(
+    schema: &SchemaRef,
+    keys: &SortRunKeys<'_>,
+    staged: StagedBatch,
+    runs: &mut Vec<Arc<RunFileReader>>,
+    ctx: &ExecContext<'_>,
+) -> Result<()> {
+    let batches = std::slice::from_ref(staged.batch());
+    let result = flush_run_or_split(schema, keys, batches, runs, ctx);
+    retire_flushed(staged.into_charged_batch(), None);
+    result
+}
+
+/// Drop a batch that was written, and refill the workspace from its charge or from `charge`.
+pub(super) fn retire_flushed(mut batch: ExecBatch, charge: Option<MemoryReservation>) {
+    let own = batch.take_exclusive_reservation();
+    drop(batch);
+    for mut charge in own.into_iter().chain(charge) {
+        refill_active_loans(&mut charge);
     }
 }
 
@@ -324,21 +319,39 @@ pub(crate) fn external_sort_run_flush_threshold(ctx: &ExecContext<'_>) -> usize 
     (trigger / workers.saturating_mul(3)).max(32 * 1024)
 }
 
-/// Estimate hard-limit headroom for concatenating, sorting and gathering staged batches.
-#[inline]
-/// Scratch a flush needs to make progress: the flush halves its input on refusal, so covering
-/// one gathered row with its keys, encoding, and a new run's schema is enough.
+/// Scratch that a flush needs if nothing else is free.
+#[derive(Clone, Copy)]
+pub(super) struct FlushHeadroom {
+    /// To write one row. This is not enough for many rows, because every run keeps a part of it.
+    pub(super) row: usize,
+    /// To write the whole batch.
+    pub(super) batch: usize,
+}
+
+/// Scratch that a flush of `batch` needs. It halves its input on refusal, so it can always go on as
+/// long as there is enough for one gathered row with its keys, encoding, and a new run's schema.
 ///
+/// # One row
 /// Measured peaks for a one-row flush (A1.2.3) are about `2 x row` with a narrow key and
 /// `8 x row` when the key is as wide as the row: the gather and block encoding scale with the
 /// row, while the encoded key, the writer's min/max fences, the previous maximum and the index
 /// entry scale with the key. The bound is `3 x row + 8 x key`, where `key` is the widest
 /// sort-key payload when every key is a column reference, and the whole row otherwise.
-fn sort_single_row_flush_headroom(
+///
+/// # The whole batch
+/// Sorting `1/m` of the rows at once needs `rows / m`, and each of the `m` runs keeps its `run`:
+/// a descriptor, and entries of its index with two keys each. The sum is smallest, `2 x sqrt(rows x
+/// run)`, if both are the same. Encoding keys and halving take more than that. Up to 3.2 times the
+/// root was needed for the batches in `a_flush_needs_nothing_but_its_workspace`.
+pub(super) fn sort_flush_headroom(
     schema: &SchemaRef,
     keys: &SortRunKeys<'_>,
     batch: &ExecBatch,
-) -> usize {
+) -> FlushHeadroom {
+    /// For each row while sorting: its place, its key and the vector that the key is built in.
+    const ROW: usize = 36;
+    /// For each run and its index, without keys.
+    const RUN: usize = 1000;
     let max_row = spill_gather_max_row_bytes(&batch.batch);
     let key_columns: Option<Vec<usize>> = keys
         .partition_by
@@ -365,13 +378,20 @@ fn sort_single_row_flush_headroom(
             .saturating_add(max_view_row_payload_bytes(&batch.batch, Some(&columns))),
         None => max_row,
     };
-    max_row
+    let row = max_row
         .saturating_mul(3)
         .saturating_add(max_key.saturating_mul(8))
         .saturating_add(batch.num_columns().saturating_add(1).saturating_mul(1024))
         .saturating_add(spill_schema_bytes(schema))
         .saturating_add(RUN_FIXED_BYTES)
-        .saturating_add(1024)
+        .saturating_add(1024);
+    let rows = logical_exec_batch_bytes(batch).saturating_add(batch.num_rows().saturating_mul(ROW));
+    let run = max_key.saturating_mul(4).saturating_add(RUN);
+    let many = rows.saturating_mul(run).isqrt().saturating_mul(5);
+    FlushHeadroom {
+        row,
+        batch: row.saturating_add(many),
+    }
 }
 
 pub(crate) fn sort_workspace_exceeds_headroom(ctx: &ExecContext<'_>, staged_bytes: usize) -> bool {
@@ -385,11 +405,12 @@ pub(crate) fn sort_workspace_exceeds_headroom(ctx: &ExecContext<'_>, staged_byte
 /// charged pending batch yields the gate and waits for that worker's flush to release memory,
 /// instead of failing (or proceeding uncharged).
 ///
-/// The gate also owns the sink's protected flush workspace (A1.2.3): enough admitted scratch
-/// for a flush to make progress on one gathered row of the widest batch seen. Every flush runs
-/// inside [`SpillGate::drain`], so concat, key encoding, gather, writer startup and index growth
-/// borrow protected bytes when free memory is gone; the recursive split shrinks each request
-/// until it fits. The workspace is funded before a batch is retained.
+/// The gate also owns the sink's protected flush workspace (A1.2.3): enough admitted scratch to
+/// write any batch seen so far, see [`sort_flush_headroom`]. Every flush runs inside
+/// [`SpillGate::drain`], so concat, key encoding, gather, writer startup and index growth borrow
+/// protected bytes when free memory is gone; the recursive split shrinks each request until it
+/// fits. The runs keep a part of the workspace, which a written batch replaces from its own charge.
+/// The workspace is funded before a batch is retained.
 #[derive(Default)]
 pub(crate) struct SpillGate {
     pub(super) lock: RwLock<()>,
@@ -418,7 +439,29 @@ impl SpillGate {
         batch: &ExecBatch,
         ctx: &ExecContext<'_>,
     ) -> Result<bool> {
-        let required = sort_single_row_flush_headroom(schema, keys, batch);
+        self.fund_bytes(
+            Self::wanted(sort_flush_headroom(schema, keys, batch), ctx),
+            ctx,
+        )
+    }
+
+    /// With very little memory, protecting enough for a whole batch would leave too little for
+    /// everything else.
+    fn wanted(headroom: FlushHeadroom, ctx: &ExecContext<'_>) -> usize {
+        let most = ctx.memory_manager().limit_bytes() / 8;
+        headroom.batch.min(most).max(headroom.row)
+    }
+
+    /// Whether there is enough to write one row of a batch, although not all of the workspace is there.
+    /// [`Self::fund_bytes`] was called before.
+    fn fund_row(&self, headroom: FlushHeadroom) -> Result<bool> {
+        match self.workspace.lock().unwrap().as_mut() {
+            Some(workspace) => workspace.ensure(headroom.row),
+            None => Ok(false),
+        }
+    }
+
+    pub(super) fn fund_bytes(&self, required: usize, ctx: &ExecContext<'_>) -> Result<bool> {
         let mut guard = self.workspace.lock().unwrap();
         let workspace = guard.get_or_insert_with(|| {
             SpillWorkspace::new(
@@ -440,6 +483,8 @@ impl SpillGate {
         let mut guard = self.workspace.lock().unwrap();
         match guard.as_mut() {
             Some(workspace) => {
+                // Whole already, unless an earlier flush could not give back what its runs keep.
+                let _ = workspace.restore();
                 let result = workspace.drain(flush);
                 // A failed restore is reported by the next `fund`.
                 let _ = workspace.restore();
@@ -473,29 +518,36 @@ impl SpillGate {
         batch: &ExecBatch,
         ctx: &ExecContext<'_>,
     ) -> Result<()> {
-        if self.fund(schema, keys, batch, ctx)? {
+        let headroom = sort_flush_headroom(schema, keys, batch);
+        let wanted = Self::wanted(headroom, ctx);
+        if self.fund_bytes(wanted, ctx)? {
             return Ok(());
         }
         // Another worker may be mid-flush with its input admitted: taking the write gate waits
         // for that flush to finish and release its charge (no timed retry).
         drop(self.write().unwrap());
-        if self.fund(schema, keys, batch, ctx)? {
+        if self.fund_bytes(wanted, ctx)? {
             return Ok(());
         }
-        if local.relieve(schema, keys, self, ctx)? > 0 && self.fund(schema, keys, batch, ctx)? {
+        if local.relieve(schema, keys, self, ctx)? > 0 && self.fund_bytes(wanted, ctx)? {
             return Ok(());
         }
         let mgr = ctx.memory_manager();
-        let need = sort_single_row_flush_headroom(schema, keys, batch);
-        admit_with_relief(ctx, "sort_flush_workspace", need, || {
-            if self.fund(schema, keys, batch, ctx)? {
+        // The other workers release what they can for the whole batch. If that is not enough, the
+        // flush can still succeed with less.
+        admit_with_relief(ctx, "sort_flush_workspace", wanted, || {
+            if self.fund_bytes(wanted, ctx)? {
                 Ok(())
             } else {
                 Err(Error::MemoryLimitExceeded {
-                    requested: mgr.used_bytes().saturating_add(need),
+                    requested: mgr.used_bytes().saturating_add(wanted),
                     limit: mgr.limit_bytes(),
                 })
             }
+        })
+        .or_else(|error| match error {
+            Error::MemoryLimitExceeded { .. } if self.fund_row(headroom)? => Ok(()),
+            error => Err(error),
         })
     }
 

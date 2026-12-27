@@ -431,6 +431,20 @@ pub(crate) fn active_loan_balance() -> usize {
     })
 }
 
+/// Fill the workspaces lent on this thread up to what they protect, out of memory that `source` no
+/// longer needs. What was written to disk keeps a part of them, such as the index of a run. The
+/// charge never returns to the manager in between, so nobody else can take it.
+pub(crate) fn refill_active_loans(source: &mut MemoryReservation) {
+    let depth = ACTIVE_DEPTH.with(Cell::get).min(MAX_NESTED_LOANS);
+    ACTIVE_LOANS.with(|loans| {
+        for (pool, _) in loans.borrow()[..depth].iter().flatten() {
+            if Arc::ptr_eq(pool.manager(), source.manager()) {
+                pool.deposit_from(source, pool.target().saturating_sub(pool.balance()));
+            }
+        }
+    });
+}
+
 // =========================================================================
 // The spill workspace
 // =========================================================================

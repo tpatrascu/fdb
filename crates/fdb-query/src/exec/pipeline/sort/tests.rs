@@ -3296,14 +3296,10 @@ fn sort_and_topk_accept_every_input_ownership_at_every_transfer() {
                     // A competitor (another query) that never releases makes a transfer fail
                     // only when it must admit bytes nothing of this query can provide: an
                     // uncharged input is charged in full before it is retained or flushed
-                    // (`F-005`), and after the first funded flush has spent the workspace on
-                    // its run index, input whose charge belongs to someone else cannot pay for
-                    // the next run.
-                    let hard_limit = matches!(
-                        (kind, boundary),
-                        (Ownership::Fresh, "first" | "later")
-                            | (Ownership::Shared | Ownership::Foreign, "first")
-                    );
+                    // (`F-005`). Input whose charge belongs to someone else cannot replace what
+                    // its runs keep of the workspace, but enough is left for the next run.
+                    let hard_limit =
+                        matches!((kind, boundary), (Ownership::Fresh, "first" | "later"));
                     match got {
                         Ok(got) if !hard_limit => {
                             assert_valid_sorted_window(&got, &input, offset, limit, &context)
@@ -3757,5 +3753,258 @@ fn keys_in_one_buffer_equal_those_of_each_row() {
         for (row, expected) in expected.iter().enumerate() {
             assert_eq!(keys.key_at(row), expected, "row {row}");
         }
+    }
+}
+
+/// Batches with different rows and keys: `(name, order by, batch)`.
+fn flush_shapes(rows: usize) -> Vec<(&'static str, Vec<SortKeySpec>, SchemaRef, ExecBatch)> {
+    let column = |index: usize, name: &str, data_type| SortKeySpec {
+        expr: VecExpr::Column {
+            index,
+            name: name.into(),
+            data_type,
+        },
+        asc: false,
+        nulls_first: false,
+    };
+    let int = |i: usize| Value::Int64((i * 7919 % 10_007) as i64);
+    let text = |i: usize, len: usize| Value::VarChar(format!("{:len$}", i * 7919 % 10_007));
+    let mut shapes = Vec::new();
+    let mut add =
+        |name, types: &[(&str, DataType, bool)], by: &[usize], row: &dyn Fn(usize) -> _| {
+            let schema = arrow_schema_from_types(types);
+            let data: Vec<Vec<Value>> = (0..rows).map(row).collect();
+            let batch = ExecBatch::new(rows_to_record_batch(&schema, &data).unwrap());
+            let order_by = by
+                .iter()
+                .map(|&i| column(i, types[i].0, types[i].1))
+                .collect();
+            shapes.push((name, order_by, schema, batch));
+        };
+    let (n, v) = (DataType::Int64, DataType::VarChar);
+    add("one number", &[("a", n, false)], &[0], &|i| vec![int(i)]);
+    add(
+        "as reported",
+        &[("id", n, false), ("n", n, false), ("name", v, false)],
+        &[2, 1],
+        &|i| vec![int(i), Value::Int64(i as i64 % 7), text(i, 33)],
+    );
+    add(
+        "long key",
+        &[("a", n, false), ("t", v, false)],
+        &[1],
+        &|i| vec![int(i), text(i, 400)],
+    );
+    add(
+        "long rows",
+        &[("a", n, false), ("t", v, false)],
+        &[0],
+        &|i| vec![int(i), text(i, 900)],
+    );
+    // All long rows are next to each other.
+    add(
+        "a few long keys",
+        &[("a", n, false), ("t", v, false)],
+        &[1, 0],
+        &|i| vec![int(i), text(i, if i % 1024 < 8 { 3_000 } else { 20 })],
+    );
+    let many: Vec<String> = (0..24).map(|i| format!("c{i}")).collect();
+    let many: Vec<_> = many.iter().map(|c| (c.as_str(), n, false)).collect();
+    add("many columns", &many, &[3, 5, 7], &|i| {
+        (0..24).map(|c| int(i * 31 + c)).collect()
+    });
+    shapes
+}
+
+/// With its workspace, a flush writes any batch although a competitor has taken all other memory.
+/// Afterwards the batch replaces what its runs keep, so the next flush finds a whole workspace,
+/// again and again. The workspace for a single row was too small for that.
+#[test]
+fn a_flush_needs_nothing_but_its_workspace() {
+    let config = ExecutionConfig {
+        memory_limit_bytes: 64 << 20,
+        worker_threads: 1,
+        ..ExecutionConfig::default()
+    };
+    let mut too_small = 0;
+    for rows in [1, 16, 128, 1024, 4096] {
+        for (name, order_by, schema, batch) in flush_shapes(rows) {
+            let families = Mutex::new(SpillKeyFamilies::new(order_by.len()));
+            let keys = SortRunKeys {
+                tie_rows: false,
+                partition_by: &[],
+                order_by: &order_by,
+                order_families: &families,
+            };
+            // Only the last flush counts, because the others leave the workspace whole.
+            let flush_again_and_again = |protected: usize, flushes: usize| {
+                let stats = AtomicExecutionStats::default();
+                let cancelled = AtomicBool::new(false);
+                let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+                let gate = SpillGate::default();
+                assert!(gate.fund_bytes(protected, &ctx).unwrap());
+                let mut staged: Vec<_> = (0..flushes)
+                    .map(|_| {
+                        let mut charge = ctx.reserve_memory("test_batch");
+                        charge.try_grow(exec_batch_memory_bytes(&batch)).unwrap();
+                        StagedBatch::from_parts(batch.clone(), charge)
+                    })
+                    .collect();
+                let memory = Arc::clone(ctx.memory_manager());
+                let mut competitor = ctx.reserve_memory("test_competitor");
+                let mut runs = Vec::new();
+                let mut result = Ok(());
+                while let Some(batch) = staged.pop()
+                    && result.is_ok()
+                {
+                    competitor.try_grow(memory.available_bytes()).unwrap();
+                    result = gate.drain(|| {
+                        flush_staged_runs_or_split(&schema, &keys, vec![batch], &mut runs, &ctx)?;
+                        // Already now, before anybody else could take what the batch held. A few
+                        // rows take less memory than a run.
+                        if rows >= 128 {
+                            let left = crate::exec::spill::workspace::active_loan_balance();
+                            assert_eq!(left, protected, "{rows} rows, {name}");
+                        }
+                        Ok(())
+                    });
+                }
+                if result.is_ok() {
+                    let written: u64 = runs.iter().map(|run| run.row_count()).sum();
+                    assert_eq!(written as usize, flushes * rows, "{rows} rows, {name}");
+                }
+                drop((runs, staged, competitor));
+                gate.release();
+                assert_eq!(memory.used_bytes(), 0, "{rows} rows, {name}");
+                assert_eq!(ctx.spill_manager().active_file_count(), 0);
+                result
+            };
+            let headroom = sort_flush_headroom(&schema, &keys, &batch);
+            let flushes = if rows >= 128 { 4 } else { 1 };
+            let result = flush_again_and_again(headroom.batch, flushes);
+            assert!(result.is_ok(), "{rows} rows, {name}: {result:?}");
+            if rows == 1 {
+                let result = flush_again_and_again(headroom.row, 1);
+                assert!(result.is_ok(), "{name}: {result:?}");
+            } else {
+                match flush_again_and_again(headroom.row, 1) {
+                    Ok(()) => {}
+                    Err(Error::MemoryLimitExceeded { .. }) => too_small += 1,
+                    Err(error) => panic!("{rows} rows, {name}: {error:?}"),
+                }
+            }
+        }
+    }
+    assert!(too_small > 0, "the test does not need the larger workspace");
+}
+
+/// Several staged batches become one that is larger than what the workspace is made for. What the
+/// originals held is then used to write it, even if a competitor takes everything else.
+#[test]
+fn staged_batches_that_were_joined_are_written_without_other_memory() {
+    for (name, order_by, schema, batch) in flush_shapes(1024) {
+        let bytes = exec_batch_memory_bytes(&batch);
+        let config = ExecutionConfig {
+            memory_limit_bytes: 64 << 20,
+            worker_threads: 1,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let families = Mutex::new(SpillKeyFamilies::new(order_by.len()));
+        let keys = SortRunKeys {
+            tie_rows: false,
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+        let gate = SpillGate::default();
+        assert!(gate.fund(&schema, &keys, &batch, &ctx).unwrap());
+        let staged: Vec<_> = (0..8)
+            .map(|_| {
+                let mut charge = ctx.reserve_memory("test_batch");
+                charge.try_grow(bytes).unwrap();
+                StagedBatch::from_parts(batch.clone(), charge)
+            })
+            .collect();
+        // Just enough to join them. As soon as that is used, the competitor takes all that is free,
+        // again and again.
+        let memory = Arc::clone(ctx.memory_manager());
+        let mut competitor = ctx.reserve_memory("test_competitor");
+        competitor
+            .try_grow(memory.available_bytes() - 8 * bytes)
+            .unwrap();
+        let done = AtomicBool::new(false);
+        let mut runs = Vec::new();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while memory.available_bytes() == 8 * bytes && !done.load(AtomicOrdering::Acquire) {
+                    std::hint::spin_loop();
+                }
+                while !done.load(AtomicOrdering::Acquire) {
+                    let _ = competitor.try_grow(memory.available_bytes());
+                }
+            });
+            let result =
+                gate.drain(|| flush_staged_runs_or_split(&schema, &keys, staged, &mut runs, &ctx));
+            done.store(true, AtomicOrdering::Release);
+            result
+        });
+        result.unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        assert_eq!(runs.iter().map(|run| run.row_count()).sum::<u64>(), 8192);
+        // No more than without joining them.
+        assert!(runs.len() <= 8, "{name}: {} runs", runs.len());
+        drop((runs, competitor));
+        gate.release();
+        assert_eq!(memory.used_bytes(), 0, "{name}");
+    }
+}
+
+/// Runs can keep a part of the workspace that no batch replaced. A batch is still accepted if the
+/// rest is enough for one row, or if there is just enough other memory for that.
+#[test]
+fn a_batch_is_accepted_while_a_part_of_the_workspace_is_missing() {
+    let (order_by, schema, make_batch, config) = retained_staging_fixture(4 << 20);
+    let batch = make_batch(0, 64);
+    for enough_is_left in [true, false] {
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &config, &stats, &cancelled);
+        let families = Mutex::new(SpillKeyFamilies::new(1));
+        let keys = SortRunKeys {
+            tie_rows: false,
+            partition_by: &[],
+            order_by: &order_by,
+            order_families: &families,
+        };
+        let gate = SpillGate::default();
+        assert!(gate.fund(&schema, &keys, &batch, &ctx).unwrap());
+        let (whole, row) = (
+            gate.protected_bytes(),
+            sort_flush_headroom(&schema, &keys, &batch).row,
+        );
+        assert!(whole > 2 * row, "{whole} {row}");
+        let left = if enough_is_left { row } else { row - 1 };
+        let mut kept = ctx.reserve_memory("test_run");
+        let mut competitor = ctx.reserve_memory("test_competitor");
+        competitor.try_grow(competitor.available_bytes()).unwrap();
+        gate.workspace
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .drain(|| kept.try_grow(whole - left).unwrap());
+        let mut local = SortLocal::new(ctx.reserve_memory("test_local"));
+        let mut fund = || gate.fund_or_relieve(&mut local, &schema, &keys, &batch, &ctx);
+        if !enough_is_left {
+            assert!(matches!(fund(), Err(Error::MemoryLimitExceeded { .. })));
+            competitor.shrink(1);
+        }
+        fund().unwrap();
+        assert_eq!(gate.protected_bytes(), row);
+        drop((kept, competitor, local));
+        gate.release();
+        assert_eq!(ctx.memory_manager().used_bytes(), 0);
     }
 }

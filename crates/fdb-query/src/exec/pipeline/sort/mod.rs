@@ -745,16 +745,16 @@ impl SortLocal {
             None
         };
         let result = spill_gate.drain(|| {
-            flush_run_or_split(
+            let result = flush_run_or_split(
                 schema,
                 keys,
                 std::slice::from_ref(&batch),
                 &mut self.spilled_runs,
                 ctx,
-            )
+            );
+            retire_flushed(batch, direct_res);
+            result
         });
-        drop(batch);
-        drop(direct_res);
         drop(flush_guard);
         drop(pending_guard);
         result
