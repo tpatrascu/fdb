@@ -337,6 +337,18 @@ impl Caller<'_> {
     }
 }
 
+/// Grants of a user on one permanent table or view, passed to [`Database::set_user_grants`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableGrantSpec {
+    /// Permanent table or view name.
+    pub relation: String,
+    /// Actions to grant on `relation`, each optionally limited to a list of column names.
+    pub actions: Vec<(Action, Option<Vec<String>>)>,
+    /// Optional SQL row predicate expression, parsed strictly as a single expression rather than
+    /// spliced into a `GRANT` statement.
+    pub condition: Option<String>,
+}
+
 /// A statement that changes users or rights. Names and conditions are not checked yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightsStatement {

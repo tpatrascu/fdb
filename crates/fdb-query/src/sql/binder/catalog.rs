@@ -88,7 +88,28 @@ pub fn bind_parameterized_definition(
     sql: &str,
     parameters: &[DataType],
 ) -> Result<BoundQuery> {
-    bind_definition(catalog, sql, Some(parameters)).map(|(query, _)| query)
+    bind_definition(catalog, sql, Some(DeclaredParams::Types(parameters))).map(|(query, _)| query)
+}
+
+/// Like [`bind_view_definition`], where `values` are the concrete values of `$1`, `$2` and so on.
+/// Each non-null value is validated against its own [`DataType`] (catching malformed lists) and
+/// supplies its type during binding; [`Value::Null`] stays untyped like a SQL `NULL` literal.
+#[doc(hidden)]
+pub fn bind_parameterized_values(
+    catalog: &dyn RelationCatalog,
+    sql: &str,
+    values: &[Value],
+) -> Result<BoundQuery> {
+    for (number, value) in (1..).zip(values.iter()) {
+        if let Some(dt) = value_data_type(value) {
+            value.validate_for_column(&crate::types::ColumnDef::new(
+                format!("${number}"),
+                dt,
+                true,
+            ))?;
+        }
+    }
+    bind_definition(catalog, sql, Some(DeclaredParams::Values(values))).map(|(query, _)| query)
 }
 
 /// Like [`bind_view_definition`], and tell whether the query [is plain](is_plain_select).
@@ -103,7 +124,7 @@ pub fn bind_classified_definition(
 fn bind_definition(
     catalog: &dyn RelationCatalog,
     sql: &str,
-    parameters: Option<&[DataType]>,
+    parameters: Option<DeclaredParams<'_>>,
 ) -> Result<(BoundQuery, bool)> {
     let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql)
         .tokenize_with_location()

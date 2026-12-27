@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use super::{Action, Condition, Right, RightKey, Rights, RightsStamp, RightsStatement, condition};
+use super::{
+    Action, Condition, Right, RightKey, Rights, RightsStamp, RightsStatement, TableGrantSpec,
+    condition,
+};
 use crate::db::Database;
 use crate::error::{Error, Result};
 use crate::ingest::RelationId;
@@ -349,6 +352,115 @@ impl Database {
         self.apply_rights_statements(&statements.collect::<Result<Vec<_>>>()?)
     }
 
+    /// Apply structured [`RightsStatement`] values as one durable, atomic change, without parsing
+    /// `GRANT`/`REVOKE`/`CREATE USER`/`DROP USER` SQL strings.
+    ///
+    /// Semantics and durability match [`Self::change_rights`]. Any `condition` on a `Grant` is
+    /// still parsed strictly as a single row-predicate expression.
+    pub fn apply_rights(&self, statements: &[RightsStatement]) -> Result<()> {
+        self.apply_rights_statements(statements)
+    }
+
+    /// Atomically replace all grants of `user` with `database_actions` and `grants`, creating
+    /// `user` if it does not yet exist.
+    ///
+    /// If the resulting set of rights for `user` is identical to before, the user's rights stamp
+    /// stays unchanged and existing materialized views are kept. Otherwise, any view whose source
+    /// rights changed is dropped, matching [`Self::change_rights`]. Each [`TableGrantSpec`] may
+    /// target a distinct `(relation, action)` pair; its `condition` is parsed strictly as a single
+    /// row-predicate expression and never spliced into SQL.
+    pub fn set_user_grants(
+        &self,
+        user: &str,
+        database_actions: &[Action],
+        grants: &[TableGrantSpec],
+    ) -> Result<()> {
+        if user.is_empty() {
+            return Err(Error::SqlPlan("user name cannot be empty".into()));
+        }
+        let mut stored = lock(&self.rights().stored);
+        stored.check_known()?;
+        let before = self.rights().current();
+        let mut rights = Rights::clone(&before);
+        let gone = self.forget_dropped(&mut rights);
+        crate::stack::preparing(self.memory_manager(), || {
+            let user_id = match rights.user(user) {
+                Ok(id) => id,
+                Err(Error::UserNotFound(_)) => {
+                    let id = rights.next_user;
+                    rights.next_user = id
+                        .checked_add(1)
+                        .ok_or_else(|| Error::SqlPlan("user IDs are exhausted".into()))?;
+                    let uid = UserId(id);
+                    rights.users.insert(uid, user.to_string());
+                    uid
+                }
+                Err(err) => return Err(err),
+            };
+            rights.rights.retain(|(owner, _, _), _| *owner != user_id);
+            if !database_actions.is_empty() {
+                validate_actions(database_actions.iter().copied(), true)?;
+                for &action in database_actions {
+                    let right = Right {
+                        columns: None,
+                        condition: None,
+                        problem: None,
+                    };
+                    rights
+                        .rights
+                        .insert((user_id, None, action), Arc::new(right));
+                }
+            }
+            let mut seen_grants = BTreeSet::new();
+            for spec in grants {
+                validate_grant_actions(&spec.actions, false)?;
+                let id = self.relation_id(&spec.relation)?;
+                let all = self
+                    .relation_columns(id)
+                    .ok_or_else(|| Error::TableNotFound(spec.relation.clone()))?;
+                let condition = match &spec.condition {
+                    Some(sql) => {
+                        let mut condition = Condition {
+                            sql: sql.clone(),
+                            relation_name: spec.relation.clone(),
+                            expr: None,
+                        };
+                        condition.expr = Some(Arc::new(condition::bind(&condition, &all)?));
+                        Some(condition)
+                    }
+                    None => None,
+                };
+                for (action, columns) in &spec.actions {
+                    if !seen_grants.insert((id, *action)) {
+                        return Err(Error::SqlPlan(format!(
+                            "{} on '{}' is listed twice",
+                            action.name(),
+                            spec.relation
+                        )));
+                    }
+                    let right = Right {
+                        columns: columns
+                            .as_ref()
+                            .map(|names| positions(names, &all))
+                            .transpose()?,
+                        condition: condition.clone(),
+                        problem: None,
+                    };
+                    rights
+                        .rights
+                        .insert((user_id, Some(id), *action), Arc::new(right));
+                }
+            }
+            Ok(())
+        })?;
+        self.store_rights(&mut stored, &rights)?;
+        self.rights().replace(rights, &gone);
+        if self.drop_views_without_rights() {
+            self.forget_rights_to_dropped(&mut stored);
+        }
+        Ok(())
+    }
+
     pub(crate) fn apply_rights_statements(&self, statements: &[RightsStatement]) -> Result<()> {
         let mut stored = lock(&self.rights().stored);
         stored.check_known()?;
@@ -394,6 +506,9 @@ impl Database {
     fn apply(&self, rights: &mut Rights, statement: &RightsStatement) -> Result<()> {
         match statement {
             RightsStatement::CreateUser(name) => {
+                if name.is_empty() {
+                    return Err(Error::SqlPlan("user name cannot be empty".into()));
+                }
                 if rights.user(name).is_ok() {
                     return Err(Error::SqlPlan(format!("user '{name}' already exists")));
                 }
@@ -414,6 +529,12 @@ impl Database {
                 user,
                 condition,
             } => {
+                validate_grant_actions(actions, relation.is_none())?;
+                if relation.is_none() && condition.is_some() {
+                    return Err(Error::SqlPlan(
+                        "a right to the database cannot have a condition".into(),
+                    ));
+                }
                 let user = rights.user(user)?;
                 let (relation, all) = match relation {
                     Some(name) => {
@@ -452,6 +573,10 @@ impl Database {
                 relation,
                 user,
             } => {
+                if actions.is_empty() {
+                    return Err(Error::SqlPlan("REVOKE requires at least one action".into()));
+                }
+                validate_actions(actions.iter().copied(), relation.is_none())?;
                 let user = rights.user(user)?;
                 let relation = relation.as_ref();
                 let relation = relation.map(|name| self.relation_id(name)).transpose()?;
@@ -780,6 +905,51 @@ impl Stored {
             None => Ok(()),
         }
     }
+}
+
+/// Validate actions and column lists for a `GRANT` or [`TableGrantSpec`].
+fn validate_grant_actions(actions: &[(Action, Option<Vec<String>>)], database: bool) -> Result<()> {
+    if actions.is_empty() {
+        return Err(Error::SqlPlan("GRANT requires at least one action".into()));
+    }
+    validate_actions(actions.iter().map(|(a, _)| *a), database)?;
+    for (action, columns) in actions {
+        if let Some(cols) = columns {
+            if *action == Action::Delete || action.is_for_database() {
+                return Err(Error::SqlPlan(format!(
+                    "{} cannot be limited to columns",
+                    action.name()
+                )));
+            }
+            if cols.is_empty() {
+                return Err(Error::SqlPlan(format!(
+                    "column list for {} cannot be empty",
+                    action.name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject duplicate actions and actions that belong to the wrong scope (database vs relation).
+fn validate_actions(actions: impl Iterator<Item = Action>, database: bool) -> Result<()> {
+    let mut seen = Vec::new();
+    for action in actions {
+        let name = action.name();
+        if seen.contains(&action) {
+            return Err(Error::SqlPlan(format!("{name} is listed twice")));
+        }
+        if action.is_for_database() != database {
+            return Err(Error::SqlPlan(if database {
+                format!("{name} is a right to a table or view, not to the database")
+            } else {
+                format!("{name} is a right to the database, use ON DATABASE")
+            }));
+        }
+        seen.push(action);
+    }
+    Ok(())
 }
 
 /// The sorted positions of `names`.

@@ -256,6 +256,46 @@ impl RequestedStorage {
     }
 }
 
+/// Options for creating an in-memory materialized view via
+/// [`SqlSession::create_in_memory_view_params`](crate::sql::SqlSession::create_in_memory_view_params)
+/// or [`Database::create_in_memory_view_params`](crate::db::Database::create_in_memory_view_params).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InMemoryViewOptions {
+    pub refresh_mode: ViewRefreshMode,
+    /// `None` uses `exec.in_memory_view_default_limit_bytes`.
+    pub limit_bytes: Option<usize>,
+    /// `None` uses `exec.in_memory_view_default_limit_step_ms`; `Some(0)` disables the limit on
+    /// host sessions (user sessions remain capped by the default).
+    pub limit_step_ms: Option<u32>,
+    /// `false` for `contents = none` (deltas only, no materialized snapshot).
+    pub contents: bool,
+}
+
+impl Default for InMemoryViewOptions {
+    fn default() -> Self {
+        Self {
+            refresh_mode: ViewRefreshMode::Sync,
+            limit_bytes: None,
+            limit_step_ms: None,
+            contents: true,
+        }
+    }
+}
+
+impl From<InMemoryViewOptions> for ViewOptions {
+    fn from(options: InMemoryViewOptions) -> Self {
+        Self {
+            refresh_mode: options.refresh_mode,
+            ttl_secs: None,
+            storage: RequestedStorage::InMemory {
+                limit_bytes: options.limit_bytes,
+                limit_step_ms: options.limit_step_ms,
+                contents: options.contents,
+            },
+        }
+    }
+}
+
 /// How `CREATE MATERIALIZED VIEW` was asked to maintain a view, apart from its query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewOptions {

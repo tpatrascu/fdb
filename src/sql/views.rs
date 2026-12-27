@@ -15,7 +15,7 @@ use crate::sql::binder::{BoundQuery, reject_ordinary_sources};
 use crate::sql::ir::{PlanGraph, RelNode};
 use crate::sql::opt::stats::CatalogStats;
 use crate::sql::types::ColumnMeta;
-use crate::types::{TableId, ViewId};
+use crate::types::{TableId, Value, ViewId};
 use std::collections::BTreeMap;
 
 /// Inspect the SQL output columns of any registered DBSP materialized view.
@@ -34,11 +34,20 @@ pub(crate) struct BoundViewPlan {
 
 impl BoundViewPlan {
     pub fn bind(db: &Database, query: &BoundQuery, options: ViewOptions) -> Result<Self> {
+        Self::bind_with_params(db, query, None, options)
+    }
+
+    pub fn bind_with_params(
+        db: &Database,
+        query: &BoundQuery,
+        params: Option<&[Value]>,
+        options: ViewOptions,
+    ) -> Result<Self> {
         reject_ordinary_sources(query)?;
         let mode = options.refresh_mode;
         let mut tables = BTreeMap::new();
         let mut views = BTreeMap::new();
-        let graph = view_graph(query, None, &CatalogStats(db), |source| {
+        let graph = view_graph(query, params, &CatalogStats(db), |source| {
             match source {
                 RelNode::Scan {
                     table_id,
@@ -110,7 +119,32 @@ pub(crate) fn create_dbsp_materialized_view(
     if_not_exists: bool,
     stats: Option<&AtomicExecutionStats>,
 ) -> Result<()> {
-    let mut plan = BoundViewPlan::bind(db, query, options)?;
+    create_dbsp_materialized_view_with_params(
+        db,
+        caller,
+        name,
+        sql_definition,
+        query,
+        None,
+        options,
+        if_not_exists,
+        stats,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_dbsp_materialized_view_with_params(
+    db: &Database,
+    caller: Option<Caller<'_>>,
+    name: &str,
+    sql_definition: String,
+    query: &BoundQuery,
+    params: Option<&[Value]>,
+    options: ViewOptions,
+    if_not_exists: bool,
+    stats: Option<&AtomicExecutionStats>,
+) -> Result<()> {
+    let mut plan = BoundViewPlan::bind_with_params(db, query, params, options)?;
     plan.creator = caller.map(|caller| {
         let sources = ViewSources::of(plan.tables.keys(), plan.views.keys());
         (caller.rights).view_creator(db, caller.user, &sources)

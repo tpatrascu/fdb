@@ -16,13 +16,23 @@ pub(super) enum CteEntry {
     Reserved { is_self: bool },
 }
 
+/// Declared parameters passed to [`BinderCtx`].
+#[derive(Clone, Copy)]
+pub(super) enum DeclaredParams<'db> {
+    /// Declared types of `$1`, `$2`, ... (`LocalQuery`).
+    Types(&'db [DataType]),
+    /// Concrete values of `$1`, `$2`, ... (`create_in_memory_view_params`). Non-null values supply
+    /// their [`DataType`]; [`Value::Null`] stays untyped like a SQL `NULL` literal.
+    Values(&'db [Value]),
+}
+
 #[doc(hidden)]
 pub struct BinderCtx<'db> {
     db: &'db dyn RelationCatalog,
     pub(super) exts: &'db CteExtensions,
-    /// Types of `$1`, `$2` and so on. `None` if they are not declared, as in the statements of
-    /// `fdb`, which take any parameter and learn its type from the value.
-    pub(super) parameters: Option<&'db [DataType]>,
+    /// Declared parameters for `$1`, `$2`, ... `None` in ordinary `fdb` statements, which learn
+    /// parameter types from values at execution time.
+    pub(super) parameters: Option<DeclaredParams<'db>>,
     pub(super) cte_scopes: Vec<HashMap<String, CteEntry>>,
     #[doc(hidden)]
     pub next_cte_id: u32,

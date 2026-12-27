@@ -5,7 +5,9 @@ use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::error::{EvictionReason, MemoryLimitScope};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
-use crate::page::meta::{RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding};
+use crate::page::meta::{
+    InMemoryViewOptions, RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding,
+};
 use crate::panics::contained;
 use crate::rights::ViewSources;
 use crate::types::UserId;
@@ -157,6 +159,34 @@ impl Database {
             ..refresh_mode.into()
         };
         self.create_view_from_sql(name, sql_query, options)
+    }
+
+    /// Create an in-memory materialized view whose `sql_query` uses positional parameters
+    /// (`$1`, `$2`, ...) bound directly from `params` without formatting values into SQL text.
+    ///
+    /// `sql_query` must be a single query (`SELECT` / `WITH` / `VALUES`). Parameter values are
+    /// lowered into typed IR literals before optimization, preserving `NULL`, `-0.0`, `NaN`,
+    /// arbitrary strings, and raw bytes identically to parameterized `SELECT`.
+    pub fn create_in_memory_view_params(
+        &self,
+        name: &str,
+        sql_query: &str,
+        params: &[Value],
+        options: InMemoryViewOptions,
+    ) -> Result<Arc<MaterializedView>> {
+        let view_options = ViewOptions::from(options);
+        let plan = crate::stack::preparing(self.memory_manager(), || {
+            let query = crate::sql::binder::bind_parameterized_values(self, sql_query, params)?;
+            BoundViewPlan::bind_with_params(self, &query, Some(params), view_options)
+        })?;
+        self.create_materialized_view_from_graph(
+            name,
+            sql_query.trim().trim_end_matches(';').trim().to_string(),
+            plan,
+            view_options,
+            false,
+            None,
+        )
     }
 
     fn create_view_from_sql(
@@ -1182,6 +1212,11 @@ impl Database {
         name: &str,
         if_not_exists: bool,
     ) -> Result<Option<Arc<MaterializedView>>> {
+        if name.is_empty() {
+            return Err(Error::SqlPlan(
+                "materialized view name cannot be empty".into(),
+            ));
+        }
         self.check_no_ordinary_view(name)?;
         if self.table_exists(name) {
             return Err(table_has_name(name));

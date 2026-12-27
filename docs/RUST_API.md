@@ -175,6 +175,7 @@ these locks only for a moment and lets others write while it works.
 | `list_tables` | `(&self) -> Vec<String>` | Sorted list of all table names. |
 | `table_exists` | `(&self, name: &str) -> bool` | Checks whether a table with `name` exists. |
 | `create_index` | `(&self, name: impl Into<String>, table_id: TableId, column_indices: Vec<usize>, unique: bool) -> Result<IndexId>` | Builds a secondary B+ tree index for all rows [while others read and write](INDEXES.md#14-how-an-index-is-built). With `unique == true`, fails if two rows have the same non-null key (`Error::UniqueViolation`), and waits for open transactions that decide about that. So do not call it on the thread that has to end them. `drop_table` and `alter_table_add_column` fail meanwhile (`Error::IndexBeingBuilt`). |
+| `create_index_with_cancel` | `(&self, name: impl Into<String>, table_id: TableId, column_indices: Vec<usize>, unique: bool, cancel: &CancelToken) -> Result<IndexId>` | Like `create_index`, stopping with `Error::Cancelled` soon after `cancel.cancel()`. Returns abandoned pages immediately for small indexes or on the next checkpoint / index build. |
 | `drop_index` | `(&self, name: &str) -> Result<()>` | Removes a secondary index and reclaims its pages. Rejects if any transaction is active or if `IndexDef::is_primary` is `true`. |
 | `index_exists` | `(&self, name: &str) -> bool` | Checks whether an index with `name` exists. |
 | `index_by_name` | `(&self, name: &str) -> Result<IndexDef>` | Returns the `IndexDef` for `name` (`Error::IndexNotFound` if missing). |
@@ -185,6 +186,8 @@ these locks only for a moment and lets others write while it works.
 #### Users and rights ([rights/store.rs](../src/rights/store.rs))
 
 `Database::change_rights(&self, statements: &[&str]) -> Result<()>` runs `CREATE USER`, `DROP USER`, `GRANT` and `REVOKE` statements as one change, see [SQL.md](SQL.md#users-and-rights). If one fails, none applies. Each string holds one statement, and later ones see the effect of earlier ones.
+
+For typed host calls without SQL string assembly, use `Database::apply_rights(&self, statements: &[RightsStatement]) -> Result<()>` or `Database::set_user_grants(&self, user: &str, database_actions: &[Action], grants: &[TableGrantSpec]) -> Result<()>`. `set_user_grants` creates `user` if absent and atomically replaces all of its grants in one durable transaction; any optional `condition` on a `TableGrantSpec` is parsed strictly as a single row predicate expression rather than spliced into SQL. If the resulting rights of `user` are unchanged, its rights stamp and live materialized views are preserved.
 
 ```rust
 db.change_rights(&[
@@ -873,6 +876,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
 | `check_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | The counts or the error of `apply_zset`, without writing. |
+| `create_in_memory_view_params` | `(&self, name: &str, sql_query: &str, params: &[Value], options: InMemoryViewOptions) -> Result<()>` | Create a parameterized in-memory materialized view (`$1`, `$2`, ...) without formatting parameter values into SQL text. Enforces `StatementKind::Schema`, the session's `CancelToken`, and the active user's `CREATE VIEW` and `SELECT` rights. |
 | `open_view_cdc_reader` | `(&self, view: &str) -> Result<ViewReader>` | The changes of a materialized view after the `position()` of the reader, without its rows. Needs the same rights as the next one. Also for a view [without contents](#follow-a-view-without-contents). |
 | `open_view_cdc_reader_with_snapshot` | `(&self, view: &str) -> Result<(ViewReader, ViewRows)>` | The rows of a materialized view and all later changes, with a user only as long as it [reads the same as the creator](#follow-a-view-with-the-rights-of-a-user). |
 | `set_setting` | `(&mut self, name: &str, value: Value) -> Result<()>` | Validate and set a session-scoped setting (`max_recursion_rounds`, `max_recursion_rows`, `random_seed`, `recursive_lazy_build_threshold`, `statement_memory_limit_bytes`, `worker_threads`). |
@@ -928,7 +932,7 @@ session.set_allowed(&[StatementKind::Query, StatementKind::Write, StatementKind:
 | `Write` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, also `apply_zset` and `check_zset` |
 | `Transaction` | `BEGIN`, `COMMIT`, `ROLLBACK` |
 | `Show` | `SHOW`, `DESCRIBE` |
-| `Schema` | `CREATE`, `ALTER TABLE` and `DROP` for tables, views, indexes and triggers, also `CREATE TABLE ... AS` and `SELECT ... INTO` |
+| `Schema` | `CREATE`, `ALTER TABLE` and `DROP` for tables, views, indexes and triggers, also `CREATE TABLE ... AS`, `SELECT ... INTO`, and `create_in_memory_view_params` |
 | `Admin` | `SET`, `RESET`, `GRANT`, `REVOKE`, `CREATE USER`, `DROP USER`, everything that configures the CDC log or the life of a view, `VACUUM`, `CHECKPOINT` |
 
 - **`EXPLAIN` has the kind of the statement that it explains.** `PreparedStatement::kind` returns the kind.
@@ -1418,6 +1422,7 @@ committed snapshot, and arms logical delta recording.
 | --- | --- | --- |
 | `create_materialized_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode) -> Result<Arc<MaterializedView>>` | Parse, optimize, validate, seed, save, and register a spine-backed DBSP materialized view (`Sync` or `Async`). Durable when it returns. |
 | `create_in_memory_view` | `(&self, name: &str, sql_query: &str, refresh_mode: ViewRefreshMode, limit_bytes: Option<usize>) -> Result<Arc<MaterializedView>>` | Like `create_materialized_view`, but the view lives in RAM only and is gone when the database closes. `None` uses the configured default limit. The default time limit applies as well. See [In-memory views](SQL.md#in-memory-views). |
+| `create_in_memory_view_params` | `(&self, name: &str, sql_query: &str, params: &[Value], options: InMemoryViewOptions) -> Result<Arc<MaterializedView>>` | Like `create_in_memory_view`, binding positional parameters (`$1`, `$2`, ...) directly from `params` into the view IR without SQL literal serialization, configured via `InMemoryViewOptions`. |
 | `view_memory_stats` | `(&self, name: &str) -> Result<ViewMemoryStats>` | `limit_bytes`, `used_bytes`, `peak_bytes`, `state_bytes`, `runs` and `evicted_at` of an in-memory view, `user_pool` (`ViewPoolStats`) if it shares a pool with the other views of its user, and `last_step` and `slowest_step`, its computing time per commit if it has a time limit. Fails with `Error::SqlPlan` for other views. |
 | `set_view_ttl` | `(&self, name: &str, ttl: Option<Duration>) -> Result<()>` | Delete `name` once it has not been used for `ttl` (whole seconds). `None` keeps it. **Expiry deletes the definition too**, and reopening the database starts the TTL again. See [Delete unused views](SQL.md#delete-unused-views). |
 | `view_ttl` | `(&self, name: &str) -> Result<Option<ViewTtl>>` | The `ttl` of `name` and how long it has been `idle`, or `None` if it never expires. Asking is not a use. |

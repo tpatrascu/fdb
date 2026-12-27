@@ -39,6 +39,7 @@ use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::{ExecutionStats, stop};
 use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
+use crate::page::meta::{InMemoryViewOptions, ViewOptions};
 use crate::rights::{
     Call, Caller, LastOriginalError, NamedUser, Rights, UserErrors, recording_creators,
 };
@@ -732,6 +733,66 @@ impl SqlSession {
                 Err(err)
             }
         }
+    }
+
+    /// Create an in-memory materialized view whose `sql_query` uses positional parameters
+    /// (`$1`, `$2`, ...) bound directly from `params` without formatting values into SQL text.
+    ///
+    /// Enforces [`StatementKind::Schema`], the session's [`CancelToken`], and the active user's
+    /// `CREATE VIEW` and table/column/row `SELECT` rights just like SQL
+    /// `CREATE MATERIALIZED VIEW ... IN MEMORY`. `sql_query` must be a single query (`SELECT` /
+    /// `WITH` / `VALUES`), and cannot run inside an open transaction.
+    pub fn create_in_memory_view_params(
+        &self,
+        name: &str,
+        sql_query: &str,
+        params: &[Value],
+        options: InMemoryViewOptions,
+    ) -> Result<()> {
+        self.clear_last_original_error();
+        let call = Cell::new(Call::Binding);
+        let result = Self::cancellable(self.cancel.as_ref(), || {
+            stop::check()?;
+            self.allowed.check(StatementKind::Schema)?;
+            if self.active_txn.is_some() {
+                return Err(Error::SqlExec(
+                    "CREATE MATERIALIZED VIEW cannot run inside a transaction".into(),
+                ));
+            }
+            let rights = self.rights()?;
+            let caller = rights.as_ref().map(caller);
+            if let Some(caller) = &caller {
+                caller.check_create_view()?;
+            }
+            let catalog = temp_store::SessionCatalog {
+                db: &self.db,
+                temp: self.visible_temp().map(Arc::as_ref),
+                multiway_join: self.settings.multiway_join(),
+                view_boundaries: self.view_boundaries || caller.is_some(),
+                caller,
+                allowed: self.allowed,
+                read_ts: None,
+            };
+            let query = crate::stack::preparing(self.db.memory_manager(), || {
+                binder::bind_parameterized_values(&catalog, sql_query, params)
+            })?;
+            stop::check()?;
+            call.set(Call::Statement);
+            let view_options = ViewOptions::from(options);
+            let sql_definition = sql_query.trim().trim_end_matches(';').trim().to_string();
+            views::create_dbsp_materialized_view_with_params(
+                &self.db,
+                caller,
+                name,
+                sql_definition,
+                &query,
+                Some(params),
+                view_options,
+                false,
+                None,
+            )
+        });
+        self.returned(result, call.get())
     }
 
     /// Follow the materialized view `view`: its rows at one commit, and a reader for the changes of

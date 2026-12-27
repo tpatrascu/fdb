@@ -75,15 +75,18 @@ struct Lowerer<'a> {
 
 impl Lowerer<'_> {
     fn lower_param(&self, index: usize, data_type: Option<DataType>) -> Result<MirExpr> {
-        let (Some(values), Some(target)) = (self.values, data_type) else {
+        let Some(values) = self.values else {
             return Ok(MirExpr::Param { index, data_type });
         };
         let value = (values.get(index))
             .ok_or_else(|| Error::SqlPlan(format!("missing SQL parameter ${}", index + 1)))?;
-        Ok(MirExpr::Cast {
-            expr: Box::new(MirExpr::Literal(value.clone())),
-            target,
-        })
+        match data_type {
+            Some(target) => Ok(MirExpr::Cast {
+                expr: Box::new(MirExpr::Literal(value.clone())),
+                target,
+            }),
+            None => Ok(MirExpr::Literal(value.clone())),
+        }
     }
 
     fn lower_tail(

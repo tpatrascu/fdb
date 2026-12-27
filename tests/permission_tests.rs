@@ -524,3 +524,210 @@ fn a_slot_for_all_tables_does_not_see_users_and_rights() {
     assert_eq!(batches.len(), 1, "{batches:?}");
     assert_eq!(batches[0].entries.len(), 1, "{batches:?}");
 }
+
+/// FI-34b: `Database::apply_rights` and `Database::set_user_grants` manage users/rights without
+/// SQL string assembly, preserve live views when grants are unchanged, revoke them on change,
+/// and reject adversarial condition payloads safely on a normal thread stack.
+#[test]
+fn structured_rights_api_and_set_user_grants() {
+    use fdb::{Action, Error, RightsStatement, SqlResult, SqlSession, TableGrantSpec, Value};
+    use std::sync::Arc;
+
+    let mut db = TestDb::new("fi34b_structured_rights");
+    db.sql(
+        "CREATE TABLE items (id BIGINT PRIMARY KEY, space BIGINT, secret VARCHAR, body VARCHAR);
+         INSERT INTO items VALUES (1, 7, 's1', 'b1'), (2, 8, 's2', 'b2'), (3, 7, 's3', 'b3');",
+    );
+
+    // `apply_rights` rejects malformed structured statements atomically.
+    for bad in [
+        RightsStatement::CreateUser(String::new()),
+        RightsStatement::Grant {
+            actions: vec![],
+            relation: Some("items".into()),
+            user: "app".into(),
+            condition: None,
+        },
+        RightsStatement::Grant {
+            actions: vec![(Action::Select, None)],
+            relation: None,
+            user: "app".into(),
+            condition: None,
+        },
+        RightsStatement::Grant {
+            actions: vec![(Action::CreateView, None)],
+            relation: Some("items".into()),
+            user: "app".into(),
+            condition: None,
+        },
+        RightsStatement::Grant {
+            actions: vec![(Action::Delete, Some(vec!["id".into()]))],
+            relation: Some("items".into()),
+            user: "app".into(),
+            condition: None,
+        },
+        RightsStatement::Grant {
+            actions: vec![(Action::Select, Some(vec![]))],
+            relation: Some("items".into()),
+            user: "app".into(),
+            condition: None,
+        },
+        RightsStatement::Grant {
+            actions: vec![(Action::CreateView, None)],
+            relation: None,
+            user: "app".into(),
+            condition: Some("true".into()),
+        },
+        RightsStatement::Revoke {
+            actions: vec![],
+            relation: Some("items".into()),
+            user: "app".into(),
+        },
+    ] {
+        let err = db
+            .apply_rights(&[RightsStatement::CreateUser("app".into()), bad.clone()])
+            .unwrap_err();
+        assert!(matches!(err, Error::SqlPlan(_)), "{bad:?} -> {err:?}");
+        assert!(show(&db, "SHOW USERS").is_empty(), "{bad:?}");
+    }
+
+    // `set_user_grants` creates the user if absent and sets database + relation grants atomically,
+    // supporting multiple `TableGrantSpec`s for distinct actions on the same table.
+    let initial_grants = vec![
+        TableGrantSpec {
+            relation: "items".into(),
+            actions: vec![(Action::Select, Some(vec!["id".into(), "body".into()]))],
+            condition: Some("space = 7".into()),
+        },
+        TableGrantSpec {
+            relation: "items".into(),
+            actions: vec![(Action::Update, Some(vec!["body".into()]))],
+            condition: Some("space = 7 AND id > 1".into()),
+        },
+    ];
+    db.set_user_grants("app", &[Action::CreateView], &initial_grants)
+        .unwrap();
+
+    // User sees only allowed columns/rows and can create an in-memory view.
+    {
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session.set_user(Some("app")).unwrap();
+        let res = session
+            .execute("SELECT id, body FROM items ORDER BY id")
+            .unwrap();
+        assert_eq!(
+            res,
+            SqlResult::Query {
+                columns: vec![
+                    fdb::ColumnMeta::new("id", fdb::DataType::Int64, false),
+                    fdb::ColumnMeta::new("body", fdb::DataType::VarChar, true),
+                ],
+                rows: vec![
+                    vec![Value::Int64(1), Value::VarChar("b1".into())],
+                    vec![Value::Int64(3), Value::VarChar("b3".into())],
+                ],
+            }
+        );
+        assert!(matches!(
+            session.execute("SELECT secret FROM items").unwrap_err(),
+            Error::SqlPlan(_)
+        ));
+        session
+            .execute("CREATE MATERIALIZED VIEW app_v IN MEMORY AS SELECT id, body FROM items")
+            .unwrap();
+    }
+
+    // Re-applying identical grants preserves the user's RightsStamp and live view.
+    let (mut reader, _rows) = {
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.set_user(Some("app")).unwrap();
+        s.open_view_cdc_reader_with_snapshot("app_v").unwrap()
+    };
+    db.set_user_grants("app", &[Action::CreateView], &initial_grants)
+        .unwrap();
+    assert!(
+        db.get_view("app_v").is_some(),
+        "unchanged grants must keep live view"
+    );
+    assert!(reader.next_batch().unwrap().is_none());
+
+    // Duplicate (relation, action) across specs is rejected without modifying existing rights.
+    let dup = vec![
+        TableGrantSpec {
+            relation: "items".into(),
+            actions: vec![(Action::Select, None)],
+            condition: None,
+        },
+        TableGrantSpec {
+            relation: "items".into(),
+            actions: vec![(Action::Select, None)],
+            condition: Some("space = 8".into()),
+        },
+    ];
+    assert!(db.set_user_grants("app", &[], &dup).is_err());
+    assert!(db.get_view("app_v").is_some());
+
+    // Adversarial SQL injection payloads and deeply nested parentheses fail cleanly on a 2 MiB
+    // thread stack without touching the database or existing grants.
+    let db_for_thread = Arc::clone(&db);
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let deep = format!("{}space = 7{}", "(".repeat(500), ")".repeat(500));
+            for payload in [
+                "true; DROP TABLE items",
+                "true) TO other",
+                "true UNION SELECT 1",
+                "1 / space = 1",
+                deep.as_str(),
+            ] {
+                let bad_spec = vec![TableGrantSpec {
+                    relation: "items".into(),
+                    actions: vec![(Action::Select, None)],
+                    condition: Some(payload.to_string()),
+                }];
+                assert!(
+                    db_for_thread
+                        .set_user_grants("app", &[], &bad_spec)
+                        .is_err(),
+                    "payload should have been rejected: {payload}"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(db.table_exists("items"));
+    assert!(db.get_view("app_v").is_some());
+
+    // Changing the read condition atomically replaces grants and revokes the affected live view.
+    let updated_grants = vec![TableGrantSpec {
+        relation: "items".into(),
+        actions: vec![(Action::Select, Some(vec!["id".into(), "body".into()]))],
+        condition: Some("space = 8".into()),
+    }];
+    db.set_user_grants("app", &[], &updated_grants).unwrap();
+    assert!(db.get_view("app_v").is_none());
+    assert!(matches!(
+        reader.next_batch().err(),
+        Some(Error::RightsChanged(_))
+    ));
+    drop(_rows);
+    drop(reader);
+
+    // Verify durability across reopen and `apply_rights` cleanup.
+    db.reopen();
+    assert_eq!(show(&db, "SHOW USERS"), ["app"]);
+    assert_eq!(grants(&db), ["app|SELECT|items|id, body|space = 8|-"]);
+
+    db.apply_rights(&[
+        RightsStatement::Revoke {
+            actions: vec![Action::Select],
+            relation: Some("items".into()),
+            user: "app".into(),
+        },
+        RightsStatement::DropUser("app".into()),
+    ])
+    .unwrap();
+    assert!(show(&db, "SHOW USERS").is_empty());
+}

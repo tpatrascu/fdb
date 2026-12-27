@@ -110,6 +110,7 @@ impl Database {
         column_indices: Vec<usize>,
         unique: bool,
     ) -> Result<IndexId> {
+        stop::check()?;
         // Otherwise builds that are cancelled again and again would take more and more pages.
         self.free_abandoned_index_builds()?;
         let build = IndexBuild::register(self, name.into(), table_id, column_indices, unique)?;
@@ -118,6 +119,25 @@ impl Database {
             build.check()?;
         }
         build.publish()
+    }
+
+    /// Like [`Self::create_index`], stopping with [`Error::Cancelled`] soon after
+    /// [`CancelToken::cancel`](crate::sql::CancelToken::cancel) is called.
+    ///
+    /// A cancelled build leaves the table unchanged and returns its pages immediately when the
+    /// index is small, or during the next checkpoint or index build. Once the catalog entry is
+    /// being logged, the build finishes and succeeds.
+    pub fn create_index_with_cancel(
+        &self,
+        name: impl Into<String>,
+        table_id: TableId,
+        column_indices: Vec<usize>,
+        unique: bool,
+        cancel: &crate::sql::CancelToken,
+    ) -> Result<IndexId> {
+        stop::cancellable(Some(cancel.cancellation()), || {
+            self.create_index(name, table_id, column_indices, unique)
+        })
     }
 
     /// Fail with [`Error::IndexBeingBuilt`] if an index of the table is not finished. Call with

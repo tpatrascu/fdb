@@ -473,8 +473,8 @@ fn bind_literal_value_hir(v: &AstValue) -> Result<HirExpr> {
     }
 }
 
-/// `declared` has the types of all parameters, if they are known.
-fn bind_parameter(name: &str, declared: Option<&[DataType]>) -> Result<HirExpr> {
+/// `declared` describes `$1`, `$2`, ... when their types or values are known at bind time.
+fn bind_parameter(name: &str, declared: Option<DeclaredParams<'_>>) -> Result<HirExpr> {
     let number = name.strip_prefix('$').ok_or_else(|| {
         Error::SqlParse(format!(
             "use PostgreSQL positional parameters ($1, $2, ...), got '{name}'"
@@ -485,12 +485,18 @@ fn bind_parameter(name: &str, declared: Option<&[DataType]>) -> Result<HirExpr> 
         .ok_or_else(|| Error::SqlParse(format!("invalid parameter placeholder '{name}'")))?;
     let data_type = match declared {
         None => None,
-        Some(types) => Some(*types.get(index).ok_or_else(|| {
+        Some(DeclaredParams::Types(types)) => Some(*types.get(index).ok_or_else(|| {
             Error::SqlPlan(format!(
                 "parameter {name} is not declared, the number of declared ones is {}",
                 types.len()
             ))
         })?),
+        Some(DeclaredParams::Values(values)) => {
+            let value = values
+                .get(index)
+                .ok_or_else(|| Error::SqlPlan(format!("missing SQL parameter ${}", index + 1)))?;
+            value_data_type(value)
+        }
     };
     Ok(HirExpr::Param { index, data_type })
 }

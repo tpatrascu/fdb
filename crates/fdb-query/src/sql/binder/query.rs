@@ -1595,10 +1595,12 @@ fn bind_query_body_and_tail(
 }
 
 /// Bind the expression of a `LIMIT` or `OFFSET`. Its value is checked when the query runs, but if it
-/// depends on a declared parameter, its type is known already.
+/// depends on a declared parameter type, its type is known already.
 fn bind_row_count(ctx: &mut BinderCtx<'_>, count: &AstExpr, label: &str) -> Result<HirExpr> {
     let bound = bind_hir_expr(ctx, count, &Scope::empty(), &[], ExprFlags::SCALAR_ONLY)?;
-    if ctx.parameters.is_some() && bound.to_bound_expr()?.has_params() {
+    if matches!(ctx.parameters, Some(DeclaredParams::Types(_)))
+        && bound.to_bound_expr()?.has_params()
+    {
         let data_type = bound.inferred_type();
         if !data_type.is_some_and(is_bitwise_integer) {
             return Err(Error::SqlPlan(format!(

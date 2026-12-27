@@ -1363,3 +1363,539 @@ fn per_table_delta_buffering_opt_in_and_default_behavior() {
 
     drop(db);
 }
+
+/// FI-34c: `create_in_memory_view_params` on `SqlSession` and `Database` enforces rights,
+/// cancellation, allowed statement kinds, `contents = false`, and matches parameterized `SELECT`
+/// across all `Value` types including `NULL`, `-0.0`, `NaN`, `-NaN`, `+/-Infinity`, quotes,
+/// comments, semicolons, NUL bytes, invalid UTF-8 `VarBytes`, `Timestamp`, and `List`.
+#[test]
+fn parameterized_in_memory_views_rights_and_differential_semantics() {
+    use fdb::{
+        Action, CancelToken, ColumnDef, DataType, InMemoryViewOptions, OrdValue, ScalarType,
+        StatementKind, TableGrantSpec, Value,
+    };
+    use std::num::NonZeroU8;
+    let d1 = NonZeroU8::new(1).unwrap();
+
+    let dir = TestDir::new("fi34c_param_views");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        always_buffer_logical_deltas: true,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&*dir, cfg).unwrap());
+
+    let tid = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("space", DataType::Int64, false),
+                ColumnDef::new("b", DataType::Bool, true),
+                ColumnDef::new("i32", DataType::Int32, true),
+                ColumnDef::new("i64", DataType::Int64, true),
+                ColumnDef::new("u64", DataType::UInt64, true),
+                ColumnDef::new("f32", DataType::Float32, true),
+                ColumnDef::new("f64", DataType::Float64, true),
+                ColumnDef::new("ts", DataType::Timestamp, true),
+                ColumnDef::new("s", DataType::VarChar, true),
+                ColumnDef::new("bin", DataType::VarBytes, true),
+                ColumnDef::new(
+                    "arr",
+                    DataType::List {
+                        elem: ScalarType::Int64,
+                        depth: d1,
+                    },
+                    true,
+                ),
+            ],
+        )
+        .unwrap();
+
+    // Seed diverse rows including edge-case floats, quotes, NUL bytes, invalid UTF-8, and NULLs.
+    let seed_rows: Vec<Vec<Value>> = vec![
+        vec![
+            Value::Int64(1),
+            Value::Int64(7),
+            Value::Bool(true),
+            Value::Int32(-10),
+            Value::Int64(100),
+            Value::UInt64(u64::MAX),
+            Value::Float32(1.5),
+            Value::Float64(0.0),
+            Value::Timestamp(1_700_000_000_000_000),
+            Value::VarChar("plain".into()),
+            Value::VarBytes(vec![0xff, 0x00, 0xfe]),
+            Value::List {
+                elem: ScalarType::Int64,
+                depth: d1,
+                values: vec![Value::Int64(1), Value::Int64(2)],
+            },
+        ],
+        vec![
+            Value::Int64(2),
+            Value::Int64(7),
+            Value::Bool(false),
+            Value::Int32(0),
+            Value::Int64(-200),
+            Value::UInt64(0),
+            Value::Float32(-0.0),
+            Value::Float64(-0.0),
+            Value::Timestamp(0),
+            Value::VarChar("a''b\\'c--/*; DROP TABLE t;\0end".into()),
+            Value::VarBytes(vec![0x80, 0x81, 0x00]),
+            Value::List {
+                elem: ScalarType::Int64,
+                depth: d1,
+                values: vec![],
+            },
+        ],
+        vec![
+            Value::Int64(3),
+            Value::Int64(8),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Float32(f32::NAN),
+            Value::Float64(f64::NAN),
+            Value::Timestamp(-1_000_000),
+            Value::VarChar("'; SELECT 1; --".into()),
+            Value::VarBytes(vec![]),
+            Value::Null,
+        ],
+        vec![
+            Value::Int64(4),
+            Value::Int64(7),
+            Value::Bool(true),
+            Value::Int32(42),
+            Value::Int64(42),
+            Value::UInt64(42),
+            Value::Float32(f32::INFINITY),
+            Value::Float64(f64::NEG_INFINITY),
+            Value::Timestamp(i64::MAX / 2),
+            Value::Null,
+            Value::Null,
+            Value::List {
+                elem: ScalarType::Int64,
+                depth: d1,
+                values: vec![Value::Int64(9)],
+            },
+        ],
+    ];
+    {
+        let mut txn = db.begin_txn();
+        for row in &seed_rows {
+            txn.insert(tid, row.clone()).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // --- Validation, allowed kinds, open-txn, and cancellation checks ---
+    let mut host = SqlSession::new(Arc::clone(&db));
+    let default_opts = InMemoryViewOptions::default();
+
+    assert!(matches!(
+        host.create_in_memory_view_params("", "SELECT id FROM t", &[], default_opts),
+        Err(Error::SqlPlan(_))
+    ));
+    assert!(matches!(
+        host.create_in_memory_view_params(
+            "bad_multi",
+            "SELECT id FROM t; DROP TABLE t",
+            &[],
+            default_opts
+        ),
+        Err(Error::SqlParse(_))
+    ));
+    assert!(matches!(
+        host.create_in_memory_view_params("bad_ddl", "DROP TABLE t", &[], default_opts),
+        Err(Error::SqlPlan(_))
+    ));
+    assert!(matches!(
+        host.create_in_memory_view_params(
+            "bad_missing_param",
+            "SELECT id FROM t WHERE id = $2",
+            &[Value::Int64(1)],
+            default_opts
+        ),
+        Err(Error::SqlPlan(_))
+    ));
+
+    // Disallowed StatementKind::Schema fails cleanly.
+    host.set_allowed(&[StatementKind::Query]);
+    assert!(matches!(
+        host.create_in_memory_view_params("blocked_kind", "SELECT id FROM t", &[], default_opts),
+        Err(Error::StatementNotAllowed(StatementKind::Schema))
+    ));
+    host.set_allowed(&StatementKind::ALL);
+
+    // Open transaction fails cleanly.
+    host.execute("BEGIN").unwrap();
+    assert!(matches!(
+        host.create_in_memory_view_params("in_txn_v", "SELECT id FROM t", &[], default_opts),
+        Err(Error::SqlExec(_))
+    ));
+    host.execute("ROLLBACK").unwrap();
+
+    // Cancelled token fails cleanly.
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    host.set_cancel_token(Some(cancel));
+    assert!(matches!(
+        host.create_in_memory_view_params("cancelled_v", "SELECT id FROM t", &[], default_opts),
+        Err(Error::Cancelled)
+    ));
+    host.set_cancel_token(None);
+
+    // --- User rights enforcement, row filters, contents = false, and revocation ---
+    db.set_user_grants("no_view", &[], &[]).unwrap();
+    let mut user_sess = SqlSession::new(Arc::clone(&db));
+    user_sess.set_user(Some("no_view")).unwrap();
+    assert!(matches!(
+        user_sess.create_in_memory_view_params(
+            "u_denied",
+            "SELECT id FROM nonexistent_secret_table WHERE id = $1",
+            &[Value::Int64(1)],
+            default_opts
+        ),
+        Err(Error::AccessDenied { .. })
+    ));
+
+    db.set_user_grants(
+        "app",
+        &[Action::CreateView],
+        &[TableGrantSpec {
+            relation: "t".into(),
+            actions: vec![(Action::Select, Some(vec!["id".into(), "s".into()]))],
+            condition: Some("space = 7".into()),
+        }],
+    )
+    .unwrap();
+    user_sess.set_user(Some("app")).unwrap();
+    // Hidden column rejected.
+    assert!(
+        user_sess
+            .create_in_memory_view_params(
+                "u_hidden_col",
+                "SELECT id, space FROM t WHERE id = $1",
+                &[Value::Int64(1)],
+                default_opts
+            )
+            .is_err()
+    );
+    // Allowed columns with adversarial string param + row filter enforced.
+    let needle = Value::VarChar("a''b\\'c--/*; DROP TABLE t;\0end".into());
+    user_sess
+        .create_in_memory_view_params(
+            "u_filtered",
+            "SELECT id, s FROM t WHERE s = $1",
+            std::slice::from_ref(&needle),
+            default_opts,
+        )
+        .unwrap();
+    match user_sess
+        .execute("SELECT id, s FROM u_filtered ORDER BY id")
+        .unwrap()
+    {
+        fdb::SqlResult::Query { rows, .. } => {
+            assert_eq!(rows, vec![vec![Value::Int64(2), needle.clone()]]);
+        }
+        other => panic!("expected query, got {other:?}"),
+    }
+
+    // `contents = false` works with parameters and streams deltas on matching commits.
+    user_sess
+        .create_in_memory_view_params(
+            "u_nocontents",
+            "SELECT id, s FROM t WHERE s = $1",
+            &[Value::VarChar("plain".into())],
+            InMemoryViewOptions {
+                contents: false,
+                ..default_opts
+            },
+        )
+        .unwrap();
+    let mut delta_reader = user_sess.open_view_cdc_reader("u_nocontents").unwrap();
+    {
+        let mut txn = db.begin_txn();
+        txn.insert(
+            tid,
+            vec![
+                Value::Int64(5),
+                Value::Int64(7),
+                Value::Bool(true),
+                Value::Int32(5),
+                Value::Int64(5),
+                Value::UInt64(5),
+                Value::Float32(5.0),
+                Value::Float64(5.0),
+                Value::Timestamp(5),
+                Value::VarChar("plain".into()),
+                Value::VarBytes(vec![1]),
+                Value::Null,
+            ],
+        )
+        .unwrap();
+        // space = 8 is hidden by user's grant -> must NOT appear in `u_nocontents`.
+        txn.insert(
+            tid,
+            vec![
+                Value::Int64(6),
+                Value::Int64(8),
+                Value::Bool(true),
+                Value::Int32(6),
+                Value::Int64(6),
+                Value::UInt64(6),
+                Value::Float32(6.0),
+                Value::Float64(6.0),
+                Value::Timestamp(6),
+                Value::VarChar("plain".into()),
+                Value::VarBytes(vec![2]),
+                Value::Null,
+            ],
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    let mut change = delta_reader.next_batch().unwrap().expect("expected delta");
+    let mut delta_rows = Vec::new();
+    while let Some(batch) = change.rows.next_batch().unwrap() {
+        batch.append_rows(&mut delta_rows).unwrap();
+    }
+    assert_eq!(
+        delta_rows,
+        vec![vec![Value::Int64(5), Value::VarChar("plain".into())]]
+    );
+    drop(change);
+    // Revoking user's read grant drops both views.
+    db.set_user_grants("app", &[Action::CreateView], &[])
+        .unwrap();
+    assert!(db.get_view("u_filtered").is_none());
+    assert!(db.get_view("u_nocontents").is_none());
+    assert!(matches!(
+        delta_reader.next_batch().err(),
+        Some(Error::RightsChanged(_))
+    ));
+    drop(delta_reader);
+    drop(user_sess);
+
+    // --- Differential test across all Value types (snapshot + incremental mutations) ---
+    let normalize = |mut rs: Vec<Vec<Value>>| -> Vec<Vec<OrdValue>> {
+        let mut out: Vec<Vec<OrdValue>> = rs
+            .drain(..)
+            .map(|r| r.into_iter().map(OrdValue).collect())
+            .collect();
+        out.sort();
+        out
+    };
+    let run_select = |sess: &mut SqlSession, sql: &str, params: &[Value]| -> Vec<Vec<OrdValue>> {
+        match sess.execute_params(sql, params).unwrap() {
+            fdb::SqlResult::Query { rows, .. } => normalize(rows),
+            other => panic!("expected query, got {other:?}"),
+        }
+    };
+
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        ("SELECT id, s FROM t WHERE b = $1", vec![Value::Bool(true)]),
+        ("SELECT id, s FROM t WHERE b = $1", vec![Value::Null]),
+        (
+            "SELECT id, i32 FROM t WHERE i32 >= $1",
+            vec![Value::Int32(-10)],
+        ),
+        (
+            "SELECT id, i64 FROM t WHERE i64 = $1 OR i64 = $2",
+            vec![Value::Int64(100), Value::Int64(-200)],
+        ),
+        (
+            "SELECT id, u64 FROM t WHERE u64 = $1",
+            vec![Value::UInt64(u64::MAX)],
+        ),
+        (
+            "SELECT id, f32 FROM t WHERE f32 = $1",
+            vec![Value::Float32(-0.0)],
+        ),
+        (
+            "SELECT id, f64 FROM t WHERE f64 = $1",
+            vec![Value::Float64(-0.0)],
+        ),
+        (
+            "SELECT id, f64 FROM t WHERE f64 = $1",
+            vec![Value::Float64(f64::NAN)],
+        ),
+        (
+            "SELECT id, f64 FROM t WHERE f64 = $1",
+            vec![Value::Float64(-f64::NAN)],
+        ),
+        (
+            "SELECT id, f64 FROM t WHERE f64 = $1",
+            vec![Value::Float64(f64::INFINITY)],
+        ),
+        (
+            "SELECT id, f64 FROM t WHERE f64 = $1",
+            vec![Value::Float64(f64::NEG_INFINITY)],
+        ),
+        (
+            "SELECT id, ts FROM t WHERE ts >= $1",
+            vec![Value::Timestamp(0)],
+        ),
+        (
+            "SELECT id, s FROM t WHERE s = $1",
+            vec![Value::VarChar("a''b\\'c--/*; DROP TABLE t;\0end".into())],
+        ),
+        (
+            "SELECT id, s FROM t WHERE s = $1",
+            vec![Value::VarChar("'; SELECT 1; --".into())],
+        ),
+        (
+            "SELECT id, bin FROM t WHERE bin = $1",
+            vec![Value::VarBytes(vec![0xff, 0x00, 0xfe])],
+        ),
+        (
+            "SELECT id, bin FROM t WHERE bin = $1",
+            vec![Value::VarBytes(vec![0x80, 0x81, 0x00])],
+        ),
+        (
+            "SELECT id, COALESCE(arr, $1) FROM t WHERE id <= $2",
+            vec![
+                Value::List {
+                    elem: ScalarType::Int64,
+                    depth: d1,
+                    values: vec![Value::Int64(1), Value::Int64(2)],
+                },
+                Value::Int64(10_000),
+            ],
+        ),
+        (
+            "SELECT space, COUNT(*), SUM(i64) FROM t WHERE ($1 IS NULL OR s = $1) AND id >= $2 GROUP BY space",
+            vec![Value::Null, Value::Int64(1)],
+        ),
+        (
+            "SELECT id, COALESCE($1, s) FROM t WHERE id <= $2",
+            vec![Value::Null, Value::Int64(4)],
+        ),
+        (
+            "SELECT id, COALESCE($1, s) FROM t WHERE id <= $2",
+            vec![Value::VarChar("override's".into()), Value::Int64(4)],
+        ),
+        (
+            "SELECT id FROM t ORDER BY id DESC LIMIT $1",
+            vec![Value::Int64(2)],
+        ),
+    ];
+
+    let mut view_names = Vec::new();
+    for (i, (sql, params)) in cases.iter().enumerate() {
+        let name = format!("pv_{i}");
+        let view = db
+            .create_in_memory_view_params(&name, sql, params, default_opts)
+            .unwrap_or_else(|e| panic!("case {i} ({sql}) failed: {e:?}"));
+        let got = normalize(view.materialize_rows().unwrap());
+        let expected = run_select(&mut host, sql, params);
+        assert_eq!(
+            got, expected,
+            "initial snapshot mismatch on case {i}: {sql}"
+        );
+        view_names.push(name);
+    }
+
+    // Apply random mutations (inserts, updates, deletes) and verify every parameterized view stays
+    // 100% identical to parameterized `SELECT`.
+    let mut seed: u64 = 0x5eed_cafe_1234_5678;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let special_f64 = [
+        0.0,
+        -0.0,
+        1.5,
+        f64::NAN,
+        -f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let special_str = [
+        "plain",
+        "a''b\\'c--/*; DROP TABLE t;\0end",
+        "'; SELECT 1; --",
+        "other",
+    ];
+    let special_bytes: [&[u8]; 3] = [&[0xff, 0x00, 0xfe], &[0x80, 0x81, 0x00], &[]];
+
+    let mut next_id = 100i64;
+    for _round in 0..40 {
+        let mut txn = db.begin_txn();
+        for _ in 0..4 {
+            let r = next_u64();
+            let id = next_id;
+            next_id += 1;
+            let row = vec![
+                Value::Int64(id),
+                Value::Int64((r % 3) as i64 + 7),
+                if r % 5 == 0 {
+                    Value::Null
+                } else {
+                    Value::Bool(r % 2 == 0)
+                },
+                if r % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int32(((r % 100) as i32) - 50)
+                },
+                if r % 7 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(((r % 5) as i64 - 2) * 100)
+                },
+                if r % 7 == 0 {
+                    Value::Null
+                } else {
+                    if r % 3 == 0 {
+                        Value::UInt64(u64::MAX)
+                    } else {
+                        Value::UInt64(r % 50)
+                    }
+                },
+                Value::Float32(special_f64[(r as usize) % special_f64.len()] as f32),
+                Value::Float64(special_f64[((r >> 4) as usize) % special_f64.len()]),
+                Value::Timestamp(((r % 5) as i64 - 2) * 1_000_000),
+                if r % 6 == 0 {
+                    Value::Null
+                } else {
+                    Value::VarChar(special_str[((r >> 8) as usize) % special_str.len()].into())
+                },
+                Value::VarBytes(special_bytes[((r >> 12) as usize) % special_bytes.len()].to_vec()),
+                if r % 4 == 0 {
+                    Value::List {
+                        elem: ScalarType::Int64,
+                        depth: d1,
+                        values: vec![Value::Int64(1), Value::Int64(2)],
+                    }
+                } else {
+                    Value::Null
+                },
+            ];
+            txn.insert(tid, row).unwrap();
+        }
+        txn.commit().unwrap();
+        // Delete one existing row via SQL occasionally.
+        if next_u64() % 3 == 0 {
+            let del_id = 100 + (next_u64() % ((next_id - 100).max(1) as u64)) as i64;
+            host.execute_params("DELETE FROM t WHERE id = $1", &[Value::Int64(del_id)])
+                .unwrap();
+        }
+    }
+
+    for (i, ((sql, params), name)) in cases.iter().zip(&view_names).enumerate() {
+        let view = db.get_view(name).unwrap();
+        let got = normalize(view.materialize_rows().unwrap());
+        let expected = run_select(&mut host, sql, params);
+        assert_eq!(got, expected, "post-mutation mismatch on case {i}: {sql}");
+    }
+
+    drop(host);
+    drop(db);
+}

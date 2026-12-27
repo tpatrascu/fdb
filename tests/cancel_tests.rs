@@ -1336,3 +1336,127 @@ fn cancelled_session_stream_never_ends_with_partial_none() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FI-34a: `Database::create_index_with_cancel` stops promptly on pre-cancelled and concurrently
+/// cancelled tokens, leaving the table intact and reclaiming pages cleanly on checkpoint.
+#[test]
+fn create_index_with_cancel_stops_and_reclaims_cleanly() {
+    use fdb::{ColumnDef, DataType, Value};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = new_dir("fi34a_create_index_cancel");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let tid = db
+        .create_table(
+            "big",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("k", DataType::Int64, false),
+                ColumnDef::new("v", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+
+    // Pre-cancelled token fails immediately without creating the index.
+    let pre = CancelToken::new();
+    pre.cancel();
+    let err = db
+        .create_index_with_cancel("idx_pre", tid, vec![1], false, &pre)
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(!db.index_exists("idx_pre"));
+
+    // Populate enough rows so an index build takes measurable time.
+    let total_rows = 40_000i64;
+    for chunk in 0..40 {
+        let mut txn = db.begin_txn();
+        for i in 0..1_000i64 {
+            let id = chunk * 1_000 + i;
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int64(id),
+                    Value::Int64((id * 2654435761) & 0xFFFF),
+                    Value::VarChar(format!("payload-{id:08}")),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Repeatedly start an index build and cancel it from another thread until we observe a
+    // mid-build cancellation.
+    let mut saw_cancel = false;
+    for attempt in 0..30 {
+        let token = CancelToken::new();
+        let trigger = token.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let delay = Duration::from_micros((attempt as u64) * 500);
+        let canceller = std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            if !done_bg.load(Ordering::Acquire) {
+                trigger.cancel();
+            }
+        });
+        let name = format!("idx_cancel_{attempt}");
+        let res = db.create_index_with_cancel(&name, tid, vec![1, 2], false, &token);
+        done.store(true, Ordering::Release);
+        canceller.join().unwrap();
+        match res {
+            Err(Error::Cancelled) => {
+                assert!(!db.index_exists(&name));
+                saw_cancel = true;
+                break;
+            }
+            Ok(_) => {
+                db.drop_index(&name).unwrap();
+            }
+            Err(err) => panic!("unexpected error: {err:?}"),
+        }
+    }
+    assert!(saw_cancel, "expected at least one mid-build cancellation");
+
+    // Checkpoint reclaims any abandoned pages; building with an uncancelled token succeeds.
+    db.checkpoint().unwrap();
+    let ok_token = CancelToken::new();
+    let idx_id = db
+        .create_index_with_cancel("idx_ok", tid, vec![1], false, &ok_token)
+        .unwrap();
+    assert!(db.index_exists("idx_ok"));
+    assert_eq!(db.index_by_name("idx_ok").unwrap().index_id, idx_id);
+
+    // Table still has all rows and passes pax-inspect verify after checkpoint & close.
+    let mut session = SqlSession::new(Arc::clone(&db));
+    assert_eq!(
+        session.execute("SELECT COUNT(*) FROM big").unwrap(),
+        SqlResult::Query {
+            columns: vec![fdb::ColumnMeta::new("count", DataType::Int64, false)],
+            rows: vec![vec![Value::Int64(total_rows)]],
+        }
+    );
+    drop(session);
+    db.checkpoint().unwrap();
+    drop(db);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .args([dir.to_str().unwrap(), "verify"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "pax-inspect verify failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
