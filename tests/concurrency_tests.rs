@@ -2258,6 +2258,7 @@ fn time_limits_race_drops_and_failing_commits() {
     use fdb::{Error, EvictionReason, SqlResult, SqlSession};
     const WRITERS: i64 = 4;
     const ROUNDS: usize = 24;
+    const MIN_EVICTED: u64 = 4;
     // Takes a few milliseconds.
     const LARGE: i64 = if cfg!(debug_assertions) {
         10_000
@@ -2378,7 +2379,13 @@ fn time_limits_race_drops_and_failing_commits() {
             })
             .collect();
         let stop_at_end = StopAtEnd(&stop);
-        for round in 0..ROUNDS {
+        // A view can only be evicted if its creation was not refused, and a busy computer refuses
+        // most. So go on until enough were evicted. It took at most 26 rounds in 82 runs.
+        for round in 0..10 * ROUNDS {
+            let evicted = db.stats().in_memory_views.evicted_too_slow;
+            if round >= ROUNDS && evicted >= MIN_EVICTED {
+                break;
+            }
             let view = round % 2;
             let name = limited[view].0;
             // Also while it is in use.
@@ -2402,7 +2409,7 @@ fn time_limits_race_drops_and_failing_commits() {
     });
     let evicted = db.stats().in_memory_views;
     println!("{slow:?} slow and {failed:?} failed commits, {refused} views refused, {evicted:?}");
-    assert!(evicted.evicted_too_slow > 3 && failed.load(Ordering::Relaxed) > 0);
+    assert!(evicted.evicted_too_slow >= MIN_EVICTED && failed.load(Ordering::Relaxed) > 0);
     assert_eq!(evicted.evictions, evicted.evicted_too_slow, "{evicted:?}");
 
     let mut rows = |sql: &str| match session.execute(sql) {

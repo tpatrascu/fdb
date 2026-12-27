@@ -4,7 +4,7 @@
 | --- | --- |
 | **Severity** | Low: a mistake in a test. fdb does what it should |
 | **Found** | 2026-12-27, when the full test suite failed once at `1b7c30a` |
-| **Status** | Open. Reproduced at `cb8b1af` |
+| **Status** | Fixed on 2026-12-27, see [Fix](#fix). Reproduced at `cb8b1af`, to which all line numbers refer |
 | **Affected** | `time_limits_race_drops_and_failing_commits` in [`concurrency_tests.rs`](../../tests/concurrency_tests.rs#L2257) |
 
 ## Summary
@@ -39,24 +39,23 @@ Refused and evicted views together were 25 in 48 of the 49 runs, and 24 in the o
 
 The number `> 3` is older than the refusals. When the test was written in `791ab95`, every creation had to succeed. Later it was changed to accept `ViewTooSlow`, but the number stayed.
 
-## Possible fix
+## Fix
 
-Go on until enough views were evicted, with a limit for the number of rounds:
+The test goes on until 4 views were evicted, for at most 240 rounds instead of 24:
 
 ```rust
 for round in 0..10 * ROUNDS {
-    if round >= ROUNDS && db.stats().in_memory_views.evicted_too_slow > 3 {
+    let evicted = db.stats().in_memory_views.evicted_too_slow;
+    if round >= ROUNDS && evicted >= MIN_EVICTED {
         break;
     }
 ```
 
-This was tried in a copy:
+- **240 rounds are enough.** In 82 runs next to other programs, 4 evictions took 5 to 26 rounds, with a median of 10.
+- **24 were not.** One of these 82 runs needed more.
+- With the fix, 26 of 26 runs next to other programs passed.
 
-- **It ends.** In 82 runs next to other programs, 4 evictions took 5 to 26 rounds, with a median of 10. The 240 rounds are far more than that.
-- **It is needed.** One of these 82 runs took more than the 24 rounds that the test has now.
-- With the fix as above, 22 of 22 runs passed. All of them had enough after 24 rounds, so the additional rounds were not used there.
-
-Counting the refused views as well would also make the test pass. But then it could pass without a single eviction, which is what it is about.
+Counting the refused views as well would also have made the test pass. But then it could pass without a single eviction, which is what it is about.
 
 ## Reproduce
 
