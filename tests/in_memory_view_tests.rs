@@ -175,7 +175,7 @@ fn clauses_come_in_any_order_and_the_storage_is_shown() {
 }
 
 #[test]
-fn the_budget_bounds_the_sum_of_limits() {
+fn the_budget_bounds_live_view_memory_lazily() {
     let dir = TestDir::new("budget");
     let mut s = open_with(
         &dir,
@@ -187,29 +187,29 @@ fn the_budget_bounds_the_sum_of_limits() {
     );
     s.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, g BIGINT NOT NULL)")
         .unwrap();
+    s.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    // Lazy accounting: both small views fit in the 4 MiB global budget even though their
+    // configured limits sum to 6 MiB.
     s.execute(&format!("CREATE MATERIALIZED VIEW a IN MEMORY AS {TOTALS}"))
         .unwrap();
-    let err = error(
-        &mut s,
-        &format!("CREATE MATERIALIZED VIEW b IN MEMORY AS {TOTALS}"),
-    );
-    assert!(
-        matches!(&err, Error::InvalidConfig(m) if m.contains("3145728")),
-        "{err:?}"
-    );
+    s.execute(&format!("CREATE MATERIALIZED VIEW b IN MEMORY AS {TOTALS}"))
+        .unwrap();
     let stats = s.db().stats().in_memory_views;
-    assert_eq!(
-        (stats.views, stats.budget_bytes, stats.claimed_bytes),
-        (1, 4 * MIB, 3 * MIB)
-    );
+    let a_used = s.db().view_memory_stats("a").unwrap().used_bytes;
+    let b_used = s.db().view_memory_stats("b").unwrap().used_bytes;
+    assert_eq!((stats.views, stats.budget_bytes), (2, 4 * MIB));
+    assert!(a_used > 0 && b_used > 0);
+    assert_eq!(stats.claimed_bytes, a_used + b_used);
+    assert!(stats.claimed_bytes < MIB);
 
-    // The claim lasts as long as a reader that outlives the view.
+    // Live bytes remain accounted for as long as a handle/reader outlives the view.
+    s.execute("DROP MATERIALIZED VIEW b").unwrap();
     let held = s.db().get_view("a").unwrap();
     s.execute("DROP MATERIALIZED VIEW a").unwrap();
-    assert_eq!(s.db().stats().in_memory_views.claimed_bytes, 3 * MIB);
+    assert_eq!(s.db().stats().in_memory_views.claimed_bytes, a_used);
     drop(held);
     assert_eq!(s.db().stats().in_memory_views.claimed_bytes, 0);
-    // A failed CREATE gives it back too.
+    // A failed CREATE leaves nothing reserved.
     assert!(
         s.execute("CREATE MATERIALIZED VIEW c IN MEMORY AS SELECT random() FROM t")
             .is_err()
@@ -419,7 +419,9 @@ fn a_table_larger_than_the_limit_can_be_aggregated() {
         seeds.gated_history_gaps
     );
     assert_eq!(after.view_seeds.gated_long_tails, seeds.gated_long_tails);
-    assert_eq!(after.in_memory_views.claimed_bytes, MIB);
+    let m_used = s.db().view_memory_stats("m").unwrap().used_bytes;
+    assert_eq!(after.in_memory_views.claimed_bytes, m_used);
+    assert!(m_used > 0 && m_used < MIB);
     assert_eq!(s.db().spill_manager().active_spill_bytes(), 0);
     assert!(s.db().get_view("big").is_none());
     close(s);

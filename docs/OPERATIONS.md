@@ -692,13 +692,13 @@ the view with a generous limit first, run a normal load, then read both.
 A reader that holds an old snapshot of the view keeps that memory charged to the view. Finish long
 scans of in-memory views soon.
 
-**Many small views of users.** Each view claims its whole limit from
-`exec.in_memory_view_budget_bytes`, however small it is. With
+**Many small views of users.** All in-memory views charge `exec.in_memory_view_budget_bytes` lazily
+for their live reserved bytes, not upfront by summing `limit_bytes`. With
 [`exec.in_memory_view_user_budget_bytes`](CONFIGURATION.md#memory-for-the-views-of-a-user), the views
-that a user creates share one pool instead, and their `limit_bytes` claims nothing. 100 views with
+that a user creates share one per-user cap under the global budget. 100 views with
 200 rows each and a reader each use about 15 MiB of a pool of 64 MiB. For these views,
-`db.view_memory_stats(name)` also shows the `user_pool`. `db.stats().in_memory_views` shows how many
-pools there are and how full the fullest one is.
+`db.view_memory_stats(name)` also shows the `user_pool`. `db.stats().in_memory_views` shows live
+`claimed_bytes`, how many pools there are, and how full the fullest one is.
 
 **Views without contents.** One with [`contents = none`](SQL.md#views-without-contents) has zero
 `state_bytes` and `runs`, however large its tables are. `used_bytes` is what its readers have
@@ -740,7 +740,7 @@ See [Users and Rights](SQL.md#users-and-rights) and [A host with two users](RUST
 - **Let apps with the same rights share a view.** Each app that [follows](RUST_API.md#follow-a-view-with-the-rights-of-a-user) it costs a queue instead of a view of its own that commits have to update. If the creator of the view is removed or its rights change, the view is dropped for all of them, so create it with a user that stays, and that has exactly the rights of the apps.
 - **Let keys begin with what the condition checks,** such as `(space, id)`. Otherwise an app can find out by inserting which keys are taken.
 - **`GRANT CREATE VIEW` lets an app take part in every commit** to what it reads. A durable `REFRESH SYNC` view whose expression fails makes the commits of everybody fail, and no time limit applies to it. An [in-memory view](SQL.md#in-memory-views) is evicted instead. Set [`exec.user_views_in_memory_only`](CONFIGURATION.md#executionconfig-vectorized-execution-and-spilling) so that apps can create only those. If commits suddenly fail with an error such as `division by zero`, look for the durable view with `SHOW TABLES` and drop it.
-- **Give each app its own memory for in-memory views,** with [`exec.in_memory_view_user_budget_bytes`](CONFIGURATION.md#memory-for-the-views-of-a-user). An app that fills its pool then loses only its own views. Without the setting, all users share `exec.in_memory_view_budget_bytes`, where the default has room for four views with the default limit. If there is no room, creating a view fails for the app with `Withheld`.
+- **Give each app its own memory for in-memory views,** with [`exec.in_memory_view_user_budget_bytes`](CONFIGURATION.md#memory-for-the-views-of-a-user). An app that fills its pool then loses only its own views, and all users share `exec.in_memory_view_budget_bytes` lazily by actual live usage. If the global budget is exhausted during `CREATE`, the app receives `MemoryLimitExceeded { requested: 0, limit: 0, scope: GlobalViewPool }` without evicting existing views; during a commit, the largest consumer's largest view is evicted.
 - **Readers of a shared view use the memory of its creator,** also those of other apps. One that falls behind is cut off before its queue fills the pool, but each open reader costs up to 1/512 of it. So limit how many readers an app can open.
 - **Views of an app can slow down the commits of others.** Set `exec.in_memory_view_default_limit_step_ms`, which an app cannot exceed, for each view, and [`exec.in_memory_view_user_limit_step_ms`](CONFIGURATION.md#time-for-the-views-of-a-user) for all views of an app together. Without the second one, many views that each stay below their limit add up. Creating a view can take long, but others wait only at its end, and no longer than these limits. It can also be [cancelled](RUST_API.md#cancel-a-statement).
 - **There are no limits for time or memory per user,** except for in-memory views. Set `statement_memory_limit_bytes` and `worker_threads` for each session, and stop statements that take too long with [`SqlSession::set_cancel_token`](RUST_API.md#cancel-a-statement).

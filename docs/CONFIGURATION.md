@@ -133,8 +133,8 @@ Defined in [`exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs) and re-exported 
 | `cursor_chunk_leaves` | `usize` | `64` (`DEFAULT_CURSOR_CHUNK_LEAVES`) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.cursor_chunk_leaves must be > 0")`. | Per-open |
 | `spine_mem_budget_bytes` | `usize` | `33_554_432` (`DEFAULT_SPINE_MEM_BUDGET_BYTES`, 32 MiB) | Must be `> 0`. Otherwise `Error::InvalidConfig("exec.spine_mem_budget_bytes must be > 0")`. In-RAM run budget of each DBSP `ColumnarSpine`; runs past it, or past the global spill trigger, are compacted into `.spine` files. | Per-open |
 | `view_checkpoint_delta_bytes` | `u64` | `67_108_864` (64 MiB) | Any value. `0` disables the trigger. Growth of the CDC log after which a background thread checkpoints all materialized views. Smaller values shorten the replay at open and the history the log keeps, and rewrite changed view state more often. See [view checkpoints](DBSP_ZSETS.md#keep-views-across-restarts). | Per-open |
-| `in_memory_view_budget_bytes` | `usize` | `268_435_456` (`DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES`, 256 MiB) | Any value. `0` turns in-memory views off. Bounds the sum of the limits of all in-memory views. It is not part of `memory_limit_bytes`, so plan for both. | Per-open |
-| `in_memory_view_user_budget_bytes` | `usize` | `0` | `0`, or from 1 MiB to `u32::MAX` and at most `in_memory_view_budget_bytes`. Otherwise `Error::InvalidConfig`. Size of the pool that all in-memory views of one user share. `0` gives each view a pool of its own. See [below](#memory-for-the-views-of-a-user). | Per-open |
+| `in_memory_view_budget_bytes` | `usize` | `268_435_456` (`DEFAULT_IN_MEMORY_VIEW_BUDGET_BYTES`, 256 MiB) | Any value. `0` turns in-memory views off. Hard cap on total live reserved memory across all in-memory views (charged lazily as views allocate state, not upfront by summing limits). It is not part of `memory_limit_bytes`, so plan for both. | Per-open |
+| `in_memory_view_user_budget_bytes` | `usize` | `0` | `0`, or from 1 MiB to `u32::MAX` and at most `in_memory_view_budget_bytes`. Otherwise `Error::InvalidConfig`. Cap on total live memory that all in-memory views of one user share (charged lazily against `in_memory_view_budget_bytes`). `0` caps each view individually. See [below](#memory-for-the-views-of-a-user). | Per-open |
 | `in_memory_view_default_limit_bytes` | `usize` | `67_108_864` (`DEFAULT_IN_MEMORY_VIEW_LIMIT_BYTES`, 64 MiB) | Must be from 1 MiB to `u32::MAX`. Otherwise `Error::InvalidConfig`. Limit of an in-memory view created without `limit_bytes`. See [sizing](OPERATIONS.md#size-in-memory-views). | Per-open |
 | `in_memory_view_default_limit_step_ms` | `u32` | `0` | Computing time in milliseconds that an in-memory `REFRESH SYNC` view created without `limit_step_ms` may use in one commit. `0` means no limit. Other values need Linux or Android, otherwise `Error::Unsupported`. For views that a user creates, it is also the most that `limit_step_ms` can give them. See [time limits](SQL.md#limit-the-time-of-a-view). | Per-open |
 | `in_memory_view_user_limit_step_ms` | `u32` | `0` | Computing time in milliseconds that all in-memory `REFRESH SYNC` views of one user together may use in one commit. `0` means no limit. Other values need Linux or Android, otherwise `Error::Unsupported`. See [below](#time-for-the-views-of-a-user). | Per-open |
@@ -176,12 +176,13 @@ Defined in [`exec/mod.rs`](../crates/fdb-query/src/exec/mod.rs) and re-exported 
 
 ### Memory for the Views of a User
 
-By default, each [in-memory view](SQL.md#in-memory-views) claims its whole `limit_bytes` from `in_memory_view_budget_bytes`, even if it needs only a few KiB. With `in_memory_view_user_budget_bytes`, all in-memory views that one [user](SQL.md#users-and-rights) creates share a pool of this size:
+All [in-memory views](SQL.md#in-memory-views) share `in_memory_view_budget_bytes` **lazily**: memory is charged only as views and their readers actually allocate state, never reserved upfront from `limit_bytes` or `in_memory_view_user_budget_bytes`. With `in_memory_view_user_budget_bytes`, all in-memory views that one [user](SQL.md#users-and-rights) creates share a per-user cap on top of the global budget:
 
-- **The pool is claimed as a whole** with the first view of the user, and given back when the last one is dropped and nobody reads it anymore. So `in_memory_view_budget_bytes` limits the number of **users** with in-memory views. 256 MiB have room for four pools of 64 MiB. Choose both numbers, and add what your own views claim.
-- **`limit_bytes` claims nothing.** It is the most that one view may use, and at most the size of the pool.
-- **If the pool is full, the view that needs more is evicted,** after it has merged its own state. That need not be the largest one. Views of other users and of the host are not affected.
-- **Views of the host,** created without a user, keep a pool of their own each.
+- **Creating a view claims nothing upfront.** Many users with small views can coexist inside `in_memory_view_budget_bytes` even when the sum of their configured caps exceeds the global budget.
+- **Three nested limits apply:** each view's `limit_bytes` (`View`), the user's `in_memory_view_user_budget_bytes` (`UserViewPool`), and the database's `in_memory_view_budget_bytes` (`GlobalViewPool`).
+- **If a view hits its own cap or its user's pool is full,** that view is evicted after compacting its own state. Views of other users and of the host are not affected.
+- **If the global budget is exhausted during a commit,** `fdb` evicts the largest view of the largest consumer to free space (fair-share eviction) instead of penalizing a small consumer. During `CREATE`, global exhaustion fails with `Error::MemoryLimitExceeded { scope: GlobalViewPool, .. }` without evicting existing views.
+- **Views of the host,** created without a user, are capped individually by their `limit_bytes` under the shared global budget.
 
 ### Time for the Views of a User
 
@@ -333,7 +334,7 @@ fn build_custom_config(spill_root: PathBuf) -> DbConfig {
             spine_mem_budget_bytes: 16 * 1024 * 1024,
             view_checkpoint_delta_bytes: 64 * 1024 * 1024,
             in_memory_view_budget_bytes: 128 * 1024 * 1024, // On top of memory_limit_bytes
-            in_memory_view_user_budget_bytes: 32 * 1024 * 1024, // Room for four users
+            in_memory_view_user_budget_bytes: 32 * 1024 * 1024, // Per-user live memory cap
             in_memory_view_default_limit_bytes: 32 * 1024 * 1024,
             in_memory_view_default_limit_step_ms: 20,
             in_memory_view_user_limit_step_ms: 30, // All views of a user in one commit

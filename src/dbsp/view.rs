@@ -483,7 +483,7 @@ impl ViewCdcHub {
     pub(crate) fn new(view_id: ViewId, view_name: String, memory: Arc<MemoryManager>) -> Self {
         let item_bytes = size_of::<QueuedViewCdcItem>().max(1);
         // The ring is allocated at once. Many views with a reader each share the pool of a user.
-        let ring_bytes = match memory.shared_pool() {
+        let ring_bytes = match memory.user_pool() {
             Some(pool) => (memory.limit_bytes() / 8).min(pool.limit_bytes() / 512),
             None => memory.limit_bytes() / 8,
         };
@@ -659,11 +659,15 @@ impl ViewCdcHub {
             return;
         }
         let delta_bytes = delta.total_bytes_estimate();
-        // Slow subscribers of several views must not fill the pool of a user together. All views of a
-        // commit are prepared before the first one gets here, and need room for that.
-        let room = match self.memory.shared_pool() {
-            Some(_) => self.memory.available_bytes() / 8,
-            None => usize::MAX,
+        // Slow subscribers of several views must not fill a shared user or global view pool
+        // together. All views of a commit are prepared before the first one gets here, and need
+        // room for that.
+        let room = if self.memory.user_pool().is_some() {
+            self.memory.available_bytes() / 8
+        } else if let Some(global) = self.memory.shared_pool() {
+            global.available_bytes() / 4
+        } else {
+            usize::MAX
         };
         let mut guard = self.inner.lock().unwrap();
         if let Some(epoch) = &guard.epoch {
@@ -1026,6 +1030,9 @@ impl Drop for ViewCdcSubscription {
 #[derive(Default)]
 pub(crate) struct RetiredViewResources {
     views: RetireSlots<RetiredViewPublication>,
+    /// Eviction records for views evicted immediately to relieve `GlobalViewPool` pressure;
+    /// dropped here outside publication locks.
+    evictions: Vec<Arc<EvictionInfo>>,
 }
 
 /// Everything one view's publication retires. Fixed size: no per-publication allocation.
@@ -1043,6 +1050,7 @@ impl RetiredViewResources {
     fn with_capacity(views: usize) -> Self {
         Self {
             views: RetireSlots::with_capacity(views),
+            evictions: Vec::new(),
         }
     }
 
@@ -1690,7 +1698,7 @@ impl MaterializedView {
         let (last_step, slowest_step) = self.control.times();
         Some(ViewMemoryStats {
             limit_bytes: self.memory.limit_bytes(),
-            user_pool: self.memory.shared_pool().map(|pool| pool.pool_stats()),
+            user_pool: self.memory.user_pool().map(|pool| pool.pool_stats()),
             used_bytes: self.memory.used_bytes(),
             peak_bytes: self.memory.peak_bytes(),
             state_bytes: spines.total_mem_bytes,
@@ -2320,8 +2328,11 @@ impl MaterializedView {
         {
             let empty_views = HashMap::new();
             let mut st = self.circuit.lock().unwrap();
+            if st.circuit.is_none() {
+                // Evicted externally (e.g., GlobalViewPool fair-share eviction).
+                return Err(Error::Cancelled);
+            }
             // `stop` is this view's cancellation token, which the circuit polls throughout.
-            // Only this thread releases the state of an async view.
             let step = contained(|| st.reserved().prepare_step(&table_deltas, &empty_views))?;
             // Release input burst batches and their `ViewCdc` reservation before publishing so
             // waiters waking from `wait_for_view_commit_ts` observe the charge already freed.
@@ -2577,12 +2588,16 @@ impl MaterializedView {
     /// [`Self::prepare_exact`] for an in-memory view. If the step does not fit even after the
     /// state was merged, if the query fails, or if the time of the view is used up, prepare to give
     /// the view up rather than fail the commit.
-    fn prepare_or_evict<'a>(
+    ///
+    /// When [`MemoryLimitScope::GlobalViewPool`] is still exhausted after merging this view's own
+    /// spines, returns [`InMemoryPrepare::GlobalPoolFull`] so the registry can first try fair-share
+    /// eviction of a larger consumer's view before evicting this view.
+    fn prepare_in_memory_attempt<'a>(
         &'a self,
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
         timer: &mut StepTimer,
-    ) -> Result<PreparedView<'a>> {
+    ) -> Result<InMemoryPrepare<'a>> {
         // The fast path may have used up the time.
         let mut attempt = match timer.exceeded() {
             Some(_) => Err(Error::Cancelled),
@@ -2606,15 +2621,30 @@ impl MaterializedView {
             (Err(Error::Cancelled), _) if self.is_cancelled() => return Err(Error::Cancelled),
             // Also if the step is ready. The next one like it would take as long.
             (Ok(_) | Err(Error::Cancelled), Some(too_slow)) => too_slow,
+            (
+                Err(Error::MemoryLimitExceeded {
+                    requested,
+                    limit,
+                    scope: MemoryLimitScope::GlobalViewPool,
+                }),
+                _,
+            ) => {
+                return Ok(InMemoryPrepare::GlobalPoolFull {
+                    requested: *requested,
+                    limit: *limit,
+                });
+            }
             (Err(err), _) if evicts(err) => EvictionReason::of(err),
-            _ => return attempt.map(PreparedView::Step),
+            _ => {
+                return attempt.map(PreparedView::Step).map(InMemoryPrepare::Ready);
+            }
         };
         // Preparing the eviction waits until no step is prepared.
         drop(attempt);
         let info = EvictionInfo::new(&self.name, reason);
-        Ok(PreparedView::Eviction(
+        Ok(InMemoryPrepare::Ready(PreparedView::Eviction(
             self.prepare_eviction(Arc::new(info)),
-        ))
+        )))
     }
 
     /// Prepare to give up this in-memory view when the commit is published. Until then no step
@@ -2816,6 +2846,25 @@ impl PreparedEviction<'_> {
 enum PreparedView<'a> {
     Step(PreparedExactViewDelta<'a>),
     Eviction(PreparedEviction<'a>),
+}
+
+impl PreparedView<'_> {
+    fn view_id(&self) -> ViewId {
+        match self {
+            PreparedView::Step(s) => s.view.view_id(),
+            PreparedView::Eviction(e) => e.view.view_id(),
+        }
+    }
+}
+
+/// Outcome of attempting to prepare an in-memory view on the exact commit path.
+enum InMemoryPrepare<'a> {
+    Ready(PreparedView<'a>),
+    /// `GlobalViewPool` remained exhausted even after merging this view's own spines.
+    GlobalPoolFull {
+        requested: usize,
+        limit: usize,
+    },
 }
 
 pub(crate) fn storage_line(storage: ViewStorage) -> String {
@@ -3030,7 +3079,7 @@ fn async_view_worker_loop(
             && view.memory.spine_used_bytes() <= own_spine_bytes
     };
 
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && !view.is_gone() {
         // A commit short of memory waits for this worker: give back unapplied frames first.
         if gate.is_paused() {
             if let Some(next) = pending_frames.front() {
@@ -4359,11 +4408,15 @@ impl ViewRegistry {
         let mut touched_view_ids: HashSet<ViewId> = HashSet::new();
         let mut prepared: Vec<PreparedView<'_>> = Vec::new();
         let mut evicted: HashMap<ViewId, Arc<EvictionInfo>> = HashMap::new();
+        let mut immediate_evictions: Vec<Arc<EvictionInfo>> = Vec::new();
+        let held_view_ids: HashSet<ViewId> =
+            ordered_sync_views.iter().map(|v| v.view_id()).collect();
         let mut pause = None;
         let merge_budget = CommitMergeBudget::start();
+        const MAX_FAIR_EVICTIONS_PER_VIEW: usize = 8;
 
         for view in &ordered_sync_views {
-            // Another commit may have evicted it before this one got its fallback lock.
+            // Another commit (or fair-share eviction earlier in this commit) may have evicted it.
             if view.is_gone() {
                 continue;
             }
@@ -4394,11 +4447,41 @@ impl ViewRegistry {
             }
             // An in-memory view uses its own memory, which async workers do not have.
             let mut attempt = if view.is_in_memory() {
-                let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
-                let attempt = view.prepare_or_evict(deltas, &propagated_view_deltas, &mut timer);
-                timer.note_in(&view.control);
-                steps.keep(view.view_id(), &timer);
-                attempt
+                let mut fair_evictions = 0usize;
+                loop {
+                    let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
+                    let res =
+                        view.prepare_in_memory_attempt(deltas, &propagated_view_deltas, &mut timer);
+                    timer.note_in(&view.control);
+                    steps.keep(view.view_id(), &timer);
+                    match res {
+                        Ok(InMemoryPrepare::Ready(prep)) => break Ok(prep),
+                        Ok(InMemoryPrepare::GlobalPoolFull { requested, limit }) => {
+                            let evicted_other = fair_evictions < MAX_FAIR_EVICTIONS_PER_VIEW
+                                && self.evict_largest_other_user_view(
+                                    view,
+                                    requested,
+                                    limit,
+                                    &held_view_ids,
+                                    &mut prepared,
+                                    &mut touched_view_ids,
+                                    &mut propagated_view_deltas,
+                                    &mut evicted,
+                                    &mut immediate_evictions,
+                                );
+                            if evicted_other {
+                                fair_evictions += 1;
+                                continue;
+                            }
+                            let info = Arc::new(EvictionInfo::new(
+                                view.name(),
+                                EvictionReason::OutOfMemory { requested, limit },
+                            ));
+                            break Ok(PreparedView::Eviction(view.prepare_eviction(info)));
+                        }
+                        Err(err) => break Err(err),
+                    }
+                }
             } else {
                 view.prepare_exact(deltas, &propagated_view_deltas, &mut StepTimer::off())
                     .map(PreparedView::Step)
@@ -4448,7 +4531,11 @@ impl ViewRegistry {
             .fold(0u64, u64::saturating_add);
         // Retirement storage for every prepared view is allocated here, before WAL.
         let mut retired = RetiredViewResources::with_capacity(prepared.len());
+        retired.evictions = immediate_evictions;
         commit(Box::new(move |commit_ts, txn_id| {
+            for info in &retired.evictions {
+                info.at_commit_ts.store(commit_ts, Ordering::Release);
+            }
             for p in prepared {
                 match p {
                     PreparedView::Step(p) => p.apply(commit_ts, txn_id, &mut retired),
@@ -4460,6 +4547,177 @@ impl ViewRegistry {
             }
             retired
         }))
+    }
+
+    /// Fair-share eviction on `GlobalViewPool` exhaustion (FI-35): if another user's view pool
+    /// currently consumes strictly more memory than `failing`'s user pool, evict the largest live
+    /// in-memory view from the largest user pool immediately so its spines return to
+    /// `GlobalViewPool` before `failing` retries.
+    ///
+    /// Lock-order safe: views outside `held_view_ids` are acquired exclusively via non-blocking
+    /// `try_lock()` on `fallback_lock` after dropping `ViewRegistry::inner`, so concurrent commits
+    /// can never cycle.
+    #[allow(clippy::too_many_arguments)]
+    fn evict_largest_other_user_view(
+        &self,
+        failing: &Arc<MaterializedView>,
+        requested: usize,
+        limit: usize,
+        held_view_ids: &HashSet<ViewId>,
+        prepared: &mut Vec<PreparedView<'_>>,
+        touched_view_ids: &mut HashSet<ViewId>,
+        propagated_view_deltas: &mut HashMap<ViewId, SpineSnapshot>,
+        evicted: &mut HashMap<ViewId, Arc<EvictionInfo>>,
+        immediate_evictions: &mut Vec<Arc<EvictionInfo>>,
+    ) -> bool {
+        let Some(failing_pool) = failing.memory.user_pool() else {
+            return false;
+        };
+        let failing_pool_ptr = Arc::as_ptr(failing_pool);
+        let failing_pool_used = failing_pool.used_bytes();
+
+        // Snapshot candidate victims and their transitive live `Sync` dependents under a brief
+        // registry read lock, ordered by largest user pool then largest view.
+        let candidates: Vec<(Arc<MaterializedView>, Vec<Arc<MaterializedView>>)> = {
+            let guard = self.inner.read().unwrap();
+            let mut scored: Vec<(usize, usize, Arc<MaterializedView>)> = guard
+                .views_by_id
+                .values()
+                .filter(|v| {
+                    v.is_in_memory()
+                        && !v.is_gone()
+                        && !v.dropping.load(Ordering::Acquire)
+                        && v.view_id() != failing.view_id()
+                })
+                .filter_map(|v| {
+                    let pool = v.memory.user_pool()?;
+                    if Arc::as_ptr(pool) == failing_pool_ptr {
+                        return None;
+                    }
+                    let pool_used = pool.used_bytes();
+                    let view_used = v.memory.used_bytes();
+                    (pool_used > failing_pool_used && view_used > 0)
+                        .then(|| (pool_used, view_used, Arc::clone(v)))
+                })
+                .collect();
+            scored.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.view_id().cmp(&b.2.view_id()))
+            });
+            scored
+                .into_iter()
+                .map(|(_, _, victim)| {
+                    let mut deps = Vec::new();
+                    let mut seen = HashSet::from([victim.view_id()]);
+                    let mut stack: Vec<ViewId> = guard
+                        .sync_readers
+                        .get(&victim.view_id())
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .collect();
+                    while let Some(id) = stack.pop() {
+                        if seen.insert(id)
+                            && let Some(dep) = guard.views_by_id.get(&id)
+                            && dep.is_in_memory()
+                            && !dep.is_gone()
+                            && !dep.dropping.load(Ordering::Acquire)
+                        {
+                            deps.push(Arc::clone(dep));
+                            stack.extend(guard.sync_readers.get(&id).into_iter().flatten());
+                        }
+                    }
+                    (victim, deps)
+                })
+                .collect()
+        };
+
+        for (victim, deps) in candidates {
+            if victim.is_gone() || victim.dropping.load(Ordering::Acquire) {
+                continue;
+            }
+            if victim
+                .memory
+                .user_pool()
+                .is_none_or(|p| p.used_bytes() <= failing_pool.used_bytes())
+            {
+                continue;
+            }
+            if deps.iter().any(|d| d.view_id() == failing.view_id()) {
+                continue;
+            }
+            let mut to_evict = Vec::with_capacity(1 + deps.len());
+            to_evict.push(victim);
+            to_evict.extend(deps);
+
+            // Non-blocking try_lock on any view not already locked by this commit, in canonical
+            // ViewId order.
+            let mut to_lock: Vec<&Arc<MaterializedView>> = to_evict
+                .iter()
+                .filter(|v| !held_view_ids.contains(&v.view_id()))
+                .collect();
+            to_lock.sort_unstable_by_key(|v| v.view_id());
+            let mut extra_guards = Vec::with_capacity(to_lock.len());
+            let mut locked_all = true;
+            for v in to_lock {
+                match v.fallback_lock.try_lock() {
+                    Ok(g) => extra_guards.push(g),
+                    Err(std::sync::TryLockError::Poisoned(p)) => extra_guards.push(p.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        locked_all = false;
+                        break;
+                    }
+                }
+            }
+            if !locked_all {
+                drop(extra_guards);
+                continue;
+            }
+
+            let evict_ids: HashSet<ViewId> = to_evict.iter().map(|v| v.view_id()).collect();
+            // Drop any steps already prepared in this commit for `victim` or its dependents so
+            // their `ExactInProgress` markers and step workspaces are released before eviction.
+            prepared.retain(|p| !evict_ids.contains(&p.view_id()));
+            for &id in &evict_ids {
+                touched_view_ids.remove(&id);
+                propagated_view_deltas.remove(&id);
+            }
+
+            let mut info = EvictionInfo::new(
+                to_evict[0].name(),
+                EvictionReason::OutOfMemory { requested, limit },
+            );
+            *info.at_commit_ts.get_mut() = to_evict[0].applied_commit_ts();
+            let info = Arc::new(info);
+            let terminal = Arc::new(ViewTerminalError::evicted(Arc::clone(&info)));
+            immediate_evictions.push(Arc::clone(&info));
+
+            let mut freed_any = false;
+            for v in &to_evict {
+                evicted.insert(v.view_id(), Arc::clone(&info));
+                if v.refresh_mode() == ViewRefreshMode::Async {
+                    v.cancel();
+                }
+                let _flush = v.begin_flush();
+                let released = {
+                    let mut st = v.circuit.lock().unwrap();
+                    if st.circuit.is_some() {
+                        freed_any = true;
+                        Some(v.release_locked(&mut st, &terminal))
+                    } else {
+                        None
+                    }
+                };
+                drop(_flush);
+                drop(released);
+            }
+            drop(extra_guards);
+            if freed_any {
+                return true;
+            }
+        }
+        false
     }
 
     /// `Sync` views that `deltas` can reach directly or through other `Sync` views, in

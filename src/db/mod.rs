@@ -241,8 +241,8 @@ pub struct InMemoryViewStats {
     pub views: usize,
     /// `exec.in_memory_view_budget_bytes`.
     pub budget_bytes: usize,
-    /// Sum of the limits of the views, including dropped ones that a reader still holds. If
-    /// `user_budget_bytes` is set, it counts once for each user instead of the limits of its views.
+    /// Live memory currently reserved across all in-memory views, including dropped ones that a
+    /// reader still holds.
     pub claimed_bytes: usize,
     /// `exec.in_memory_view_user_budget_bytes`: what the views of one user share, or zero.
     pub user_budget_bytes: usize,
@@ -1280,7 +1280,7 @@ impl Database {
                 .filter(|v| v.is_in_memory())
                 .count(),
             budget_bytes: self.view_memory.total(),
-            claimed_bytes: self.view_memory.claimed(),
+            claimed_bytes: self.view_memory.used_bytes(),
             user_budget_bytes: self.view_memory.user_pool_bytes(),
             user_pools: used.len(),
             user_pools_used_bytes: used.iter().sum(),

@@ -250,7 +250,10 @@ fn only_queries_that_need_no_contents_are_accepted() {
         }
     }
     let claimed = db.stats().in_memory_views.claimed_bytes;
-    assert_eq!(claimed, 11 * 64 * MIB, "refused views claim nothing");
+    assert_eq!(
+        claimed, 0,
+        "contents=none and refused views reserve nothing"
+    );
 }
 
 /// Any code that is forgotten would find a view with zero rows.

@@ -2574,7 +2574,8 @@ fn views_that_share_a_pool_come_and_go_under_concurrent_commits() {
         rows
     };
     assert_eq!(rows("SELECT * FROM kept"), rows(COUNTS));
-    assert_eq!(db.stats().in_memory_views.claimed_bytes, POOL);
+    assert!(db.stats().in_memory_views.claimed_bytes > 0);
+    assert_eq!(db.stats().in_memory_views.user_pools, 1);
     run("modest", "DROP MATERIALIZED VIEW kept").unwrap();
     let stats = db.stats().in_memory_views;
     assert_eq!((stats.claimed_bytes, stats.user_pools), (0, 0));

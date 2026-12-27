@@ -70,7 +70,7 @@ impl Fixture {
 
 /// Take all but `leave` bytes of the pool, but nothing of what `view` counts as its own.
 fn hog(view: &MaterializedView, leave: usize) -> MemoryReservation {
-    let pool = view.memory_for_test().shared_pool().unwrap();
+    let pool = view.memory_for_test().user_pool().unwrap();
     let mut res = pool.reserve("test_hog", None);
     res.try_grow(pool.available_bytes() - leave).unwrap();
     res

@@ -141,7 +141,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `view_recovery` | `ViewRecoveryStats` | What this open did for the views: `restored`, `replayed_frames`, `replayed_bytes`, `replay_steps`, `reseeded_no_checkpoint`, `reseeded_missing_history`, `reseeded_unprojected_wal`, `reseeded_upstream`, `base_scans`, `base_rows` ([view_recovery.rs](../src/db/view_recovery.rs)). |
 | `view_checkpoints` | `ViewCheckpointStats` | Since open: `attempts`, `published`, `failures`, `bytes_written`, `runs_written`, `runs_reused`, `last_background_error`, `deferred_unlinks` ([view_checkpoint.rs](../src/db/view_checkpoint.rs)). |
 | `view_ttl` | `ViewTtlStats` | Views dropped because nobody used them, since open: `expired`, `failures`, `last_expired`, `last_error` ([view_ttl.rs](../src/db/view_ttl.rs)). |
-| `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (sum of the limits), for [pools of users](CONFIGURATION.md#memory-for-the-views-of-a-user) `user_budget_bytes`, `user_pools`, `user_pools_used_bytes` and `fullest_user_pool_bytes`, and since open `evictions`, of which `evicted_out_of_memory`, `evicted_failed` and `evicted_too_slow` ([db.rs](../src/db/mod.rs)). |
+| `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (live bytes currently reserved across all in-memory views), for [pools of users](CONFIGURATION.md#memory-for-the-views-of-a-user) `user_budget_bytes`, `user_pools`, `user_pools_used_bytes` and `fullest_user_pool_bytes`, and since open `evictions`, of which `evicted_out_of_memory`, `evicted_failed` and `evicted_too_slow` ([db.rs](../src/db/mod.rs)). |
 
 #### Maintenance APIs ([db.rs](../src/db/mod.rs))
 

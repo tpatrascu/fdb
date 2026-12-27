@@ -308,7 +308,9 @@ fn a_full_view_is_evicted_with_its_dependents_and_the_commit_succeeds() {
         fx.sql(&format!("DROP MATERIALIZED VIEW {view}"));
     }
     fx.views.retain(|(name, _)| name == "joined");
-    assert_eq!(fx.db.stats().in_memory_views.claimed_bytes, 1 << 20);
+    let joined_used = fx.db.view_memory_stats("joined").unwrap().used_bytes;
+    assert_eq!(fx.db.stats().in_memory_views.claimed_bytes, joined_used);
+    assert!(joined_used > 0 && joined_used < (1 << 20));
     fx.view("agg", QUERIES[1].1);
     fx.sql("INSERT INTO t VALUES (12, 6, 'z')");
     fx.check();
