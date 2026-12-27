@@ -18,7 +18,7 @@ use std::sync::Arc;
 pub(crate) use creator::{
     Creator, SameReads, ViewSources, recording_creators, rights_changed, unbound,
 };
-pub(crate) use errors::{Call, UserErrors, Written};
+pub(crate) use errors::{Call, LastOriginalError, UserErrors, Written};
 pub(crate) use policy::{WriteAccess, WritePolicies, WritePolicy, row_condition};
 pub use scope::{RestrictedScope, SlotRights};
 pub(crate) use store::RightsStore;

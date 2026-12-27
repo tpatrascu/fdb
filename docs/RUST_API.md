@@ -866,7 +866,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `user` | `(&self) -> Option<&str>` | The user that calls run as. |
 | `set_cancel_token` | `(&mut self, token: Option<CancelToken>)` | Lets another thread [cancel](#cancel-a-statement) the following calls. |
 | `set_allowed` | `(&mut self, kinds: &[StatementKind])` | Allows only these [kinds of statements](#allow-only-some-statements) from now on. |
-| `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last one that a call or stream with a user returned. |
+| `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last failing call or stream pull while a user is set. Cleared at the start of every subsequent user call or stream pull so stale errors never leak across calls; left untouched when `user()` is `None`. |
 | `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
 | `check_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | The counts or the error of `apply_zset`, without writing. |

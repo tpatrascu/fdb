@@ -32,14 +32,16 @@ pub mod planner {
 }
 
 use std::cell::Cell;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
 use crate::exec::{ExecutionStats, stop};
 use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
-use crate::rights::{Call, Caller, NamedUser, Rights, UserErrors, recording_creators};
+use crate::rights::{
+    Call, Caller, LastOriginalError, NamedUser, Rights, UserErrors, recording_creators,
+};
 pub use crate::sql::binder::StatementKind;
 use crate::sql::binder::{AllowedKinds, BoundStatement};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
@@ -91,7 +93,7 @@ pub struct SqlSession {
     last_exec_stats: ExecutionStats,
     view_boundaries: bool,
     user: Option<NamedUser>,
-    last_original_error: Arc<Mutex<Option<Arc<Error>>>>,
+    last_original_error: Arc<LastOriginalError>,
     cancel: Option<CancelToken>,
     allowed: AllowedKinds,
 }
@@ -174,10 +176,17 @@ impl SqlSession {
     }
 
     /// The error behind the last one that this session or one of its streams returned while it had
-    /// a user. It can name what the user must not know, so it is only for the log of the host.
+    /// a user. Cleared at the start of every subsequent user-scoped call or stream pull, so it
+    /// is `Some` only when the immediately preceding user-scoped operation failed. It can name
+    /// what the user must not know, so it is only for the log of the host.
     pub fn last_original_error(&self) -> Option<Arc<Error>> {
-        let last = self.last_original_error.lock();
-        last.unwrap_or_else(|e| e.into_inner()).clone()
+        self.last_original_error.get()
+    }
+
+    fn clear_last_original_error(&self) {
+        if self.user.is_some() {
+            self.last_original_error.clear();
+        }
     }
 
     /// The rights at the start of a call, or `None` without a user.
@@ -303,6 +312,7 @@ impl SqlSession {
 
     /// Execute one or more semicolon-separated SQL statements sequentially, returning all results.
     pub fn execute_batch(&mut self, sql: &str) -> Result<Vec<SqlResult>> {
+        self.clear_last_original_error();
         let stmts = Self::cancellable(self.cancel.as_ref(), || {
             self.rights()?;
             crate::sql::binder::parse_sql_statements(sql)
@@ -336,6 +346,7 @@ impl SqlSession {
     }
 
     fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
+        self.clear_last_original_error();
         let reads_views = Cell::new(false);
         let statement = Self::cancellable(self.cancel.as_ref(), || {
             self.prepare_inner(sql, optimize, &reads_views)
@@ -560,6 +571,7 @@ impl SqlSession {
         stmt: &PreparedStatement,
         params: &[Value],
     ) -> Result<SqlResult> {
+        self.clear_last_original_error();
         let committing = Cell::new(false);
         let token = self.cancel.clone();
         let result = Self::cancellable(token.as_ref(), || {
@@ -674,6 +686,7 @@ impl SqlSession {
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
+        self.clear_last_original_error();
         let stream = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
             self.open_stream(stmt, params, cancel)
@@ -762,6 +775,7 @@ impl SqlSession {
         &self,
         open: impl FnOnce(Option<Caller<'_>>, Option<UserErrors>) -> Result<T>,
     ) -> Result<T> {
+        self.clear_last_original_error();
         let opened = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
             self.allowed.check(StatementKind::Query)?;
@@ -779,6 +793,7 @@ impl SqlSession {
     ///
     /// The target belongs to the user. After a change of its rights, resolve it again.
     pub fn ingest_target(&self, relation: &str) -> Result<IngestTarget> {
+        self.clear_last_original_error();
         // Until the rights are checked, an error can only be about the relation itself.
         let call = Cell::new(Call::Statement);
         let resolve = || {
@@ -812,6 +827,7 @@ impl SqlSession {
     /// If one row is not allowed, nothing is written and the call fails with
     /// [`Error::AccessDenied`].
     pub fn apply_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
+        self.clear_last_original_error();
         let token = self.cancel.clone();
         let result = Self::cancellable(token.as_ref(), || {
             stop::check()?;
@@ -839,6 +855,7 @@ impl SqlSession {
     /// It does not notice what only fails while writing or committing, such as a conflict with a
     /// transaction that is still open.
     pub fn check_zset(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts> {
+        self.clear_last_original_error();
         let result = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
             self.allowed.check(StatementKind::Write)?;

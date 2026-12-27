@@ -66,6 +66,12 @@ struct Access {
 }
 
 impl Access {
+    fn clear_error(&self) {
+        if let Some((_, errors)) = &self.user {
+            errors.clear();
+        }
+    }
+
     /// Fail if nobody may read the view anymore, or not this user.
     fn check(&self) -> Result<()> {
         (self.db).check_view_not_revoked(&self.view, self.registration_id)?;
@@ -168,6 +174,7 @@ impl ViewReader {
     /// - [`Error::ViewEvicted`]: an in-memory view gave up its contents.
     /// - [`Error::CdcSlotExpired`]: changes were given up because they were not read in time.
     pub fn next_batch(&mut self) -> Result<Option<ViewChange>> {
+        self.access.clear_error();
         let batch = self.changes.next_batch();
         self.change(batch)
     }
@@ -175,6 +182,7 @@ impl ViewReader {
     /// Like [`Self::next_batch`], but wait for a change. `None` after `timeout`, or if the view was
     /// dropped.
     pub fn next_batch_blocking(&mut self, timeout: Option<Duration>) -> Result<Option<ViewChange>> {
+        self.access.clear_error();
         let batch = self.changes.next_batch_blocking(timeout);
         self.change(batch)
     }
@@ -218,6 +226,7 @@ impl ViewRows {
     /// [`ExecBatch::detached`]. Fails with [`Error::RightsChanged`] once its rights or those of the
     /// creator of the view have changed. After an error, no more rows come.
     pub fn next_batch(&mut self) -> Result<Option<ExecBatch>> {
+        self.access.clear_error();
         let batch = match self.failed {
             true => Err(Error::ScanCursorFailed),
             false => self.read(),

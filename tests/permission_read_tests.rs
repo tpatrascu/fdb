@@ -1195,3 +1195,132 @@ fn the_command_line_runs_sql_as_a_user() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// FI-32: `last_original_error` is cleared on every user-scoped `SqlSession` entry and stream /
+/// view-reader pull, while remaining untouched when the session has no user.
+#[test]
+fn last_original_error_is_cleared_on_every_user_call_and_stream_pull() {
+    let db = TestDb::new("read_clear_last_error");
+    db.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, code VARCHAR);
+         INSERT INTO t VALUES (1, '10'), (2, 'secret');
+         CREATE VIEW v AS SELECT id FROM t WHERE CAST(code AS BIGINT) > 0;
+         CREATE USER u;
+         GRANT CREATE VIEW ON DATABASE TO u;
+         GRANT SELECT ON v TO u;
+         GRANT SELECT, INSERT ON t TO u WHERE id = 1",
+    );
+    let mut s = session(&db, Some("u"));
+    assert!(s.last_original_error().is_none());
+
+    // 1. Failing call records original error; succeeding execute clears it.
+    let err = s.execute("SELECT id FROM v").unwrap_err();
+    assert!(matches!(err, Error::Withheld));
+    assert!(
+        s.last_original_error()
+            .unwrap()
+            .to_string()
+            .contains("secret")
+    );
+    s.execute("SELECT id FROM t").unwrap();
+    assert!(s.last_original_error().is_none());
+
+    // 2. Failing call followed by prepare / execute_prepared / execute_batch clears it.
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    let stmt = s.prepare("SELECT id FROM t").unwrap();
+    assert!(s.last_original_error().is_none());
+
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    s.execute_prepared(&stmt, &[]).unwrap();
+    assert!(s.last_original_error().is_none());
+
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    s.execute_batch("SELECT id FROM t").unwrap();
+    assert!(s.last_original_error().is_none());
+
+    // 3. Failing call followed by SqlBatchStream::next_batch clears it.
+    let mut stream = s.execute_stream("SELECT id FROM t").unwrap();
+    // Trigger an error on another call? We borrow `s` while streaming, so trigger error BEFORE
+    // opening stream, verify open clears it, and trigger an error then check stream pulls!
+    assert!(stream.next_batch().unwrap().is_ok());
+    assert!(stream.next_batch().is_none());
+    drop(stream);
+
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    assert!(s.last_original_error().is_some());
+    let mut stream = s.execute_stream("SELECT id FROM t").unwrap();
+    assert!(s.last_original_error().is_none());
+    assert!(stream.next_batch().unwrap().is_ok());
+    assert!(s.last_original_error().is_none());
+    drop(stream);
+
+    // 4. Failing call followed by non-withheld error (SqlParse) replaces the older private error.
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    assert!(
+        s.last_original_error()
+            .unwrap()
+            .to_string()
+            .contains("secret")
+    );
+    let parse_err = s.execute("SELECT FROM").unwrap_err();
+    assert!(matches!(parse_err, Error::SqlParse(_)));
+    let orig = s.last_original_error().unwrap();
+    assert!(matches!(*orig, Error::SqlParse(_)), "{orig:?}");
+    assert!(!orig.to_string().contains("secret"));
+
+    // 5. Failing call followed by ingest_target / check_zset / open_view_cdc_reader clears it.
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    let _target = s.ingest_target("t").unwrap();
+    assert!(s.last_original_error().is_none());
+
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    s.check_zset(&[]).unwrap();
+    assert!(s.last_original_error().is_none());
+
+    s.execute("CREATE MATERIALIZED VIEW mv IN MEMORY AS SELECT id FROM t")
+        .unwrap();
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    let (mut reader, mut vrows) = s.open_view_cdc_reader_with_snapshot("mv").unwrap();
+    assert!(s.last_original_error().is_none());
+
+    // Pull on ViewReader / ViewRows clears a subsequent error on the shared session slot.
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    assert!(s.last_original_error().is_some());
+    assert!(reader.next_batch().unwrap().is_none());
+    assert!(s.last_original_error().is_none());
+
+    assert!(matches!(
+        s.execute("SELECT id FROM v"),
+        Err(Error::Withheld)
+    ));
+    assert!(s.last_original_error().is_some());
+    assert!(vrows.next_batch().unwrap().is_some());
+    assert!(s.last_original_error().is_none());
+}

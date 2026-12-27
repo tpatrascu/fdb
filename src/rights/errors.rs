@@ -1,5 +1,6 @@
 //! What a session with a user says about an error (UP-11).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::{Action, Caller};
@@ -342,18 +343,56 @@ impl ErrorScope<'_> {
     }
 }
 
+/// Original unredacted error from the immediately preceding user-scoped operation on a
+/// [`SqlSession`](crate::sql::SqlSession) or one of its streams.
+///
+/// Uses a fast-path atomic flag so clearing between succeeding calls takes zero locks.
+#[derive(Default)]
+pub(crate) struct LastOriginalError {
+    has_error: AtomicBool,
+    error: Mutex<Option<Arc<Error>>>,
+}
+
+impl LastOriginalError {
+    pub(crate) fn get(&self) -> Option<Arc<Error>> {
+        if !self.has_error.load(Ordering::Acquire) {
+            return None;
+        }
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn set(&self, error: Arc<Error>) {
+        let mut slot = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(error);
+        self.has_error.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn clear(&self) {
+        if !self.has_error.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slot = self.error.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        self.has_error.store(false, Ordering::Release);
+    }
+}
+
 /// The user of a session and the last error that it caused.
 #[derive(Clone)]
 pub(crate) struct UserErrors {
     pub(crate) user: UserId,
     /// Shared by the session and its streams.
-    pub(crate) last: Arc<Mutex<Option<Arc<Error>>>>,
+    pub(crate) last: Arc<LastOriginalError>,
     pub(crate) call: Call,
     /// Set while a statement writes to a table without a trigger.
     pub(crate) written: Option<Arc<Written>>,
 }
 
 impl UserErrors {
+    pub(crate) fn clear(&self) {
+        self.last.clear();
+    }
+
     /// Keep the original error for the host, and return what the user may see of it.
     pub(crate) fn convert<T>(&self, db: &Database, result: Result<T>) -> Result<T> {
         result.map_err(|error| {
@@ -369,7 +408,7 @@ impl UserErrors {
                 written: self.written.as_deref(),
             };
             let shown = scope.for_user(&error);
-            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(error));
+            self.last.set(Arc::new(error));
             shown
         })
     }

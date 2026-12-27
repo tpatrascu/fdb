@@ -278,6 +278,9 @@ impl<'a> SqlBatchStream<'a> {
     /// If the session has a user, the buffers of the batch contain nothing that the user cannot
     /// read. Without a user, they can also hold values of rows that are not in the batch.
     pub fn next_batch(&mut self) -> Option<Result<ExecBatch>> {
+        if let Some(user) = &self.user {
+            user.clear();
+        }
         let either = Arc::clone(&self.cancelled.either);
         let batch = stop::cancellable(Some(&either), || self.next_batch_inner())?;
         Some(match &self.user {
