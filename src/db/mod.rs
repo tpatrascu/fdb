@@ -15,8 +15,8 @@ use arrow_array::RecordBatch;
 
 use crate::btree::{
     LeafVacuum, TableHandle, TableMorselPlan, UniqueCheckOutcome, VacuumStats,
-    check_row_unique_conflict, collapse_tree, collect_table_pages, delete_row,
-    init_empty_table_root, insert_row, let_others_in, page_list_bytes, point_get,
+    check_row_unique_conflict, collapse_tree, collect_table_pages, collect_table_pages_from_root,
+    delete_row, init_empty_table_root, insert_row, let_others_in, page_list_bytes, point_get,
     point_get_with_sweeper, row_has_live_key, split_table_morsels, sweep_table_hints, undo_rows,
     update_row, vacuum_leaves, vacuum_table_with_sweeper,
 };
@@ -55,9 +55,10 @@ use crate::index::key::{
     row_key_has_null, strip_row_id,
 };
 use crate::index::{
-    IndexHandle, IndexRangeCursor, begin_index_build, collect_index_pages, estimate_prefix_ndv,
-    estimate_range_entries, free_empty_index_leaves, index_delete, index_delete_all, index_insert,
-    index_lookup_prefix, index_scan_range, init_empty_index_root, prune_index_entries,
+    IndexHandle, IndexRangeCursor, begin_index_build, collect_index_pages,
+    collect_index_pages_from_root, estimate_prefix_ndv, estimate_range_entries,
+    free_empty_index_leaves, index_delete, index_delete_all, index_insert, index_lookup_prefix,
+    index_scan_range, init_empty_index_root, prune_index_entries,
 };
 use crate::ingest::IngestConfig;
 use crate::ingest::follow::Attachments;
@@ -70,7 +71,8 @@ use crate::mvcc::txn::{Snapshot, TxnManager};
 use crate::page::btree_internal::BTreeInternalRef;
 use crate::page::meta::{
     CatalogData, EventTimeFloor, IndexCatalogEntry, MetaPageData, OrdinaryViewEntry,
-    TableCatalogEntry, ViewCatalogEntry, ViewCreator, ViewOptions, ViewRefreshMode,
+    PendingDropEntry, PendingDropKind, TableCatalogEntry, ViewCatalogEntry, ViewCreator,
+    ViewOptions, ViewRefreshMode,
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
@@ -269,6 +271,14 @@ struct CommitPublishState {
     next_publish_ts: u64,
 }
 
+/// In-memory record of a dropped table or index awaiting deferred physical page reclamation.
+pub(crate) struct PendingDrop {
+    /// Physical pages can be freed once `txn_mgr.oldest_active_txn_id() >= until_txn_id` (and no
+    /// standalone `retained_history` scan is active).
+    pub(crate) until_txn_id: TxnId,
+    pub(crate) entry: PendingDropEntry,
+}
+
 struct CatalogState {
     next_table_id: u32,
     next_index_id: u32,
@@ -297,6 +307,8 @@ struct CatalogState {
     view_creators: BTreeMap<ViewId, ViewCreator>,
     subscriptions: Vec<SubscriptionEntry>,
     next_subscription_id: u32,
+    /// Dropped tables and indexes awaiting deferred physical page reclamation.
+    pending_drops: Vec<PendingDrop>,
     /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
     cdc_config: CdcConfig,
 }
@@ -835,6 +847,34 @@ impl Database {
         for ids in table_indexes.values_mut() {
             ids.sort_unstable();
         }
+        let pending_drops: Vec<PendingDrop> = catalog_data
+            .pending_drops
+            .into_iter()
+            .map(|entry| {
+                match &entry.kind {
+                    PendingDropKind::Index { table_id, index_id } => {
+                        if !table_id.is_system() {
+                            max_tid = max_tid.max(table_id.0 + 1);
+                        }
+                        max_iid = max_iid.max(index_id.0 + 1);
+                    }
+                    PendingDropKind::Table {
+                        table_id, indexes, ..
+                    } => {
+                        if !table_id.is_system() {
+                            max_tid = max_tid.max(table_id.0 + 1);
+                        }
+                        for &(iid, _) in indexes {
+                            max_iid = max_iid.max(iid.0 + 1);
+                        }
+                    }
+                }
+                PendingDrop {
+                    until_txn_id: TxnId(0),
+                    entry,
+                }
+            })
+            .collect();
 
         let checkpoint_gate = Arc::new(RwLock::new(()));
         let hint_sweeper = HintSweeper::start(
@@ -892,6 +932,7 @@ impl Database {
             view_creators: catalog_data.view_creators,
             subscriptions: catalog_data.subscriptions,
             next_subscription_id: catalog_data.next_subscription_id.max(1),
+            pending_drops,
             cdc_config: catalog_data.cdc_config,
         }));
         let catalog_persist_lock = Arc::new(Mutex::new(()));
@@ -995,6 +1036,9 @@ impl Database {
             test_stage3_view_applies: std::sync::atomic::AtomicU64::new(0),
             directory_lock: Arc::new(directory_lock),
         };
+        // Zero transactions are active at open, so reclaim any deferred drops left behind before
+        // shutdown or crash.
+        db.reclaim_pending_drops()?;
         db.load_rights()?;
         if db.knows_all_users() {
             // Left behind by a crash after `DROP USER`.

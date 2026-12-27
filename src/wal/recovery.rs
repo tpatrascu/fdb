@@ -761,11 +761,40 @@ pub fn recover(
             catalog_updated = true;
         }
     }
-    let surviving_indexes: HashSet<IndexId> = catalog
+    let mut surviving_indexes: HashSet<IndexId> = catalog
         .indexes
         .iter()
         .map(|entry| entry.def.index_id)
         .collect();
+    let mut pending_drop_tables: HashSet<TableId> = HashSet::new();
+    let mut pending_drop_indexes: HashSet<IndexId> = HashSet::new();
+    for pending in &catalog.pending_drops {
+        match &pending.kind {
+            crate::page::meta::PendingDropKind::Index { table_id, index_id } => {
+                if !table_id.is_system() {
+                    next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                }
+                next_index_id = next_index_id.max(index_id.0.saturating_add(1));
+                pending_drop_indexes.insert(*index_id);
+                // Keep the tree intact through recovery so `Database::open` reclaims every page
+                // cleanly via `reclaim_pending_drops`.
+                surviving_indexes.insert(*index_id);
+            }
+            crate::page::meta::PendingDropKind::Table {
+                table_id, indexes, ..
+            } => {
+                if !table_id.is_system() {
+                    next_table_id = next_table_id.max(table_id.0.saturating_add(1));
+                }
+                pending_drop_tables.insert(*table_id);
+                for &(index_id, _) in indexes {
+                    next_index_id = next_index_id.max(index_id.0.saturating_add(1));
+                    pending_drop_indexes.insert(index_id);
+                    surviving_indexes.insert(index_id);
+                }
+            }
+        }
+    }
     for &index_id in &surviving_indexes {
         next_index_id = next_index_id.max(index_id.0.saturating_add(1));
     }
@@ -817,6 +846,8 @@ pub fn recover(
                     || dropped_indexes
                         .get(index_id)
                         .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
+                    || pending_drop_tables.contains(table_id)
+                    || pending_drop_indexes.contains(index_id)
                 {
                     continue;
                 }
@@ -891,13 +922,15 @@ pub fn recover(
         };
 
         // Atomic drop / truncate records retire the table's old pages, including slot
-        // changes that were never written to those data pages.
+        // changes that were never written to those data pages. Pending deferred drops will be
+        // reclaimed cleanly by `Database::open`.
         if dropped_tables
             .get(&table_id)
             .is_some_and(|drop_lsn| frame.lsn < *drop_lsn)
             || truncated_tables
                 .get(&table_id)
                 .is_some_and(|trunc_lsn| frame.lsn < *trunc_lsn)
+            || pending_drop_tables.contains(&table_id)
         {
             continue;
         }

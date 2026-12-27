@@ -1878,30 +1878,56 @@ fn idle_stream_blocks_drop_table_then_releases() {
         .unwrap();
     assert!(!stream.next_batch().unwrap().unwrap().is_empty());
 
-    // Half-consumed autocommit stream: its ReadOnlyGuard is still in the active set.
+    // Half-consumed autocommit read stream: FI-27 lets DROP INDEX and DROP TABLE succeed
+    // immediately via deferred physical page reclamation, while active writers on `orders` still
+    // block drops with `TransactionsActive`.
+    let mut writer_txn = db.begin_owned_txn();
+    let tid = db.table_id("orders").unwrap();
+    writer_txn
+        .insert(
+            tid,
+            vec![
+                Value::Int32(9_999_999),
+                Value::Int32(1),
+                Value::VarChar("north".into()),
+                Value::Int64(10),
+                Value::Float64(1.0),
+                Value::VarChar("active_writer".into()),
+            ],
+        )
+        .unwrap();
     let blocked_table = db.drop_table("orders").unwrap_err();
     assert!(
         blocked_table
             .to_string()
             .contains("cannot drop table 'orders' while transactions are active"),
-        "unexpected error while a stream is open: {blocked_table}"
+        "unexpected error while a writer on orders is open: {blocked_table}"
     );
     let blocked_index = db.drop_index("idx_orders_region").unwrap_err();
     assert!(
         blocked_index
             .to_string()
             .contains("cannot drop index 'idx_orders_region' while transactions are active"),
-        "unexpected error while a stream is open: {blocked_index}"
+        "unexpected error while a writer on orders is open: {blocked_index}"
     );
-    assert!(db.table_exists("orders"));
+    writer_txn.abort().unwrap();
+
+    // Now only the half-consumed read stream is open: deferred drops succeed immediately, and the
+    // open stream invalidates cleanly without touching freed pages.
+    db.drop_index("idx_orders_region")
+        .expect("read-only stream must not block DROP INDEX");
+    db.drop_table("orders")
+        .expect("read-only stream must not block DROP TABLE");
+    assert!(!db.table_exists("orders"));
+    let next = stream.next_batch();
+    assert!(
+        matches!(next, Some(Err(fdb::Error::StatementInvalidated(_)))),
+        "expected StatementInvalidated on dropped table stream"
+    );
 
     drop(stream);
-
-    db.drop_index("idx_orders_region")
-        .expect("dropping the stream must release the snapshot so DROP INDEX succeeds");
-    db.drop_table("orders")
-        .expect("dropping the stream must release the snapshot so DROP TABLE succeeds");
-    assert!(!db.table_exists("orders"));
+    // Checkpoint reclaims the deferred-dropped pages now that the stream ended.
+    db.checkpoint().unwrap();
 
     drop(reader);
     drop(writer);

@@ -1033,7 +1033,18 @@ fn unlink_leaves(
 pub(crate) fn collect_index_pages(bp: &BufferPool, index: &IndexHandle) -> Result<Vec<PageId>> {
     let _smo = index.smo_lock.write().unwrap();
     index.ensure_structure_ready()?;
-    let mut stack = vec![index.root_page()];
+    collect_index_pages_from_root(bp, index.table_id(), index.index_id(), index.root_page())
+}
+
+/// Collect all internal and leaf `PageId`s belonging to `(table_id, index_id)` starting at
+/// `root_page_id`, in ascending order.
+pub(crate) fn collect_index_pages_from_root(
+    bp: &BufferPool,
+    table_id: TableId,
+    index_id: IndexId,
+    root_page_id: PageId,
+) -> Result<Vec<PageId>> {
+    let mut stack = vec![root_page_id];
     let mut pages = HashSet::new();
 
     while let Some(pid) = stack.pop() {
@@ -1046,7 +1057,7 @@ pub(crate) fn collect_index_pages(bp: &BufferPool, index: &IndexHandle) -> Resul
         }
         let guard = bp.fetch_read(pid)?;
         let hdr = PageHeader::read_from(&guard, Some(pid))?;
-        if hdr.table_id != index.table_id() {
+        if hdr.table_id != table_id {
             return Err(Error::CorruptPage {
                 page_id: pid,
                 reason: "secondary index page belongs to a different table".into(),
@@ -1055,7 +1066,7 @@ pub(crate) fn collect_index_pages(bp: &BufferPool, index: &IndexHandle) -> Resul
         match hdr.page_type {
             PageType::IndexInternal => {
                 let internal = IndexInternalRef::new(&guard)?;
-                if internal.index_id() != index.index_id() {
+                if internal.index_id() != index_id {
                     return Err(Error::CorruptPage {
                         page_id: pid,
                         reason: "secondary index internal page has mismatched index_id".into(),
@@ -1068,7 +1079,7 @@ pub(crate) fn collect_index_pages(bp: &BufferPool, index: &IndexHandle) -> Resul
             }
             PageType::IndexLeaf => {
                 let leaf = IndexLeafRef::new(&guard)?;
-                if leaf.index_id() != index.index_id() {
+                if leaf.index_id() != index_id {
                     return Err(Error::CorruptPage {
                         page_id: pid,
                         reason: "secondary index leaf page has mismatched index_id".into(),

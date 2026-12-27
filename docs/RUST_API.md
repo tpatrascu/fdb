@@ -148,7 +148,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | Method | Signature | Behavior |
 | --- | --- | --- |
 | `checkpoint` | `(&self) -> Result<Lsn>` | Calls `checkpoint_with_outcome()` and returns its `lsn`. |
-| `checkpoint_with_outcome` | `(&self) -> Result<CheckpointOutcome>` | Saves all materialized views, and fails if one cannot be saved. Then acquires `checkpoint_gate.write()`, flushes and fsyncs `<dir>/cdc/`, persists the catalog, flushes WAL and all dirty buffer pool pages, writes `WalRecord::Checkpoint` + `MetaPage`. Returns `CheckpointOutcome { lsn, wal_truncated }`; **truncates `wal.log` (`wal_truncated == true`) only when no transactions are active and CDC is not retryably degraded**, otherwise appends a non-truncating checkpoint so active transactions and unprojected WAL CDC frames remain safe. |
+| `checkpoint_with_outcome` | `(&self) -> Result<CheckpointOutcome>` | Saves all materialized views, and fails if one cannot be saved. Then acquires `checkpoint_gate.write()`, reclaims any deferred drops whose pre-drop read snapshots have ended, flushes and fsyncs `<dir>/cdc/`, persists the catalog, flushes WAL and all dirty buffer pool pages, writes `WalRecord::Checkpoint` + `MetaPage`. Returns `CheckpointOutcome { lsn, wal_truncated }`; **truncates `wal.log` (`wal_truncated == true`) whenever no write transactions are active, no index build is unfinished, and CDC is not retryably degraded** (active read-only snapshots do not block WAL truncation), otherwise appends a non-truncating checkpoint. |
 | `vacuum` | `(&self, table_id: TableId) -> Result<VacuumStats>` | Reclaims MVCC row versions that [no reader sees](TRANSACTIONS.md#which-versions-are-dead), compacts fragmented PAX leaves, stamps hint bits, and prunes dead entries from all secondary indexes on `table_id` in bounded batches of 256. Returns `VacuumStats` (`pages_scanned`, `slots_reclaimed`, `pages_compacted`, `overflow_chains_freed`, `pages_freed`, `index_entries_reclaimed`, `pages_hinted`, `hints_stamped`). Frees empty leaves, and lets commits in between small batches. |
 | `vacuum_step` | `(&self, table_id: TableId, max_pages: usize) -> Result<VacuumStep>` | Does a part of `vacuum`: about `max_pages` leaves or groups of index entries, at least one. Goes on where the last step stopped. `VacuumStep` has the `VacuumStats` of this step and `done`, after which the next step starts from the beginning. The position is lost on reopen. |
 | `sweep_hints` | `(&self, table_id: TableId) -> Result<HintSweepResult>` | Synchronously stamps `xmin_committed_hint` and leaf `max_commit_ts` on all PAX leaves of `table_id` without writing WAL records. Returns `HintSweepResult` (`pages_scanned`, `pages_hinted`, `slots_hinted`). |
@@ -157,16 +157,19 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 #### Table and index DDL APIs ([db.rs](../src/db/mod.rs))
 
 All DDL operations take `commit_ddl_gate.write()` and `catalog_persist_lock` to serialize catalog
-updates with commits. Operations that reclaim trees (`drop_index`, `drop_table`) also take
-`checkpoint_gate.write()` and reject if any transaction is currently active. `create_index` holds
-these locks only for a moment and lets others write while it works.
+updates with commits. `drop_index` and `drop_table` also take `checkpoint_gate.write()` and reject
+with `Error::TransactionsActive` only if an active write transaction has modified that table; when
+read snapshots or writers on unrelated tables are active, they unlink the catalog entry immediately
+and defer physical page reclamation until all pre-drop readers finish (reclaimed on `checkpoint()`,
+subsequent drops, or reopen). `create_index` holds these locks only for a moment and lets others
+write while it works.
 
 | Method | Signature | Notes & constraints |
 | --- | --- | --- |
 | `create_table` | `(&self, name: impl Into<String>, columns: Vec<ColumnDef>) -> Result<TableId>` | Validates `TableSchema`, initializes an empty root leaf, persists catalog, and emits `CdcDdlEvent::CreateTable`. Fails with `Error::TableAlreadyExists` or `Error::InvalidSchema`. |
 | `create_table_with_indexes` | `(&self, name: impl Into<String>, columns: Vec<ColumnDef>, index_specs: Vec<(String, Vec<usize>, bool, bool)>) -> Result<(TableId, Vec<IndexId>)>` | Atomically creates a table and its initial indexes. Each tuple is `(name, column_indices, unique, is_primary)`. Primary key columns must be `NOT NULL` and at most one index may have `is_primary == true`. |
 | `alter_table_add_column` | `(&self, table_id: TableId, col: ColumnDef) -> Result<u32>` | Appends a column and returns the new `schema_version`. A `NOT NULL` added column **must** set `ColumnDef::with_default(...)`. Existing PAX leaves upgrade lazily on write/vacuum. Emits `CdcDdlEvent::AddColumn`. |
-| `drop_table` | `(&self, name: &str) -> Result<()>` | Drops the table, its secondary indexes, and reclaims all table/index/overflow pages. Rejects with `Error::SqlExec` if **any transaction is active** or if any registered DBSP view depends on the table. Emits `CdcDdlEvent::DropTable`. |
+| `drop_table` | `(&self, name: &str) -> Result<()>` | Drops the table and its secondary indexes, reclaiming pages immediately if idle or deferring physical reclamation past active read snapshots (`CatalogData::pending_drops`). Rejects with `Error::TransactionsActive` if an active write transaction modified the table, or `Error::SqlExec` if registered DBSP views depend on it. Emits `CdcDdlEvent::DropTable`. |
 | `truncate_table` | `(&self, name: &str) -> Result<()>` | Removes all rows from `name`. When watched by CDC or materialized views, runs a transactional full retraction; otherwise atomically swaps empty table/index roots, logs `WalRecord::TruncateTable`, resets `_row_id` to `1`, and reclaims pages (requiring no active transactions). |
 | `truncate_tables` | `(&self, names: &[&str]) -> Result<()>` | Validates and truncates multiple permanent tables (`TRUNCATE [TABLE] t1, t2`). |
 | `table_id` | `(&self, name: &str) -> Result<TableId>` | Looks up a table ID by exact name (`Error::TableNotFound` if missing). |
@@ -176,7 +179,7 @@ these locks only for a moment and lets others write while it works.
 | `table_exists` | `(&self, name: &str) -> bool` | Checks whether a table with `name` exists. |
 | `create_index` | `(&self, name: impl Into<String>, table_id: TableId, column_indices: Vec<usize>, unique: bool) -> Result<IndexId>` | Builds a secondary B+ tree index for all rows [while others read and write](INDEXES.md#14-how-an-index-is-built). With `unique == true`, fails if two rows have the same non-null key (`Error::UniqueViolation`), and waits for open transactions that decide about that. So do not call it on the thread that has to end them. `drop_table` and `alter_table_add_column` fail meanwhile (`Error::IndexBeingBuilt`). |
 | `create_index_with_cancel` | `(&self, name: impl Into<String>, table_id: TableId, column_indices: Vec<usize>, unique: bool, cancel: &CancelToken) -> Result<IndexId>` | Like `create_index`, stopping with `Error::Cancelled` soon after `cancel.cancel()`. Returns abandoned pages immediately for small indexes or on the next checkpoint / index build. |
-| `drop_index` | `(&self, name: &str) -> Result<()>` | Removes a secondary index and reclaims its pages. Rejects if any transaction is active or if `IndexDef::is_primary` is `true`. |
+| `drop_index` | `(&self, name: &str) -> Result<()>` | Removes a secondary index, reclaiming pages immediately if idle or deferring physical reclamation past active read snapshots. Rejects with `Error::TransactionsActive` if an active write transaction modified the table, or `Error::SqlExec` if `IndexDef::is_primary` is `true`. |
 | `index_exists` | `(&self, name: &str) -> bool` | Checks whether an index with `name` exists. |
 | `index_by_name` | `(&self, name: &str) -> Result<IndexDef>` | Returns the `IndexDef` for `name` (`Error::IndexNotFound` if missing). |
 | `index_def` | `(&self, index_id: IndexId) -> Result<IndexDef>` | Returns the `IndexDef` for `index_id` (`Error::IndexIdNotFound` if missing). |

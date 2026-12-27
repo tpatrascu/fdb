@@ -363,6 +363,17 @@ impl Database {
                 index.ensure_structure_ready()?;
             }
         }
+        // Reclaim any deferred-dropped tables/indexes whose pre-drop read snapshots have ended.
+        // If the database is currently full, skip reclamation so this checkpoint can still
+        // truncate `wal.log` and free space; the pending drops remain safely persisted in Page 1.
+        {
+            let _reserve = may_use_reserve();
+            let _persist = self.catalog_persist_lock.lock().unwrap();
+            match self.reclaim_ready_pending_drops_locked() {
+                Ok(()) | Err(Error::DatabaseFull { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
         // A new log always has room. One that goes on grows, and so does its next copy.
         let _room = if self.keeps_log() {
             let _reserve = may_use_reserve();
@@ -504,8 +515,11 @@ impl Database {
     /// Whether a checkpoint now has to append to the log instead of starting a new one. Call with
     /// `checkpoint_gate` held for writing.
     fn keeps_log(&self) -> bool {
-        let (_, next_commit_ts) = self.txn_mgr.watermarks();
-        let no_active_txns = self.txn_mgr.oldest_active_read_ts() >= next_commit_ts;
+        // Read-only snapshots read PAX pages and do not require old WAL records: `Outcomes::settle`
+        // and `WalRecord::Checkpoint` already preserve their MVCC visibility across a WAL reset.
+        // Only active write transactions (and in-flight commits), retryable CDC degradation, and
+        // unfinished index builds require keeping the old WAL.
+        let has_active_writers = self.txn_mgr.has_active_writers();
         // A *retryable* CDC degradation means part of the WAL logical tail was not projected
         // into `<db_dir>/cdc/` and is still recoverable only from `wal.log`. Truncating the WAL
         // here would turn that transient failure into a permanent CDC gap, so take the
@@ -516,7 +530,7 @@ impl Database {
         let cdc_retryably_degraded = self.cdc.requires_wal_repair();
         // Only the log knows which pages an index has that is still being built.
         let builds_index = self.catalog.read().unwrap().unfinished_index_builds > 0;
-        !no_active_txns || cdc_retryably_degraded || builds_index
+        has_active_writers || cdc_retryably_degraded || builds_index
     }
 
     /// Do most of the work of a checkpoint while commits go on: write the log, the CDC log and

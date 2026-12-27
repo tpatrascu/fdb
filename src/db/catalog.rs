@@ -416,8 +416,106 @@ impl Database {
         }
     }
 
+    /// Reclaim physical pages for every deferred drop whose pre-drop read snapshots have all
+    /// finished.
+    pub(super) fn reclaim_pending_drops(&self) -> Result<()> {
+        let _reserve = may_use_reserve();
+        let _checkpoint = self.checkpoint_gate.write().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        self.reclaim_ready_pending_drops_locked()
+    }
+
+    /// Reclaim all ready deferred drops. Caller holds `checkpoint_gate.write()`,
+    /// `catalog_persist_lock`, and reserve permission.
+    pub(super) fn reclaim_ready_pending_drops_locked(&self) -> Result<()> {
+        if self.txn_mgr.has_retained_history() {
+            return Ok(());
+        }
+        let horizon = self.txn_mgr.oldest_active_txn_id();
+        loop {
+            let candidate = {
+                let cat = self.catalog.read().unwrap();
+                if let Some(table_id) = cat.incomplete_drop {
+                    return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
+                }
+                cat.pending_drops
+                    .iter()
+                    .find(|p| p.until_txn_id <= horizon)
+                    .map(|p| p.entry.clone())
+            };
+            let Some(entry) = candidate else {
+                return Ok(());
+            };
+            let (table_id, pages) = match &entry.kind {
+                PendingDropKind::Index { table_id, index_id } => (
+                    *table_id,
+                    collect_index_pages_from_root(
+                        &self.bp,
+                        *table_id,
+                        *index_id,
+                        entry.root_page_id,
+                    )?,
+                ),
+                PendingDropKind::Table {
+                    table_id,
+                    varlen_columns,
+                    indexes,
+                } => {
+                    let mut pages = collect_table_pages_from_root(
+                        &self.bp,
+                        *table_id,
+                        entry.root_page_id,
+                        varlen_columns,
+                    )?;
+                    for &(index_id, idx_root) in indexes {
+                        pages.extend(collect_index_pages_from_root(
+                            &self.bp, *table_id, index_id, idx_root,
+                        )?);
+                    }
+                    pages.sort_unstable();
+                    pages.dedup();
+                    (*table_id, pages)
+                }
+            };
+            let catalog_page = self.view_dropper.writer.page(&CatalogChange {
+                removed_pending_root: Some(entry.root_page_id),
+                ..CatalogChange::default()
+            })?;
+            let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
+            let lsn = self.bp.free_pages_with_wal(&pages, || {
+                self.wal.make_room()?;
+                {
+                    let mut cat = self.catalog.write().unwrap();
+                    cat.incomplete_drop = Some(table_id);
+                    cat.pending_drops
+                        .retain(|p| p.entry.root_page_id != entry.root_page_id);
+                }
+                let record = match &entry.kind {
+                    PendingDropKind::Index { table_id, index_id } => WalRecord::DropIndex {
+                        table_id: *table_id,
+                        index_id: *index_id,
+                        pages: pages.clone(),
+                        catalog_image: catalog_page.to_vec(),
+                    },
+                    PendingDropKind::Table { table_id, .. } => WalRecord::DropTable {
+                        table_id: *table_id,
+                        pages: pages.clone(),
+                        catalog_image: catalog_page.to_vec(),
+                    },
+                };
+                self.wal.append_buffered(TxnId::NONE, record)
+            })?;
+            self.install_catalog_page(catalog_page, lsn)?;
+            self.catalog.write().unwrap().incomplete_drop = None;
+        }
+    }
+
     /// Drop a secondary index, persist the updated catalog, and reclaim all its B+ tree pages.
-    /// Rejects dropping while any transaction is active or if the index backs a PRIMARY KEY.
+    ///
+    /// Rejects dropping if an active write transaction has modified the index's table or if the
+    /// index backs a PRIMARY KEY. When read snapshots (or writers on unrelated tables) are open,
+    /// unlinks the index from the catalog immediately and defers physical page reclamation until
+    /// all pre-drop readers finish (reclaimed on checkpoint, subsequent DDL, or reopen).
     pub fn drop_index(&self, name: &str) -> Result<()> {
         self.drop_index_if(name, None)
     }
@@ -427,7 +525,7 @@ impl Database {
         let _reserve = may_use_reserve();
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
-        self.check_no_transactions(|| format!("drop index '{name}'"))?;
+        self.wal.syncs().check()?;
         if let Some(table_id) = self.catalog.read().unwrap().incomplete_drop {
             return Err(Error::RecoveryRequired(RecoveryCause::Table(table_id)));
         }
@@ -449,33 +547,74 @@ impl Database {
         }
 
         let table_id = handle.table_id();
-        let pages = collect_index_pages(&self.bp, &handle)?;
-        let catalog_page = self.catalog_page(Some(index_id))?;
-        let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
-        let lsn = self.bp.free_pages_with_wal(&pages, || {
-            // Before the catalog changes, so that an error leaves everything as it is.
-            self.wal.make_room()?;
-            {
-                let mut cat = self.catalog.write().unwrap();
-                cat.incomplete_drop = Some(table_id);
-                cat.index_ids_by_name.remove(name);
-                cat.indexes_by_id.remove(&index_id);
-                if let Some(list) = cat.table_indexes.get_mut(&table_id) {
-                    list.retain(|&id| id != index_id);
+        if self.txn_mgr.has_active_writer_on(table_id) {
+            return Err(Error::TransactionsActive(format!("drop index '{name}'")));
+        }
+        // Opportunistically reclaim any prior deferred drops whose readers have ended.
+        match self.reclaim_ready_pending_drops_locked() {
+            Ok(()) | Err(Error::DatabaseFull { .. }) => {}
+            Err(err) => return Err(err),
+        }
+
+        if !self.txn_mgr.has_active_txns() && !self.txn_mgr.has_retained_history() {
+            let pages = collect_index_pages(&self.bp, &handle)?;
+            let catalog_page = self.catalog_page(Some(index_id))?;
+            let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
+            let lsn = self.bp.free_pages_with_wal(&pages, || {
+                // Before the catalog changes, so that an error leaves everything as it is.
+                self.wal.make_room()?;
+                {
+                    let mut cat = self.catalog.write().unwrap();
+                    cat.incomplete_drop = Some(table_id);
+                    cat.index_ids_by_name.remove(name);
+                    cat.indexes_by_id.remove(&index_id);
+                    if let Some(list) = cat.table_indexes.get_mut(&table_id) {
+                        list.retain(|&id| id != index_id);
+                    }
                 }
-            }
-            self.wal.append_buffered(
-                TxnId::NONE,
-                WalRecord::DropIndex {
-                    table_id,
-                    index_id,
-                    pages: pages.clone(),
-                    catalog_image: catalog_page.to_vec(),
-                },
-            )
+                self.wal.append_buffered(
+                    TxnId::NONE,
+                    WalRecord::DropIndex {
+                        table_id,
+                        index_id,
+                        pages: pages.clone(),
+                        catalog_image: catalog_page.to_vec(),
+                    },
+                )
+            })?;
+            self.install_catalog_page(catalog_page, lsn)?;
+            self.catalog.write().unwrap().incomplete_drop = None;
+            return Ok(());
+        }
+
+        // Deferred path: read snapshots (or writers on other tables) are active, so unlink the
+        // index from the catalog immediately and keep its pages intact until pre-drop readers end.
+        handle.ensure_structure_ready()?;
+        let until_txn_id = self.txn_mgr.watermarks().0;
+        let pending_entry = PendingDropEntry {
+            root_page_id: handle.root_page(),
+            kind: PendingDropKind::Index { table_id, index_id },
+        };
+        let catalog_page = self.view_dropper.writer.page(&CatalogChange {
+            excluding_index: Some(index_id),
+            added_pending_drops: std::slice::from_ref(&pending_entry),
+            ..CatalogChange::default()
         })?;
-        self.install_catalog_page(catalog_page, lsn)?;
-        self.catalog.write().unwrap().incomplete_drop = None;
+        let _room = self.admit_ddl(0, 0)?;
+        let lsn = self.log_catalog_image(&catalog_page)?;
+        {
+            let mut cat = self.catalog.write().unwrap();
+            cat.index_ids_by_name.remove(name);
+            cat.indexes_by_id.remove(&index_id);
+            if let Some(list) = cat.table_indexes.get_mut(&table_id) {
+                list.retain(|&id| id != index_id);
+            }
+            cat.pending_drops.push(PendingDrop {
+                until_txn_id,
+                entry: pending_entry,
+            });
+        }
+        self.install_logged_catalog_image(catalog_page, lsn)?;
         Ok(())
     }
 
@@ -819,7 +958,7 @@ impl Database {
         if let Ok(handle) = self.table_id(name).and_then(|id| self.get_table_handle(id)) {
             self.check_ownership(&handle, caller.applier())?;
         }
-        self.check_no_transactions(|| format!("drop table '{name}'"))?;
+        self.wal.syncs().check()?;
         // `reserve_ddl_commit_ts_locked` below is only reached *inside*
         // `free_pages_with_wal`'s closure, after the in-memory catalog entry has already been
         // removed and `incomplete_drop` set -- an early return from there would leave the table
@@ -832,90 +971,172 @@ impl Database {
         }
         let table_id = self.table_id(name)?;
         let handle = self.get_table_handle(table_id)?;
+        if self.txn_mgr.has_active_writer_on(table_id) {
+            return Err(Error::TransactionsActive(format!("drop table '{name}'")));
+        }
         self.check_no_index_build(table_id, || format!("drop table '{name}'"))?;
         self.check_no_views_read(table_id, "drop", name)?;
+        // Opportunistically reclaim any prior deferred drops whose readers have ended.
+        match self.reclaim_ready_pending_drops_locked() {
+            Ok(()) | Err(Error::DatabaseFull { .. }) => {}
+            Err(err) => return Err(err),
+        }
         let mut subscriptions = self.subscriptions_after(caller, table_id)?;
         let index_handles = self.table_index_handles(table_id);
-        let mut pages = collect_table_pages(&self.bp, &handle)?;
-        for ih in &index_handles {
-            pages.extend(collect_index_pages(&self.bp, ih)?);
-        }
-        pages.sort_unstable();
-        pages.dedup();
-        let catalog_page = self.view_dropper.writer.page(&CatalogChange {
-            excluding_table: Some(table_id),
-            subscriptions: subscriptions.as_deref(),
-            ..CatalogChange::default()
-        })?;
-        let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
         let emit_ddl = self.cdc.recording_policy().includes(table_id);
-        let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
-        let mut updated_cdc_cfg: Option<CdcConfig> = None;
-        let lsn = self.bp.free_pages_with_wal(&pages, || {
-            // Before the catalog changes, so that an error leaves everything as it is.
-            self.wal.make_room()?;
-            {
-                let mut cat = self.catalog.write().unwrap();
-                // A failed fsync can leave an intact DROP in the WAL.
-                // Keep the table inaccessible and preserve the log until reopen
-                // if publication or reclamation does not complete.
-                cat.incomplete_drop = Some(table_id);
-                cat.table_ids_by_name.remove(name);
-                cat.tables_by_id.remove(&table_id);
-                if let Some(subscriptions) = subscriptions.take() {
-                    cat.subscriptions = subscriptions;
+
+        let updated_cdc_cfg =
+            if !self.txn_mgr.has_active_txns() && !self.txn_mgr.has_retained_history() {
+                let mut pages = collect_table_pages(&self.bp, &handle)?;
+                for ih in &index_handles {
+                    pages.extend(collect_index_pages(&self.bp, ih)?);
                 }
-                cat.subscriptions
-                    .iter_mut()
-                    .for_each(|s| s.remove_table(table_id));
-                if cat.cdc_config.remove_table(table_id) {
-                    updated_cdc_cfg = Some(cat.cdc_config.clone());
-                }
-                if let Some(iids) = cat.table_indexes.remove(&table_id) {
-                    for iid in iids {
-                        if let Some(ih) = cat.indexes_by_id.remove(&iid) {
-                            cat.index_ids_by_name.remove(&ih.def.name);
+                pages.sort_unstable();
+                pages.dedup();
+                let catalog_page = self.view_dropper.writer.page(&CatalogChange {
+                    excluding_table: Some(table_id),
+                    subscriptions: subscriptions.as_deref(),
+                    ..CatalogChange::default()
+                })?;
+                let _room = self.admit_ddl(0, page_list_bytes(&pages))?;
+                let mut pending_ddl: Option<PendingDdlFrame<'_>> = None;
+                let mut updated_cdc_cfg: Option<CdcConfig> = None;
+                let lsn = self.bp.free_pages_with_wal(&pages, || {
+                    // Before the catalog changes, so that an error leaves everything as it is.
+                    self.wal.make_room()?;
+                    {
+                        let mut cat = self.catalog.write().unwrap();
+                        // A failed fsync can leave an intact DROP in the WAL.
+                        // Keep the table inaccessible and preserve the log until reopen
+                        // if publication or reclamation does not complete.
+                        cat.incomplete_drop = Some(table_id);
+                        cat.table_ids_by_name.remove(name);
+                        cat.tables_by_id.remove(&table_id);
+                        if let Some(subscriptions) = subscriptions.take() {
+                            cat.subscriptions = subscriptions;
+                        }
+                        cat.subscriptions
+                            .iter_mut()
+                            .for_each(|s| s.remove_table(table_id));
+                        if cat.cdc_config.remove_table(table_id) {
+                            updated_cdc_cfg = Some(cat.cdc_config.clone());
+                        }
+                        if let Some(iids) = cat.table_indexes.remove(&table_id) {
+                            for iid in iids {
+                                if let Some(ih) = cat.indexes_by_id.remove(&iid) {
+                                    cat.index_ids_by_name.remove(&ih.def.name);
+                                }
+                            }
                         }
                     }
+                    let drop_rec = WalRecord::DropTable {
+                        table_id,
+                        pages: pages.clone(),
+                        catalog_image: catalog_page.to_vec(),
+                    };
+                    if emit_ddl {
+                        let mut entry_bytes = Vec::new();
+                        encode_cdc_entry(
+                            &CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id }),
+                            &mut entry_bytes,
+                        )?;
+                        let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;
+                        let ddl_ts = self.reserve_ddl_commit_ts_locked()?;
+                        pending_ddl = Some(PendingDdlFrame {
+                            db: self,
+                            ddl_ts,
+                            payload: frame_payload,
+                        });
+                        self.wal.append_batch_buffered(
+                            TxnId::NONE,
+                            &[
+                                WalRecord::LogicalDdl {
+                                    commit_ts: ddl_ts,
+                                    payload: entry_bytes,
+                                },
+                                drop_rec,
+                            ],
+                        )
+                    } else {
+                        self.wal.append_buffered(TxnId::NONE, drop_rec)
+                    }
+                })?;
+                if let Err(err) = self.install_catalog_page(catalog_page, lsn) {
+                    return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
                 }
-            }
-            let drop_rec = WalRecord::DropTable {
-                table_id,
-                pages: pages.clone(),
-                catalog_image: catalog_page.to_vec(),
-            };
-            if emit_ddl {
-                let mut entry_bytes = Vec::new();
-                encode_cdc_entry(
-                    &CdcEntry::Ddl(CdcDdlEvent::DropTable { table_id }),
-                    &mut entry_bytes,
-                )?;
-                let frame_payload = pack_frame_entries(std::slice::from_ref(&entry_bytes))?;
-                let ddl_ts = self.reserve_ddl_commit_ts_locked()?;
-                pending_ddl = Some(PendingDdlFrame {
-                    db: self,
-                    ddl_ts,
-                    payload: frame_payload,
-                });
-                self.wal.append_batch_buffered(
-                    TxnId::NONE,
-                    &[
-                        WalRecord::LogicalDdl {
-                            commit_ts: ddl_ts,
-                            payload: entry_bytes,
-                        },
-                        drop_rec,
-                    ],
-                )
+                self.catalog.write().unwrap().incomplete_drop = None;
+                self.append_ddl_cdc_frame(pending_ddl)?;
+                updated_cdc_cfg
             } else {
-                self.wal.append_buffered(TxnId::NONE, drop_rec)
-            }
-        })?;
-        if let Err(err) = self.install_catalog_page(catalog_page, lsn) {
-            return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
-        }
-        self.catalog.write().unwrap().incomplete_drop = None;
-        self.append_ddl_cdc_frame(pending_ddl)?;
+                // Deferred path: read snapshots (or writers on unrelated tables) are active, so
+                // unlink the table and its indexes from the catalog immediately and defer physical
+                // page reclamation until all pre-drop readers finish.
+                handle.ensure_structure_ready()?;
+                for ih in &index_handles {
+                    ih.ensure_structure_ready()?;
+                }
+                let until_txn_id = self.txn_mgr.watermarks().0;
+                let schema = handle.schema_snapshot();
+                let varlen_columns: Vec<u16> = schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.data_type.is_varlen())
+                    .map(|(i, _)| i as u16)
+                    .collect();
+                let indexes: Vec<(IndexId, PageId)> = index_handles
+                    .iter()
+                    .map(|ih| (ih.index_id(), ih.root_page()))
+                    .collect();
+                let pending_entry = PendingDropEntry {
+                    root_page_id: handle.root_page(),
+                    kind: PendingDropKind::Table {
+                        table_id,
+                        varlen_columns,
+                        indexes,
+                    },
+                };
+                let catalog_page = self.view_dropper.writer.page(&CatalogChange {
+                    excluding_table: Some(table_id),
+                    subscriptions: subscriptions.as_deref(),
+                    added_pending_drops: std::slice::from_ref(&pending_entry),
+                    ..CatalogChange::default()
+                })?;
+                let _room = self.admit_ddl(0, 0)?;
+                let ddl = emit_ddl.then_some(CdcDdlEvent::DropTable { table_id });
+                let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&catalog_page, ddl)?;
+                let mut updated_cdc_cfg = None;
+                {
+                    let mut cat = self.catalog.write().unwrap();
+                    cat.table_ids_by_name.remove(name);
+                    cat.tables_by_id.remove(&table_id);
+                    if let Some(subscriptions) = subscriptions.take() {
+                        cat.subscriptions = subscriptions;
+                    }
+                    cat.subscriptions
+                        .iter_mut()
+                        .for_each(|s| s.remove_table(table_id));
+                    if cat.cdc_config.remove_table(table_id) {
+                        updated_cdc_cfg = Some(cat.cdc_config.clone());
+                    }
+                    if let Some(iids) = cat.table_indexes.remove(&table_id) {
+                        for iid in iids {
+                            if let Some(ih) = cat.indexes_by_id.remove(&iid) {
+                                cat.index_ids_by_name.remove(&ih.def.name);
+                            }
+                        }
+                    }
+                    cat.pending_drops.push(PendingDrop {
+                        until_txn_id,
+                        entry: pending_entry,
+                    });
+                }
+                if let Err(err) = self.install_logged_catalog_image(catalog_page, lsn) {
+                    return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
+                }
+                self.append_ddl_cdc_frame(pending_ddl)?;
+                updated_cdc_cfg
+            };
         let needs_gc = if let Some(new_cfg) = updated_cdc_cfg {
             let _ = self
                 .cdc

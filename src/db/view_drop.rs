@@ -23,6 +23,10 @@ pub(super) struct CatalogChange<'a> {
     pub(super) subscriptions: Option<&'a [SubscriptionEntry]>,
     /// The copies of this subscription become ordinary tables.
     pub(super) released: Option<SubscriptionId>,
+    /// Deferred drops to append to `CatalogData::pending_drops`.
+    pub(super) added_pending_drops: &'a [PendingDropEntry],
+    /// A pending drop root page to remove once its physical pages are reclaimed.
+    pub(super) removed_pending_root: Option<PageId>,
 }
 
 #[derive(Clone)]
@@ -124,6 +128,13 @@ impl CatalogWriter {
             if let Some(tid) = change.excluding_table {
                 subscriptions.iter_mut().for_each(|s| s.remove_table(tid));
             }
+            let mut pending_drops: Vec<PendingDropEntry> = cat
+                .pending_drops
+                .iter()
+                .filter(|p| Some(p.entry.root_page_id) != change.removed_pending_root)
+                .map(|p| p.entry.clone())
+                .collect();
+            pending_drops.extend(change.added_pending_drops.iter().cloned());
             CatalogData {
                 tables,
                 indexes,
@@ -139,6 +150,7 @@ impl CatalogWriter {
                 view_creators,
                 subscriptions,
                 next_subscription_id: cat.next_subscription_id,
+                pending_drops,
                 lsn: Lsn::ZERO,
             }
         };

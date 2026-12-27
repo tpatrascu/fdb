@@ -193,8 +193,7 @@ impl Database {
         }
         self.check_no_views_read(table_id, "drop", &name)?;
         self.wal.syncs().check()?;
-        let seeds = self.seed_admission.lock().unwrap();
-        if self.txn_mgr.has_active_except(&seeds.pins) {
+        if self.txn_mgr.has_active_writer_on(table_id) {
             return Err(Error::TransactionsActive(format!("drop table '{name}'")));
         }
         Ok(())

@@ -438,19 +438,24 @@ fn active_reader_blocks_drop_and_retained_batch_survives_page_reuse() {
             let batches = txn.scan_all_arrow(old, None).unwrap();
             ready.send(()).unwrap();
             wait_until_drop_attempted.recv().unwrap();
+            // Even though `old` was dropped while `txn` is open, its physical overflow pages are
+            // deferred and remain untouched while `txn` is still active.
+            let batch = batches[0].filter_visible().unwrap();
             txn.finish_readonly().unwrap();
-            batches[0].filter_visible().unwrap()
+            batch
         });
         wait_until_read.recv().unwrap();
-        let result = db.drop_table("old");
+        // FI-27: read-only snapshot allows deferred DROP TABLE without freeing pages yet.
+        db.drop_table("old").unwrap();
+        assert!(!db.table_exists("old"));
+        assert_eq!(db.stats().size.free_data_bytes, 0);
         finish.send(()).unwrap();
-        assert!(
-            matches!(result, Err(fdb::Error::TransactionsActive(action)) if action == "drop table 'old'")
-        );
         reader.join().unwrap()
     });
 
-    db.drop_table("old").unwrap();
+    // Once the pre-drop reader finishes, checkpoint reclaims `old`'s deferred pages so
+    // `replacement` reuses them without growing `data.pax`.
+    db.checkpoint().unwrap();
     let replacement = db.create_table("replacement", schema).unwrap();
     let new_payload = "new owner".repeat(1000);
     let mut writer = db.begin_txn();
@@ -459,6 +464,17 @@ fn active_reader_blocks_drop_and_retained_batch_survives_page_reuse() {
         .unwrap();
     writer.commit().unwrap();
     assert_eq!(db.stats().total_pages_allocated, allocated);
+
+    // An active writer on `replacement` still blocks `drop_table` with `TransactionsActive`.
+    let mut active_writer = db.begin_owned_txn();
+    active_writer
+        .insert(replacement, vec![Value::VarChar("writer".into())])
+        .unwrap();
+    let blocked = db.drop_table("replacement");
+    assert!(
+        matches!(blocked, Err(fdb::Error::TransactionsActive(action)) if action == "drop table 'replacement'")
+    );
+    active_writer.abort().unwrap();
 
     let column = retained_batch
         .column(0)

@@ -13,7 +13,7 @@ use arrow_buffer::{BooleanBuffer, Buffer};
 use super::outcomes::{self, Outcomes};
 use crate::error::{Error, Result};
 use crate::page::pax_leaf::{PaxLeafRef, bitmap_get, bitmap_set};
-use crate::types::{Lsn, TxnId};
+use crate::types::{Lsn, TableId, TxnId};
 use crate::wal::manager::WalManager;
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::RecoveredTxnStatus;
@@ -105,6 +105,9 @@ struct TxnManagerState {
     published_commit_ts: u64,
     /// Active transactions mapped to their snapshot `read_ts`.
     active: HashMap<TxnId, u64>,
+    /// Active transactions that have written at least one row, mapped to the tables they wrote.
+    /// Read-only snapshots never enter this map.
+    active_writers: HashMap<TxnId, Vec<TableId>>,
     /// Timestamps that are read without a transaction.
     retained_history: BTreeMap<u64, Retained>,
     /// Transactions currently flushing `TxnCommit` to WAL, mapped to their assigned `commit_ts`.
@@ -248,6 +251,7 @@ impl TxnManager {
                 publish_cursor: next_commit_ts - 1,
                 published_commit_ts,
                 active: HashMap::new(),
+                active_writers: HashMap::new(),
                 retained_history: BTreeMap::new(),
                 committing: HashMap::new(),
                 outcomes: Outcomes::new(settled_before, published_commit_ts, recovered),
@@ -373,6 +377,7 @@ impl TxnManager {
         let mut st = self.state.write().unwrap();
         Self::resolve_commit_slot(&mut st, txn_id, commit_ts);
         st.active.remove(&txn_id);
+        st.active_writers.remove(&txn_id);
         st.outcomes.commit(txn_id, commit_ts, commit_lsn);
         st.published_commit_ts = commit_ts;
     }
@@ -469,6 +474,7 @@ impl TxnManager {
             return false;
         }
         st.active.remove(&txn_id);
+        st.active_writers.remove(&txn_id);
         st.outcomes.abort(txn_id);
         true
     }
@@ -480,6 +486,7 @@ impl TxnManager {
             return;
         }
         st.active.remove(&txn_id);
+        st.active_writers.remove(&txn_id);
         st.outcomes.end_without_writes(txn_id);
     }
 
@@ -557,6 +564,49 @@ impl TxnManager {
 
     pub fn has_active_txns(&self) -> bool {
         !self.state.read().unwrap().active.is_empty()
+    }
+
+    /// Record that active transaction `txn_id` is mutating `table_id`. Called at most once per
+    /// `(txn_id, table_id)` pair; read-only transactions never call this.
+    pub(crate) fn mark_table_written(&self, txn_id: TxnId, table_id: TableId) {
+        let mut st = self.state.write().unwrap();
+        if st.active.contains_key(&txn_id) {
+            let tables = st.active_writers.entry(txn_id).or_default();
+            if !tables.contains(&table_id) {
+                tables.push(table_id);
+            }
+        }
+    }
+
+    /// `true` if any active transaction has written rows or is currently flushing a commit.
+    pub(crate) fn has_active_writers(&self) -> bool {
+        let st = self.state.read().unwrap();
+        !st.active_writers.is_empty() || !st.committing.is_empty()
+    }
+
+    /// `true` if any active transaction has written to `table_id`.
+    pub(crate) fn has_active_writer_on(&self, table_id: TableId) -> bool {
+        self.state
+            .read()
+            .unwrap()
+            .active_writers
+            .values()
+            .any(|tables| tables.contains(&table_id))
+    }
+
+    /// Oldest active transaction ID across `active` and `retained_history`, or `next_txn_id`
+    /// when neither has entries.
+    pub(crate) fn oldest_active_txn_id(&self) -> TxnId {
+        let st = self.state.read().unwrap();
+        st.retained_history
+            .values()
+            .map(|r| r.oldest_txn)
+            .fold(st.oldest_txn(), TxnId::min)
+    }
+
+    /// `true` if any non-transactional scan currently pins historical MVCC state.
+    pub(crate) fn has_retained_history(&self) -> bool {
+        !self.state.read().unwrap().retained_history.is_empty()
     }
 
     pub fn watermarks(&self) -> (TxnId, u64) {

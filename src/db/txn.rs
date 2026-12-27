@@ -256,6 +256,8 @@ pub(super) struct TxnState {
     pub(super) snapshot: Snapshot,
     pub(super) finished: bool,
     written_rows: HashSet<(TableId, RowId)>,
+    /// Tables that this transaction has already reported to `TxnManager::mark_table_written`.
+    written_tables: HashSet<TableId>,
     // Advisory commit candidates: a concurrent split may migrate our rows to a
     // sibling. Periodic resident sweeps recover those leaves after we commit.
     pub(super) written_leaf_pages: HashSet<PageId>,
@@ -302,6 +304,7 @@ impl TxnState {
             snapshot,
             finished: false,
             written_rows: HashSet::new(),
+            written_tables: HashSet::new(),
             written_leaf_pages: HashSet::new(),
             inserted_rows: HashSet::new(),
             written_index_entries: Vec::new(),
@@ -444,6 +447,10 @@ impl TxnState {
     ) -> Result<T> {
         stop::check()?;
         self.written_rows.insert((table.table_id, row_id));
+        if self.written_tables.insert(table.table_id) {
+            db.txn_mgr
+                .mark_table_written(self.snapshot.own_txn_id, table.table_id);
+        }
         // One row is quick. Stopping halfway would cost the transaction.
         let result = {
             let _shield = stop::shield();

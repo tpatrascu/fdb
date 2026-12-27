@@ -8,8 +8,8 @@ use crate::page::{
 };
 use crate::sql::types::ColumnMeta;
 use crate::types::{
-    DataType, DatabaseId, IndexDef, Lsn, PageId, RowId, SubscriptionId, TableId, TableSchema,
-    TxnId, UserId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
+    DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, RowId, SubscriptionId, TableId,
+    TableSchema, TxnId, UserId, ViewId, decode_str, encode_str, read_u8, read_u32, read_u64,
 };
 pub use crate::types::{ViewRefreshMode, ViewTableBinding};
 use std::collections::{BTreeMap, BTreeSet};
@@ -699,6 +699,140 @@ pub struct EventTimeFloor {
     pub sources: Vec<(TableId, u32)>,
 }
 
+/// Kind of tree awaiting deferred physical page reclamation after a drop performed while read
+/// snapshots were active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDropKind {
+    /// Secondary or primary B+ tree index identified by `(table_id, index_id)`.
+    Index {
+        table_id: TableId,
+        index_id: IndexId,
+    },
+    /// PAX B+ tree table identified by `table_id`, its variable-length column indices (for
+    /// locating overflow chains), and the `(index_id, root_page_id)` pairs of its indexes.
+    Table {
+        table_id: TableId,
+        varlen_columns: Vec<u16>,
+        indexes: Vec<(IndexId, PageId)>,
+    },
+}
+
+/// On-disk catalog record of a dropped table or index whose physical pages cannot be freed yet
+/// because read snapshots active at the drop may still reference them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDropEntry {
+    pub root_page_id: PageId,
+    pub kind: PendingDropKind,
+}
+
+impl PendingDropEntry {
+    /// Minimum encoded byte length: 1-byte tag + 4-byte root + 4-byte table_id + 4 bytes payload.
+    const MIN_ENCODED_LEN: usize = 13;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match &self.kind {
+            PendingDropKind::Index { table_id, index_id } => {
+                out.push(0);
+                out.extend_from_slice(&self.root_page_id.0.to_le_bytes());
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+            }
+            PendingDropKind::Table {
+                table_id,
+                varlen_columns,
+                indexes,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&self.root_page_id.0.to_le_bytes());
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&(varlen_columns.len() as u16).to_le_bytes());
+                for &col in varlen_columns {
+                    out.extend_from_slice(&col.to_le_bytes());
+                }
+                out.extend_from_slice(&(indexes.len() as u16).to_le_bytes());
+                for &(iid, root) in indexes {
+                    out.extend_from_slice(&iid.0.to_le_bytes());
+                    out.extend_from_slice(&root.0.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    pub fn decode(slice: &mut &[u8]) -> Result<Self> {
+        let corrupt = |reason: String| Error::CorruptPage {
+            page_id: PageId::CATALOG,
+            reason,
+        };
+        if slice.is_empty() {
+            return Err(corrupt("truncated pending drop entry".into()));
+        }
+        let tag = slice[0];
+        *slice = &slice[1..];
+        let root_page_id = PageId(read_u32(slice)?);
+        let table_id = TableId(read_u32(slice)?);
+        if root_page_id.0 < 2 {
+            return Err(corrupt(format!(
+                "invalid pending drop root page {}",
+                root_page_id.0
+            )));
+        }
+        match tag {
+            0 => {
+                let index_id = IndexId(read_u32(slice)?);
+                Ok(Self {
+                    root_page_id,
+                    kind: PendingDropKind::Index { table_id, index_id },
+                })
+            }
+            1 => {
+                if slice.len() < 2 {
+                    return Err(corrupt("truncated pending drop varlen column count".into()));
+                }
+                let varlen_count = u16::from_le_bytes(slice[..2].try_into().unwrap()) as usize;
+                *slice = &slice[2..];
+                if varlen_count > slice.len() / 2 {
+                    return Err(corrupt("pending drop varlen count exceeds payload".into()));
+                }
+                let mut varlen_columns = Vec::with_capacity(varlen_count);
+                for _ in 0..varlen_count {
+                    let col = u16::from_le_bytes(slice[..2].try_into().unwrap());
+                    *slice = &slice[2..];
+                    varlen_columns.push(col);
+                }
+                if slice.len() < 2 {
+                    return Err(corrupt("truncated pending drop index count".into()));
+                }
+                let index_count = u16::from_le_bytes(slice[..2].try_into().unwrap()) as usize;
+                *slice = &slice[2..];
+                if index_count > slice.len() / 8 {
+                    return Err(corrupt("pending drop index count exceeds payload".into()));
+                }
+                let mut indexes = Vec::with_capacity(index_count);
+                for _ in 0..index_count {
+                    let iid = IndexId(read_u32(slice)?);
+                    let root = PageId(read_u32(slice)?);
+                    if root.0 < 2 {
+                        return Err(corrupt(format!(
+                            "invalid pending drop index root page {}",
+                            root.0
+                        )));
+                    }
+                    indexes.push((iid, root));
+                }
+                Ok(Self {
+                    root_page_id,
+                    kind: PendingDropKind::Table {
+                        table_id,
+                        varlen_columns,
+                        indexes,
+                    },
+                })
+            }
+            other => Err(corrupt(format!("unknown pending drop tag {other}"))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CatalogData {
     pub tables: Vec<TableCatalogEntry>,
@@ -721,6 +855,8 @@ pub struct CatalogData {
     pub subscriptions: Vec<SubscriptionEntry>,
     /// One past the highest subscription ID ever assigned. Zero if there never was one.
     pub next_subscription_id: u32,
+    /// Dropped tables and indexes awaiting deferred physical page reclamation.
+    pub pending_drops: Vec<PendingDropEntry>,
     pub lsn: Lsn,
 }
 
@@ -778,6 +914,10 @@ impl CatalogData {
             entry.encode(&mut payload);
         }
         payload.extend_from_slice(&self.next_subscription_id.to_le_bytes());
+        payload.extend_from_slice(&(self.pending_drops.len() as u32).to_le_bytes());
+        for entry in &self.pending_drops {
+            entry.encode(&mut payload);
+        }
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
             return Err(Error::PageFull {
@@ -1041,6 +1181,59 @@ impl CatalogData {
         }
         let next_subscription_id = read_u32(&mut slice)?;
         check_subscriptions(&subscriptions, next_subscription_id, &tables).map_err(corrupt)?;
+        let pending_count = read_u32(&mut slice)? as usize;
+        if pending_count > slice.len() / PendingDropEntry::MIN_ENCODED_LEN {
+            return Err(too_many(
+                "pending drop",
+                pending_count,
+                slice.len(),
+                PendingDropEntry::MIN_ENCODED_LEN,
+            ));
+        }
+        let mut pending_drops = Vec::with_capacity(pending_count);
+        for _ in 0..pending_count {
+            let entry = PendingDropEntry::decode(&mut slice)?;
+            match &entry.kind {
+                PendingDropKind::Index { index_id, .. } => {
+                    if indexes.iter().any(|i| i.def.index_id == *index_id) {
+                        return Err(corrupt(format!(
+                            "pending drop references live index ID {}",
+                            index_id.0
+                        )));
+                    }
+                }
+                PendingDropKind::Table {
+                    table_id,
+                    indexes: drop_indexes,
+                    ..
+                } => {
+                    if tables.iter().any(|t| t.schema.table_id == *table_id) {
+                        return Err(corrupt(format!(
+                            "pending drop references live table ID {}",
+                            table_id.0
+                        )));
+                    }
+                    for &(iid, _) in drop_indexes {
+                        if indexes.iter().any(|i| i.def.index_id == iid) {
+                            return Err(corrupt(format!(
+                                "pending table drop references live index ID {}",
+                                iid.0
+                            )));
+                        }
+                    }
+                }
+            }
+            if pending_drops
+                .iter()
+                .any(|p: &PendingDropEntry| p.root_page_id == entry.root_page_id)
+            {
+                return Err(corrupt(format!(
+                    "duplicate pending drop root page {}",
+                    entry.root_page_id.0
+                )));
+            }
+            pending_drops.push(entry);
+        }
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -1091,6 +1284,7 @@ impl CatalogData {
             view_creators,
             subscriptions,
             next_subscription_id,
+            pending_drops,
             lsn: hdr.lsn,
         })
     }
@@ -1230,6 +1424,7 @@ mod tests {
             view_creators: Default::default(),
             subscriptions: Vec::new(),
             next_subscription_id: 0,
+            pending_drops: Vec::new(),
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];

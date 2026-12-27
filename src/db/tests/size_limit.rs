@@ -1101,14 +1101,24 @@ fn writable_bytes_matches_admission_threshold_and_checkpoint_reports_truncation(
             .unwrap();
         tx.commit().unwrap();
 
-        // With an active transaction, WAL cannot truncate.
-        let held = db.begin_owned_txn();
+        // With a read-only snapshot open, WAL STILL truncates cleanly (FI-27).
+        let held_ro = db.begin_owned_txn();
+        let ro_outcome = db.checkpoint_with_outcome().unwrap();
+        assert!(ro_outcome.wal_truncated);
+        assert!(ro_outcome.lsn > Lsn::ZERO);
+        held_ro.finish_readonly().unwrap();
+
+        // With an active write transaction open, WAL cannot truncate.
+        let mut held_rw = db.begin_owned_txn();
+        held_rw
+            .insert(tid, vec![Value::Int64(2), Value::Int64(20)])
+            .unwrap();
         let kept = db.checkpoint_with_outcome().unwrap();
         assert!(!kept.wal_truncated);
-        assert!(kept.lsn > Lsn::ZERO);
-        held.finish_readonly().unwrap();
+        assert!(kept.lsn > ro_outcome.lsn);
+        held_rw.abort().unwrap();
 
-        // With no active transactions, WAL truncates cleanly.
+        // Once the active writer finishes, WAL truncates cleanly.
         let truncated = db.checkpoint_with_outcome().unwrap();
         assert!(truncated.wal_truncated);
         assert!(truncated.lsn > kept.lsn);

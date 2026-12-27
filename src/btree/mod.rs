@@ -2185,7 +2185,25 @@ pub(crate) fn collect_table_pages(bp: &BufferPool, table: &TableHandle) -> Resul
 fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Vec<PageId>> {
     table.ensure_structure_ready()?;
     let schema = table.schema_snapshot();
-    let mut stack = vec![table.root_page()];
+    let varlen_columns: Vec<u16> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.data_type.is_varlen())
+        .map(|(i, _)| i as u16)
+        .collect();
+    collect_table_pages_from_root(bp, table.table_id, table.root_page(), &varlen_columns)
+}
+
+/// Collect every B+ tree internal, PAX leaf, and overflow chain page reachable from `root_page_id`
+/// for `table_id`, using `varlen_columns` to inspect overflow pointers on leaves.
+pub(crate) fn collect_table_pages_from_root(
+    bp: &BufferPool,
+    table_id: TableId,
+    root_page_id: PageId,
+    varlen_columns: &[u16],
+) -> Result<Vec<PageId>> {
+    let mut stack = vec![root_page_id];
     let mut pages = HashSet::new();
     let mut overflow_heads = Vec::new();
 
@@ -2199,7 +2217,7 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
         }
         let guard = bp.fetch_read(pid)?;
         let hdr = PageHeader::read_from(&guard, Some(pid))?;
-        if hdr.table_id != table.table_id {
+        if hdr.table_id != table_id {
             return Err(Error::CorruptPage {
                 page_id: pid,
                 reason: "tree page belongs to a different table".into(),
@@ -2214,10 +2232,11 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
             PageType::PaxLeaf => {
                 let leaf = PaxLeafRef::new(&guard)?;
                 if leaf.overflow_ref_count() > 0 {
-                    let n_cols = leaf.num_columns().min(schema.columns.len());
+                    let n_cols = leaf.num_columns();
                     let cap = leaf.slot_capacity();
-                    for (col_idx, column) in schema.columns.iter().enumerate().take(n_cols) {
-                        if !column.data_type.is_varlen() {
+                    for &col_u16 in varlen_columns {
+                        let col_idx = usize::from(col_u16);
+                        if col_idx >= n_cols {
                             continue;
                         }
                         let slots = leaf.var_slots(col_idx);
@@ -2245,7 +2264,7 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
         let mut pid = head;
         if pid.is_none() {
             return Err(Error::CorruptPage {
-                page_id: table.root_page(),
+                page_id: root_page_id,
                 reason: "overflow reference has no first page".into(),
             });
         }
@@ -2258,7 +2277,7 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
                 });
             }
             let guard = bp.fetch_read(pid)?;
-            if PageHeader::read_from(&guard, Some(pid))?.table_id != table.table_id {
+            if PageHeader::read_from(&guard, Some(pid))?.table_id != table_id {
                 return Err(Error::CorruptPage {
                     page_id: pid,
                     reason: "overflow page belongs to a different table".into(),

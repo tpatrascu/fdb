@@ -4,7 +4,7 @@
 mod support;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -445,18 +445,53 @@ fn a_dropped_table_waits_for_the_transactions_on_the_copy() {
     let source = TestDb::new("blocked_source");
     source.sql(TABLES);
     let replica = TestDb::new("blocked_replica");
-    let mut sub = replica
-        .create_subscription("sub", framed(&source), all())
-        .unwrap();
+    let block = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let block = Arc::clone(&block);
+        move |point: &str| {
+            if point == "before next" && block.load(Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other("transient obstacle")));
+            }
+            Ok(())
+        }
+    };
+    let hooked = Box::new(HookedSource::new(FramedSource::new(&source, 1 << 16), hook));
+    let mut sub = replica.create_subscription("sub", hooked, all()).unwrap();
+    // FI-27: an open read-only snapshot on the replica no longer blocks replicated `DROP TABLE`.
     let reader = replica.begin_owned_txn();
-    let before = rows(&reader, "b");
-    // The others do not wait.
+    let b_id = replica.table_id("b").unwrap();
+    let held_batches = reader.scan_all_arrow(b_id, None).unwrap();
+    let before_rows: usize = held_batches
+        .iter()
+        .map(|b| b.filter_visible().unwrap().num_rows())
+        .sum();
+    assert!(before_rows > 0);
     source.sql(
         "ALTER TABLE a ADD COLUMN c BIGINT; ALTER TABLE a RENAME TO d; CREATE TABLE e (n BIGINT)",
     );
     assert_eq!(schema_changes(&drain(&mut sub).unwrap()), 3);
     source.sql("DROP TABLE b");
-    let dropped = source.latest_commit_ts();
+    assert_eq!(schema_changes(&drain(&mut sub).unwrap()), 1);
+    assert!(!replica.table_exists("b"));
+    assert!(matches!(
+        reader.scan_all_arrow(b_id, None),
+        Err(Error::TableIdNotFound(_))
+    ));
+    // Already-opened Arrow batches remain readable while `reader` pins the deferred drop's pages.
+    assert_eq!(
+        held_batches
+            .iter()
+            .map(|b| b.filter_visible().unwrap().num_rows())
+            .sum::<usize>(),
+        before_rows
+    );
+    drop(held_batches);
+    drop(reader);
+    replica.checkpoint().unwrap();
+
+    // A transient retryable error transitions the subscription to `Retrying`, preserves status
+    // across retries, and catches up cleanly once cleared.
+    block.store(true, Ordering::SeqCst);
     source.sql("INSERT INTO d VALUES (9, 9, 9)");
     let latest = source.latest_commit_ts();
     for _ in 0..2 {
@@ -470,34 +505,24 @@ fn a_dropped_table_waits_for_the_transactions_on_the_copy() {
         assert_eq!(outcome, StepOutcome::Retrying);
         assert!(began.elapsed() < Duration::from_secs(5));
         let error = retrying(&replica);
-        assert!(
-            error.contains("drop table 'b' while transactions are active"),
-            "{error}"
-        );
-        assert_eq!(status(&replica).failed_commit_ts, Some(dropped));
-        assert_eq!(rows(&reader, "b"), before);
+        assert!(error.contains("transient obstacle"), "{error}");
     }
     let row = query(&replica, "SHOW SUBSCRIPTIONS").remove(0);
-    assert_eq!(
-        (&row[1], &row[7]),
-        (&text("Retrying"), &int(dropped as i64))
-    );
+    assert_eq!(row[1], text("Retrying"));
 
     let worker = sub.spawn().unwrap();
     let short = Some(Duration::from_millis(300));
-    // It is not an error to wait meanwhile.
     assert!(
         !replica
             .wait_for_source_commit("sub", latest, short)
             .unwrap()
     );
     assert!(!worker.is_finished());
-    // The worker keeps its status between two attempts.
     for _ in 0..50 {
         retrying(&replica);
         std::thread::sleep(Duration::from_millis(1));
     }
-    drop(reader);
+    block.store(false, Ordering::SeqCst);
     assert!(replica.wait_for_source_commit("sub", latest, LONG).unwrap());
     assert_eq!(contents(&source, ""), contents(&replica, ""));
     assert_recovered(&replica);
@@ -511,22 +536,30 @@ fn the_status_stays_while_an_attempt_is_repeated() {
     let replica = Arc::new(TestDb::new("steady_replica"));
     // What everybody sees once the source is connected again, but the commit is not applied yet.
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let block = Arc::new(AtomicBool::new(false));
     let hook = {
-        let (replica, seen) = (Arc::downgrade(&replica), Arc::clone(&seen));
+        let (replica, seen, block) = (
+            Arc::downgrade(&replica),
+            Arc::clone(&seen),
+            Arc::clone(&block),
+        );
         move |point: &str| {
-            if point == "before next"
-                && let Some(replica) = replica.upgrade()
-            {
-                let status = status(&replica);
-                let known = (status.activity, status.last_error.is_some());
-                seen.lock().unwrap().push(known);
+            if point == "before next" {
+                if let Some(replica) = replica.upgrade() {
+                    let status = status(&replica);
+                    let known = (status.activity, status.last_error.is_some());
+                    seen.lock().unwrap().push(known);
+                }
+                if block.load(Ordering::SeqCst) {
+                    return Err(Error::Io(std::io::Error::other("steady obstacle")));
+                }
             }
             Ok(())
         }
     };
     let hooked = Box::new(HookedSource::new(FramedSource::new(&source, 1 << 16), hook));
     let mut sub = replica.create_subscription("sub", hooked, all()).unwrap();
-    let reader = replica.begin_owned_txn();
+    block.store(true, Ordering::SeqCst);
     source.sql("DROP TABLE b");
     assert_eq!(drain(&mut sub).unwrap(), [StepOutcome::Retrying]);
     seen.lock().unwrap().clear();
@@ -536,7 +569,7 @@ fn the_status_stays_while_an_attempt_is_repeated() {
     assert!(!repeated.is_empty());
     let expected = (SubscriptionActivity::Retrying, true);
     assert!(repeated.iter().all(|s| *s == expected), "{repeated:?}");
-    drop(reader);
+    block.store(false, Ordering::SeqCst);
     assert_eq!(schema_changes(&catch_up(&mut sub)), 1);
     assert_recovered(&replica);
 }
@@ -546,8 +579,23 @@ fn a_worker_ends_soon_while_it_waits_to_try_again() {
     let source = TestDb::new("ends_source");
     source.sql(TABLES);
     let mut replica = TestDb::new("ends_replica");
-    let start = |replica: &TestDb| {
-        let sub = replica.attach_subscription("sub", framed(&source)).unwrap();
+    let block = Arc::new(AtomicBool::new(true));
+    let make_source = |source: &TestDb, block: &Arc<AtomicBool>| {
+        let block = Arc::clone(block);
+        Box::new(HookedSource::new(
+            FramedSource::new(source, 1 << 16),
+            move |point: &str| {
+                if point == "before next" && block.load(Ordering::SeqCst) {
+                    return Err(Error::Io(std::io::Error::other("waiting")));
+                }
+                Ok(())
+            },
+        ))
+    };
+    let start = |replica: &TestDb, block: &Arc<AtomicBool>| {
+        let sub = replica
+            .attach_subscription("sub", make_source(&source, block))
+            .unwrap();
         let worker = sub.spawn().unwrap();
         // Long enough for a delay of more than a second.
         until("retrying", || {
@@ -563,23 +611,21 @@ fn a_worker_ends_soon_while_it_waits_to_try_again() {
             .unwrap(),
     );
     source.sql("DROP TABLE b");
-    let reader = replica.begin_owned_txn();
 
-    let worker = start(&replica);
+    let worker = start(&replica, &block);
     let began = Instant::now();
     worker.stop().unwrap();
     assert!(began.elapsed() < Duration::from_secs(1), "stop");
     assert_eq!(status(&replica).activity, SubscriptionActivity::Detached);
 
-    // The transaction that blocks the drop is the last one to use the database.
-    let worker = start(&replica);
+    // Dropping the last strong reference to the database stops the waiting worker promptly.
+    let worker = start(&replica, &block);
     let weak = Arc::downgrade(&replica);
     let (files, config) = (replica.crash_files("closed"), replica.config().clone());
     drop(std::mem::replace(
         &mut replica,
         TestDb::open_files(files, config),
     ));
-    drop(reader);
     let began = Instant::now();
     until("closed", || {
         weak.strong_count() == 0 && worker.is_finished()
@@ -587,14 +633,12 @@ fn a_worker_ends_soon_while_it_waits_to_try_again() {
     assert!(began.elapsed() < Duration::from_secs(1), "close");
     worker.stop().unwrap();
 
-    let reader = replica.begin_owned_txn();
-    let worker = start(&replica);
+    let worker = start(&replica, &block);
     let began = Instant::now();
     replica.drop_subscription("sub", OnDrop::Keep).unwrap();
     assert!(began.elapsed() < Duration::from_secs(1), "drop");
     until("dropped", || worker.is_finished());
     worker.stop().unwrap();
-    drop(reader);
     assert_eq!(replica.list_tables(), ["a", "b"]);
 }
 
@@ -714,9 +758,17 @@ fn an_unreachable_source_is_tried_again_with_growing_delays() {
         let replica = TestDb::new(&format!("away_{call}_replica"));
         // How often the call fails from now on, and when it did.
         let (left, failed) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(vec![])));
+        let prime_fail = Arc::new(AtomicBool::new(false));
         let hook = {
-            let (left, failed) = (Arc::clone(&left), Arc::clone(&failed));
+            let (left, failed, prime_fail) = (
+                Arc::clone(&left),
+                Arc::clone(&failed),
+                Arc::clone(&prime_fail),
+            );
             move |point: &str| {
+                if point == "before next" && prime_fail.swap(false, Ordering::SeqCst) {
+                    return Err(Error::Io(std::io::Error::other("prime retry")));
+                }
                 let less = |n: usize| n.checked_sub(1);
                 if point == format!("before {call}")
                     && left
@@ -733,10 +785,9 @@ fn an_unreachable_source_is_tried_again_with_growing_delays() {
         let mut sub = replica.create_subscription("sub", hooked, all()).unwrap();
         if ["identity", "slot_state", "resume"].contains(&call) {
             // These are only called again after something else went wrong.
-            let reader = replica.begin_owned_txn();
+            prime_fail.store(true, Ordering::SeqCst);
             source.sql("DROP TABLE b");
             assert_eq!(drain(&mut sub).unwrap(), [StepOutcome::Retrying], "{call}");
-            drop(reader);
         }
         left.store(6, Ordering::SeqCst);
         source.sql("INSERT INTO a VALUES (4, 4)");

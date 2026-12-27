@@ -665,8 +665,8 @@ Not covered is a leaf of which only hints have changed, if the disk does not eve
 3. Persists `CatalogPage` (`persist_catalog()`), syncs WAL (`wal.flush_sync()`), and flushes + fsyncs every dirty buffer-pool frame (`bp.flush_all()`).
 4. [Forgets settled transactions](#how-transactions-are-forgotten) and captures `txn_mgr.checkpoint_snapshot()` (`settled_before`, the transactions that are still listed, `next_txn_id` and `next_commit_ts`), builds `WalRecord::Checkpoint` at `approx_lsn = current_lsn + 1`, and formats `MetaPageData` at `lsn = approx_lsn + 1`.
 5. **WAL persistence branch:**
-   - **Truncating replacement (`oldest_active_read_ts() >= next_commit_ts && !cdc_retryably_degraded`):** Calls `WalManager::reset_with_checkpoint` ([manager.rs](../src/wal/manager.rs)), which writes `Checkpoint` + `PageImage(META)` to a temporary file `wal.checkpoint.<pid>.<id>`, calls `sync_all()` on the temp file, sets `dir_sync_pending = true`, atomically renames it over `wal.log`, and calls `sync_all()` on the parent directory (`publish_durable_lsn`) before clearing `dir_sync_pending`. If the directory sync fails, that is [final](#after-a-failed-sync): `dir_sync_pending` stays `true`, so that not even an older LSN counts as durable.
-   - **Non-truncating append (active transaction/historical scan OR retryable CDC degradation):** Appends `Checkpoint` + `PageImage(META)` to the existing `wal.log` and calls `wal.flush_sync()`. Truncating while retryably degraded would turn a transient CDC I/O failure into a permanent stream gap.
+   - **Truncating replacement (`!has_active_writers && !cdc_retryably_degraded && !builds_index`):** Calls `WalManager::reset_with_checkpoint` ([manager.rs](../src/wal/manager.rs)), which writes `Checkpoint` + `PageImage(META)` to a temporary file `wal.checkpoint.<pid>.<id>`, calls `sync_all()` on the temp file, sets `dir_sync_pending = true`, atomically renames it over `wal.log`, and calls `sync_all()` on the parent directory (`publish_durable_lsn`) before clearing `dir_sync_pending`. Read-only snapshots read PAX pages and have their MVCC visibility preserved by `Outcomes::settle` and `WalRecord::Checkpoint`, so they do not prevent WAL truncation. If the directory sync fails, that is [final](#after-a-failed-sync): `dir_sync_pending` stays `true`, so that not even an older LSN counts as durable.
+   - **Non-truncating append (active write transaction, unfinished index build, OR retryable CDC degradation):** Appends `Checkpoint` + `PageImage(META)` to the existing `wal.log` and calls `wal.flush_sync()`. Truncating while retryably degraded would turn a transient CDC I/O failure into a permanent stream gap.
 6. Releases `checkpoint_gate`, closes the replaced log, writes `PageId::META` to `data.pax` and calls `disk.sync()`. Commits need not wait for this, because recovery prefers the copy of the page in `wal.log` as long as it is newer.
 
 ### Garbage collection horizon (`oldest_active_read_ts`)
@@ -675,7 +675,7 @@ Not covered is a leaf of which only hints have changed, if the disk does not eve
 
 $$\text{gc\_horizon} = \min\big(\{\text{read\_ts} \mid t \in \text{active}\} \cup \{\text{ts} \mid \text{ts} \in \text{retained\_history}\}\big)$$
 
-or `next_commit_ts` when both sets are empty. It decides whether a checkpoint can truncate the log and whether DDL has to wait.
+or `next_commit_ts` when both sets are empty. It controls which MVCC row versions vacuum may reclaim, while `oldest_active_txn_id()` governs when deferred drops (`CatalogData::pending_drops`) may free their physical pages.
 
 ### Which versions are dead
 

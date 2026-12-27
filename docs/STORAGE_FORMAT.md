@@ -217,8 +217,12 @@ and `IndexDef::encode` in [`types.rs`](../crates/fdb-query/src/types.rs):
      - `state: u8`: `0` while the initial copy is incomplete, `1` after that, `2` while its tables are being dropped one by one. The generation is `0` in the first state, not `0` in the second, and either in the third.
      - `ddl_applied_ts: u64`, the source commit of the last applied DDL, or the cut of the initial copy.
      - A `u32` count of relations, ascending by source. Each holds the source as `kind: u8` (`0` table, `1` view) and `id: u32`, the `u32` schema version of the source and the `u32` ID of the local table. The kind has to fit the scope. Every local table exists, is the copy of only one relation and has this subscription as its `owner`.
+  11. Pending drop count (`u32`), then `PendingDropEntry` records awaiting deferred physical page reclamation after a `drop_index` or `drop_table` performed while read snapshots were active. Each entry starts with `tag: u8`, `root_page_id: u32` (`>= 2`), and `table_id: u32`:
+      - `tag = 0` (`Index`): followed by `index_id: u32`.
+      - `tag = 1` (`Table`): followed by a `u16` count of zero-based `u16` variable-length column indices (used to locate overflow page chains on leaves), then a `u16` count of `(index_id: u32, root_page_id: u32)` pairs for indexes dropped with the table.
+      Pending entries must not duplicate `root_page_id` or reference live tables/indexes. Reclaimed once all pre-drop readers end (during `checkpoint()`, subsequent drops, or immediately on `Database::open`).
 
-     This, `owner` and every creator extend the V1 layout in place. Recreate databases written with the previous layout.
+     This, `owner`, every creator, and `pending_drops` extend the V1 layout in place. Recreate databases written with the previous layout.
 
    Notes for the whole catalog:
      - In-memory views leave no trace in any file. Their IDs have the highest bit set, and no stored view ID has.

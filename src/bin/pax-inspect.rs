@@ -873,6 +873,29 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         );
     }
 
+    // Account for deferred-dropped indexes still listed in `catalog.pending_drops` (awaiting
+    // pre-drop readers to finish or Database::open reclamation).
+    for pending in &catalog.pending_drops {
+        let pending_indexes: Vec<(TableId, IndexId, PageId)> = match &pending.kind {
+            fdb::page::meta::PendingDropKind::Index { table_id, index_id } => {
+                vec![(*table_id, *index_id, pending.root_page_id)]
+            }
+            fdb::page::meta::PendingDropKind::Table {
+                table_id, indexes, ..
+            } => indexes
+                .iter()
+                .map(|&(index_id, root)| (*table_id, index_id, root))
+                .collect(),
+        };
+        for (table_id, index_id, root) in pending_indexes {
+            let mut walk = IndexWalk::default();
+            verify_index_tree_node(&disk, root, table_id, index_id, None, None, &mut walk)?;
+            for page_id in walk.visited {
+                index_page_owners.insert(page_id, (table_id, index_id));
+            }
+        }
+    }
+
     // 3. Verify free list chain has no cycles.
     let mut cur = meta.free_list_head;
     let mut free_count = 0usize;

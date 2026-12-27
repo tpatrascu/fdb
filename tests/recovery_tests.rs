@@ -2940,3 +2940,431 @@ fn materialized_view_preserves_nested_arrays_on_seed_update_and_reopen() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// FI-27: continuous overlapping read snapshots (`SqlBatchStream` + `OwnedTransaction`) do not
+/// block WAL truncation during `checkpoint()`, keeping `wal.log` bounded across sustained writes
+/// while preserving exact MVCC visibility.
+#[test]
+fn overlapping_read_snapshots_do_not_block_wal_truncation() {
+    use fdb::{SqlResult, SqlSession};
+    use std::sync::Arc;
+
+    let dir = test_dir("fi27_wal_dos");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let tid = db
+        .create_table(
+            "events",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("pad", DataType::VarChar, false),
+            ],
+        )
+        .unwrap();
+
+    let reader_sess = SqlSession::new(Arc::clone(&db));
+    let mut held_ro = db.begin_owned_txn();
+    let mut next_id = 0i64;
+    let payload = "x".repeat(512);
+
+    for round in 0..20 {
+        // Keep an overlapping half-consumed SqlBatchStream AND an explicit read-only transaction
+        // open across each batch of writes + checkpoint.
+        let mut stream = if next_id > 0 {
+            let mut s = reader_sess
+                .execute_stream("SELECT id, pad FROM events")
+                .unwrap();
+            assert!(s.next_batch().unwrap().is_ok());
+            Some(s)
+        } else {
+            None
+        };
+        let expected_ro_count = next_id;
+        // Start a new overlapping read txn before closing the older one so at least one read
+        // snapshot is ALWAYS active at every instant.
+        let next_ro = db.begin_owned_txn();
+        assert_eq!(
+            held_ro
+                .scan_all_arrow(tid, None)
+                .unwrap()
+                .iter()
+                .map(|b| b.filter_visible().unwrap().num_rows())
+                .sum::<usize>() as i64,
+            if round == 0 {
+                0
+            } else {
+                expected_ro_count - 100
+            }
+        );
+        held_ro.finish_readonly().unwrap();
+        held_ro = next_ro;
+
+        for _ in 0..100 {
+            let mut tx = db.begin_txn();
+            tx.insert(
+                tid,
+                vec![Value::Int64(next_id), Value::VarChar(payload.clone())],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            next_id += 1;
+        }
+
+        let outcome = db.checkpoint_with_outcome().unwrap();
+        assert!(
+            outcome.wal_truncated,
+            "round {round}: read-only snapshots must not prevent WAL truncation"
+        );
+        let wal_len = std::fs::metadata(dir.join("wal.log")).unwrap().len();
+        assert!(
+            wal_len < 64 * 1024,
+            "round {round}: wal.log should stay small after truncating checkpoint, got {wal_len} bytes"
+        );
+        drop(stream.take());
+    }
+
+    // Verify MVCC visibility of `held_ro` (from before the last 100 inserts) vs latest state.
+    let ro_rows: usize = held_ro
+        .scan_all_arrow(tid, None)
+        .unwrap()
+        .iter()
+        .map(|b| b.filter_visible().unwrap().num_rows())
+        .sum();
+    assert_eq!(ro_rows as i64, next_id - 100);
+    held_ro.finish_readonly().unwrap();
+
+    let mut verify_sess = SqlSession::new(Arc::clone(&db));
+    let SqlResult::Query { rows, .. } = verify_sess.execute("SELECT COUNT(*) FROM events").unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(rows, vec![vec![Value::Int64(next_id)]]);
+    drop(verify_sess);
+    drop(reader_sess);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// FI-27: a transaction that starts read-only, survives a truncating checkpoint, and then upgrades
+/// to a writer recovers cleanly on both commit-then-crash and crash-before-commit.
+#[test]
+fn read_then_write_upgrade_across_wal_truncation_recovers_cleanly() {
+    use std::process::Command;
+
+    for commit_after_upgrade in [true, false] {
+        let dir = test_dir(&format!("fi27_upgrade_{commit_after_upgrade}"));
+        let cfg = DbConfig {
+            sync_on_commit: true,
+            ..Default::default()
+        };
+        let tid = {
+            let db = Database::open(&dir, cfg.clone()).unwrap();
+            let tid = db
+                .create_table(
+                    "t",
+                    vec![
+                        ColumnDef::new("id", DataType::Int64, false),
+                        ColumnDef::new("v", DataType::VarChar, false),
+                    ],
+                )
+                .unwrap();
+            let mut seed = db.begin_txn();
+            seed.insert(tid, vec![Value::Int64(1), Value::VarChar("seed".into())])
+                .unwrap();
+            seed.commit().unwrap();
+
+            // 1. Begin txn read-only.
+            let mut upgrader = db.begin_txn();
+            assert_eq!(upgrader.scan_all_arrow(tid, None).unwrap().len(), 1);
+
+            // 2. Checkpoint truncates WAL while `upgrader` is still read-only.
+            let ck1 = db.checkpoint_with_outcome().unwrap();
+            assert!(ck1.wal_truncated);
+
+            // 3. Upgrade `upgrader` to a writer after WAL truncation.
+            upgrader
+                .insert(
+                    tid,
+                    vec![Value::Int64(2), Value::VarChar("upgraded".into())],
+                )
+                .unwrap();
+
+            // Now `upgrader` IS an active writer: checkpoint must NOT truncate WAL.
+            let ck2 = db.checkpoint_with_outcome().unwrap();
+            assert!(!ck2.wal_truncated);
+
+            if commit_after_upgrade {
+                upgrader.commit().unwrap();
+                // Simulate crash right after commit (no post-commit checkpoint).
+                drop(db);
+            } else {
+                // Simulate crash BEFORE `upgrader` commits by copying files while `upgrader` is
+                // still active and uncommitted (without calling Drop/abort on the copy).
+                let crash_dir = test_dir("fi27_upgrade_crash_copy");
+                std::fs::create_dir_all(&crash_dir).unwrap();
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let name = entry.file_name();
+                    if name == "fdb.lock" || entry.file_type().unwrap().is_dir() {
+                        continue;
+                    }
+                    std::fs::copy(entry.path(), crash_dir.join(name)).unwrap();
+                }
+                upgrader.abort().unwrap();
+                drop(db);
+                // Reopen the crashed snapshot and verify uncommitted write is rolled back.
+                let recovered = Database::open(&crash_dir, cfg.clone()).unwrap();
+                let r = recovered.begin_txn();
+                let rows: usize = r
+                    .scan_all_arrow(tid, None)
+                    .unwrap()
+                    .iter()
+                    .map(|b| b.filter_visible().unwrap().num_rows())
+                    .sum();
+                assert_eq!(rows, 1, "uncommitted upgraded write must not survive crash");
+                drop(r);
+                recovered.checkpoint().unwrap();
+                drop(recovered);
+                let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+                    .args([crash_dir.to_str().unwrap(), "verify"])
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                std::fs::remove_dir_all(&crash_dir).unwrap();
+                std::fs::remove_dir_all(&dir).unwrap();
+                continue;
+            }
+            tid
+        };
+
+        // Reopen committed crash copy: upgraded row MUST be durably present.
+        let recovered = Database::open(&dir, cfg.clone()).unwrap();
+        let r = recovered.begin_txn();
+        let rows: usize = r
+            .scan_all_arrow(tid, None)
+            .unwrap()
+            .iter()
+            .map(|b| b.filter_visible().unwrap().num_rows())
+            .sum();
+        assert_eq!(rows, 2, "committed upgraded write must survive crash");
+        drop(r);
+        recovered.checkpoint().unwrap();
+        drop(recovered);
+        let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+            .args([dir.to_str().unwrap(), "verify"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// FI-27: deferred `drop_index`, `drop_table` (with overflow pages + secondary indexes), and
+/// `drop_subscription(..., OnDrop::Drop)` succeed while read snapshots and unrelated writers are
+/// open, pass `pax-inspect verify` before and after crash recovery, and leak zero pages.
+#[test]
+fn deferred_drops_recover_and_reclaim_without_leaks() {
+    use fdb::{DatabaseSource, OnDrop, ReplicationScope, SubscriptionOptions};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    let dir = test_dir("fi27_deferred_drops");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: true,
+        ..Default::default()
+    };
+
+    // --- 1. Deferred drop_index + deferred drop_table with overflow pages + crash before reclaim ---
+    let crash_dir = test_dir("fi27_deferred_crash");
+    {
+        let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+        let (t1, _) = db
+            .create_table_with_indexes(
+                "t1",
+                vec![
+                    ColumnDef::new("id", DataType::Int64, false),
+                    ColumnDef::new("k", DataType::Int64, false),
+                    ColumnDef::new("blob", DataType::VarChar, false),
+                ],
+                vec![
+                    ("t1_pk".into(), vec![0], true, true),
+                    ("t1_k".into(), vec![1], false, false),
+                ],
+            )
+            .unwrap();
+        let t2 = db
+            .create_table("t2", vec![ColumnDef::new("id", DataType::Int64, false)])
+            .unwrap();
+
+        // Populate enough overflow varlen rows so t1 and its indexes occupy many pages.
+        let big = "z".repeat(12_000);
+        {
+            let mut tx = db.begin_txn();
+            for i in 0..40i64 {
+                tx.insert(
+                    t1,
+                    vec![
+                        Value::Int64(i),
+                        Value::Int64(i % 7),
+                        Value::VarChar(big.clone()),
+                    ],
+                )
+                .unwrap();
+            }
+            tx.insert(t2, vec![Value::Int64(1)]).unwrap();
+            tx.commit().unwrap();
+        }
+        let allocated_before = db.stats().total_pages_allocated;
+        assert!(allocated_before > 20);
+
+        // Open a read snapshot AND an active writer on UNRELATED table `t2`.
+        let reader = db.begin_owned_txn();
+        let mut unrelated_writer = db.begin_owned_txn();
+        unrelated_writer.insert(t2, vec![Value::Int64(2)]).unwrap();
+
+        // Both `drop_index` and `drop_table` succeed immediately despite open reader & t2 writer!
+        db.drop_index("t1_k").unwrap();
+        assert!(!db.index_exists("t1_k"));
+        db.drop_table("t1").unwrap();
+        assert!(!db.table_exists("t1"));
+        // Physical pages are still deferred while `reader` is open.
+        assert_eq!(db.stats().size.free_data_bytes, 0);
+
+        // Unrelated writer commits; checkpoint truncates WAL even though `pending_drops` is
+        // persisted on Page 1 (because `reader` is still open).
+        unrelated_writer.commit().unwrap();
+        let ck = db.checkpoint_with_outcome().unwrap();
+        assert!(ck.wal_truncated);
+
+        // Snapshot files for crash-before-reclaim verification while `reader` is STILL active.
+        std::fs::create_dir_all(&crash_dir).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if name == "fdb.lock" || entry.file_type().unwrap().is_dir() {
+                continue;
+            }
+            std::fs::copy(entry.path(), crash_dir.join(name)).unwrap();
+        }
+        // `pax-inspect verify` recognizes `pending_drops` cleanly even BEFORE reopen!
+        let pre_out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+            .args([crash_dir.to_str().unwrap(), "verify"])
+            .output()
+            .unwrap();
+        assert!(
+            pre_out.status.success(),
+            "pax-inspect verify failed before reopen: {}",
+            String::from_utf8_lossy(&pre_out.stderr)
+        );
+
+        // In the live DB, closing `reader` + checkpoint reclaims every page of `t1` and its indexes!
+        reader.finish_readonly().unwrap();
+        db.checkpoint().unwrap();
+        let free_after = db.stats().size.free_data_bytes;
+        assert!(
+            free_after >= (allocated_before as u64 - 4) * 8192,
+            "expected almost all pages freed, got free_data_bytes={free_after} of {} pages",
+            allocated_before
+        );
+        drop(db);
+    }
+
+    // Reopen the crashed snapshot (before reclamation): `Database::open` reclaims all pending drops!
+    {
+        let recovered = Database::open(&crash_dir, cfg.clone()).unwrap();
+        assert!(!recovered.table_exists("t1"));
+        assert!(recovered.table_exists("t2"));
+        assert!(
+            recovered.stats().size.free_data_bytes > 10 * 8192,
+            "Database::open must reclaim persisted pending_drops immediately"
+        );
+        // Simulate a SECOND crash right after reopen reclamation (before checkpoint) and reopen again!
+        drop(recovered);
+    }
+    {
+        let recovered2 = Database::open(&crash_dir, cfg.clone()).unwrap();
+        assert!(!recovered2.table_exists("t1"));
+        assert!(recovered2.table_exists("t2"));
+        recovered2.checkpoint().unwrap();
+        drop(recovered2);
+    }
+    for check_dir in [&dir, &crash_dir] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+            .args([check_dir.to_str().unwrap(), "verify"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pax-inspect verify failed on {}: {}",
+            check_dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(&crash_dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // --- 2. `drop_subscription(..., OnDrop::Drop)` succeeds with active read snapshots ---
+    let src_dir = test_dir("fi27_sub_src");
+    let dst_dir = test_dir("fi27_sub_dst");
+    {
+        let src = Arc::new(Database::open(&src_dir, cfg.clone()).unwrap());
+        let st = src
+            .create_table(
+                "join_tmp",
+                vec![ColumnDef::new("id", DataType::Int64, false)],
+            )
+            .unwrap();
+        let mut tx = src.begin_txn();
+        tx.insert(st, vec![Value::Int64(42)]).unwrap();
+        tx.commit().unwrap();
+
+        let dst = Arc::new(Database::open(&dst_dir, cfg.clone()).unwrap());
+        let other = dst
+            .create_table(
+                "other_space",
+                vec![ColumnDef::new("id", DataType::Int64, false)],
+            )
+            .unwrap();
+        let mut tx = dst.begin_txn();
+        tx.insert(other, vec![Value::Int64(1)]).unwrap();
+        tx.commit().unwrap();
+
+        let sub = dst
+            .create_subscription(
+                "join_sub",
+                Box::new(DatabaseSource::new(Arc::clone(&src))),
+                SubscriptionOptions::new(ReplicationScope::AllTables),
+            )
+            .unwrap();
+        drop(sub);
+
+        // Hold an active read snapshot AND an active writer on `other_space`: dropping the
+        // subscription with `OnDrop::Drop` succeeds immediately without retries!
+        let ro = dst.begin_owned_txn();
+        let mut other_w = dst.begin_owned_txn();
+        other_w.insert(other, vec![Value::Int64(2)]).unwrap();
+
+        dst.drop_subscription("join_sub", OnDrop::Drop).unwrap();
+        assert!(!dst.table_exists("join_tmp"));
+
+        other_w.commit().unwrap();
+        ro.finish_readonly().unwrap();
+        dst.checkpoint().unwrap();
+        drop(dst);
+        drop(src);
+    }
+    std::fs::remove_dir_all(&src_dir).unwrap();
+    std::fs::remove_dir_all(&dst_dir).unwrap();
+}
