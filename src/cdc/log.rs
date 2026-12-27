@@ -34,6 +34,10 @@ use crate::types::{TableId, TableSchema, TxnId, ViewId};
 #[derive(Debug, Clone)]
 pub(crate) struct RecordingPolicy {
     pub(crate) scope: CdcRecordingScope,
+    /// In-memory-only delta buffering scope (from `DbConfig::always_buffer_logical_deltas` or
+    /// `Database::set_delta_buffering`). Transactions buffer `pending_deltas` in RAM without
+    /// writing WAL `LogicalDeltaChunk` records or `.clog` frames unless `scope` includes the table.
+    always_buffer: CdcRecordingScope,
     /// Tables whose changes commits hand to in-memory views. They are not recorded for that.
     feeds: Vec<TableId>,
     pub(crate) config: Arc<CdcConfig>,
@@ -58,7 +62,10 @@ impl RecordingPolicy {
     /// Whether a transaction has to keep the logical changes it makes to `table_id`.
     #[inline]
     pub(crate) fn buffers(&self, table_id: TableId) -> bool {
-        self.includes(table_id) || self.feeds.binary_search(&table_id).is_ok()
+        !table_id.is_system()
+            && (self.includes(table_id)
+                || self.always_buffer.includes(table_id)
+                || self.feeds.binary_search(&table_id).is_ok())
     }
 }
 
@@ -164,6 +171,8 @@ struct CdcLogInner {
     bytes_reclaimed_by_compaction: u64,
     /// In memory only: a reopen installs them again from the catalog and the view manifests.
     view_pins: ViewPins,
+    /// In-memory-only scope whose tables always buffer `pending_deltas` in transactions.
+    always_buffer: CdcRecordingScope,
     enrolling: HashMap<String, ViewId>,
     /// Views that became unreadable because a right was revoked, with their names. Their slots
     /// deliver nothing more and are about to be dropped, and there are no new ones. IDs of views
@@ -638,6 +647,7 @@ impl CdcLog {
         let initial_scope = Self::desired_scope_for(&config, &manifest.slots, &ViewPins::default());
         let has_age_retention = config.has_age_retention();
         let initial_policy = Arc::new(RecordingPolicy {
+            always_buffer: CdcRecordingScope::None,
             feeds: Vec::new(),
             scope: initial_scope,
             config: Arc::clone(&config),
@@ -662,6 +672,7 @@ impl CdcLog {
                 segments_compacted: 0,
                 bytes_reclaimed_by_compaction: 0,
                 view_pins: ViewPins::default(),
+                always_buffer: CdcRecordingScope::None,
                 enrolling: HashMap::new(),
                 revoked_views: HashMap::new(),
                 table_column_names: HashMap::new(),
@@ -711,6 +722,33 @@ impl CdcLog {
     #[inline]
     pub fn effective_recording_scope(&self) -> CdcRecordingScope {
         self.recording_policy().scope.clone()
+    }
+
+    /// Update the in-memory-only scope whose tables always buffer `pending_deltas` in transactions.
+    pub(crate) fn set_always_buffer(&self, scope: CdcRecordingScope) {
+        let canonical = match scope {
+            CdcRecordingScope::None => CdcRecordingScope::None,
+            CdcRecordingScope::AllTables => CdcRecordingScope::AllTables,
+            CdcRecordingScope::Tables(mut ids) => {
+                ids.retain(|id| !id.is_system());
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() {
+                    CdcRecordingScope::None
+                } else {
+                    CdcRecordingScope::Tables(ids)
+                }
+            }
+        };
+        let mut guard = self.lock_inner();
+        guard.always_buffer = canonical;
+        self.sync_policy_locked(&guard);
+    }
+
+    /// Snapshot the current in-memory-only delta buffering scope.
+    #[inline]
+    pub(crate) fn always_buffer_scope(&self) -> CdcRecordingScope {
+        self.recording_policy().always_buffer.clone()
     }
 
     /// Current wall-clock UTC time in milliseconds (respecting any test clock override).
@@ -792,6 +830,7 @@ impl CdcLog {
     fn sync_policy_locked(&self, guard: &CdcLogInner) {
         let policy = Arc::new(RecordingPolicy {
             scope: Self::effective_scope_locked(guard),
+            always_buffer: guard.always_buffer.clone(),
             feeds: canonical_table_list(
                 &guard
                     .view_pins

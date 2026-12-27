@@ -138,6 +138,14 @@ pub struct DbConfig {
     /// [`ExecutionConfig::spill_dir`]. Opening a database never fails because of the limit, also if
     /// it is larger already.
     pub max_database_bytes: Option<u64>,
+    /// Keep in-memory logical Z-set delta buffering armed on all user tables even when no CDC
+    /// slot or materialized view is currently attached.
+    ///
+    /// When `true`, attaching the first materialized view or CDC slot on an actively written table
+    /// never aborts in-flight write transactions with [`Error::CdcConsumerRaced`], while adding
+    /// zero WAL `LogicalDeltaChunk` records and zero `.clog` bytes when no consumer needs them.
+    /// Defaults to `false`.
+    pub always_buffer_logical_deltas: bool,
 }
 
 impl Default for DbConfig {
@@ -152,6 +160,7 @@ impl Default for DbConfig {
             exec: ExecutionConfig::default(),
             ingest: IngestConfig::default(),
             max_database_bytes: None,
+            always_buffer_logical_deltas: false,
         }
     }
 }
@@ -610,6 +619,9 @@ impl Database {
         // Phase 1: open and sanitize `<db_dir>/cdc/` without catalog config so any torn `.clog`
         // tail is truncated cleanly before WAL recovery and before GC or coverage reconciliation.
         let cdc = Arc::new(CdcLog::open_sanitized(dir.join("cdc"), Arc::clone(&syncs))?);
+        if config.always_buffer_logical_deltas {
+            cdc.set_always_buffer(crate::cdc::CdcRecordingScope::AllTables);
+        }
         cdc.count_in(&usage);
         let cdc_last_ts = cdc.last_commit_ts();
 

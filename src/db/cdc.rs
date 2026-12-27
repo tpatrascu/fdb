@@ -22,6 +22,25 @@ impl Database {
         self.cdc.effective_recording_scope()
     }
 
+    /// Configure which base tables keep in-memory logical delta buffering armed even when no CDC
+    /// slot or materialized view is attached (in-memory only, not persisted across reopens).
+    ///
+    /// Transactions that begin after this returns buffer `pending_deltas` in RAM for matching
+    /// tables without writing WAL `LogicalDeltaChunk` records or `.clog` frames unless an actual
+    /// CDC consumer requires them, eliminating [`Error::CdcConsumerRaced`] when attaching the
+    /// first view or slot.
+    pub fn set_delta_buffering(&self, scope: CdcRecordingScope) {
+        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        let _commit_order = self.commit_ddl_gate.write().unwrap();
+        self.cdc.set_always_buffer(scope);
+    }
+
+    /// Return the current in-memory delta buffering scope configured via
+    /// [`DbConfig::always_buffer_logical_deltas`] or [`Self::set_delta_buffering`].
+    pub fn delta_buffering_scope(&self) -> CdcRecordingScope {
+        self.cdc.always_buffer_scope()
+    }
+
     /// Inspect a base table's CDC provenance, enablement, and coverage floors.
     pub(crate) fn cdc_table_status(&self, table_id: TableId) -> CdcTableStatus {
         self.cdc.table_status(table_id, self.committed_ts())

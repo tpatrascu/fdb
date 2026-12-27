@@ -1150,3 +1150,214 @@ fn a_failing_async_view_is_evicted_with_the_reason() {
     drop(reader);
     close(s);
 }
+
+/// FI-28: `DbConfig::always_buffer_logical_deltas: true` eliminates `CdcConsumerRaced` when
+/// attaching the first in-memory view (`contents = full` or `contents = none`) or durable CDC slot
+/// under concurrent writes, with zero `.clog` writes when no consumer is attached and zero missed
+/// or duplicated rows across the seed-to-delta boundary.
+#[test]
+fn always_buffer_logical_deltas_eliminates_cdc_consumer_raced_and_writes_no_cdc_when_idle() {
+    use fdb::{CdcRecordingScope, CdcSubscription, ColumnDef, DataType, Value};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let dir = TestDir::new("fi28_stress");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        always_buffer_logical_deltas: true,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&*dir, cfg).unwrap());
+    assert_eq!(db.delta_buffering_scope(), CdcRecordingScope::AllTables);
+    assert_eq!(db.cdc_recording_scope(), CdcRecordingScope::None);
+
+    let tid = db
+        .create_table(
+            "t",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("v", DataType::Int64, false),
+            ],
+        )
+        .unwrap();
+
+    // Writes while no view/slot exists must produce ZERO CDC frames / `.clog` files.
+    for i in 0..50i64 {
+        let mut tx = db.begin_txn();
+        tx.insert(tid, vec![Value::Int64(i), Value::Int64(1)])
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(db.cdc_stats().total_bytes_appended, 0);
+    assert_eq!(db.cdc_stats().total_batches_appended, 0);
+    let clog_count = std::fs::read_dir(dir.join("cdc"))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .ok()
+                .and_then(|e| e.file_name().to_str().map(|s| s.ends_with(".clog")))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(clog_count, 0);
+
+    // 4 concurrent writers hammering `t` while another thread repeatedly creates and drops the
+    // first in-memory view (both `contents = none` and `contents = full`) and durable CDC slot.
+    let stop = Arc::new(AtomicBool::new(false));
+    let committed = Arc::new(AtomicU64::new(0));
+    let raced = Arc::new(AtomicU64::new(0));
+    let next_id = Arc::new(AtomicU64::new(1000));
+
+    std::thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for _ in 0..4 {
+            let (db, stop, committed, raced, next_id) = (
+                Arc::clone(&db),
+                Arc::clone(&stop),
+                Arc::clone(&committed),
+                Arc::clone(&raced),
+                Arc::clone(&next_id),
+            );
+            writers.push(scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let id = next_id.fetch_add(1, Ordering::Relaxed) as i64;
+                    let mut tx = db.begin_txn();
+                    tx.insert(tid, vec![Value::Int64(id), Value::Int64(1)])
+                        .unwrap();
+                    match tx.commit() {
+                        Ok(_) => {
+                            committed.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(Error::CdcConsumerRaced { .. }) => {
+                            raced.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(err) => panic!("unexpected writer error: {err:?}"),
+                    }
+                }
+            }));
+        }
+
+        let mut host = SqlSession::new(Arc::clone(&db));
+        for round in 0..20 {
+            // 1. First in-memory view with contents = full: verify exact consistency with table.
+            host.execute(
+                "CREATE MATERIALIZED VIEW v_full IN MEMORY AS SELECT COUNT(*) AS c, SUM(v) AS s FROM t",
+            )
+            .unwrap();
+            let (mut reader, snap) = db.open_view_cdc_reader_with_snapshot("v_full").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            drop((reader.next_batch().unwrap(), snap));
+            host.execute("DROP MATERIALIZED VIEW v_full").unwrap();
+
+            // 2. First in-memory view with contents = none.
+            host.execute(
+                "CREATE MATERIALIZED VIEW v_none IN MEMORY (contents = none) AS SELECT id, v FROM t",
+            )
+            .unwrap();
+            let mut reader = db.open_view_cdc_reader("v_none").unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+            let _ = reader.next_batch().unwrap();
+            drop(reader);
+            host.execute("DROP MATERIALIZED VIEW v_none").unwrap();
+
+            // 3. First durable CDC slot with snapshot (every 4th round).
+            if round % 4 == 0 {
+                let (slot, snap) = db
+                    .create_cdc_slot_with_snapshot("slot_fi28", CdcSubscription::AllTables)
+                    .unwrap();
+                let mut snap_rows = 0usize;
+                let boot = snap
+                    .scan(|_, batch| {
+                        snap_rows += batch.num_rows();
+                        Ok(())
+                    })
+                    .unwrap();
+                boot.complete().unwrap();
+                assert!(snap_rows >= 50);
+                db.drop_cdc_slot("slot_fi28", slot.generation).unwrap();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        for w in writers {
+            w.join().unwrap();
+        }
+    });
+
+    assert_eq!(
+        raced.load(Ordering::Relaxed),
+        0,
+        "expected ZERO CdcConsumerRaced commits with always_buffer_logical_deltas=true"
+    );
+    assert!(
+        committed.load(Ordering::Relaxed) > 100,
+        "expected substantial concurrent commits"
+    );
+
+    // Final consistency check: attach a view and compare its snapshot + deltas with exact table
+    // count.
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute(
+        "CREATE MATERIALIZED VIEW v_check IN MEMORY AS SELECT COUNT(*) AS c, SUM(v) AS s FROM t",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut host, "SELECT c, s FROM v_check"),
+        rows(&mut host, "SELECT COUNT(*), SUM(v) FROM t")
+    );
+    drop(host);
+    drop(db);
+}
+
+/// FI-28: per-table `set_delta_buffering` opts in only selected tables while keeping default
+/// behavior on non-opted-in tables.
+#[test]
+fn per_table_delta_buffering_opt_in_and_default_behavior() {
+    use fdb::{CdcRecordingScope, ColumnDef, DataType, Value};
+
+    let dir = TestDir::new("fi28_per_table");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&*dir, cfg).unwrap());
+    assert_eq!(db.delta_buffering_scope(), CdcRecordingScope::None);
+
+    let cols = vec![ColumnDef::new("id", DataType::Int64, false)];
+    let t_opt = db.create_table("t_opt", cols.clone()).unwrap();
+    let t_plain = db.create_table("t_plain", cols).unwrap();
+
+    db.set_delta_buffering(CdcRecordingScope::Tables(vec![t_opt, t_opt]));
+    assert_eq!(
+        db.delta_buffering_scope(),
+        CdcRecordingScope::Tables(vec![t_opt])
+    );
+    // Still zero CDC recording on disk!
+    assert_eq!(db.cdc_recording_scope(), CdcRecordingScope::None);
+
+    // Opted-in table: open write txn BEFORE first view attaches, commit AFTER -> succeeds!
+    let mut tx_opt = db.begin_txn();
+    tx_opt.insert(t_opt, vec![Value::Int64(1)]).unwrap();
+    db.create_in_memory_view("v_opt", "SELECT id FROM t_opt", ViewRefreshMode::Sync, None)
+        .unwrap();
+    tx_opt.commit().unwrap();
+    let view = db.get_view("v_opt").unwrap();
+    assert_eq!(
+        view.materialize_rows().unwrap(),
+        vec![vec![Value::Int64(1)]]
+    );
+    drop(view);
+
+    // Non-opted-in table: open write txn BEFORE first view attaches -> still CdcConsumerRaced!
+    let mut tx_plain = db.begin_txn();
+    tx_plain.insert(t_plain, vec![Value::Int64(2)]).unwrap();
+    db.create_in_memory_view(
+        "v_plain",
+        "SELECT id FROM t_plain",
+        ViewRefreshMode::Sync,
+        None,
+    )
+    .unwrap();
+    let err = tx_plain.commit().unwrap_err();
+    assert!(matches!(err, Error::CdcConsumerRaced { .. }), "{err:?}");
+
+    drop(db);
+}

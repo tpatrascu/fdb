@@ -95,6 +95,7 @@ Key behaviors of `Database::open`:
 | `exec` | `ExecutionConfig` | `memory_limit_bytes: 512 MiB`, `spill_trigger_ratio: 0.75`, `spill_dir: None`, `worker_threads: available_parallelism`, `target_batch_size: 4096`, `cursor_chunk_leaves: 64`, `spine_mem_budget_bytes: 32 MiB`, `view_checkpoint_delta_bytes: 64 MiB`, `in_memory_view_budget_bytes: 256 MiB`, `in_memory_view_user_budget_bytes: 0`, `in_memory_view_default_limit_bytes: 64 MiB`, `in_memory_view_default_limit_step_ms: 0`, `in_memory_view_user_limit_step_ms: 0`, `user_views_in_memory_only: false` | Parallel pipeline workers, scan batching, memory limits, and spill configuration. |
 | `ingest` | `IngestConfig` | `max_rows_per_txn: 8 Mi` | Limit for one `OwnedTransaction::apply_zset` call. |
 | `max_database_bytes` | `Option<u64>` | `None` | Limit for all files of the database together, see [A full database](OPERATIONS.md#a-full-database). |
+| `always_buffer_logical_deltas` | `bool` | `false` | Buffer logical deltas in every write transaction even when no CDC consumer is registered, avoiding `Error::CdcConsumerRaced` without writing WAL/CDC frames when unwatched. |
 
 Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather than `DbConfig` — inspect and mutate them via `Database::cdc_config()`, `Database::set_cdc_config(...)`, `Database::update_cdc_config(...)`, `Database::set_table_cdc_retention(...)`, `Database::set_view_cdc_retention(...)`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`). See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 
@@ -1321,6 +1322,7 @@ retention model, degradation semantics, and on-disk segment lifecycle.
 | `list_cdc_slots` | `(&self) -> Vec<CdcSlot>` | Lists all durable slots persisted in the CDC manifest. |
 | `cdc_config` | `(&self) -> CdcConfig` | Returns the persisted internal `CdcConfig` stored in `CatalogData`. |
 | `cdc_recording_scope` | `(&self) -> CdcRecordingScope` | Returns the effective base-table recording scope (`None`, `Tables(Vec<TableId>)`, or `AllTables`). |
+| `set_delta_buffering` / `delta_buffering_scope` | `(&self, scope: CdcRecordingScope)` / `(&self) -> CdcRecordingScope` | Configures in-memory delta buffering for matching tables so new CDC consumers can register without triggering `Error::CdcConsumerRaced`, while emitting zero WAL `LogicalDeltaChunk` or `.clog` frames when no consumer needs them. |
 | `set_cdc_config` / `update_cdc_config` | `(&self, ...) -> Result<CdcConfig>` | Validates, persists in WAL-backed `CatalogData`, reconciles `manifest.current` floors, and propagates retention live. |
 | `set_table_cdc_retention` / `set_view_cdc_retention` | `(&self, id, Option<CdcRetentionOverride>) -> Result<CdcConfig>` | Sets or clears granular per-table or per-view retention (`min_retention_secs`, `max_retention_secs`, `max_retention_bytes`). |
 | `cdc_stats` | `(&self) -> CdcStats` | Operational counters for retained segments, watermarks, GC, compaction, and degradation. |

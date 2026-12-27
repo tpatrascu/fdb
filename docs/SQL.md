@@ -1249,7 +1249,7 @@ An in-memory view accepts the same queries as any other view and is read the sam
 - **A view that does not fit when it is created** fails with `Error::ViewMemoryExceeded`.
 - Changes queued for a [change subscription](RUST_API.md) count towards the limit. By default a subscriber may hold a quarter of the limit, and in the pool of a user at most an eighth of what is left there. One that falls further behind gets `Error::CdcSlotExpired`, and the view stays.
 - A durable view cannot read an in-memory one. The opposite works.
-- A transaction that wrote to a source table before the view was created, and commits afterwards, can fail with `Error::CdcConsumerRaced`. This holds for every view, but in-memory views are created at each start. Create them before you let writers in.
+- A transaction that wrote to a source table before the view was created, and commits afterwards, can fail with `Error::CdcConsumerRaced`. This holds for every view, but in-memory views are created at each start. Create them before you let writers in, or enable `DbConfig::always_buffer_logical_deltas` / `Database::set_delta_buffering`.
 - Checkpoints of the view, durable CDC slots, view CDC retention and event-time floors are not supported.
 
 `SHOW TABLES` lists these views as `IN MEMORY MATERIALIZED VIEW`, and `EXPLAIN DBSP` shows their storage and limits. For sizing, see [OPERATIONS.md](OPERATIONS.md#size-in-memory-views).
