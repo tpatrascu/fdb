@@ -1,0 +1,5 @@
+[package]
+name = "fdb-udf"
+version = "0.1.0"
+edition = "2024"
+description = "Freestanding Rust and C interfaces for fdb native scalar functions"

@@ -17,6 +17,7 @@ pub mod spill;
 #[doc(hidden)]
 pub mod stop;
 pub mod telemetry;
+pub mod udf;
 pub mod vec_expr;
 pub mod xxh3;
 

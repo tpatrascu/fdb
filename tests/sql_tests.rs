@@ -2419,3 +2419,28 @@ fn view_writes_share_the_expansion_and_memory_limits() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn native_functions_remain_unavailable_to_sql_and_views() {
+    let dir = fresh_dir("native_functions");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut session = SqlSession::new(db);
+        session.execute("CREATE TABLE numbers (n BIGINT)").unwrap();
+        session
+            .execute("CREATE VIEW source_numbers AS SELECT n FROM numbers")
+            .unwrap();
+        for sql in [
+            "CREATE FUNCTION native_only(n BIGINT) RETURNS BIGINT LANGUAGE native AS '00'",
+            "SELECT native_only(1)",
+            "CREATE VIEW computed AS SELECT native_only(n) AS x FROM numbers",
+            "CREATE MATERIALIZED VIEW computed AS SELECT native_only(n) AS x FROM source_numbers",
+        ] {
+            assert!(session.execute(sql).is_err(), "{sql}");
+        }
+        session
+            .execute("CREATE VIEW computed AS SELECT n FROM source_numbers")
+            .unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -104,6 +104,10 @@ enum ViewTerminalErrorKind {
         count: u64,
         limit: u64,
     },
+    UdfFailed(String, crate::error::UdfFailure),
+    InvalidFunction(String, crate::error::InvalidFunctionReason),
+    UdfUnavailable(crate::error::UdfUnavailableReason),
+    Cancelled,
     Io(std::io::ErrorKind),
     /// The text of the panic.
     Panicked(String),
@@ -164,6 +168,9 @@ fn evicts(err: &Error) -> bool {
         | Error::SqlParse(_)
         | Error::SqlPlan(_)
         | Error::SqlExec(_)
+        | Error::UdfFailed { .. }
+        | Error::InvalidFunction { .. }
+        | Error::UdfUnavailable { .. }
         | Error::DuplicateRecursiveKey { .. }
         | Error::RecursionLimitExceeded { .. }
         | Error::ViewNotIncremental(_) => true,
@@ -312,6 +319,14 @@ impl ViewTerminalError {
                 count: *count,
                 limit: *limit,
             },
+            Error::UdfFailed { function, reason } => {
+                ViewTerminalErrorKind::UdfFailed(function.clone(), *reason)
+            }
+            Error::InvalidFunction { function, reason } => {
+                ViewTerminalErrorKind::InvalidFunction(function.clone(), *reason)
+            }
+            Error::UdfUnavailable { reason } => ViewTerminalErrorKind::UdfUnavailable(*reason),
+            Error::Cancelled => ViewTerminalErrorKind::Cancelled,
             Error::Io(e) => ViewTerminalErrorKind::Io(e.kind()),
             Error::Panicked(text) => ViewTerminalErrorKind::Panicked(text.clone()),
             _ => ViewTerminalErrorKind::Other,
@@ -376,6 +391,18 @@ impl ViewTerminalError {
                 count: *count,
                 limit: *limit,
             },
+            ViewTerminalErrorKind::UdfFailed(function, reason) => Error::UdfFailed {
+                function: function.clone(),
+                reason: *reason,
+            },
+            ViewTerminalErrorKind::InvalidFunction(function, reason) => Error::InvalidFunction {
+                function: function.clone(),
+                reason: *reason,
+            },
+            ViewTerminalErrorKind::UdfUnavailable(reason) => {
+                Error::UdfUnavailable { reason: *reason }
+            }
+            ViewTerminalErrorKind::Cancelled => Error::Cancelled,
             ViewTerminalErrorKind::Evicted(info) => info.to_error(view_name),
             ViewTerminalErrorKind::Io(kind) => Error::Io(std::io::Error::new(
                 *kind,
@@ -4800,6 +4827,35 @@ impl ViewRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_failures_survive_context_and_async_view_delivery() {
+        use crate::error::{InvalidFunctionReason, UdfFailure, UdfUnavailableReason};
+        for err in [
+            Error::UdfFailed {
+                function: "f".into(),
+                reason: UdfFailure::Row(3),
+            },
+            Error::UdfFailed {
+                function: "f".into(),
+                reason: UdfFailure::Timeout,
+            },
+            Error::InvalidFunction {
+                function: "f".into(),
+                reason: InvalidFunctionReason::MissingExport,
+            },
+            Error::UdfUnavailable {
+                reason: UdfUnavailableReason::Launch,
+            },
+            Error::Cancelled,
+        ] {
+            let expected = format!("{err:?}");
+            let err = err.explained(|_| panic!("lost typed error"));
+            assert_eq!(evicts(&err), !matches!(err, Error::Cancelled));
+            let delivered = ViewTerminalError::from_error(&err).to_error("v");
+            assert_eq!(format!("{delivered:?}"), expected);
+        }
+    }
 
     #[test]
     fn errors_of_queries_evict_and_errors_of_storage_do_not() {

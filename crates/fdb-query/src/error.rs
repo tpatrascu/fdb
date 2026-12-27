@@ -144,6 +144,43 @@ impl fmt::Display for EvictionReason {
     }
 }
 
+/// Only the host constructs these reasons, after checking any returned row
+/// against the part length and mapping it to the original input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UdfFailure {
+    Row(usize),
+    Crash,
+    Timeout,
+    InvalidOutput,
+    InputTooLarge,
+}
+
+impl fmt::Display for UdfFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Row(row) => write!(f, "failed at row {row}"),
+            Self::Crash => f.write_str("worker crashed"),
+            Self::Timeout => f.write_str("part timed out"),
+            Self::InvalidOutput => f.write_str("invalid result"),
+            Self::InputTooLarge => f.write_str("row exceeds input capacity"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidFunctionReason {
+    InvalidSignature,
+    InvalidFile,
+    MissingExport,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UdfUnavailableReason {
+    UnsupportedPlatform,
+    Launch,
+    Confinement,
+}
+
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
@@ -301,6 +338,17 @@ pub enum Error {
     SqlParse(String),
     SqlPlan(String),
     SqlExec(String),
+    UdfFailed {
+        function: String,
+        reason: UdfFailure,
+    },
+    InvalidFunction {
+        function: String,
+        reason: InvalidFunctionReason,
+    },
+    UdfUnavailable {
+        reason: UdfUnavailableReason,
+    },
     /// A relation, index or trigger that a prepared statement or an open stream uses was changed or
     /// dropped. Prepare the statement again.
     StatementInvalidated(String),
@@ -441,12 +489,16 @@ impl fmt::Display for HexBytes<'_> {
 }
 
 impl Error {
-    /// `explain` this error, unless it tells nothing about what was checked: the statement was
-    /// cancelled, or got no memory. The caller has to see that.
+    /// Preserve typed cancellation, resource and native function failures.
+    /// Callers must be able to decide whether to retry or block a view.
     #[doc(hidden)]
     pub fn explained(self, explain: impl FnOnce(Self) -> Self) -> Self {
         match self {
-            Self::Cancelled | Self::MemoryLimitExceeded { .. } => self,
+            Self::Cancelled
+            | Self::MemoryLimitExceeded { .. }
+            | Self::UdfFailed { .. }
+            | Self::InvalidFunction { .. }
+            | Self::UdfUnavailable { .. } => self,
             error => explain(error),
         }
     }
@@ -710,6 +762,23 @@ impl fmt::Display for Error {
             ),
             Error::ViewNotIncremental(msg) => {
                 write!(f, "materialized view query is not incrementalizable: {msg}")
+            }
+            Error::UdfFailed { function, reason } => write!(f, "function '{function}' {reason}"),
+            Error::InvalidFunction { function, reason } => {
+                let why = match reason {
+                    InvalidFunctionReason::InvalidSignature => "unsupported signature",
+                    InvalidFunctionReason::InvalidFile => "invalid file",
+                    InvalidFunctionReason::MissingExport => "missing export",
+                };
+                write!(f, "invalid function '{function}': {why}")
+            }
+            Error::UdfUnavailable { reason } => {
+                let why = match reason {
+                    UdfUnavailableReason::UnsupportedPlatform => "unsupported platform",
+                    UdfUnavailableReason::Launch => "launch failed",
+                    UdfUnavailableReason::Confinement => "confinement failed",
+                };
+                write!(f, "function worker unavailable: {why}")
             }
             Error::Cancelled => write!(f, "query cancelled"),
             Error::CommitOutcomeUnknown {

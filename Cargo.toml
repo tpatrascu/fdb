@@ -1,7 +1,7 @@
 [workspace]
-members = [".", "crates/fdb-query"]
-# Both, so that `cargo test` and `cargo clippy` in this folder cover both.
-default-members = [".", "crates/fdb-query"]
+members = [".", "crates/fdb-query", "crates/fdb-udf", "crates/fdb-udf-worker"]
+# Run tests and lints for the entire workspace by default.
+default-members = [".", "crates/fdb-query", "crates/fdb-udf", "crates/fdb-udf-worker"]
 
 [workspace.dependencies]
 arrow-array = "60"

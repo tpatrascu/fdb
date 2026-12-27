@@ -164,6 +164,9 @@ impl ErrorScope<'_> {
             | Error::IndexAlreadyExists(_)
             | Error::SqlPlan(_)
             | Error::SqlExec(_)
+            | Error::UdfFailed { .. }
+            | Error::InvalidFunction { .. }
+            | Error::UdfUnavailable { .. }
             | Error::Arrow(_)
             | Error::DuplicateRecursiveKey { .. }
             | Error::RecursionLimitExceeded { .. } => Error::Withheld,
@@ -613,6 +616,12 @@ mod tests {
                 limit: 1,
             };
         Error::ViewNotIncremental(_) => Kept, Error::ViewNotIncremental("a kind".into());
+        Error::UdfFailed { .. } => Withheld,
+            Error::UdfFailed { function: secret(), reason: crate::error::UdfFailure::Row(1) };
+        Error::InvalidFunction { .. } => Withheld,
+            Error::InvalidFunction { function: secret(), reason: crate::error::InvalidFunctionReason::InvalidFile };
+        Error::UdfUnavailable { .. } => Withheld,
+            Error::UdfUnavailable { reason: crate::error::UdfUnavailableReason::Launch };
         Error::Cancelled => Kept, Error::Cancelled;
         Error::CommitOutcomeUnknown { .. } => Cleaned,
             Error::CommitOutcomeUnknown {

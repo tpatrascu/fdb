@@ -112,6 +112,9 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::SqlPlan(_)
         // Also a view that depends on a table to be dropped or renamed.
         | Error::SqlExec(_)
+        | Error::UdfFailed { .. }
+        | Error::InvalidFunction { .. }
+        | Error::UdfUnavailable { .. }
         | Error::StatementInvalidated(_)
         | Error::DuplicateRecursiveKey { .. }
         | Error::RecursionLimitExceeded { .. }

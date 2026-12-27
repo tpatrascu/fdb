@@ -28,6 +28,7 @@ const QUERY: &[&str] = &[
     "exec/spill/",
     "exec/stop.rs",
     "exec/telemetry.rs",
+    "exec/udf.rs",
     "exec/vec_expr/",
     "exec/xxh3.rs",
     "index/key.rs",
@@ -106,6 +107,12 @@ fn every_file_is_in_the_right_crate() {
         errors.extend(compare(&files, list).into_iter().map(|e| (dir, e)));
     }
     assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn author_crate_has_no_dependencies() {
+    let manifest = std::fs::read_to_string(root().join("crates/fdb-udf/Cargo.toml")).unwrap();
+    assert!(dependencies(&manifest).is_empty());
 }
 
 #[test]

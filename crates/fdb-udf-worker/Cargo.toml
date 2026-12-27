@@ -1,0 +1,8 @@
+[package]
+name = "fdb-udf-worker"
+version = "0.1.0"
+edition = "2024"
+description = "Host channel and separate native function worker for fdb"
+
+[dependencies]
+fdb-udf = { path = "../fdb-udf" }
