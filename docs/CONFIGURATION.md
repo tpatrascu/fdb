@@ -191,7 +191,7 @@ A commit computes all `REFRESH SYNC` views of its tables [that it can concern](S
 - **Every commit has the whole time again.** Views of other users and of the host are not affected.
 - **The commit that evicts can take up to twice the limit.** The fast path of a commit stops when the time is used up, and the exact path begins again.
 - **Users still add up.** Three users with 30 ms each can make a commit take 90 ms longer.
-- `Transaction::set_view_step_limit` turns it off for one transaction.
+- `Transaction::set_view_step_limits` overrides or turns off the per-view and per-user limits independently for one transaction.
 
 ## `CdcConfig` (Internal Persisted CDC Configuration)
 

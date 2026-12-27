@@ -390,6 +390,16 @@ impl WatchShared {
 // Time of one commit
 // ============================================================================
 
+/// Per-transaction override for in-memory view step time limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepLimitOverride {
+    /// Replaces each view's own `limit_step_ms` (`None` disables the per-view cap).
+    pub(crate) per_view: Option<Duration>,
+    /// Replaces each user's aggregate `in_memory_view_user_limit_step_ms`
+    /// (`None` disables the per-user cap).
+    pub(crate) per_user: Option<Duration>,
+}
+
 /// The time that the views of one commit have used. The fast path, the exact path and a second
 /// attempt share the limit of a view, or a step could take three times as long.
 ///
@@ -398,9 +408,8 @@ impl WatchShared {
 /// not fit. So a commit can need twice this limit, but only once for the same views.
 #[derive(Default)]
 pub(crate) struct CommitSteps {
-    /// `Some` if the transaction replaces the limits of its views, with `None` for no limit. Then
-    /// there is none for the views of a user together.
-    limit: Option<Option<Duration>>,
+    /// `Some` if the transaction replaces the limits of its views.
+    override_limits: Option<StepLimitOverride>,
     used: Vec<(ViewId, Duration)>,
     /// The sums for the users whose views share a limit, on the current path.
     used_by_user: Vec<(UserId, Duration)>,
@@ -419,9 +428,9 @@ fn set_used<K: Copy + PartialEq>(used: &mut Vec<(K, Duration)>, key: K, time: Du
 }
 
 impl CommitSteps {
-    pub(crate) fn new(limit: Option<Option<Duration>>) -> Self {
+    pub(crate) fn new(override_limits: Option<StepLimitOverride>) -> Self {
         Self {
-            limit,
+            override_limits,
             ..Self::default()
         }
     }
@@ -432,14 +441,21 @@ impl CommitSteps {
         let used = used_by(&self.used, view);
         StepTimer {
             watch: limits.map(|limits| StepWatch {
-                limit: self.limit.unwrap_or(limits.own),
-                user: (limits.user.filter(|_| self.limit.is_none())).map(|(user, limit)| {
-                    UserWatch {
+                limit: limits.own.and_then(|own| match self.override_limits {
+                    Some(ov) => ov.per_view,
+                    None => Some(own),
+                }),
+                user: limits.user.and_then(|(user, default_limit)| {
+                    let limit = match self.override_limits {
+                        Some(ov) => ov.per_user?,
+                        None => default_limit,
+                    };
+                    Some(UserWatch {
                         user,
                         limit,
                         before: used_by(&self.used_by_user, user),
                         view_before: used,
-                    }
+                    })
                 }),
                 watcher: Arc::clone(&limits.watcher),
             }),
@@ -717,15 +733,111 @@ mod tests {
     fn a_transaction_replaces_the_limits_of_views_that_have_one() {
         let watcher = StepWatcher::default();
         let own = limited(&watcher, 20);
-        let limit = |replaced, own: Option<&StepLimit>| {
-            let timer = CommitSteps::new(replaced).timer(ViewId(1), own);
-            timer.watch.map(|watch| watch.limit)
+        let user_only = StepLimit {
+            own: None,
+            user: Some((UserId(1), Duration::from_millis(50))),
+            watcher: watcher.start().unwrap(),
         };
-        let other = Duration::from_secs(9);
-        assert_eq!(limit(None, Some(&own)), Some(own.own));
-        assert_eq!(limit(Some(Some(other)), Some(&own)), Some(Some(other)));
-        assert_eq!(limit(Some(None), Some(&own)), Some(None));
-        assert_eq!(limit(Some(Some(other)), None), None);
+        let both = StepLimit {
+            own: Some(Duration::from_millis(20)),
+            user: Some((UserId(1), Duration::from_millis(50))),
+            watcher: watcher.start().unwrap(),
+        };
+        let effective = |ov: Option<StepLimitOverride>, limits: Option<&StepLimit>| {
+            let timer = CommitSteps::new(ov).timer(ViewId(1), limits);
+            timer
+                .watch
+                .map(|watch| (watch.limit, watch.user.map(|u| u.limit)))
+        };
+        let pv = Duration::from_secs(9);
+        let pu = Duration::from_secs(12);
+        // No override keeps defaults.
+        assert_eq!(effective(None, Some(&own)), Some((own.own, None)));
+        assert_eq!(
+            effective(None, Some(&both)),
+            Some((
+                Some(Duration::from_millis(20)),
+                Some(Duration::from_millis(50))
+            ))
+        );
+        // Override both per-view and per-user.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: Some(pv),
+                    per_user: Some(pu),
+                }),
+                Some(&both)
+            ),
+            Some((Some(pv), Some(pu)))
+        );
+        // Override per-view only, disable per-user.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: Some(pv),
+                    per_user: None,
+                }),
+                Some(&both)
+            ),
+            Some((Some(pv), None))
+        );
+        // Disable per-view only, keep overridden per-user.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: None,
+                    per_user: Some(pu),
+                }),
+                Some(&both)
+            ),
+            Some((None, Some(pu)))
+        );
+        // Disable both.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: None,
+                    per_user: None,
+                }),
+                Some(&both)
+            ),
+            Some((None, None))
+        );
+        // A view without a configured per-view limit does not get one, while its per-user limit
+        // still follows the override.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: Some(pv),
+                    per_user: Some(pu),
+                }),
+                Some(&user_only)
+            ),
+            Some((None, Some(pu)))
+        );
+        // A view without a configured per-user limit does not get one.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: Some(pv),
+                    per_user: Some(pu),
+                }),
+                Some(&own)
+            ),
+            Some((Some(pv), None))
+        );
+        // A view without any limits stays unmeasured.
+        assert_eq!(
+            effective(
+                Some(StepLimitOverride {
+                    per_view: Some(pv),
+                    per_user: Some(pu),
+                }),
+                None
+            ),
+            None
+        );
     }
 
     #[test]
@@ -766,14 +878,40 @@ mod tests {
         assert_eq!(timer.watch.unwrap().left(ms(20)), Some(ms(10)));
         assert_eq!(steps.used_by_user, [(UserId(1), ms(4))]);
 
-        // The next commit starts again. One that replaces the limits has none for the user.
-        let left = |limit| {
-            let timer = CommitSteps::new(limit).timer(ViewId(1), Some(&first));
+        // The next commit starts again, and can override per-view and per-user limits independently.
+        let left = |ov| {
+            let timer = CommitSteps::new(ov).timer(ViewId(1), Some(&first));
             timer.watch.unwrap().left(Duration::ZERO)
         };
         assert_eq!(left(None), Some(ms(30)));
-        assert_eq!(left(Some(Some(ms(80)))), Some(ms(80)));
-        assert_eq!(left(Some(None)), None);
+        assert_eq!(
+            left(Some(StepLimitOverride {
+                per_view: Some(ms(80)),
+                per_user: None,
+            })),
+            Some(ms(80))
+        );
+        assert_eq!(
+            left(Some(StepLimitOverride {
+                per_view: Some(ms(80)),
+                per_user: Some(ms(60)),
+            })),
+            Some(ms(60))
+        );
+        assert_eq!(
+            left(Some(StepLimitOverride {
+                per_view: None,
+                per_user: Some(ms(60)),
+            })),
+            Some(ms(60))
+        );
+        assert_eq!(
+            left(Some(StepLimitOverride {
+                per_view: None,
+                per_user: None,
+            })),
+            None
+        );
     }
 
     #[test]

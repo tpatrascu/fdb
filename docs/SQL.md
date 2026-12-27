@@ -1285,7 +1285,7 @@ A commit computes the changes of every `REFRESH SYNC` view of its tables, except
 - **It counts the computing time of the committing thread.** A busy or suspended computer does not make a view slow. If a commit tries a view more than once, all attempts share the limit.
 - **It is per view.** A commit that changes the tables of ten views can take ten times as long. The host can also limit [all views of a user together](CONFIGURATION.md#time-for-the-views-of-a-user).
 - **`0` means no limit.** That is also the default, which `exec.in_memory_view_default_limit_step_ms` changes. If it does, a view that a [user](#users-and-rights) creates gets at most that much time: a larger `limit_step_ms`, or `0`, is lowered to it without an error.
-- **One transaction can use another limit,** for example for a large import: `Transaction::set_view_step_limit`.
+- **One transaction can use other limits,** for example for a large import: `Transaction::set_view_step_limits`.
 - **Creating the view is limited only at its end.** Commits go on while it reads its input. Then it catches up with the last commits, and others wait for that. If this takes longer than the limit, it lets them go on and tries again. After three times, `CREATE` fails with `Error::ViewTooSlow`.
 - **`REFRESH ASYNC` views have no such limit,** because no commit waits for them. Setting one is an error, and the default does not apply to them.
 - **Time limits need Linux or Android.** On other systems, a limit fails with `Error::Unsupported`.

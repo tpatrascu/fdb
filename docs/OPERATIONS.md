@@ -708,8 +708,8 @@ example an import. Otherwise it is evicted like any other view.
 To find a good [`limit_step_ms`](SQL.md#limit-the-time-of-a-view), create the view with a generous one
 and run a normal load. `db.view_memory_stats(name)` then shows `last_step` and `slowest_step`, the
 computing time of the view in one commit. They are `None` for a view without a time limit, which is not
-measured. The largest commits count, so include imports, or lift the limit for those with
-`Transaction::set_view_step_limit`.
+measured. The largest commits count, so include imports, or override the per-view and per-user limits
+for those with `Transaction::set_view_step_limits`.
 
 `db.stats().in_memory_views` counts evicted views, in `evicted_out_of_memory` if they ran out of
 memory, in `evicted_failed` if their query failed or panicked, and in `evicted_too_slow` if they exceeded their

@@ -1,7 +1,7 @@
 use super::*;
 use crate::btree::{PointRead, point_get_within};
 use crate::cdc::log::RecordingPolicy;
-use crate::dbsp::step::CommitSteps;
+use crate::dbsp::step::{CommitSteps, StepLimitOverride};
 use crate::exec::pipeline::scan::estimate_values_row_bytes;
 use crate::rights::{WritePolicies, WritePolicy};
 use arrow_array::cast::AsArray;
@@ -292,8 +292,8 @@ pub(super) struct TxnState {
     /// Set while a call with a user writes. Then every row is checked, and a table without a policy
     /// is refused (UP-13).
     policies: Option<Arc<WritePolicies>>,
-    /// Set if the commit replaces the time limits of views, with `None` for no limit.
-    view_step_limit: Option<Option<Duration>>,
+    /// Set if the commit replaces the per-view and/or per-user time limits of views.
+    view_step_limits: Option<StepLimitOverride>,
 }
 
 impl TxnState {
@@ -316,7 +316,7 @@ impl TxnState {
             delta_sizes: HashMap::new(),
             applier: None,
             policies: None,
-            view_step_limit: None,
+            view_step_limits: None,
         }
     }
 
@@ -1191,7 +1191,7 @@ impl TxnState {
             .zip(cdc_ticket.as_ref())
             .map(|(payload, ticket)| CdcFrameRef { payload, ticket });
 
-        let mut steps = CommitSteps::new(self.view_step_limit);
+        let mut steps = CommitSteps::new(self.view_step_limits);
         let CommitStagesOk {
             commit_ts,
             view_outcome,
@@ -1589,11 +1589,14 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         Ok(row_ids)
     }
 
-    /// Replace the time limit (`limit_step_ms`) of every view that has one while this transaction
-    /// commits, for example for a large import. `None` turns the limits off. A view without a limit
-    /// does not get one. The limit for all views of a user together does not apply then.
-    pub fn set_view_step_limit(&mut self, limit: Option<Duration>) {
-        self.inner.view_step_limit = Some(limit);
+    /// Replace the per-view (`limit_step_ms`) and per-user
+    /// (`exec.in_memory_view_user_limit_step_ms`) time limits of every view that has one while
+    /// this transaction commits, for example for a large import or bulk sync batch.
+    ///
+    /// `None` turns that cap off for this commit. A view without a configured per-view limit does
+    /// not get one, and a view without a configured per-user limit does not get one.
+    pub fn set_view_step_limits(&mut self, per_view: Option<Duration>, per_user: Option<Duration>) {
+        self.inner.view_step_limits = Some(StepLimitOverride { per_view, per_user });
     }
 
     /// Commit the transaction durably to WAL and dispatch consolidated `ArrowZSetBatch` deltas

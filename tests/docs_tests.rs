@@ -25,6 +25,14 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "set_view_step_limit`",
+        "replaced by TxnOps::set_view_step_limits(per_view, per_user)",
+    ),
+    (
+        "set_view_step_limit(",
+        "replaced by TxnOps::set_view_step_limits(per_view, per_user)",
+    ),
+    (
         "PAX_COL_DIR_OFFSET",
         "PaxLayout::col_dir_off, the directory comes after the xmin hints",
     ),

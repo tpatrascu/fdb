@@ -635,7 +635,7 @@ fn one_transaction_can_replace_the_limits() {
     let commit = |db: &TestDb, first: i64, limit: Option<Option<Duration>>| {
         let mut txn = db.s.db().begin_txn();
         if let Some(limit) = limit {
-            txn.set_view_step_limit(limit);
+            txn.set_view_step_limits(limit, None);
         }
         for id in first..first + 200 {
             let text = Value::VarChar("a".repeat(3000));
@@ -955,5 +955,109 @@ fn a_host_can_keep_users_from_creating_durable_views() {
         db.sql(&format!("CREATE MATERIALIZED VIEW h AS {TOTALS}"));
         db.sql("INSERT INTO t (id, g, n) VALUES (1, 1, 0)");
         db.check("h", TOTALS);
+    }
+}
+
+/// FI-33: `set_view_step_limits(per_view, per_user)` lets a bulk commit raise the per-view cap
+/// while still enforcing an aggregate per-user step cap that isolates other users' views.
+#[test]
+fn set_view_step_limits_enforces_overridden_per_user_isolation() {
+    const VIEWS: usize = 8;
+    let slow_query = format!("{} OR id > 0", slow_patterns(80));
+    let fast_query = "SELECT id FROM t";
+
+    // Calibrate how long one slow view takes on this machine for 100 rows.
+    let one = {
+        let mut db = TestDb::with_tables("fi33_cal", |_| {});
+        db.view("v", 60_000, &slow_query);
+        let tid = db.s.db().table_id("t").unwrap();
+        let mut txn = db.s.db().begin_txn();
+        for id in 1..=100i64 {
+            let row = vec![
+                Value::Int64(id),
+                Value::Int64(1),
+                Value::Int64(1),
+                Value::VarChar("a".repeat(2000)),
+                Value::Null,
+            ];
+            txn.insert(tid, row).unwrap();
+        }
+        txn.commit().unwrap();
+        db.slowest("v").unwrap()
+    };
+
+    // Configure strict defaults: per-view default = 5 ms, per-user default = 5 ms.
+    let (mut db, mut user_a) = with_user("fi33_iso", |config| {
+        config.exec.in_memory_view_default_limit_bytes = 16 << 20;
+        config.exec.in_memory_view_default_limit_step_ms = 5;
+        config.exec.in_memory_view_user_limit_step_ms = 5;
+    });
+    for sql in [
+        "CREATE USER user_b",
+        "GRANT CREATE VIEW ON DATABASE TO user_b",
+        "GRANT SELECT ON t TO user_b",
+    ] {
+        db.sql(sql);
+    }
+    let mut user_b = SqlSession::new(Arc::clone(db.s.db()));
+    user_b.set_user(Some("user_b")).unwrap();
+
+    for i in 0..VIEWS {
+        user_a
+            .execute(&format!(
+                "CREATE MATERIALIZED VIEW a{i} IN MEMORY AS {slow_query}"
+            ))
+            .unwrap();
+    }
+    for i in 0..2 {
+        user_b
+            .execute(&format!(
+                "CREATE MATERIALIZED VIEW b{i} IN MEMORY AS {fast_query}"
+            ))
+            .unwrap();
+    }
+
+    // Override per-view cap to a generous limit (10x one view), and per-user cap to ~3x one view:
+    // User A's 8 slow views exceed User A's overridden per-user cap (causing UserTooSlow eviction
+    // reporting the overridden per_user limit), while User B's 2 fast views survive and stay exact.
+    let override_per_view = (one * 10).max(Duration::from_millis(500));
+    let override_per_user = (one * 3).max(Duration::from_millis(20));
+
+    let tid = db.s.db().table_id("t").unwrap();
+    let mut txn = db.s.db().begin_txn();
+    txn.set_view_step_limits(Some(override_per_view), Some(override_per_user));
+    for id in 1..=100i64 {
+        let row = vec![
+            Value::Int64(id),
+            Value::Int64(1),
+            Value::Int64(1),
+            Value::VarChar("a".repeat(2000)),
+            Value::Null,
+        ];
+        txn.insert(tid, row).unwrap();
+    }
+    txn.commit().unwrap();
+
+    let mut evicted_user_too_slow = 0usize;
+    for i in 0..VIEWS {
+        match db.s.execute(&format!("SELECT COUNT(*) FROM a{i}")) {
+            Ok(_) => db.check(&format!("a{i}"), "SELECT id FROM t"),
+            Err(Error::ViewEvicted {
+                reason: EvictionReason::UserTooSlow { limit },
+                ..
+            }) => {
+                assert_eq!(limit, override_per_user);
+                evicted_user_too_slow += 1;
+            }
+            Err(err) => panic!("a{i}: expected live or UserTooSlow, got {err:?}"),
+        }
+    }
+    assert!(
+        (1..VIEWS).contains(&evicted_user_too_slow),
+        "expected partial per-user eviction of User A (got {evicted_user_too_slow}/{VIEWS}, one={one:?}, per_user={override_per_user:?})"
+    );
+    // User B's views must stay live and completely accurate.
+    for i in 0..2 {
+        db.check(&format!("b{i}"), fast_query);
     }
 }
