@@ -533,6 +533,7 @@ impl HashJoinProbeOp {
                 return Err(Error::MemoryLimitExceeded {
                     requested: live_table_bytes,
                     limit: max_bytes,
+                    scope: ctx.memory_manager().scope(),
                 });
             }
         }
@@ -595,6 +596,7 @@ impl HashJoinProbeOp {
                     return Err(Error::MemoryLimitExceeded {
                         requested: memory.reserved(),
                         limit: max_bytes,
+                        scope: ctx.memory_manager().scope(),
                     });
                 }
                 if let Some(probe) = probe {

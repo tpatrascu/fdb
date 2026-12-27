@@ -30,7 +30,7 @@ use crate::dbsp::readers::TableReaders;
 use crate::dbsp::retire::RetireSlots;
 use crate::dbsp::step::{CommitSteps, StepControl, StepLimit, StepTimer};
 use crate::dbsp::usage::{UsageClock, ViewUsage};
-use crate::error::{Error, EvictionReason, Result};
+use crate::error::{Error, EvictionReason, MemoryLimitScope, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::spill::spine::runs_key_weight_bound;
 use crate::exec::spill::{
@@ -96,6 +96,7 @@ enum ViewTerminalErrorKind {
     MemoryLimitExceeded {
         requested: usize,
         limit: usize,
+        scope: MemoryLimitScope,
     },
     RecursionLimitExceeded {
         cte: String,
@@ -291,12 +292,15 @@ impl ViewTerminalError {
                 path: path.clone(),
                 reason: reason.clone(),
             },
-            Error::MemoryLimitExceeded { requested, limit } => {
-                ViewTerminalErrorKind::MemoryLimitExceeded {
-                    requested: *requested,
-                    limit: *limit,
-                }
-            }
+            Error::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope,
+            } => ViewTerminalErrorKind::MemoryLimitExceeded {
+                requested: *requested,
+                limit: *limit,
+                scope: *scope,
+            },
             Error::RecursionLimitExceeded {
                 cte,
                 kind,
@@ -352,12 +356,15 @@ impl ViewTerminalError {
                 path: path.clone(),
                 reason: reason.clone(),
             },
-            ViewTerminalErrorKind::MemoryLimitExceeded { requested, limit } => {
-                Error::MemoryLimitExceeded {
-                    requested: *requested,
-                    limit: *limit,
-                }
-            }
+            ViewTerminalErrorKind::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope,
+            } => Error::MemoryLimitExceeded {
+                requested: *requested,
+                limit: *limit,
+                scope: *scope,
+            },
             ViewTerminalErrorKind::RecursionLimitExceeded {
                 cte,
                 kind,
@@ -3094,6 +3101,7 @@ fn async_view_worker_loop(
                     view.record_async_error(&Error::MemoryLimitExceeded {
                         requested: needed,
                         limit,
+                        scope: view.memory.scope(),
                     });
                     break;
                 }
@@ -3116,10 +3124,14 @@ fn async_view_worker_loop(
                         //
                         // Other views may fill a shared pool. Like in a commit, the view that
                         // needs more is evicted.
-                        let Some((requested, limit)) = view.memory.shortfall(needed) else {
+                        let Some((requested, limit, scope)) = view.memory.shortfall(needed) else {
                             continue;
                         };
-                        view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
+                        view.record_async_error(&Error::MemoryLimitExceeded {
+                            requested,
+                            limit,
+                            scope,
+                        });
                         break;
                     }
                     step = None;
@@ -3313,7 +3325,11 @@ fn async_view_worker_loop(
         let (table_deltas, burst_res) =
             match build_burst_table_deltas(burst, concat_res_opt, &view.memory) {
                 Ok(pair) => pair,
-                Err(Error::MemoryLimitExceeded { requested, limit }) => {
+                Err(Error::MemoryLimitExceeded {
+                    requested,
+                    limit,
+                    scope,
+                }) => {
                     // Only reachable if actual concatenated Arrow size exceeded the conservative
                     // pre-admitted estimate; rewind to `burst_first_ts` and retry single-frame.
                     pending_frames.clear();
@@ -3325,7 +3341,11 @@ fn async_view_worker_loop(
                     }
                     let own_spine = view.release_avoidable_async_workspace();
                     if is_only_own_memory(own_spine) {
-                        view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
+                        view.record_async_error(&Error::MemoryLimitExceeded {
+                            requested,
+                            limit,
+                            scope,
+                        });
                         break;
                     }
                     step = None;
@@ -3376,7 +3396,11 @@ fn async_view_worker_loop(
             Err(Error::Cancelled) if stop.load(Ordering::Acquire) => {
                 break;
             }
-            Err(Error::MemoryLimitExceeded { requested, limit }) => {
+            Err(Error::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope,
+            }) => {
                 // Rewind to `burst_first_ts` without advancing `applied_commit_ts` or watermark.
                 pending_frames.clear();
                 reader.rewind_to(burst_first_ts);
@@ -3389,7 +3413,11 @@ fn async_view_worker_loop(
                 let own_spine = view.release_avoidable_async_workspace();
                 if is_only_own_memory(own_spine) {
                     if retried_single_after_flush {
-                        view.record_async_error(&Error::MemoryLimitExceeded { requested, limit });
+                        view.record_async_error(&Error::MemoryLimitExceeded {
+                            requested,
+                            limit,
+                            scope,
+                        });
                         break;
                     }
                     retried_single_after_flush = true;
@@ -4530,6 +4558,7 @@ mod tests {
             Error::MemoryLimitExceeded {
                 requested: 2,
                 limit: 1,
+                scope: MemoryLimitScope::View,
             },
         ] {
             assert!(evicts(&err), "{err:?}");

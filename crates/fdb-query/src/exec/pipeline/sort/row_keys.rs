@@ -242,6 +242,7 @@ fn append_keys(
             return Err(Error::MemoryLimitExceeded {
                 requested: needed,
                 limit: u32::MAX as usize,
+                scope: memory.manager().scope(),
             });
         }
         let scratch = match rows {

@@ -749,7 +749,7 @@ Operators request capacity through RAII `MemoryReservation` guards (`ctx.reserve
 
 | Method | Behaviour |
 | :--- | :--- |
-| `try_grow(delta)` | Atomically adds `delta` if `used + delta <= limit_bytes`. Returns `Ok(MemoryPressure::Ok)` (`<= spill_trigger_bytes`) or `Ok(MemoryPressure::ShouldSpill)` (`> spill_trigger_bytes`). Exceeding the hard cap returns `Err(Error::MemoryLimitExceeded { requested, limit })` and leaves the reservation unchanged. |
+| `try_grow(delta)` | Atomically adds `delta` if `used + delta <= limit_bytes`. Returns `Ok(MemoryPressure::Ok)` (`<= spill_trigger_bytes`) or `Ok(MemoryPressure::ShouldSpill)` (`> spill_trigger_bytes`). Exceeding the hard cap returns `Err(Error::MemoryLimitExceeded { requested, limit, scope })` and leaves the reservation unchanged. |
 | `shrink(delta)` / `release_all()` | Releases bytes from both `QueryMemoryAccount` and `MemoryManager`. |
 | `resize(new_bytes)` | Grows or shrinks to exactly `new_bytes`. |
 | `absorb(&mut other)` | Moves reserved bytes between two guards on the same `MemoryManager` with zero global CAS churn. |

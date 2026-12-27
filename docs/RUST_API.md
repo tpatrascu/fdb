@@ -1634,7 +1634,7 @@ flowchart TD
 | `ScanCursorFailed` | Active | Discard the failed `PaxRangeCursor` and open a new cursor if appropriate. |
 | `Cancelled` | Active, unless the statement had already changed rows (then only `ROLLBACK` is left) or was `COMMIT` (then rolled back) | [Set a new token](#cancel-a-statement) and go on. |
 | `DatabaseFull { used, limit }` | Abort-only if during a write, otherwise active | [Make room](OPERATIONS.md#a-full-database), then try again. |
-| `MemoryLimitExceeded { requested, limit }` / `BufferPoolFull` | Active (or abort-only if during a write) | Reduce concurrency or increase `DbConfig::exec.memory_limit_bytes` / `buffer_pool_pages`. |
+| `MemoryLimitExceeded { requested, limit, scope }` / `BufferPoolFull` | Active (or abort-only if during a write) | Inspect `scope` (`MemoryLimitScope`): `Global` and `GlobalViewPool` indicate transient shared pressure (retry or raise global budget); `Statement`, `View`, and `UserViewPool` indicate a local cap. Reduce concurrency or increase the matching budget / `buffer_pool_pages`. |
 
 ### Retry loop helper for `WriteConflict` and `CdcConsumerRaced`
 

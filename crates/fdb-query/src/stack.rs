@@ -13,7 +13,7 @@
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, MemoryLimitScope, Result};
 use crate::exec::spill::{MemoryManager, MemoryReservation};
 
 /// Free stack a guarded frame may rely on. It must exceed the deepest unguarded
@@ -53,8 +53,8 @@ const BYTES_PER_CHAINED_LEVEL: usize = if cfg!(debug_assertions) {
 
 thread_local! {
     static ACCOUNT: RefCell<Option<Arc<MemoryManager>>> = const { RefCell::new(None) };
-    /// First refusal in a walk that could not return it, as `(requested, limit)`.
-    static REFUSED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    /// First refusal in a walk that could not return it, as `(requested, limit, scope)`.
+    static REFUSED: Cell<Option<(usize, usize, MemoryLimitScope)>> = const { Cell::new(None) };
     /// Bytes of segments mapped on this thread, charged or not.
     static MAPPED: Cell<usize> = const { Cell::new(0) };
 }
@@ -62,7 +62,7 @@ thread_local! {
 /// Restores the enclosing account, also when the scope unwinds.
 struct Scope {
     account: Option<Arc<MemoryManager>>,
-    refused: Option<(usize, usize)>,
+    refused: Option<(usize, usize, MemoryLimitScope)>,
 }
 
 impl Scope {
@@ -103,7 +103,11 @@ pub fn preparing<R>(manager: &Arc<MemoryManager>, f: impl FnOnce() -> Result<R>)
     let _scope = Scope::enter(Some(Arc::clone(manager)));
     let result = f()?;
     match REFUSED.get() {
-        Some((requested, limit)) => Err(Error::MemoryLimitExceeded { requested, limit }),
+        Some((requested, limit, scope)) => Err(Error::MemoryLimitExceeded {
+            requested,
+            limit,
+            scope,
+        }),
         None => Ok(result),
     }
 }
@@ -181,10 +185,14 @@ fn grow<R>(f: impl FnOnce() -> R) -> R {
     let _segment = match Segment::charged(SEGMENT) {
         Ok(segment) => segment,
         Err(error) => {
-            if let Error::MemoryLimitExceeded { requested, limit } = error
+            if let Error::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope,
+            } = error
                 && REFUSED.get().is_none()
             {
-                REFUSED.set(Some((requested, limit)));
+                REFUSED.set(Some((requested, limit, scope)));
             }
             Segment::new(SEGMENT, None)
         }

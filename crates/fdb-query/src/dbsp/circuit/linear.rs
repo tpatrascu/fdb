@@ -173,6 +173,7 @@ impl LinearCircuitEval {
                     return Err(Error::MemoryLimitExceeded {
                         requested: live_bytes.saturating_add(out_bytes),
                         limit: self.optimistic_budget_bytes,
+                        scope: memory.scope(),
                     });
                 }
                 out.push(eb);

@@ -378,6 +378,7 @@ fn errors_that_say_nothing_about_a_view_stay() {
     let too_large = || Error::MemoryLimitExceeded {
         requested: 2,
         limit: 1,
+        scope: crate::error::MemoryLimitScope::Global,
     };
     let other = || Error::TableNotFound("hidden".into());
     let show = |view: &OrdinaryView, error, exceeded, restricted| {

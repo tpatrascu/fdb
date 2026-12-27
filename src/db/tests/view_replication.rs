@@ -385,7 +385,7 @@ fn durable_slot_does_not_hide_another_views_permanent_memory_error() {
     assert_eq!(step.recv_timeout(WAIT).unwrap(), 1);
     let result = db.wait_for_view_commit_ts("v", ts, Some(Duration::from_secs(5)));
     assert!(
-        matches!(result, Err(Error::MemoryLimitExceeded { requested, limit }) if requested > limit && limit == 256 << 10),
+        matches!(result, Err(Error::MemoryLimitExceeded { requested, limit, .. }) if requested > limit && limit == 256 << 10),
         "{result:?}"
     );
     assert!(view.last_error().is_some());

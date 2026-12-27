@@ -13,7 +13,7 @@ use arrow_array::types::ByteViewType;
 use arrow_array::{Array, GenericByteViewArray, RecordBatch};
 use arrow_schema::DataType as ArrowDataType;
 
-use crate::error::{Error, EvictionReason, Result};
+use crate::error::{Error, EvictionReason, MemoryLimitScope, Result};
 use crate::exec::ExecutionConfig;
 use crate::exec::batch::ExecBatch;
 use crate::exec::block::EncodedKeys;
@@ -240,15 +240,23 @@ impl ViewMemoryBudget {
         match user {
             Some(user) if self.user_pool_bytes > 0 => {
                 let pool = self.user_pool(user)?;
-                Ok(MemoryManager::child(pool, limit_bytes, 1.0))
+                Ok(MemoryManager::child_with_scope(
+                    pool,
+                    limit_bytes,
+                    1.0,
+                    MemoryLimitScope::View,
+                ))
             }
             _ => {
                 self.claim(limit_bytes, "an in-memory view with limit_bytes")?;
-                Ok(MemoryManager::for_claim(BudgetClaim {
-                    budget: Arc::clone(self),
-                    bytes: limit_bytes,
-                    user: None,
-                }))
+                Ok(MemoryManager::for_claim(
+                    BudgetClaim {
+                        budget: Arc::clone(self),
+                        bytes: limit_bytes,
+                        user: None,
+                    },
+                    MemoryLimitScope::View,
+                ))
             }
         }
     }
@@ -270,11 +278,14 @@ impl ViewMemoryBudget {
             )?,
         }
         let number = self.next_user_pool.fetch_add(1, Ordering::Relaxed);
-        let memory = Arc::new(MemoryManager::for_claim(BudgetClaim {
-            budget: Arc::clone(self),
-            bytes: self.user_pool_bytes,
-            user: Some((user, number)),
-        }));
+        let memory = Arc::new(MemoryManager::for_claim(
+            BudgetClaim {
+                budget: Arc::clone(self),
+                bytes: self.user_pool_bytes,
+                user: Some((user, number)),
+            },
+            MemoryLimitScope::UserViewPool,
+        ));
         let entry = UserPool {
             number,
             memory: Arc::downgrade(&memory),
@@ -341,6 +352,7 @@ impl Drop for BudgetClaim {
 #[derive(Debug)]
 pub struct MemoryManager {
     parent: Option<Arc<MemoryManager>>,
+    scope: MemoryLimitScope,
     limit_bytes: usize,
     spill_trigger_bytes: usize,
     used_bytes: AtomicUsize,
@@ -367,20 +379,48 @@ pub struct MemoryManager {
 impl MemoryManager {
     /// Construct a `MemoryManager` with hard cap `limit_bytes` and spill threshold ratio in `(0, 1]`.
     pub fn new(limit_bytes: usize, spill_trigger_ratio: f64) -> Self {
-        Self::new_with_parent(None, limit_bytes, spill_trigger_ratio)
+        Self::new_with_scope(limit_bytes, spill_trigger_ratio, MemoryLimitScope::Global)
+    }
+
+    /// Construct a root `MemoryManager` tagged with `scope`.
+    #[doc(hidden)]
+    pub fn new_with_scope(
+        limit_bytes: usize,
+        spill_trigger_ratio: f64,
+        scope: MemoryLimitScope,
+    ) -> Self {
+        Self::new_with_parent(None, limit_bytes, spill_trigger_ratio, scope)
     }
 
     /// Construct a statement-scoped child `MemoryManager` with a tighter cap that forwards every
     /// admission and release to `parent`, enforcing both limits atomically.
     pub fn child(parent: Arc<MemoryManager>, limit_bytes: usize, spill_trigger_ratio: f64) -> Self {
+        Self::child_with_scope(
+            parent,
+            limit_bytes,
+            spill_trigger_ratio,
+            MemoryLimitScope::Statement,
+        )
+    }
+
+    /// Construct a child `MemoryManager` tagged with `scope` that forwards admissions and releases
+    /// to `parent`.
+    #[doc(hidden)]
+    pub fn child_with_scope(
+        parent: Arc<MemoryManager>,
+        limit_bytes: usize,
+        spill_trigger_ratio: f64,
+        scope: MemoryLimitScope,
+    ) -> Self {
         let capped = limit_bytes.max(1).min(parent.limit_bytes());
-        Self::new_with_parent(Some(parent), capped, spill_trigger_ratio)
+        Self::new_with_parent(Some(parent), capped, spill_trigger_ratio, scope)
     }
 
     fn new_with_parent(
         parent: Option<Arc<MemoryManager>>,
         limit_bytes: usize,
         spill_trigger_ratio: f64,
+        scope: MemoryLimitScope,
     ) -> Self {
         let limit_bytes = limit_bytes.max(1);
         let ratio = if spill_trigger_ratio.is_finite() {
@@ -393,6 +433,7 @@ impl MemoryManager {
             .clamp(1.0, limit_bytes as f64) as usize;
         Self {
             parent,
+            scope,
             limit_bytes,
             spill_trigger_bytes,
             used_bytes: AtomicUsize::new(0),
@@ -411,10 +452,16 @@ impl MemoryManager {
         }
     }
 
+    /// Scope reported in [`Error::MemoryLimitExceeded`] when this manager refuses an admission.
+    #[inline]
+    pub fn scope(&self) -> MemoryLimitScope {
+        self.scope
+    }
+
     /// The pool of one in-memory view, or of all those of a user. It never signals spill pressure,
     /// because nothing in it may spill.
-    fn for_claim(claim: BudgetClaim) -> Self {
-        let mut this = Self::new(claim.bytes, 1.0);
+    fn for_claim(claim: BudgetClaim, scope: MemoryLimitScope) -> Self {
+        let mut this = Self::new_with_scope(claim.bytes, 1.0, scope);
         this._claim = Some(claim);
         this
     }
@@ -500,13 +547,13 @@ impl MemoryManager {
         }
     }
 
-    /// Whether `delta` more bytes do not fit, and if so, the usage that they would lead to and the
-    /// limit that this exceeds: the one of this manager or of one that it belongs to.
+    /// Whether `delta` more bytes do not fit, and if so, the usage that they would lead to, the
+    /// limit that this exceeds, and the scope of that limit: this manager or an ancestor.
     #[doc(hidden)]
-    pub fn shortfall(&self, delta: usize) -> Option<(usize, usize)> {
+    pub fn shortfall(&self, delta: usize) -> Option<(usize, usize, MemoryLimitScope)> {
         let requested = self.used_bytes().saturating_add(delta);
         if requested > self.limit_bytes {
-            return Some((requested, self.limit_bytes));
+            return Some((requested, self.limit_bytes, self.scope));
         }
         self.parent.as_ref()?.shortfall(delta)
     }
@@ -526,6 +573,7 @@ impl MemoryManager {
         Error::MemoryLimitExceeded {
             requested: closest.used_bytes().saturating_add(needed),
             limit: closest.limit_bytes,
+            scope: closest.scope,
         }
     }
 
@@ -705,6 +753,7 @@ impl MemoryManager {
             return Err(Error::MemoryLimitExceeded {
                 requested: cur.saturating_add(delta),
                 limit: self.limit_bytes,
+                scope: self.scope,
             });
         }
         loop {
@@ -729,6 +778,7 @@ impl MemoryManager {
                     return Err(Error::MemoryLimitExceeded {
                         requested: cur.saturating_add(delta),
                         limit: self.limit_bytes,
+                        scope: self.scope,
                     });
                 }
             };
@@ -740,24 +790,37 @@ impl MemoryManager {
             ) {
                 Ok(_) => {
                     if let Some(parent) = &self.parent {
-                        match parent.try_alloc(delta, usize::MAX, label, kind) {
-                            Ok(parent_pressure) => {
-                                self.peak_bytes.fetch_max(next, Ordering::Relaxed);
-                                return Ok(
-                                    if next > self.spill_trigger_bytes
-                                        || parent_pressure == MemoryPressure::ShouldSpill
-                                    {
-                                        MemoryPressure::ShouldSpill
-                                    } else {
-                                        MemoryPressure::Ok
-                                    },
-                                );
-                            }
-                            Err(err) => {
-                                self.free_local(delta);
-                                return Err(err);
+                        // Unwind-safe rollback: if `parent.try_alloc` fails or panics (e.g. via
+                        // `panics::point()`), release the local charge before propagating.
+                        struct LocalRollback<'a> {
+                            mgr: &'a MemoryManager,
+                            delta: usize,
+                            armed: bool,
+                        }
+                        impl Drop for LocalRollback<'_> {
+                            fn drop(&mut self) {
+                                if self.armed {
+                                    self.mgr.free_local(self.delta);
+                                }
                             }
                         }
+                        let mut rollback = LocalRollback {
+                            mgr: self,
+                            delta,
+                            armed: true,
+                        };
+                        let parent_pressure = parent.try_alloc(delta, usize::MAX, label, kind)?;
+                        rollback.armed = false;
+                        self.peak_bytes.fetch_max(next, Ordering::Relaxed);
+                        return Ok(
+                            if next > self.spill_trigger_bytes
+                                || parent_pressure == MemoryPressure::ShouldSpill
+                            {
+                                MemoryPressure::ShouldSpill
+                            } else {
+                                MemoryPressure::Ok
+                            },
+                        );
                     }
                     self.peak_bytes.fetch_max(next, Ordering::Relaxed);
                     #[cfg(any(test, feature = "test-hooks"))]
@@ -2077,22 +2140,41 @@ mod tests {
         a.try_grow(50).unwrap();
         b.try_grow(40).unwrap();
         assert_eq!(first.shortfall(10), None);
-        assert_eq!(first.shortfall(11), Some((61, 60)));
-        assert_eq!(second.shortfall(11), Some((101, 100)));
+        assert_eq!(first.shortfall(11), Some((61, 60, MemoryLimitScope::View)));
+        assert_eq!(
+            second.shortfall(11),
+            Some((101, 100, MemoryLimitScope::UserViewPool))
+        );
         assert!(second.has_limit(100) && first.has_limit(60) && !first.has_limit(70));
         // The error has the limit that refused. Nothing in the pool spills.
         let refused = |res: &mut MemoryReservation, n| match res.try_grow(n) {
-            Err(Error::MemoryLimitExceeded { requested, limit }) => (requested, limit),
+            Err(Error::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope,
+            }) => (requested, limit, scope),
             other => panic!("{other:?}"),
         };
-        assert_eq!(refused(&mut a, 11), (61, 60));
-        assert_eq!(refused(&mut b, 11), (101, 100));
+        assert_eq!(refused(&mut a, 11), (61, 60, MemoryLimitScope::View));
+        assert_eq!(
+            refused(&mut b, 11),
+            (101, 100, MemoryLimitScope::UserViewPool)
+        );
         // Also if there would be room.
-        for (memory, expected) in [(&first, (51, 60)), (&second, (91, 100))] {
+        for (memory, expected) in [
+            (&first, (51, 60, MemoryLimitScope::View)),
+            (&second, (91, 100, MemoryLimitScope::UserViewPool)),
+        ] {
             let error = memory.refusal(1);
             assert!(
-                matches!(error, Error::MemoryLimitExceeded { requested, limit }
-                    if (requested, limit) == expected),
+                matches!(
+                    error,
+                    Error::MemoryLimitExceeded {
+                        requested,
+                        limit,
+                        scope,
+                    } if (requested, limit, scope) == expected
+                ),
                 "{error:?}"
             );
         }
@@ -2163,7 +2245,8 @@ mod tests {
                 err,
                 Error::MemoryLimitExceeded {
                     requested: 1001,
-                    limit: 1000
+                    limit: 1000,
+                    scope: MemoryLimitScope::Global,
                 }
             ));
             // Failed try_grow must not corrupt tracked usage.
@@ -2216,6 +2299,7 @@ mod tests {
                 Err(Error::MemoryLimitExceeded {
                     requested: 1200,
                     limit: 1000,
+                    scope: MemoryLimitScope::Global,
                 }) => {
                     assert_eq!(admitted, 400);
                 }

@@ -1767,6 +1767,7 @@ fn aggregate_depth_cap_isolates_a_key_and_stops_on_an_indivisible_partition() {
         Some(Error::MemoryLimitExceeded {
             requested: 2,
             limit: 1,
+            scope: crate::error::MemoryLimitScope::Global,
         })
     };
     let hasher = PartitionHasher::from_seed(23);
@@ -1804,7 +1805,8 @@ fn aggregate_depth_cap_isolates_a_key_and_stops_on_an_indivisible_partition() {
             ),
             Err(Error::MemoryLimitExceeded {
                 requested: 2,
-                limit: 1
+                limit: 1,
+                scope: crate::error::MemoryLimitScope::Global,
             })
         ));
     }

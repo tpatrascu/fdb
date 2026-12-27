@@ -539,10 +539,7 @@ impl SpillGate {
             if self.fund_bytes(wanted, ctx)? {
                 Ok(())
             } else {
-                Err(Error::MemoryLimitExceeded {
-                    requested: mgr.used_bytes().saturating_add(wanted),
-                    limit: mgr.limit_bytes(),
-                })
+                Err(mgr.refusal(wanted))
             }
         })
         .or_else(|error| match error {

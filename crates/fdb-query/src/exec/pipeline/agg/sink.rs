@@ -958,11 +958,8 @@ impl HashAggregateSink {
                 let drained_res =
                     std::mem::replace(&mut local.reservation, ctx.reserve_memory("hash_agg_local"));
                 self.spill_table_to_partitioner(drained, drained_res, ctx)?;
-            } else if local.reservation.resize(est).is_err() {
-                return Err(Error::MemoryLimitExceeded {
-                    requested: est,
-                    limit: ctx.memory_manager().limit_bytes(),
-                });
+            } else {
+                local.reservation.resize(est)?;
             }
         }
 

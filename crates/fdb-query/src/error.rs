@@ -13,6 +13,21 @@ pub enum RecursionLimitKind {
     Rows,
 }
 
+/// Which memory budget refused an allocation in [`Error::MemoryLimitExceeded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryLimitScope {
+    /// Database-wide execution memory limit (`exec.memory_limit_bytes`).
+    Global,
+    /// Per-statement execution memory limit (`statement_memory_limit_bytes`).
+    Statement,
+    /// Per-view memory limit (`limit_bytes` on an in-memory materialized view).
+    View,
+    /// Shared in-memory view pool for one user (`exec.in_memory_view_user_budget_bytes`).
+    UserViewPool,
+    /// Database-wide in-memory view budget (`exec.in_memory_view_budget_bytes`).
+    GlobalViewPool,
+}
+
 /// Why an open database requires reopening for recovery, see [`Error::RecoveryRequired`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryCause {
@@ -71,7 +86,9 @@ impl EvictionReason {
     #[doc(hidden)]
     pub fn of(err: &Error) -> Self {
         match err {
-            Error::MemoryLimitExceeded { requested, limit } => Self::OutOfMemory {
+            Error::MemoryLimitExceeded {
+                requested, limit, ..
+            } => Self::OutOfMemory {
                 requested: *requested,
                 limit: *limit,
             },
@@ -155,6 +172,7 @@ pub enum Error {
     MemoryLimitExceeded {
         requested: usize,
         limit: usize,
+        scope: MemoryLimitScope,
     },
     /// A new in-memory view does not fit its memory limit. Nothing was created.
     ViewMemoryExceeded {
@@ -446,7 +464,19 @@ impl fmt::Display for Error {
             Error::CorruptWal { offset, reason } => {
                 write!(f, "corrupt WAL at offset {offset}: {reason}")
             }
-            Error::MemoryLimitExceeded { requested, limit } => write!(
+            Error::MemoryLimitExceeded {
+                requested: 0,
+                limit: 0,
+                scope,
+            } => match scope {
+                MemoryLimitScope::GlobalViewPool => write!(f, "in-memory view budget exceeded"),
+                _ => write!(f, "execution memory limit exceeded"),
+            },
+            Error::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope: _,
+            } => write!(
                 f,
                 "execution memory limit exceeded (requested {requested} bytes, limit {limit} bytes)"
             ),

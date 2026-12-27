@@ -4710,7 +4710,7 @@ fn sync_seed_rejects_an_oversized_commit_and_releases_pins() {
     }));
     let result = db.create_materialized_view("v", "SELECT k FROM wide", ViewRefreshMode::Sync);
     assert!(
-        matches!(result, Err(Error::MemoryLimitExceeded { requested, limit }) if requested > limit && limit == 128 * 1024),
+        matches!(result, Err(Error::MemoryLimitExceeded { requested, limit, .. }) if requested > limit && limit == 128 * 1024),
         "{:?}",
         result.err()
     );

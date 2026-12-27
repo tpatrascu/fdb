@@ -181,6 +181,7 @@ fn commits_finish_while_a_checkpoint_is_written() {
                     Err(Error::MemoryLimitExceeded {
                         requested: 2,
                         limit: 1,
+                        scope: crate::error::MemoryLimitScope::Global,
                     })
                 });
             }
@@ -263,6 +264,7 @@ fn create_survives_or_undoes_a_failed_initial_checkpoint() {
         Err(Error::MemoryLimitExceeded {
             requested: 2,
             limit: 1,
+            scope: crate::error::MemoryLimitScope::Global,
         })
     });
     let id = {

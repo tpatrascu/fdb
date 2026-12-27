@@ -828,6 +828,7 @@ impl CdcSlotReader {
                 return Err(Error::MemoryLimitExceeded {
                     requested: needed,
                     limit: memory.limit_bytes(),
+                    scope: memory.scope(),
                 });
             }
             AdmittedReadOutcome::Batch(b) => b,

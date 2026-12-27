@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::error::{Error, RecoveryCause};
+use crate::error::{Error, MemoryLimitScope, RecoveryCause};
 
 const FIRST_DELAY: Duration = Duration::from_millis(10);
 const LAST_DELAY: Duration = Duration::from_secs(5);
@@ -44,8 +44,18 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::RecoveryRequired(
             RecoveryCause::SyncFailed { .. } | RecoveryCause::PriorSyncFailure,
         ) => of_source,
-        // Others use the memory. What exceeds the limit alone never fits.
-        Error::MemoryLimitExceeded { requested, limit } => requested <= limit,
+        // Global/view-pool contention is transient even if the failing request exceeded the limit;
+        // a per-statement/view/user-pool request larger than its own limit never fits.
+        Error::MemoryLimitExceeded {
+            requested,
+            limit,
+            scope,
+        } => {
+            matches!(
+                scope,
+                MemoryLimitScope::Global | MemoryLimitScope::GlobalViewPool
+            ) || requested <= limit
+        }
         Error::SpillLimitExceeded {
             requested, limit, ..
         } => requested <= limit,
@@ -150,12 +160,24 @@ mod tests {
         let io = || Error::Io(std::io::Error::other("x"));
         assert!(is_temporary(&io(), true));
         assert!(!is_temporary(&io(), false));
-        let memory = |requested| Error::MemoryLimitExceeded {
+        let memory = |requested, scope| Error::MemoryLimitExceeded {
             requested,
             limit: 10,
+            scope,
         };
-        assert!(is_temporary(&memory(10), false));
-        assert!(!is_temporary(&memory(11), false));
+        assert!(is_temporary(
+            &memory(10, MemoryLimitScope::Statement),
+            false
+        ));
+        assert!(!is_temporary(
+            &memory(11, MemoryLimitScope::Statement),
+            false
+        ));
+        assert!(is_temporary(&memory(11, MemoryLimitScope::Global), false));
+        assert!(is_temporary(
+            &memory(11, MemoryLimitScope::GlobalViewPool),
+            false
+        ));
         assert!(is_temporary(
             &Error::TransactionsActive(String::new()),
             false

@@ -11,6 +11,7 @@ use super::*;
 use crate::cdc::view_log::{Epoch, Output};
 use crate::dbsp::checkpoint::{ViewManifest, ViewStore, sweep_dropped_views};
 use crate::dbsp::usage::ViewUsage;
+use crate::error::MemoryLimitScope;
 use crate::ingest::RelationId;
 use crate::page::meta::ViewTableBinding;
 use crate::sql::binder::{SavedCatalog, bind_view_definition};
@@ -108,6 +109,7 @@ impl From<ReplayError> for Error {
             ReplayError::PermanentlyOversized { needed, limit } => Error::MemoryLimitExceeded {
                 requested: needed,
                 limit,
+                scope: MemoryLimitScope::Global,
             },
             ReplayError::Other(error) => error,
         }
@@ -147,6 +149,7 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
                 return Err(Error::MemoryLimitExceeded {
                     requested: observed_used.saturating_add(needed),
                     limit: memory.limit_bytes(),
+                    scope: memory.scope(),
                 }
                 .into());
             }

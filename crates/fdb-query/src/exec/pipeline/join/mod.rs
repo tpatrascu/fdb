@@ -130,11 +130,7 @@ macro_rules! probe_repartition_point {
 }
 
 fn grace_workspace_refusal(bytes: usize, ctx: &ExecContext<'_>) -> Error {
-    let mem = ctx.memory_manager();
-    Error::MemoryLimitExceeded {
-        requested: mem.used_bytes().saturating_add(bytes),
-        limit: mem.limit_bytes(),
-    }
+    ctx.memory_manager().refusal(bytes)
 }
 
 #[doc(hidden)]

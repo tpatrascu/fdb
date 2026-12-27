@@ -510,12 +510,7 @@ impl DistinctSink {
                     Ok(())
                 } else {
                     let manager = ctx.memory_manager();
-                    Err(Error::MemoryLimitExceeded {
-                        requested: manager
-                            .used_bytes()
-                            .saturating_add(progress.shortfall(target)),
-                        limit: manager.limit_bytes(),
-                    })
+                    Err(manager.refusal(progress.shortfall(target)))
                 }
             },
         )

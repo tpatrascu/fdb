@@ -146,10 +146,7 @@ macro_rules! merge_group_event {
 }
 
 pub(super) fn merge_refusal(reservation: &MemoryReservation, bytes: usize) -> Error {
-    Error::MemoryLimitExceeded {
-        requested: reservation.manager().used_bytes().saturating_add(bytes),
-        limit: reservation.limit_bytes(),
-    }
+    reservation.manager().refusal(bytes)
 }
 
 /// Multi-pass fan-in reduction: repeatedly merges groups of at most `max_fanin` sorted runs

@@ -3,7 +3,7 @@ use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
 use crate::dbsp::step::{CommitSteps, StepFlag, StepLimit, check_time_limits_supported};
 use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
-use crate::error::EvictionReason;
+use crate::error::{EvictionReason, MemoryLimitScope};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
 use crate::page::meta::{RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding};
 use crate::panics::contained;
@@ -564,17 +564,23 @@ impl Database {
             let link = SeedLink::connect(&circuit, &self.memory_mgr);
             Ok::<_, Error>((circuit, link))
         };
-        // The shared limit can be refused as well while the view reads its input.
+        // Only a view's own limit or its user's pool maps to `ViewMemoryExceeded`. Exhaustion of
+        // the shared database-wide view budget (`GlobalViewPool`) or execution memory (`Global`)
+        // stays `Error::MemoryLimitExceeded` with its scope so hosts can treat it as transient
+        // contention without revealing database-wide numbers to users.
         let out_of_memory = |err| match (err, &pool) {
-            (Error::MemoryLimitExceeded { requested, limit }, Some(pool))
-                if pool.has_limit(limit) =>
-            {
-                Error::ViewMemoryExceeded {
-                    view: name.to_string(),
+            (
+                Error::MemoryLimitExceeded {
                     requested,
                     limit,
-                }
-            }
+                    scope: MemoryLimitScope::View | MemoryLimitScope::UserViewPool,
+                },
+                Some(_),
+            ) => Error::ViewMemoryExceeded {
+                view: name.to_string(),
+                requested,
+                limit,
+            },
             (err, _) => err,
         };
         let (mut circuit, mut link) = lower()?;
@@ -768,9 +774,12 @@ impl Database {
                                 previous_pressure = None;
                             }
                             Err(Error::CdcSlotExpired { .. }) => complete = false,
-                            Err(err @ Error::MemoryLimitExceeded { .. })
-                                if pressure_rounds < VIEW_SEED_PRESSURE_ROUNDS =>
-                            {
+                            Err(
+                                err @ Error::MemoryLimitExceeded {
+                                    scope: MemoryLimitScope::Global | MemoryLimitScope::Statement,
+                                    ..
+                                },
+                            ) if pressure_rounds < VIEW_SEED_PRESSURE_ROUNDS => {
                                 let used = self.memory_mgr.used_bytes();
                                 // Retry the untouched boundary once before parking. The
                                 // blocker may have released between denial and this sample.
@@ -905,7 +914,10 @@ impl Database {
                             continue;
                         }
                         Err(Error::CdcSlotExpired { .. }) => complete = false,
-                        Err(Error::MemoryLimitExceeded { .. }) => {}
+                        Err(Error::MemoryLimitExceeded {
+                            scope: MemoryLimitScope::Global | MemoryLimitScope::Statement,
+                            ..
+                        }) => {}
                         Err(err) => return Err(err),
                     }
                 }
@@ -1431,12 +1443,14 @@ impl Database {
                             return Err(Error::MemoryLimitExceeded {
                                 requested: observed_used.saturating_add(needed),
                                 limit: memory.limit_bytes(),
+                                scope: memory.scope(),
                             });
                         }
                         AdmittedReadOutcome::PermanentlyOversized { needed, limit } => {
                             return Err(Error::MemoryLimitExceeded {
                                 requested: needed,
                                 limit,
+                                scope: memory.scope(),
                             });
                         }
                     };
@@ -1508,16 +1522,17 @@ impl Database {
                         .prepare_step(&deltas, &deltas_by_view)
                         .map_err(|err| {
                             match err {
-                                // Such a circuit uses only its own memory.
-                                Error::MemoryLimitExceeded { requested, limit }
-                                    if circuit.is_ram_only() =>
-                                {
-                                    Error::ViewMemoryExceeded {
-                                        view: view_name.to_string(),
-                                        requested,
-                                        limit,
-                                    }
-                                }
+                                // Only the view's own limit or its user pool maps to
+                                // `ViewMemoryExceeded`; `GlobalViewPool` stays scoped.
+                                Error::MemoryLimitExceeded {
+                                    requested,
+                                    limit,
+                                    scope: MemoryLimitScope::View | MemoryLimitScope::UserViewPool,
+                                } if circuit.is_ram_only() => Error::ViewMemoryExceeded {
+                                    view: view_name.to_string(),
+                                    requested,
+                                    limit,
+                                },
                                 err => err,
                             }
                         })?;
@@ -1529,7 +1544,14 @@ impl Database {
             })();
             if let Err(err) = result {
                 reader.rewind_to(start);
-                let full = matches!(err, Error::ViewMemoryExceeded { .. });
+                let full = matches!(
+                    err,
+                    Error::ViewMemoryExceeded { .. }
+                        | Error::MemoryLimitExceeded {
+                            scope: MemoryLimitScope::GlobalViewPool,
+                            ..
+                        }
+                );
                 if count > 1 && (full || matches!(err, Error::MemoryLimitExceeded { .. })) {
                     frame_cap = count / 2;
                     continue;

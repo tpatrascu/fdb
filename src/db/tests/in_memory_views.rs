@@ -553,6 +553,7 @@ fn a_full_async_view_is_evicted_and_gives_up_its_history() {
     view.record_async_error(&Error::MemoryLimitExceeded {
         requested: 2,
         limit: 1,
+        scope: crate::error::MemoryLimitScope::View,
     });
     fx.assert_evicted("a", "a", ts + 1);
     assert!(matches!(

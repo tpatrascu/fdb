@@ -294,6 +294,7 @@ impl ColumnarSpine {
                     return Err(Error::MemoryLimitExceeded {
                         requested: acc_res.reserved().saturating_add(needed),
                         limit: self.mem_budget_bytes.min(self.memory.limit_bytes()),
+                        scope: self.memory.scope(),
                     });
                 }
             };
@@ -302,6 +303,7 @@ impl ColumnarSpine {
                 return Err(Error::MemoryLimitExceeded {
                     requested: self.memory.used_bytes(),
                     limit: self.memory.spill_trigger_bytes(),
+                    scope: self.memory.scope(),
                 });
             }
             let key_bytes = keys.memory_bytes();
@@ -309,6 +311,7 @@ impl ColumnarSpine {
                 return Err(Error::MemoryLimitExceeded {
                     requested: acc_res.reserved().saturating_add(key_bytes),
                     limit: self.mem_budget_bytes,
+                    scope: self.memory.scope(),
                 });
             }
             let key_pressure = acc_res.try_grow(key_bytes)?;
@@ -316,6 +319,7 @@ impl ColumnarSpine {
                 return Err(Error::MemoryLimitExceeded {
                     requested: self.memory.used_bytes(),
                     limit: self.memory.spill_trigger_bytes(),
+                    scope: self.memory.scope(),
                 });
             }
             for row in 0..keys.len() {
@@ -516,10 +520,7 @@ impl ColumnarSpine {
         let mut refill_workspace =
             SpillWorkspace::new(&self.reserve("spine_merge_refill"), "spine_merge_refill");
         if !refill_workspace.ensure(max_read_block)? {
-            return Err(Error::MemoryLimitExceeded {
-                requested: self.memory.used_bytes().saturating_add(max_read_block),
-                limit: self.memory.limit_bytes(),
-            });
+            return Err(self.memory.refusal(max_read_block));
         }
         let _scope = crate::exec::spill::workspace::admission_scope("spine", "merge");
         loop {

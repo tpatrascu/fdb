@@ -41,10 +41,7 @@ pub(super) fn distinct_progress_refusal(
         AdmissionOutcome::Terminal,
         RefusalCause::HardLimit,
     );
-    Error::MemoryLimitExceeded {
-        requested: manager.used_bytes().saturating_add(bytes),
-        limit: manager.limit_bytes(),
-    }
+    manager.refusal(bytes)
 }
 
 /// Keep whichever credit protects more bytes. Dropping the other releases it.

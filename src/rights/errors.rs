@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{Action, Caller};
 use crate::db::Database;
-use crate::error::{Error, EvictionReason, Result};
+use crate::error::{Error, EvictionReason, MemoryLimitScope, Result};
 use crate::types::{TableId, TxnId, UserId};
 
 /// What failed. It decides which texts can only name what the user knows.
@@ -75,9 +75,27 @@ impl ErrorScope<'_> {
                 action: action.clone(),
                 relation: relation.clone(),
             },
-            Error::MemoryLimitExceeded { requested, limit } => Error::MemoryLimitExceeded {
-                requested: *requested,
-                limit: *limit,
+            Error::MemoryLimitExceeded {
+                requested,
+                limit,
+                scope,
+            } => match scope {
+                // Global limits reflect database-wide memory use across all users: keep the scope
+                // so the host can distinguish transient contention, but withhold exact numbers.
+                MemoryLimitScope::Global | MemoryLimitScope::GlobalViewPool => {
+                    Error::MemoryLimitExceeded {
+                        requested: 0,
+                        limit: 0,
+                        scope: *scope,
+                    }
+                }
+                MemoryLimitScope::Statement
+                | MemoryLimitScope::View
+                | MemoryLimitScope::UserViewPool => Error::MemoryLimitExceeded {
+                    requested: *requested,
+                    limit: *limit,
+                    scope: *scope,
+                },
             },
             Error::SpillLimitExceeded {
                 requested,
@@ -480,8 +498,27 @@ mod tests {
             Error::UnsupportedFormatVersion { found: 1, expected: 2 };
         Error::CorruptWal { .. } => Withheld,
             Error::CorruptWal { offset: NUMBER, reason: secret() };
-        Error::MemoryLimitExceeded { .. } => Kept,
-            Error::MemoryLimitExceeded { requested: 1, limit: 2 };
+        Error::MemoryLimitExceeded {
+            scope: MemoryLimitScope::Global | MemoryLimitScope::GlobalViewPool,
+            ..
+        } => Cleaned,
+            Error::MemoryLimitExceeded {
+                requested: NUMBER as usize,
+                limit: NUMBER as usize,
+                scope: MemoryLimitScope::Global,
+            };
+        Error::MemoryLimitExceeded {
+            scope:
+                MemoryLimitScope::Statement
+                | MemoryLimitScope::View
+                | MemoryLimitScope::UserViewPool,
+            ..
+        } => Kept,
+            Error::MemoryLimitExceeded {
+                requested: 1,
+                limit: 2,
+                scope: MemoryLimitScope::Statement,
+            };
         Error::ViewMemoryExceeded { .. } => Kept,
             Error::ViewMemoryExceeded { view: "new".into(), requested: 1, limit: 2 };
         Error::ViewTooSlow { .. } => Kept,
@@ -808,6 +845,57 @@ mod tests {
         assert!(null("b").contains("access denied") && !null("b").contains("'b'"));
         assert_eq!(null("other"), Error::Withheld.to_string());
         drop(session);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn global_memory_scopes_are_sanitized_while_local_scopes_are_kept() {
+        let (dir, db) = database("mem_scopes");
+        db.change_rights(&["CREATE USER u"]).unwrap();
+        for scope in [MemoryLimitScope::Global, MemoryLimitScope::GlobalViewPool] {
+            let err = Error::MemoryLimitExceeded {
+                requested: 9999,
+                limit: 4711,
+                scope,
+            };
+            let out = shown(&db, &err, Call::Statement);
+            assert!(
+                matches!(
+                    out,
+                    Error::MemoryLimitExceeded {
+                        requested: 0,
+                        limit: 0,
+                        scope: s,
+                    } if s == scope
+                ),
+                "{scope:?}: {out:?}"
+            );
+            assert!(!out.to_string().contains("4711"));
+        }
+        for scope in [
+            MemoryLimitScope::Statement,
+            MemoryLimitScope::View,
+            MemoryLimitScope::UserViewPool,
+        ] {
+            let err = Error::MemoryLimitExceeded {
+                requested: 9999,
+                limit: 4711,
+                scope,
+            };
+            let out = shown(&db, &err, Call::Statement);
+            assert!(
+                matches!(
+                    out,
+                    Error::MemoryLimitExceeded {
+                        requested: 9999,
+                        limit: 4711,
+                        scope: s,
+                    } if s == scope
+                ),
+                "{scope:?}: {out:?}"
+            );
+        }
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
