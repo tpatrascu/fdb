@@ -1,14 +1,14 @@
 # Native scalar functions — implementation results
 
 The [plan](native_udfs_plan.md) starts at `2cdef81`. N1 is based on
-`01b7d7d`, which adds the plan. N2–N9 and milestones M1–M5 remain open.
+`01b7d7d`, which adds the plan. N2 builds on `70f2900`. N3–N9 and
+milestones M1–M5 remain open.
 
 ## N1 — V1 contracts and author tooling
 
-The workspace now builds the [author library](../crates/fdb-udf/README.md)
-and [worker package](../crates/fdb-udf-worker/) by default. The executable
-refuses all launches. There is no loader, channel, SQL registration or query
-execution of native code yet. FRT and storage formats are unchanged.
+N1 added default workspace builds for the [author library](../crates/fdb-udf/README.md)
+and [worker package](../crates/fdb-udf-worker/) at the contract stage.
+The N1 executable refused all launches. FRT and storage formats are unchanged.
 
 - The [query interface](../crates/fdb-query/src/exec/udf.rs) validates
   signatures independently of the worker package. It carries a stable ID,
@@ -41,7 +41,7 @@ execution of native code yet. FRT and storage formats are unchanged.
   and scratch reuse. These tests establish ABI agreement only. Worker
   isolation and CPU instruction failure tests require N2–N3.
 
-## Verification
+### N1 verification
 
 The N1 cases are deterministic and use no random seeds. Build output and
 test databases use a private directory on local ext4 under `/var/tmp`.
@@ -70,3 +70,123 @@ including permission comparison, recovery, view recovery, step limits and
 the local sandbox. The two new packages were rerun with `--all-targets`
 after the final status and discovery tests landed. All 36 tests in
 `cargo test --locked --release --test concurrency_tests` passed.
+
+## N2 — One worker and the channel
+
+The [worker package](../crates/fdb-udf-worker/README.md) runs one export
+on Linux x86-64. The host supplies dense columns. No SQL, catalog, pool,
+query execution, FRT or storage changes in this phase.
+
+- The [launcher](../crates/fdb-udf-worker/src/linux/process.rs) uses
+  `posix_spawn` with an empty environment. It duplicates all three sources
+  above descriptor 2 before remapping and closing the rest. The actual
+  spawner supplies its PID and thread ID. The worker checks both after
+  arming the [parent-death signal](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html).
+  Startup defaults to two seconds, including the handshake. The launcher
+  and cancellation callback are trusted and must return promptly.
+- The host maps arguments before adding
+  [F_SEAL_FUTURE_WRITE](https://man7.org/linux/man-pages/man2/F_GET_SEALS.2const.html).
+  Both rings have sealed lengths. The file is sealed against writes.
+  The worker closes the descriptors, checks parent and dump protections,
+  disables CPU clock reads, requests both speculation controls and installs
+  the first [seccomp filter](https://man7.org/linux/man-pages/man2/seccomp.2.html).
+  This permits only mapping, protection changes, filter installation and
+  plain futex wait and wake. Missing protections fail startup.
+- Only the [executable](../crates/fdb-udf-worker/src/worker/elf.rs)
+  examines ELF metadata. The accepted subset requires section headers
+  agreeing with the dynamic segment, at most 64 program headers, 4096
+  sections and 16 disjoint page-aligned load regions. Defined global
+  function names are limited to 255 bytes. Only `R_X86_64_RELATIVE`
+  relocations targeting writable segments are supported. The rounded
+  image span and scratch share the 16 MiB default. After final permissions
+  the second filter permits only futex wait and wake. Validation stops
+  before the first foreign instruction, including `fdb_udf_init`.
+- The [channel](../crates/fdb-udf-worker/src/wire.rs) starts near u32
+  wrap. Each 64-byte aligned slot has a 16-byte header. Small input
+  offsets fit in the header. Mixed single rows can be repacked by
+  alignment to fit 48 data bytes. At most four parts are outstanding.
+  The host checks input lengths and individual rows before publication,
+  splits by both bytes and rows, and retires in order. It retains the
+  counts, dense positions and deadlines privately. A zero-row command
+  pre-wakes the worker. Last use on the final part skips the next poll.
+  Sleepers announce, recheck and use a shared
+  [futex](https://man7.org/linux/man-pages/man2/FUTEX_WAIT.2const.html).
+  The host checks for cancellation and exit at most 1 ms apart while
+  waiting, shortening each wait to the oldest outstanding deadline.
+- The [host decoder](../crates/fdb-udf-worker/src/linux/memory.rs)
+  loads each required response field atomically into private storage,
+  checks status, NULLs, Boolean values, offsets and UTF-8, removes NULL
+  payload and canonicalizes NaNs. A well-formed copy can still be an
+  arbitrary answer. No failed batch returns a prefix. In-flight errors,
+  unwinding and drop terminate and reap the worker. Pooling, accounting,
+  independent supervision of idle workers and M1 remain in N3.
+
+### N2 checks
+
+The [deterministic peer](../crates/fdb-udf-worker/src/linux/tests.rs)
+publishes in reverse order without wakes and tests failure, cancellation,
+timeout, malformed responses, wrap, reuse, private copies and reaping.
+A separate threaded test wakes early and publishes without a wake.
+The [executable tests](../crates/fdb-udf-worker/tests/channel.rs) build
+C and Rust fixtures from source and exercise the real filters, a separate
+spawning thread, parent thread loss, closed standard descriptors, missing
+executable and export, rejected ELF features and validation without init.
+They cover both poll settings, mixed signatures, byte and row boundaries,
+NULLs, NaNs, signed zero, scratch reuse and failure or cancellation with
+four published parts. No randomized N2 tests or seeds.
+
+Checks passed on Linux x86-64, Rust 1.100.1, with build and test data in
+a private local ext4 directory under `/var/tmp`.
+
+- `cargo fmt --all -- --check`, `cargo build --locked` and both
+  `cargo clippy --locked` and `cargo clippy --locked --all-targets`.
+- `cargo test --locked --all-targets` across the workspace, split into
+  the worker package and the remaining three packages. In total 2,002
+  passed and 13 were ignored, including the two measurements run separately
+  below. The three-package run used lld. The author and worker packages
+  also passed their documentation tests.
+- Release worker build and all-target tests with the normal release profile.
+  All 36 release concurrency tests passed with LTO disabled for that run.
+- Compile-only Linux AArch64 check of the unsupported stub with Cargo
+  `-Z build-std=std,panic_abort` and the installed Rust sources.
+
+### Channel measurements
+
+KVM guest, Intel Core i7-1165G7, seven virtual CPUs, Linux 7.0.0-56.
+After the workspace tests finished, run from `crates/fdb-udf-worker`
+with `taskset -c 4,5 cargo test --locked --release -- --ignored --nocapture
+--test-threads=1`. The timing test pins the host to CPU 4 and worker to
+CPU 5. It calls the Rust `gross` fixture repeatedly with two BIGINT inputs,
+checks the first output and drops the owned result. Five runs per case,
+10,000 calls for one row or 1,000 calls for 4,096 rows. Startup excluded.
+These are medians and ranges of the five run averages.
+
+| Poll target | One row, µs/call | 4,096 rows, ns/row |
+| --- | --- | --- |
+| 0 | 9.054 (8.249–9.385) | 5.83 (5.43–6.64) |
+| 10 µs | 0.379 (0.314–0.547) | 4.13 (4.09–4.22) |
+
+The host times nine loops of 256 PAUSE instructions and uses the upper
+quartile with a fourfold safety margin. Both sides use the resulting
+finite count. Zero skips the loop. The confined worker cannot read the
+clock. A read-only observer times the interval between seeing a pre-wake
+reply and the worker announcing sleep on the next slot. This includes
+host observation jitter and can miss the beginning of a poll. A separate
+test times the same loop in the host, calibrated to 69 pauses in this run.
+The CPU samples include the clock overhead. Each series has 10,000 samples.
+
+| Interval, µs | Min | Median | p99 | Max | Over 10 µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Worker, poll disabled | 0.040 | 0.045 | 0.051 | 18.154 | 1 |
+| Worker, 10 µs target | 0.071 | 2.573 | 4.414 | 790.424 | 33 |
+| Host loop, elapsed | 2.158 | 2.481 | 2.721 | 89.652 | 12 |
+| Host loop, thread CPU | 2.343 | 2.697 | 3.117 | 89.958 | 20 |
+
+**The strict 10 µs bound remains unverified.** Under concurrent workspace
+tests 61 worker samples exceeded 10 µs with polling enabled and five with
+it disabled. Even the quieter run above has outliers. The instruction
+count bounds spin work but cannot guarantee elapsed time across
+descheduling. These measurements do not separate scheduling, clock cost
+and loop variation. Keep the host deadlines independent of worker
+progress and revisit the bound before accepting NU-5. These channel
+measurements do not establish M5.

@@ -252,6 +252,7 @@ name = "fdb-udf-worker"
 version = "0.1.0"
 dependencies = [
  "fdb-udf",
+ "libc",
 ]
 
 [[package]]

@@ -6,3 +6,6 @@ description = "Host channel and separate native function worker for fdb"
 
 [dependencies]
 fdb-udf = { path = "../fdb-udf" }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+libc = "0.2"

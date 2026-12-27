@@ -1,0 +1,102 @@
+use libc::{self as c, sock_filter};
+
+/// No parsing of the code mapping before this succeeds.
+pub(super) fn restrict(parent: i32, thread: i32) -> bool {
+    let zero = c::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: all prctl arguments here are integers. The rlimit is live
+    // through setrlimit. Check the original parent AND launching thread
+    // after arming the signal, including exit before the child ran.
+    unsafe {
+        if c::prctl(c::PR_SET_PDEATHSIG, c::SIGKILL, 0, 0, 0) != 0
+            || c::getppid() != parent
+            || parent <= 0
+            || thread <= 0
+            || c::syscall(c::SYS_tgkill, parent, thread, 0) != 0
+            || c::setrlimit(c::RLIMIT_CORE, &zero) != 0
+            || c::prctl(c::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
+            || c::prctl(c::PR_SET_TSC, c::PR_TSC_SIGSEGV, 0, 0, 0) != 0
+        {
+            return false;
+        }
+        // Linux UAPI PR_SET_SPECULATION_CTRL, STORE_BYPASS and
+        // INDIRECT_BRANCH, PR_SPEC_FORCE_DISABLE.
+        for feature in [0, 1] {
+            if c::prctl(53, feature, 8, 0, 0) != 0 {
+                return false;
+            }
+        }
+        if c::prctl(c::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            return false;
+        }
+    }
+    filter(true)
+}
+
+fn load(offset: u32) -> sock_filter {
+    sock_filter {
+        code: (c::BPF_LD | c::BPF_W | c::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k: offset,
+    }
+}
+fn equal(value: u32) -> sock_filter {
+    sock_filter {
+        code: (c::BPF_JMP | c::BPF_JEQ | c::BPF_K) as u16,
+        jt: 0,
+        jf: 1,
+        k: value,
+    }
+}
+fn ret(value: u32) -> sock_filter {
+    sock_filter {
+        code: (c::BPF_RET | c::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k: value,
+    }
+}
+
+pub(super) fn filter(loading: bool) -> bool {
+    let allow = ret(c::SECCOMP_RET_ALLOW);
+    let kill = ret(c::SECCOMP_RET_KILL_PROCESS);
+    let memory = if loading { allow } else { kill };
+    // seccomp_data: nr @0, arch @4, args[1] @24. Compare the entire
+    // syscall number, so x32 numbers cannot alias the x86-64 allowlist.
+    let mut arch = equal(0xc000003e);
+    arch.jt = 1;
+    arch.jf = 0;
+    let mut futex = equal(c::SYS_futex as u32);
+    futex.jt = 1;
+    futex.jf = 0;
+    let mut program = [
+        load(4),
+        arch,
+        kill,
+        load(0),
+        equal(c::SYS_mmap as u32),
+        memory,
+        equal(c::SYS_mprotect as u32),
+        memory,
+        equal(c::SYS_seccomp as u32),
+        memory,
+        futex,
+        kill,
+        load(24),
+        equal(c::FUTEX_WAIT as u32),
+        allow,
+        equal(c::FUTEX_WAKE as u32),
+        allow,
+        kill,
+    ];
+    let filter = c::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_mut_ptr(),
+    };
+    // SAFETY: the kernel copies the initialized BPF array during this
+    // syscall. The process is single-threaded and cannot create threads.
+    unsafe { c::syscall(c::SYS_seccomp, c::SECCOMP_SET_MODE_FILTER, 0, &filter) == 0 }
+}

@@ -1,8 +1,8 @@
 # Native scalar functions for fdb
 
 This crate defines the V1 author ABI for Linux x86-64. The workspace currently
-provides author tools and contract tests. Database registration, isolated
-execution and SQL calls are still pending.
+provides author tools and an [isolated worker](../fdb-udf-worker/README.md).
+Database registration and SQL calls are still pending.
 
 ## Writing a Rust function
 
@@ -82,7 +82,6 @@ Build with `cargo build --locked --release --bin fdb-udf-worker` and
 install the matching executable next to the host in a trusted directory.
 Depending on the worker library alone does not install it. Installed hosts
 resolve the sibling of their own executable. Integration tests in the
-worker package use Cargo's `CARGO_BIN_EXE_fdb-udf-worker`. At this stage
-the worker refuses all launches. Only the standalone fixture test program
-calls the two repository examples. Never link a submitted function into
-the database or run it in the test program.
+worker package use Cargo's `CARGO_BIN_EXE_fdb-udf-worker`. Use the worker
+for both validation and execution. Only the two trusted repository
+examples may be linked into the standalone fixture test program.

@@ -2,8 +2,9 @@
 
 - **Specification** — [Native UDFs](../specs/native_udfs.md), D1–D13, NU-1–NU-27 and M1–M5
 - **Starting point** — `2cdef81` (the specification on top of `77c7afb`)
-- **Status** — N1 implemented. N2–N9 pending. Record completed phases, deviations, test
-  seeds and measurements in [the results](native_udfs_results.md) as implementation proceeds.
+- **Status** — N1 and N2 implemented. The 10 µs polling bound remains unverified.
+  N3–N9 pending. Record completed phases, deviations, test seeds and measurements in
+  [the results](native_udfs_results.md) as implementation proceeds.
 
 ## 1. Delivery order
 

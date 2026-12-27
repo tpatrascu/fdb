@@ -24,3 +24,34 @@ int64_t echo(const struct fdb_batch *b) {
     }
     return FDB_OK;
 }
+
+/* V1 channel fixtures, invoked only in the confined worker. */
+int64_t calls(const struct fdb_batch *b) {
+    static int64_t count;
+    int64_t *out = b->out;
+    ++count;
+    for (size_t i = 0; i < b->rows; ++i) out[i] = count;
+    return FDB_OK;
+}
+
+int64_t bits(const struct fdb_batch *b) {
+    const uint64_t *in = b->args[0];
+    uint64_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) out[i] = in[i];
+    return FDB_OK;
+}
+
+/* Return deliberately invalid metadata within the allocated buffers. */
+int64_t bad_bool(const struct fdb_batch *b) {
+    const uint8_t *in = b->args[0];
+    uint8_t *out = b->out;
+    out[0] = 2;
+    b->nulls[0] = in[0];
+    return FDB_OK;
+}
+
+int64_t bad_offsets(const struct fdb_batch *b) {
+    uint32_t *out = b->out;
+    out[1] = (uint32_t)b->capacity + 1;
+    return FDB_OK;
+}
