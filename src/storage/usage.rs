@@ -60,6 +60,9 @@ pub struct DatabaseSize {
     pub temporary_bytes: u64,
     /// `DbConfig::max_database_bytes`.
     pub limit_bytes: Option<u64>,
+    /// Admission ceiling for ordinary writes that grow files (`limit_bytes` minus the internal
+    /// reserve), or `None` when `limit_bytes` is `None`.
+    pub writable_bytes: Option<u64>,
 }
 
 impl DatabaseSize {
@@ -483,6 +486,7 @@ impl DiskUsage {
             view_bytes: state.views.bytes(),
             temporary_bytes: self.temporary.load(Ordering::Acquire),
             limit_bytes: self.limits.map(|limits| limits.limit),
+            writable_bytes: self.limits.map(|limits| limits.files),
         }
     }
 

@@ -1071,3 +1071,99 @@ fn a_statement_does_not_look_at_the_files() {
     drop((session, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// FI-40: `DatabaseSize::writable_bytes` matches the exact threshold where `DiskUsage::admit`
+/// rejects ordinary file-growing writes across page sizes and both small (MIN_RESERVE_PAGES)
+/// and large (limit / 10) reserves; `checkpoint_with_outcome().wal_truncated` reports exact WAL
+/// truncation status.
+#[test]
+fn writable_bytes_matches_admission_threshold_and_checkpoint_reports_truncation() {
+    // Unlimited database reports `limit_bytes = None` and `writable_bytes = None`.
+    {
+        let dir = std::env::temp_dir().join(format!("fdb_fi40_unlim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, config(false)).unwrap());
+        let size = db.stats().size;
+        assert_eq!(size.limit_bytes, None);
+        assert_eq!(size.writable_bytes, None);
+
+        let tid = db
+            .create_table(
+                "t",
+                vec![
+                    ColumnDef::new("id", DataType::Int64, false),
+                    ColumnDef::new("v", DataType::Int64, false),
+                ],
+            )
+            .unwrap();
+        let mut tx = db.begin_txn();
+        tx.insert(tid, vec![Value::Int64(1), Value::Int64(10)])
+            .unwrap();
+        tx.commit().unwrap();
+
+        // With an active transaction, WAL cannot truncate.
+        let held = db.begin_owned_txn();
+        let kept = db.checkpoint_with_outcome().unwrap();
+        assert!(!kept.wal_truncated);
+        assert!(kept.lsn > Lsn::ZERO);
+        held.finish_readonly().unwrap();
+
+        // With no active transactions, WAL truncates cleanly.
+        let truncated = db.checkpoint_with_outcome().unwrap();
+        assert!(truncated.wal_truncated);
+        assert!(truncated.lsn > kept.lsn);
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Check `writable_bytes` against `DiskUsage::admit` for both small-limit (MIN_RESERVE_PAGES
+    // floor) and large-limit (limit / 10) across 8 KiB, 16 KiB, and 32 KiB page sizes.
+    for (page_size, limit) in [
+        (8192usize, 512 * 8192u64), // 4 MiB: reserve = max(409.6 KiB, 128*8 KiB = 1 MiB) = 1 MiB
+        (8192usize, 32 << 20),      // 32 MiB: reserve = 3.2 MiB (> 1 MiB floor)
+        (16384usize, 512 * 16384u64), // 8 MiB: reserve = 128 * 16 KiB = 2 MiB floor
+        (16384usize, 64 << 20),     // 64 MiB: reserve = 6.4 MiB (> 2 MiB floor)
+        (32768usize, 512 * 32768u64), // 16 MiB: reserve = 128 * 32 KiB = 4 MiB floor
+        (32768usize, 128 << 20),    // 128 MiB: reserve = 12.8 MiB (> 4 MiB floor)
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_fi40_lim_{page_size}_{limit}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DbConfig {
+            page_size,
+            max_database_bytes: Some(limit),
+            ..config(false)
+        };
+        let db = Arc::new(Database::open(&dir, cfg).unwrap());
+        let size = db.stats().size;
+        assert_eq!(size.limit_bytes, Some(limit));
+        let writable = size.writable_bytes.unwrap();
+        let expected_reserve = (limit / 10).max(128 * page_size as u64);
+        assert_eq!(writable, limit - expected_reserve);
+
+        // Verify exact admission boundary via `DiskUsage::admit` for an ordinary file-growing need.
+        let base_used = size.total_bytes() + db.usage.checkpoint_record();
+        assert!(writable > base_used);
+        let exact_room = writable - base_used;
+        let ok = db.usage.admit(Need {
+            files: exact_room,
+            ..Need::default()
+        });
+        assert!(ok.is_ok(), "page_size={page_size}, limit={limit}: {ok:?}");
+        drop(ok);
+        let over = db.usage.admit(Need {
+            files: exact_room + 1,
+            ..Need::default()
+        });
+        assert!(
+            matches!(over, Err(Error::DatabaseFull { limit: l, .. }) if l == limit),
+            "page_size={page_size}, limit={limit}: {over:?}"
+        );
+
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

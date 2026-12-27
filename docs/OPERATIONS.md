@@ -90,7 +90,7 @@ trigger a checkpoint ([`db.rs`](../src/db/mod.rs)). Operators and embedded appli
 checkpoints explicitly via:
 - SQL: `CHECKPOINT;` (must run outside an explicit `BEGIN ... COMMIT` transaction)
 - REPL: `.checkpoint`
-- Rust: `Database::checkpoint()` (returns the `Checkpoint` record's `Lsn`)
+- Rust: `Database::checkpoint()` (returns the `Checkpoint` record's `Lsn`) or `Database::checkpoint_with_outcome()` (returns `CheckpointOutcome { lsn, wal_truncated }`)
 
 `Database::checkpoint()` works in two parts. First it syncs `wal.log` and the CDC log, and writes the
 changed pages, while commits go on. It repeats this, at most three times, as long as more than 64
@@ -235,7 +235,8 @@ An `fdb` database directory contains five storage areas with distinct growth and
 
 `DbConfig::max_database_bytes` limits the size of all files of a database together: `data.pax`,
 `wal.log`, `cdc/`, `views/` and temporary files, also those in `exec.spill_dir`. It is off by default.
-`DatabaseStats::size` always has the size of each of them, and how much of `data.pax` is free. For that,
+`DatabaseStats::size` always has the size of each of them, how much of `data.pax` is free, and
+`writable_bytes` (`limit_bytes` minus the reserve, the normal write admission ceiling). For that,
 `Database::stats()` looks at the files, so call it from time to time and not for every statement.
 
 A part of the limit is the **reserve**: a tenth, but at least 128 pages. It keeps the database usable

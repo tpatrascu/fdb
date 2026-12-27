@@ -1438,7 +1438,7 @@ mod checkpoint;
 mod index_build;
 mod index_entries;
 pub(crate) use checkpoint::VacuumPosition;
-pub use checkpoint::VacuumStep;
+pub use checkpoint::{CheckpointOutcome, VacuumStep};
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

@@ -62,6 +62,16 @@ pub struct VacuumStep {
     pub stats: VacuumStats,
 }
 
+/// Result of [`Database::checkpoint_with_outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointOutcome {
+    /// LSN of the durable `WalRecord::Checkpoint` record.
+    pub lsn: Lsn,
+    /// `true` if `wal.log` was reset/truncated to start at this checkpoint; `false` if active
+    /// transactions, an in-progress index build, or retryable CDC degradation kept the old log.
+    pub wal_truncated: bool,
+}
+
 impl Database {
     /// Vacuum dead MVCC versions, compact fragmented PAX leaf pages, free empty ones, stamp
     /// committed hint bits, and prune dead secondary index entries for a table.
@@ -324,6 +334,11 @@ impl Database {
     /// If a sync fails that this relies on, the database can only be read from then on, see
     /// [`Error::RecoveryRequired`].
     pub fn checkpoint(&self) -> Result<Lsn> {
+        self.checkpoint_with_outcome().map(|outcome| outcome.lsn)
+    }
+
+    /// Like [`Self::checkpoint`], also returning whether `wal.log` was truncated.
+    pub fn checkpoint_with_outcome(&self) -> Result<CheckpointOutcome> {
         self.wal.syncs().check()?;
         // Held to the end, so that view checkpoints and this one take turns at the WAL.
         let pass = self.view_checkpoints.lock_pass();
@@ -432,6 +447,8 @@ impl Database {
             (lsn, None)
         };
 
+        let wal_truncated = old_log.is_some();
+
         // The log has a copy of this page, which recovery prefers as long as it is newer. So
         // commits need not wait for it. `pass` keeps the next checkpoint out.
         drop(gate);
@@ -440,7 +457,10 @@ impl Database {
             .write_page_prechecksummed(PageId::META, &meta_buf)?;
         self.disk.sync()?;
 
-        Ok(ck_lsn)
+        Ok(CheckpointOutcome {
+            lsn: ck_lsn,
+            wal_truncated,
+        })
     }
 
     /// Forget how transactions have ended where this is the same for everybody. A transaction that
