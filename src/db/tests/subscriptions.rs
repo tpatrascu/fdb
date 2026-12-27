@@ -87,15 +87,24 @@ fn dropping_the_copies_continues_after_a_crash_between_two_tables() {
         // What is left is no complete copy, so it cannot be kept.
         let kept = db.drop_subscription("sub", OnDrop::Keep);
         assert!(matches!(kept, Err(Error::SubscriptionInvalid(_))));
-        // An open transaction delays it and changes nothing.
-        let reader = db.begin_owned_txn();
-        assert!(db.drop_subscription("sub", OnDrop::Drop).is_err());
+        // An active writer on one of the subscription's tables delays it and changes nothing.
+        let writer = db.begin_owned_txn();
+        let b_id = db.table_id("b").unwrap();
+        db.txn_mgr.mark_table_written(writer.txn_id(), b_id);
+        assert!(matches!(
+            db.drop_subscription("sub", OnDrop::Drop),
+            Err(Error::TransactionsActive(_))
+        ));
         assert_eq!(tables(&db), ["b", "c", "own"]);
-        drop(reader);
+        drop(writer);
 
+        // An active read-only snapshot does NOT block drop_subscription (FI-27 deferred drops).
+        let reader = db.begin_owned_txn();
         let slot = db.drop_subscription("sub", OnDrop::Drop).unwrap().unwrap();
         assert_eq!((&*slot.slot_name, slot.generation), ("slot", generation));
         assert!(slot.error.is_none());
+        drop(reader);
+        db.checkpoint().unwrap();
         drop(db);
         let db = open(&copy);
         assert_eq!(tables(&db), ["own"]);

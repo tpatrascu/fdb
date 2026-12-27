@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use arrow_array::Int64Array;
 use fdb::exec::batch::rows_to_record_batch;
 use fdb::{
-    Database, DatabaseSource, DbConfig, ExecBatch, IngestDelta, IngestTarget, PreparedStatement,
-    ReplicationScope, ReplicationSource, Result, SourceEvent, SqlResult, SqlSession, Value,
+    Database, DatabaseSource, DbConfig, ExecBatch, IngestDelta, IngestRowsDelta, IngestTarget,
+    PreparedStatement, ReplicationScope, ReplicationSource, Result, SourceEvent, SqlResult,
+    SqlSession, Value,
 };
 
 mod bench_tmp;
@@ -186,7 +187,10 @@ enum Call {
     Prepared(&'static str),
     /// Parsed, bound and planned each time.
     Text(&'static str),
+    GetByKey,
     Zset,
+    ZsetWithBuild,
+    ZsetRows,
 }
 
 /// Runs one [`Call`] again and again.
@@ -224,6 +228,17 @@ impl Caller {
     fn run(&mut self, keys: std::ops::Range<i64>, versions: &mut [i64]) -> Result<Duration> {
         let count = (keys.end - keys.start) as u32;
         let ids: Vec<_> = keys.map(key).collect();
+        if let Call::GetByKey = self.call {
+            if self.who == Who::HostView {
+                return Ok(Duration::ZERO);
+            }
+            let start = Instant::now();
+            for &id in &ids {
+                let row = self.session.get_by_key("t", &[Value::Int64(id)])?;
+                assert!(row.is_some());
+            }
+            return Ok(start.elapsed() / count);
+        }
         if let Call::Zset = self.call {
             let mut deltas = Vec::new();
             for &id in &ids {
@@ -246,9 +261,64 @@ impl Caller {
             }
             return Ok(start.elapsed() / count);
         }
+        if let Call::ZsetWithBuild = self.call {
+            let mut inputs = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                let n = &mut versions[id as usize];
+                inputs.push([row(id, *n), row(id, *n + 1)]);
+                *n += 1;
+            }
+            let start = Instant::now();
+            for rows in &inputs {
+                let batch = rows_to_record_batch(self.target.schema(), rows)?;
+                let built = [IngestDelta {
+                    target: self.target.clone(),
+                    rows: ExecBatch::with_weights(batch, Int64Array::from(vec![-1, 1]))?,
+                }];
+                let counts = match self.who {
+                    Who::Host | Who::HostView => {
+                        let mut txn = self.db.begin_owned_txn();
+                        let counts = txn.apply_zset(&built)?;
+                        txn.commit()?;
+                        counts
+                    }
+                    Who::User | Who::Limited => self.session.apply_zset(&built)?,
+                };
+                assert_eq!(counts.updated, 1);
+            }
+            return Ok(start.elapsed() / count);
+        }
+        if let Call::ZsetRows = self.call {
+            let mut inputs = Vec::with_capacity(ids.len());
+            for &id in &ids {
+                let n = &mut versions[id as usize];
+                inputs.push([(row(id, *n), -1), (row(id, *n + 1), 1)]);
+                *n += 1;
+            }
+            let start = Instant::now();
+            for rows in &inputs {
+                let slice = [IngestRowsDelta {
+                    target: &self.target,
+                    rows,
+                }];
+                let counts = match self.who {
+                    Who::Host | Who::HostView => {
+                        let mut txn = self.db.begin_owned_txn();
+                        let counts = txn.apply_zset_rows(&slice)?;
+                        txn.commit()?;
+                        counts
+                    }
+                    Who::User | Who::Limited => self.session.apply_zset_rows(&slice)?,
+                };
+                assert_eq!(counts.updated, 1);
+            }
+            return Ok(start.elapsed() / count);
+        }
         let sql = match self.call {
             Call::Prepared(sql) | Call::Text(sql) => sql.replace("$t", self.who.relation()),
-            Call::Zset => unreachable!("handled above"),
+            Call::GetByKey | Call::Zset | Call::ZsetWithBuild | Call::ZsetRows => {
+                unreachable!("handled above")
+            }
         };
         let with_key = sql.contains("$1");
         let start = Instant::now();
@@ -286,6 +356,7 @@ fn calls(dir: &Path) -> Result<()> {
             Call::Prepared(one),
             500,
         ),
+        ("`get_by_key` by primary key", Call::GetByKey, 500),
         ("The same as text", Call::Text(one), 200),
         (
             "Join of 100 rows by primary key, prepared",
@@ -302,7 +373,21 @@ fn calls(dir: &Path) -> Result<()> {
             Call::Prepared("UPDATE $t SET n = n + 1 WHERE id = $1"),
             200,
         ),
-        ("Z-set that updates one row", Call::Zset, 200),
+        (
+            "Z-set that updates one row (prebuilt Arrow)",
+            Call::Zset,
+            200,
+        ),
+        (
+            "Z-set that updates one row (Arrow build + apply)",
+            Call::ZsetWithBuild,
+            200,
+        ),
+        (
+            "Z-set rows that updates one row (`apply_zset_rows`)",
+            Call::ZsetRows,
+            200,
+        ),
     ];
     let db = load(dir)?;
     println!(
@@ -318,12 +403,19 @@ fn calls(dir: &Path) -> Result<()> {
             callers.push(Caller::new(&db, who, call)?);
         }
         print!("| {name}");
-        for time in rounds(&mut callers, |caller| {
+        for (i, time) in rounds(&mut callers, |caller| {
             let from = next;
             next = (next + count) % (ROWS / 2 - count);
             caller.run(from..from + count, &mut versions)
-        })? {
-            print!(" | {:.1}", us(time));
+        })?
+        .into_iter()
+        .enumerate()
+        {
+            if matches!(call, Call::GetByKey) && Who::ALL[i] == Who::HostView {
+                print!(" | -");
+            } else {
+                print!(" | {:.1}", us(time));
+            }
         }
         println!(" |");
     }

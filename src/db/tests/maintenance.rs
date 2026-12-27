@@ -713,14 +713,27 @@ fn commits_go_on_while_a_checkpoint_writes_the_changed_pages() {
     let mut rows = Rows::new();
     fx.insert(a, &mut rows, 5000, 90);
     let events = Arc::new(Mutex::new(Vec::new()));
+    let wrote_off_gate = Arc::new(AtomicBool::new(false));
     let observer: crate::storage::disk::IoObserver = {
-        let (db, events) = (Arc::downgrade(&fx.db), Arc::clone(&events));
+        let (db, events, wrote_off_gate) = (
+            Arc::downgrade(&fx.db),
+            Arc::clone(&events),
+            Arc::clone(&wrote_off_gate),
+        );
         Arc::new(move |event| {
             let Some(db) = db.upgrade() else { return };
+            let blocked = db.checkpoint_gate.try_read().is_err();
+            if event == IoEvent::DataWritten
+                && !blocked
+                && !wrote_off_gate.swap(true, AtomicOrdering::SeqCst)
+            {
+                events.lock().unwrap().push(false);
+                assert!(commit_now(&db, a, 1), "a commit had to wait");
+                return;
+            }
             if event != IoEvent::DataSynced {
                 return;
             }
-            let blocked = db.checkpoint_gate.try_read().is_err();
             let mut events = events.lock().unwrap();
             events.push(blocked);
             let k = events.len() as i64;

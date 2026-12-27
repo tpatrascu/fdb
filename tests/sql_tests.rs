@@ -1284,18 +1284,24 @@ fn cancelling_an_ordinary_view_stream_releases_its_snapshot() {
              CREATE VIEW v AS SELECT a.n FROM t a JOIN t b ON a.n = b.n;",
         )
         .unwrap();
+        let mut other = SqlSession::new(Arc::clone(&db));
+        other
+            .execute_batch("CREATE TABLE spare (n INT); INSERT INTO spare VALUES (1);")
+            .unwrap();
+        let spare_id = db.table_id("spare").unwrap();
         let token = fdb::CancelToken::new();
         let mut stream = s
             .execute_stream_params_with_token("SELECT * FROM v", &[], token.clone())
             .unwrap();
         let first = stream.next_batch().unwrap().unwrap().num_rows();
         assert!(first < 5000, "the whole result came in one batch");
-        // DROP TABLE refuses to run while any transaction is open.
-        let mut other = SqlSession::new(Arc::clone(&db));
-        other.execute("CREATE TABLE spare (n INT)").unwrap();
-        assert!(other.execute("DROP TABLE spare").is_err());
+        // Deleting a row after `stream` opened must stay unvacuumable while the stream pins its
+        // snapshot, and become immediately reclaimable once cancellation closes the stream.
+        other.execute("DELETE FROM spare WHERE n = 1").unwrap();
+        assert_eq!(db.vacuum(spare_id).unwrap().slots_reclaimed, 0);
         token.cancel();
         assert!(stream.next_batch().is_none());
+        assert!(db.vacuum(spare_id).unwrap().slots_reclaimed >= 1);
         other
             .execute_batch("DROP TABLE spare; DROP VIEW v; DROP TABLE t")
             .unwrap();

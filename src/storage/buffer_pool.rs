@@ -2294,6 +2294,8 @@ mod tests {
         }
 
         drop(pool);
+        drop(wal);
+        drop(disk);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

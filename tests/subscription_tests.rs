@@ -925,25 +925,26 @@ fn dropped_copies_are_gone_unless_something_still_reads_them() {
     replica.sql("CREATE TABLE own (n BIGINT); CREATE VIEW v AS SELECT x FROM b;");
     let refused = replica.drop_subscription("sub", OnDrop::Drop);
     assert!(refused.is_err());
-    let reader = replica.begin_owned_txn();
-    replica.sql("DROP VIEW v");
-    assert!(replica.drop_subscription("sub", OnDrop::Drop).is_err());
-    drop(reader);
-    // Neither attempt changed anything.
-    assert_one_slot(&source, &replica, "sub", "after refused drops");
+    // The refused attempt changed nothing.
+    assert_one_slot(&source, &replica, "sub", "after refused drop");
     assert_same(
         &source,
         &replica,
         &["a", "b", "empty"],
-        "after refused drops",
+        "after refused drop",
     );
 
+    // Once dependent views are gone, an active read-only snapshot does NOT block
+    // `drop_subscription(..., OnDrop::Drop)` (FI-27 deferred page reclamation).
+    let reader = replica.begin_owned_txn();
+    replica.sql("DROP VIEW v");
     assert!(
         replica
             .drop_subscription("sub", OnDrop::Drop)
             .unwrap()
             .is_none()
     );
+    drop(reader);
     assert!(source.list_cdc_slots().is_empty());
     drop(sub);
     replica.reopen();
