@@ -417,6 +417,21 @@ impl PipelineSource for PaxMorselSource {
             self.morsels.len().clamp(1, self.max_workers)
         }
     }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        if let Some(lim) = self.limit_hint
+            && self.emitted_rows.load(AtomicOrdering::Relaxed) >= lim
+        {
+            return true;
+        }
+        if self.next_morsel.load(AtomicOrdering::Relaxed) < self.morsels.len() {
+            return false;
+        }
+        local
+            .cursor
+            .as_ref()
+            .is_none_or(|cur| cur.is_exhausted(self.leaf_only))
+    }
 }
 
 /// Encoded `[lower, upper)` range of the keys of an index.
@@ -564,6 +579,7 @@ impl IndexScanSource {
 
         loop {
             let mut budget = IndexBatchBudget::new(byte_budget);
+            let mut source_exhausted = false;
             while rows.len() < batch_cap && !budget.is_used_up() && !ctx.is_cancelled() {
                 let pull_cap = if rows.is_empty() {
                     batch_cap.min(64)
@@ -578,6 +594,7 @@ impl IndexScanSource {
                     || ctx.is_cancelled(),
                 )?
                 else {
+                    source_exhausted = true;
                     break;
                 };
                 for row in chunk {
@@ -610,6 +627,10 @@ impl IndexScanSource {
                 )?;
             }
             if batch.is_empty() {
+                if source_exhausted {
+                    local.state = IndexScanState::Finished;
+                    return Ok(None);
+                }
                 continue;
             }
             if let Some(left) = remaining {
@@ -622,7 +643,7 @@ impl IndexScanSource {
             if ctx.is_cancelled() {
                 return Ok(None);
             }
-            if *remaining == Some(0) {
+            if source_exhausted || *remaining == Some(0) {
                 local.state = IndexScanState::Finished;
             }
             return Ok(Some(batch));
@@ -658,6 +679,10 @@ impl PipelineSource for IndexScanSource {
             Ok(Some(_)) => {}
         }
         result
+    }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        self.keys.is_none() || matches!(local.state, IndexScanState::Finished)
     }
 }
 

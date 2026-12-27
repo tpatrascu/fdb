@@ -1220,6 +1220,33 @@ impl PipelineSource for SpoolSource {
             Some(SealedSpool::SortedMerge { .. }) | None => 1,
         }
     }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        match self.buffer.finalized.get() {
+            None => true,
+            Some(SealedSpool::InMemory { batches }) => {
+                self.next_idx.load(Ordering::Relaxed) >= batches.len()
+            }
+            Some(SealedSpool::SpilledRuns(spilled)) => {
+                self.next_idx.load(Ordering::Relaxed) >= spilled.total_blocks
+            }
+            Some(SealedSpool::Chain(chain)) => {
+                let total = chain.ends.last().copied().unwrap_or(0);
+                self.next_idx.load(Ordering::Relaxed) >= total
+            }
+            Some(SealedSpool::SortedMerge { .. }) => match local {
+                SpoolSourceLocal::SortedMerge {
+                    cursor,
+                    take_remaining,
+                    ..
+                } => {
+                    *take_remaining == Some(0)
+                        || cursor.as_ref().is_none_or(|cur| cur.is_exhausted())
+                }
+                SpoolSourceLocal::Direct => true,
+            },
+        }
+    }
 }
 
 /// Read position `flat` of a sealed `InMemory` or `SpilledRuns` spool: a batch or a block.

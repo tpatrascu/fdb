@@ -196,6 +196,18 @@ impl PipelineSource for SpineScanSource {
             }
         }
     }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        local.initialized
+            && local
+                .expander
+                .as_ref()
+                .is_none_or(PositiveWeightExpander::is_exhausted)
+            && local
+                .cursor
+                .as_ref()
+                .is_none_or(OwnedSpineScanCursor::is_exhausted)
+    }
 }
 
 // =========================================================================
@@ -310,6 +322,10 @@ impl PipelineSource for ValuesSource {
         local.offset += 1;
         Ok(Some(batch.clone()))
     }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        local.offset >= self.batches.len()
+    }
 }
 
 /// Zero-row source (`WHERE FALSE`, empty relations).
@@ -324,6 +340,10 @@ impl PipelineSource for EmptySource {
 
     fn next_batch(&self, _local: &mut (), _ctx: &ExecContext<'_>) -> Result<Option<ExecBatch>> {
         Ok(None)
+    }
+
+    fn is_exhausted(&self, _local: &Self::LocalState) -> bool {
+        true
     }
 }
 
@@ -404,6 +424,17 @@ impl PipelineSource for ConcatSource {
             .min()
             .unwrap_or(1)
             .max(1)
+    }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        if local.cur_idx >= self.sources.len() {
+            return true;
+        }
+        local.cur_idx + 1 == self.sources.len()
+            && local
+                .cur_local
+                .as_ref()
+                .is_some_and(|state| self.sources[local.cur_idx].0.is_exhausted_dyn(state))
     }
 }
 

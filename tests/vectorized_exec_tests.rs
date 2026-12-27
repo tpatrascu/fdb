@@ -3271,3 +3271,256 @@ fn shared_aggregate_cte_keeps_its_cte_spool_wrapper() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stream_next_batch_with_eof_reports_exhaustion_and_releases_snapshot() {
+    let dir = temp_dir("stream_eof");
+    let db = open_db(&dir, 1, 16);
+    let mut session = SqlSession::new(Arc::clone(&db));
+
+    session
+        .execute(
+            "CREATE TABLE items (id INT NOT NULL PRIMARY KEY, grp INT NOT NULL, v INT NOT NULL)",
+        )
+        .unwrap();
+    session
+        .execute("CREATE INDEX idx_items_grp ON items (grp)")
+        .unwrap();
+    session
+        .execute("CREATE TABLE exact16 (id INT NOT NULL PRIMARY KEY, v INT NOT NULL)")
+        .unwrap();
+    session
+        .execute("CREATE TABLE small_t (id INT NOT NULL PRIMARY KEY, v INT NOT NULL)")
+        .unwrap();
+    session
+        .execute("CREATE TABLE scratch (id INT NOT NULL PRIMARY KEY, v INT NOT NULL)")
+        .unwrap();
+
+    for i in 1..=100i32 {
+        let grp = if i <= 5 {
+            1
+        } else if i <= 55 {
+            2
+        } else {
+            3
+        };
+        session
+            .execute_params(
+                "INSERT INTO items VALUES ($1, $2, $3)",
+                &[Value::Int32(i), Value::Int32(grp), Value::Int32(i * 10)],
+            )
+            .unwrap();
+    }
+    for i in 1..=16i32 {
+        session
+            .execute_params(
+                "INSERT INTO exact16 VALUES ($1, $2)",
+                &[Value::Int32(i), Value::Int32(i * 2)],
+            )
+            .unwrap();
+    }
+    for i in 1..=7i32 {
+        session
+            .execute_params(
+                "INSERT INTO small_t VALUES ($1, $2)",
+                &[Value::Int32(i), Value::Int32(i * 3)],
+            )
+            .unwrap();
+    }
+    session
+        .execute("CREATE MATERIALIZED VIEW mv_small AS SELECT id, v FROM small_t")
+        .unwrap();
+
+    let scratch_tid = db.table_id("scratch").unwrap();
+    let mut next_scratch_id = 1i32;
+
+    // 1. Single-batch queries must return `(batch, true)` on the very first pull AND immediately
+    //    release their owned autocommit MVCC snapshot without needing a second poll or drop.
+    let single_batch_cases: &[(&str, usize)] = &[
+        ("SELECT id, grp, v FROM items WHERE id = 3", 1),
+        ("SELECT id, grp, v FROM items WHERE grp = 1", 5),
+        ("SELECT id, v FROM small_t", 7),
+        ("SELECT id, v FROM exact16", 16),
+        ("SELECT COUNT(*) FROM items", 1),
+        ("SELECT id, v FROM items ORDER BY v DESC LIMIT 5", 5),
+        ("SELECT id, v FROM items LIMIT 3", 3),
+        ("VALUES (1, 'a'), (2, 'b')", 2),
+        ("SHOW TABLES", 5),
+        ("SELECT id, v FROM mv_small", 7),
+        ("SELECT * FROM generate_series(1, 5)", 5),
+    ];
+
+    for &(sql, expected_rows) in single_batch_cases {
+        let writer = SqlSession::new(Arc::clone(&db));
+        let mut writer = writer;
+        let del_id = next_scratch_id;
+        next_scratch_id += 1;
+        writer
+            .execute_params(
+                "INSERT INTO scratch VALUES ($1, $2)",
+                &[Value::Int32(del_id), Value::Int32(99)],
+            )
+            .unwrap();
+
+        let mut stream = session.execute_stream(sql).unwrap();
+        // Delete after opening `stream` so any pinned snapshot prevents vacuuming `del_id`.
+        writer
+            .execute_params("DELETE FROM scratch WHERE id = $1", &[Value::Int32(del_id)])
+            .unwrap();
+
+        let (batch, eof) = stream
+            .next_batch_with_eof()
+            .unwrap_or_else(|| panic!("{sql}: expected one batch"))
+            .unwrap_or_else(|e| panic!("{sql}: unexpected error {e:?}"));
+        assert_eq!(batch.num_rows(), expected_rows, "{sql}: row count mismatch");
+        assert!(
+            eof,
+            "{sql}: expected eof == true immediately on single-batch query"
+        );
+        assert!(stream.is_exhausted(), "{sql}: stream must report exhausted");
+
+        // While `stream` is STILL alive (and without calling `next_batch*` a second time), its
+        // autocommit snapshot must already be released so vacuum can reclaim `del_id`.
+        let vac = db.vacuum(scratch_tid).unwrap();
+        assert!(
+            vac.slots_reclaimed >= 1,
+            "{sql}: expected MVCC snapshot released on eof == true without extra poll (reclaimed={})",
+            vac.slots_reclaimed
+        );
+
+        // Subsequent poll after eof == true returns `None` cleanly.
+        assert!(
+            stream.next_batch_with_eof().is_none(),
+            "{sql}: expected None after eof"
+        );
+        assert!(stream.is_exhausted());
+    }
+
+    // 2. Zero-row queries return `None` immediately and report exhausted.
+    for sql in [
+        "SELECT id, v FROM items WHERE id = -999",
+        "SELECT id, v FROM items WHERE FALSE",
+        "SELECT id, v FROM items WHERE grp = 999",
+    ] {
+        let mut stream = session.execute_stream(sql).unwrap();
+        assert!(
+            stream.next_batch_with_eof().is_none(),
+            "{sql}: expected empty stream"
+        );
+        assert!(
+            stream.is_exhausted(),
+            "{sql}: expected exhausted after empty stream"
+        );
+    }
+
+    // 3. Multi-batch queries must never report `eof == true` early and must return exact rows.
+    let multi_batch_cases: &[(&str, bool)] = &[
+        ("SELECT id, grp, v FROM items", true),
+        ("SELECT id, grp, v FROM items WHERE grp = 2", true),
+        ("SELECT id, v FROM items ORDER BY v DESC", true),
+        (
+            "SELECT id, v FROM items UNION ALL SELECT id, v FROM small_t",
+            true,
+        ),
+        (
+            "SELECT a.id, b.v FROM items a INNER JOIN small_t b ON a.id = b.id",
+            false,
+        ),
+        (
+            "SELECT a.id, b.id FROM small_t a FULL OUTER JOIN exact16 b ON a.id = b.id",
+            false,
+        ),
+    ];
+
+    for &(sql, expect_final_eof) in multi_batch_cases {
+        let expected = sorted_rows(query_rows(session.execute(sql).unwrap()));
+        let mut stream = session.execute_stream(sql).unwrap();
+        let mut got = Vec::new();
+        let mut batches = 0usize;
+        let mut saw_eof = false;
+        while let Some(res) = stream.next_batch_with_eof() {
+            let (batch, eof) = res.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            assert!(!saw_eof, "{sql}: yielded another batch after eof == true");
+            batches += 1;
+            append_record_batch_rows(&batch.batch, &mut got).unwrap();
+            if eof {
+                saw_eof = true;
+                assert!(stream.is_exhausted());
+            }
+        }
+        assert!(stream.is_exhausted());
+        assert_eq!(sorted_rows(got), expected, "{sql}: row mismatch");
+        if expect_final_eof {
+            assert!(
+                saw_eof,
+                "{sql}: expected final batch to report eof == true (batches={batches})"
+            );
+            assert!(batches >= 2, "{sql}: expected multi-batch query");
+        }
+    }
+
+    // 4. Verify non-final batch of a multi-batch stream keeps snapshot pinned until eof == true.
+    let del_id = next_scratch_id;
+    let mut writer = SqlSession::new(Arc::clone(&db));
+    writer
+        .execute_params(
+            "INSERT INTO scratch VALUES ($1, $2)",
+            &[Value::Int32(del_id), Value::Int32(7)],
+        )
+        .unwrap();
+    let mut stream = session.execute_stream("SELECT id, v FROM items").unwrap();
+    writer
+        .execute_params("DELETE FROM scratch WHERE id = $1", &[Value::Int32(del_id)])
+        .unwrap();
+    let (first, first_eof) = stream.next_batch_with_eof().unwrap().unwrap();
+    assert!(!first_eof);
+    assert!(!stream.is_exhausted());
+    assert!(first.num_rows() < 100);
+    assert_eq!(
+        db.vacuum(scratch_tid).unwrap().slots_reclaimed,
+        0,
+        "non-exhausted multi-batch stream must keep its snapshot pinned"
+    );
+    let mut saw_eof = false;
+    while let Some(res) = stream.next_batch_with_eof() {
+        let (_, eof) = res.unwrap();
+        if eof {
+            saw_eof = true;
+            // Snapshot released immediately on final batch while `stream` is still alive.
+            assert!(db.vacuum(scratch_tid).unwrap().slots_reclaimed >= 1);
+            break;
+        }
+    }
+    assert!(saw_eof);
+    drop(stream);
+
+    // 5. Session cancellation & user-session detachment on `next_batch_with_eof`.
+    session.execute("CREATE USER alice").unwrap();
+    session.execute("GRANT SELECT ON small_t TO alice").unwrap();
+    let mut alice = SqlSession::new(Arc::clone(&db));
+    alice.set_user(Some("alice")).unwrap();
+    let token = CancelToken::new();
+    alice.set_cancel_token(Some(token.clone()));
+
+    let mut ustream = alice.execute_stream("SELECT id, v FROM small_t").unwrap();
+    let (ubatch, ueof) = ustream.next_batch_with_eof().unwrap().unwrap();
+    assert_eq!(ubatch.num_rows(), 7);
+    assert!(ueof);
+    assert!(ustream.next_batch_with_eof().is_none());
+    drop(ustream);
+
+    let mut cstream = alice.execute_stream("SELECT id, v FROM small_t").unwrap();
+    token.cancel();
+    assert!(matches!(
+        cstream.next_batch_with_eof(),
+        Some(Err(Error::Cancelled))
+    ));
+    assert!(cstream.is_exhausted());
+
+    drop(cstream);
+    drop(alice);
+    drop(writer);
+    drop(session);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

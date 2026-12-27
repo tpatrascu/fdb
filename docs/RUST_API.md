@@ -1221,6 +1221,11 @@ or ordered aggregates, has to free what it collected, which takes up to 30 ms wi
 `SqlBatchStream<'a>` implements `Iterator<Item = Result<ExecBatch>>` and also exposes:
 
 - `next_batch(&mut self) -> Option<Result<ExecBatch>>`
+- `next_batch_with_eof(&mut self) -> Option<Result<(ExecBatch, bool)>>`: pulls the next batch and
+  returns `true` alongside it when the stream is already known to be exhausted, immediately
+  releasing any owned autocommit MVCC read snapshot without requiring a follow-up poll
+- `is_exhausted(&self) -> bool`: conservative check returning `true` when no further batches can
+  be produced (`StreamInner::Done`, empty materialized streams, or drained streaming pipelines)
 - `columns(&self) -> &[ColumnMeta]` and `schema(&self) -> SchemaRef` (every emitted `ExecBatch` is
   zero-copy schema-aligned to match `schema()`)
 - `stats(&self) -> ExecutionStats`
@@ -1260,10 +1265,11 @@ Cancellation:
 An autocommit `SqlBatchStream` owns a `ReadOnlyGuard` ([executor.rs](../src/sql/executor.rs))
 wrapping an `OwnedTransaction`. `ReadOnlyGuard` is also re-exported for direct Rust callers who want
 RAII `finish_readonly()` cleanup (`ReadOnlyGuard::new(txn)`, `txn()`, `finish(self)`). While an
-autocommit stream is open, its snapshot pins `oldest_active_read_ts()`, so concurrent `DROP TABLE` /
-`DROP INDEX` fail and `vacuum()` cannot reclaim newer dead versions until the stream is drained,
-cancelled, or dropped. Note that `PointGet` and metadata streams (`EXPLAIN`/`SHOW`/`DESCRIBE`)
-materialize eagerly and do not keep a snapshot pinned while iterating.
+autocommit stream is open, its snapshot pins `oldest_active_read_ts()`, so `vacuum()` cannot
+reclaim newer dead versions and deferred `DROP TABLE` / `DROP INDEX` page reclamation waits until
+the stream is drained (or receives `eof == true` from `next_batch_with_eof()`), cancelled, or
+dropped. Note that `PointGet` and metadata streams (`EXPLAIN`/`SHOW`/`DESCRIBE`) materialize
+eagerly and do not keep a snapshot pinned while iterating.
 
 Pipeline-backed streams also re-validate their `PreparedStatement` catalog stamps before **every**
 batch, so a concurrent `ALTER TABLE ADD COLUMN` or `DROP MATERIALIZED VIEW` surfaces as an invalidation

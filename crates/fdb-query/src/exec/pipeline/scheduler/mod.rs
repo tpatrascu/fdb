@@ -819,6 +819,15 @@ impl StageOutputQueue {
         Ok(None)
     }
 
+    fn is_empty(&self) -> bool {
+        self.buffered.is_empty()
+            && !self.overflowing
+            && self
+                .overflow_readers
+                .iter()
+                .all(|(reader, next)| *next >= reader.block_count())
+    }
+
     #[cfg(test)]
     fn len(&self) -> usize {
         self.buffered.len()
@@ -948,6 +957,42 @@ impl StageStepperState {
     #[cfg(test)]
     pub(crate) fn buffered_len(&self) -> usize {
         self.queue.len()
+    }
+
+    pub(crate) fn flush_op_idx(&self) -> Option<usize> {
+        self.flush_op_idx
+    }
+
+    pub(crate) fn is_exhausted(
+        &self,
+        source: Option<&BoxedSource>,
+        remaining_ops: &[BoxedOp],
+    ) -> bool {
+        if !self.queue.is_empty() || self.pending_input.is_some() {
+            return false;
+        }
+        if self.done {
+            return true;
+        }
+        if !self.initialized || remaining_ops.len() != self.op_locals.len() {
+            return false;
+        }
+        if remaining_ops
+            .iter()
+            .zip(self.op_locals.iter())
+            .any(|(op, local)| op.0.has_flush_output_dyn(local))
+        {
+            return false;
+        }
+        if self.flush_op_idx.is_some() {
+            return true;
+        }
+        let Some(source) = source else {
+            return true;
+        };
+        self.src_local
+            .as_ref()
+            .is_some_and(|local| source.0.is_exhausted_dyn(local))
     }
 
     pub(crate) fn next_batch(
@@ -1179,6 +1224,16 @@ impl PipelineBatchIter {
             return Err(Error::Cancelled);
         }
         Ok(batch)
+    }
+
+    /// Returns `true` when this iterator is guaranteed to yield no further batches.
+    ///
+    /// Conservative: returns `false` while more batches may remain or exhaustion cannot be
+    /// proven without another pull.
+    pub fn is_exhausted(&self) -> bool {
+        let (ops, wrapped) = self.ops.as_slices();
+        debug_assert!(wrapped.is_empty());
+        self.state.is_exhausted(self.source.as_ref(), ops)
     }
 
     #[cfg(test)]

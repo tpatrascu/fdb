@@ -1690,6 +1690,12 @@ impl PositiveWeightExpander {
         self.remaining_for_row = 0;
     }
 
+    /// Returns `true` when no positive-weight rows remain in this expander.
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.batch.is_none() || self.remaining_for_row == 0
+    }
+
     /// Return the next unweighted chunk (bounded by `chunk_size` rows and `max_chunk_bytes`), or
     /// `Ok(None)` when done.
     pub(crate) fn next_chunk(&mut self) -> Result<Option<ExecBatch>> {

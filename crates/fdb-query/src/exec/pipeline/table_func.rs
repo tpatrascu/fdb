@@ -338,6 +338,10 @@ impl PipelineSource for TableFuncSource {
             }
         }
     }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        matches!(local, TableFuncSourceLocal::Done)
+    }
 }
 
 /// Streaming flat-map [`VectorizedOp`] (`can_amplify = true`) for correlated / `LATERAL`

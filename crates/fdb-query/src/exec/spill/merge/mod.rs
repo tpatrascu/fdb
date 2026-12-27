@@ -521,6 +521,15 @@ impl MergeCursor {
         Ok(())
     }
 
+    /// Returns `true` when all runs, pending refills, and buffered groups are drained.
+    #[inline]
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.heap.is_empty()
+            && self.pending_run.is_none()
+            && self.zset_group.is_none()
+            && self.spine_pending.is_none()
+    }
+
     /// Pull the next merged `(ExecBatch, OwnedEncodedKeys)` batch (up to `target_batch_size` rows),
     /// returning `Ok(None)` when all runs are exhausted.
     ///

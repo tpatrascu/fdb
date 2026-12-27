@@ -1886,6 +1886,10 @@ impl VectorizedOp for BufferingFlushOp {
             FlushStatus::More
         })
     }
+
+    fn has_flush_output(&self, local: &Self::LocalState) -> bool {
+        !local.stopped && !local.batches.is_empty()
+    }
 }
 
 fn assert_chained_flush_output(pull: bool, limit_idx: Option<usize>, stop_status: FlushStatus) {

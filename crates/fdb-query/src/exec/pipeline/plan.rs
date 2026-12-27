@@ -830,6 +830,11 @@ impl PipelineSource for StageAsSource {
             1
         }
     }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        let first = local.flush_op_idx().unwrap_or(0);
+        local.is_exhausted(Some(&self.source), &self.ops[first..])
+    }
 }
 
 // =========================================================================
@@ -862,6 +867,10 @@ impl PipelineSource for ProbeSource {
 
     fn max_parallelism(&self, ctx: &ExecContext<'_>) -> usize {
         self.source.0.max_parallelism_dyn(ctx)
+    }
+
+    fn is_exhausted(&self, local: &Self::LocalState) -> bool {
+        self.source.0.is_exhausted_dyn(local)
     }
 }
 

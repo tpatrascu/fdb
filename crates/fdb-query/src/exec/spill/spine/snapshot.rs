@@ -838,6 +838,16 @@ pub struct OwnedSpineScanCursor {
 }
 
 impl OwnedSpineScanCursor {
+    /// Returns `true` when no further batches can be yielded by this cursor.
+    #[doc(hidden)]
+    pub fn is_exhausted(&self) -> bool {
+        match &self.inner {
+            SpineScanInner::Empty => true,
+            SpineScanInner::SingleMem { offset, end, .. } => *offset >= *end,
+            SpineScanInner::Merge(cursor) => cursor.is_exhausted(),
+        }
+    }
+
     #[doc(hidden)]
     pub fn next_payload_batch(&mut self, cancelled: &AtomicBool) -> Result<Option<ExecBatch>> {
         if cancelled.load(Ordering::Relaxed) {

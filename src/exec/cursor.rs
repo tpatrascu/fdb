@@ -554,6 +554,23 @@ impl PaxCursorCore {
         }
     }
 
+    fn is_exhausted(&self, leaf_only: bool) -> bool {
+        if self.failed {
+            return false;
+        }
+        if leaf_only {
+            self.pending_leaf.is_none()
+                && self.chunks.buffered_leaves.is_empty()
+                && self.chunks.exhausted
+        } else {
+            (self.finished && self.coalescer.completed_is_empty())
+                || (self.pending_leaf.is_none()
+                    && self.chunks.buffered_leaves.is_empty()
+                    && self.chunks.exhausted
+                    && self.coalescer.is_empty())
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn poll_batch(
         &mut self,
@@ -719,6 +736,10 @@ impl OwnedPaxCursor {
     ) -> Self {
         let core = PaxCursorCore::new(&table, schema, range, projection, include_row_id, config);
         Self { table, core }
+    }
+
+    pub(crate) fn is_exhausted(&self, leaf_only: bool) -> bool {
+        self.core.is_exhausted(leaf_only)
     }
 
     pub(crate) fn poll_batch(

@@ -400,6 +400,15 @@ pub trait PipelineSource: Send + Sync {
     fn max_parallelism(&self, _ctx: &ExecContext<'_>) -> usize {
         1
     }
+
+    /// Returns `true` when this source is guaranteed to produce no more batches from `local`.
+    ///
+    /// Conservative default is `false` (unknown until `next_batch` returns `Ok(None)`).
+    /// Must never return a false positive: returning `true` permits streaming iterators to
+    /// report end-of-stream immediately without an extra pull.
+    fn is_exhausted(&self, _local: &Self::LocalState) -> bool {
+        false
+    }
 }
 
 /// Result of one incremental EOF flush step on a [`VectorizedOp`].
@@ -459,6 +468,15 @@ pub trait VectorizedOp: Send + Sync {
     /// (e.g., join probes). Streaming iterators use this to bound buffered output memory
     /// via adaptive input sub-slicing. Default: `false`.
     fn can_amplify(&self) -> bool {
+        false
+    }
+
+    /// Returns `true` if [`Self::flush_next`] may still emit output batches for `local`.
+    ///
+    /// Stateless operators that inherit the default no-op `flush_next` keep the default
+    /// `false`. Any operator that overrides `flush_next` to emit rows must override this
+    /// conservatively so [`PipelineBatchIter::is_exhausted`] never reports premature EOF.
+    fn has_flush_output(&self, _local: &Self::LocalState) -> bool {
         false
     }
 }
@@ -567,6 +585,7 @@ pub trait DynPipelineSource: Send + Sync {
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>>;
     fn max_parallelism_dyn(&self, ctx: &ExecContext<'_>) -> usize;
+    fn is_exhausted_dyn(&self, local: &LocalStateBox) -> bool;
 }
 
 impl<T: PipelineSource> DynPipelineSource for T {
@@ -587,6 +606,12 @@ impl<T: PipelineSource> DynPipelineSource for T {
 
     fn max_parallelism_dyn(&self, ctx: &ExecContext<'_>) -> usize {
         self.max_parallelism(ctx)
+    }
+
+    fn is_exhausted_dyn(&self, local: &LocalStateBox) -> bool {
+        local
+            .downcast_ref::<T::LocalState>()
+            .is_some_and(|state| self.is_exhausted(state))
     }
 }
 
@@ -609,6 +634,7 @@ pub trait DynVectorizedOp: Send + Sync {
     fn supports_parallel_dyn(&self) -> bool;
     fn requires_input_dyn(&self) -> bool;
     fn can_amplify_dyn(&self) -> bool;
+    fn has_flush_output_dyn(&self, local: &LocalStateBox) -> bool;
 }
 
 impl<T: VectorizedOp> DynVectorizedOp for T {
@@ -651,6 +677,12 @@ impl<T: VectorizedOp> DynVectorizedOp for T {
 
     fn can_amplify_dyn(&self) -> bool {
         self.can_amplify()
+    }
+
+    fn has_flush_output_dyn(&self, local: &LocalStateBox) -> bool {
+        local
+            .downcast_ref::<T::LocalState>()
+            .is_none_or(|state| self.has_flush_output(state))
     }
 }
 

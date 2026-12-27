@@ -289,6 +289,57 @@ impl<'a> SqlBatchStream<'a> {
         })
     }
 
+    /// Returns `true` when this stream is known to have no more batches to produce.
+    ///
+    /// Conservative: returns `false` while more batches may remain or exhaustion cannot be
+    /// proven without another pull. Always `true` once the stream has reached end-of-stream,
+    /// and also immediately after pulling the final batch of materialized (`PointGet`,
+    /// `SHOW`, `EXPLAIN`, `DESCRIBE`, `VALUES`, `Sort`, `HashAggregate`, `TopK`, `Distinct`)
+    /// or single-batch scan queries.
+    pub fn is_exhausted(&self) -> bool {
+        match &self.inner {
+            StreamInner::Done => true,
+            StreamInner::Static(iter) => iter.len() == 0,
+            StreamInner::Pipeline { iter, .. } => iter.is_exhausted(),
+        }
+    }
+
+    /// Pull the next non-empty [`ExecBatch`] together with an end-of-stream indicator.
+    ///
+    /// When the returned `bool` is `true`, no further batches remain and any autocommit MVCC
+    /// read snapshot owned by this stream has already been released immediately—callers do
+    /// not need a follow-up poll to learn of exhaustion or release the snapshot. When `false`,
+    /// more batches may still follow (call again until `None` or `eof == true`).
+    ///
+    /// Cancellation, rights re-validation, and user-session buffer detachment match
+    /// [`Self::next_batch`].
+    pub fn next_batch_with_eof(&mut self) -> Option<Result<(ExecBatch, bool)>> {
+        if let Some(user) = &self.user {
+            user.clear();
+        }
+        let either = Arc::clone(&self.cancelled.either);
+        let batch = stop::cancellable(Some(&either), || self.next_batch_inner())?;
+        let result = batch.and_then(|batch| {
+            let batch = if self.user.is_some() {
+                batch.detached()?
+            } else {
+                batch
+            };
+            let eof = self.is_exhausted();
+            if eof && let Some(Err(e)) = self.finish(None) {
+                return Err(e);
+            }
+            Ok((batch, eof))
+        });
+        if result.is_err() && !matches!(self.inner, StreamInner::Done) {
+            let _ = self.finish(None);
+        }
+        Some(match &self.user {
+            Some(user) => user.convert(&self.db, result),
+            None => result,
+        })
+    }
+
     fn next_batch_inner(&mut self) -> Option<Result<ExecBatch>> {
         if self.cancelled.is_cancelled_by_session() && !matches!(self.inner, StreamInner::Done) {
             return self.finish(Some(Error::Cancelled));

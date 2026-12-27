@@ -873,6 +873,10 @@ impl VectorizedOp for NestedLoopJoinProbeOp {
     fn can_amplify(&self) -> bool {
         true
     }
+
+    fn has_flush_output(&self, _local: &Self::LocalState) -> bool {
+        self.kind == JoinKind::Full
+    }
 }
 
 // =========================================================================

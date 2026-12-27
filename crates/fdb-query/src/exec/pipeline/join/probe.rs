@@ -603,4 +603,14 @@ impl VectorizedOp for HashJoinProbeOp {
     fn can_amplify(&self) -> bool {
         true
     }
+
+    fn has_flush_output(&self, local: &Self::LocalState) -> bool {
+        match &local.0 {
+            HashJoinProbeLocalInner::Grace(_) => true,
+            HashJoinProbeLocalInner::InMemory { .. } => {
+                self.kind == JoinKind::Full
+                    || matches!(self.state.mode.get(), Some(HashJoinMode::Spilled { .. }))
+            }
+        }
+    }
 }

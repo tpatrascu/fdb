@@ -1680,6 +1680,23 @@ impl ExecBatchCoalescer {
         self.target_batch_bytes
     }
 
+    /// Whether the coalescer holds neither completed nor buffered rows.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.completed.is_empty()
+            && self.pending_rows == 0
+            && self
+                .arrow_coalescer
+                .as_ref()
+                .is_none_or(|ac| ac.get_buffered_rows() == 0)
+    }
+
+    /// Whether no completed batch is waiting to be popped.
+    #[inline]
+    pub fn completed_is_empty(&self) -> bool {
+        self.completed.is_empty()
+    }
+
     /// Push a batch into the coalescer. Valid empty batches are ignored.
     ///
     /// Invalid inputs leave the coalescer unchanged. A successful finish closes it
