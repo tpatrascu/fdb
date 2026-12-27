@@ -132,6 +132,7 @@ enum CircuitOp {
         output_schema: SchemaRef,
     },
     Scan {
+        plan_node_id: NodeId,
         table_id: TableId,
         table_name: String,
         cols: Vec<ScanColSource>,
@@ -883,7 +884,29 @@ impl DbspCircuit {
     /// preparation leaves the uninitialized circuit available for retry.
     pub fn bootstrap_from_snapshot(
         &mut self,
-        mut scan: impl FnMut(TableId, &[usize], &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()>,
+        scan: impl FnMut(TableId, &[usize], &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()>,
+        views: &HashMap<ViewId, SpineSnapshot>,
+    ) -> Result<()> {
+        self.bootstrap_from_snapshot_indexed(|_, _, _, _| Ok(false), scan, views)
+    }
+
+    /// Like [`Self::bootstrap_from_snapshot`], allowing each `CircuitOp::Scan` to be seeded
+    /// individually via a selective index (`try_index_scan` returns `Ok(true)` if handled or
+    /// `Ok(false)` to fall back cleanly to the shared `full_scan` for that base table).
+    #[doc(hidden)]
+    pub fn bootstrap_from_snapshot_indexed(
+        &mut self,
+        mut try_index_scan: impl FnMut(
+            NodeId,
+            TableId,
+            &[usize],
+            &mut dyn FnMut(RecordBatch) -> Result<()>,
+        ) -> Result<bool>,
+        mut full_scan: impl FnMut(
+            TableId,
+            &[usize],
+            &mut dyn FnMut(RecordBatch) -> Result<()>,
+        ) -> Result<()>,
         views: &HashMap<ViewId, SpineSnapshot>,
     ) -> Result<()> {
         // Seeding observes the same token as later steps, so dropping the database or the
@@ -896,38 +919,92 @@ impl DbspCircuit {
         }
         let mut inputs = HashMap::new();
         for &id in &self.source_table_ids {
-            let mut projection = BTreeSet::new();
-            let mut consumers = Vec::new();
+            let mut fallback_projection = BTreeSet::new();
+            let mut fallback_consumers = Vec::new();
             for (idx, op) in self.ops.iter().enumerate() {
-                if let CircuitOp::Scan {
+                let CircuitOp::Scan {
+                    plan_node_id,
                     table_id,
                     cols,
                     output_schema,
                     pushed_filter,
                     ..
                 } = op
-                    && *table_id == id
-                {
-                    for col in cols {
-                        if let ScanColSource::User { col_idx, .. } = col {
-                            projection.insert(*col_idx);
-                        }
+                else {
+                    continue;
+                };
+                if *table_id != id {
+                    continue;
+                }
+
+                // Attempt per-scan index-backed seeding first.
+                let mut scan_proj = BTreeSet::new();
+                for col in cols {
+                    if let ScanColSource::User { col_idx, .. } = col {
+                        scan_proj.insert(*col_idx);
                     }
-                    consumers.push((
-                        idx,
-                        cols.clone(),
+                }
+                let scan_proj: Vec<_> = scan_proj.into_iter().collect();
+                let mut remapped_cols = cols.clone();
+                for col in &mut remapped_cols {
+                    if let ScanColSource::User { col_idx, .. } = col {
+                        *col_idx = scan_proj
+                            .binary_search(col_idx)
+                            .expect("slot in scan projection");
+                    }
+                }
+                let mut idx_cons = self
+                    .factory
+                    .create_temp_consolidator(Arc::clone(output_schema));
+                let used_index = try_index_scan(*plan_node_id, id, &scan_proj, &mut |batch| {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(Error::Cancelled);
+                    }
+                    if batch.num_rows() == 0 {
+                        return Ok(());
+                    }
+                    let mut weights = self.factory.memory.reserve_with_kind(
+                        "bootstrap_weights",
+                        ReservationKind::Spine,
+                        None,
+                    );
+                    weights.try_grow(batch.num_rows().saturating_mul(size_of::<i64>()))?;
+                    let input = with_uniform_weight(batch, 1)?.attach_reservation(weights);
+                    push_scan_batch_chunked(
+                        &input,
+                        &remapped_cols,
                         output_schema,
                         pushed_filter.as_ref(),
-                        self.factory
-                            .create_temp_consolidator(Arc::clone(output_schema)),
-                    ));
+                        &self.factory.op_context(&cancelled),
+                        &mut idx_cons,
+                    )
+                })?;
+                if used_index {
+                    inputs.insert(idx, idx_cons.finish()?);
+                    continue;
                 }
+                // Drop any partial consolidator state before falling back to full PAX scan.
+                drop(idx_cons);
+
+                for col in cols {
+                    if let ScanColSource::User { col_idx, .. } = col {
+                        fallback_projection.insert(*col_idx);
+                    }
+                }
+                fallback_consumers.push((
+                    idx,
+                    cols.clone(),
+                    output_schema,
+                    pushed_filter.as_ref(),
+                    self.factory
+                        .create_temp_consolidator(Arc::clone(output_schema)),
+                ));
             }
-            if consumers.is_empty() {
+            if fallback_consumers.is_empty() {
                 continue;
             }
-            let projection: Vec<_> = projection.into_iter().collect();
-            for (_, cols, ..) in &mut consumers {
+            let projection: Vec<_> = fallback_projection.into_iter().collect();
+            for (_, cols, ..) in &mut fallback_consumers {
                 for col in cols {
                     if let ScanColSource::User { col_idx, .. } = col {
                         *col_idx = projection
@@ -936,7 +1013,7 @@ impl DbspCircuit {
                     }
                 }
             }
-            scan(id, &projection, &mut |batch| {
+            full_scan(id, &projection, &mut |batch| {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(Error::Cancelled);
                 }
@@ -950,7 +1027,7 @@ impl DbspCircuit {
                 );
                 weights.try_grow(batch.num_rows().saturating_mul(size_of::<i64>()))?;
                 let input = with_uniform_weight(batch, 1)?.attach_reservation(weights);
-                for (_, cols, schema, filter, cons) in &mut consumers {
+                for (_, cols, schema, filter, cons) in &mut fallback_consumers {
                     push_scan_batch_chunked(
                         &input,
                         cols,
@@ -962,7 +1039,7 @@ impl DbspCircuit {
                 }
                 Ok(())
             })?;
-            for (idx, _, _, _, cons) in consumers {
+            for (idx, _, _, _, cons) in fallback_consumers {
                 inputs.insert(idx, cons.finish()?);
             }
         }

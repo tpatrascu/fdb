@@ -1899,3 +1899,274 @@ fn parameterized_in_memory_views_rights_and_differential_semantics() {
     drop(host);
     drop(db);
 }
+
+/// FI-36: index-backed seeding for `CREATE MATERIALIZED VIEW` handles composite equality prefixes,
+/// `IN (...)` multi-probe lists (including user row-level rights), self-joins, `DISTINCT`,
+/// `ORDER BY ... LIMIT`, special float values (`-0.0`, `NaN`), MVCC multi-version updates,
+/// dropping the index afterward, and graceful full-scan fallback for unselective predicates.
+#[test]
+fn index_backed_view_seeding_equivalence_and_speed() {
+    use fdb::{Action, ColumnDef, DataType, InMemoryViewOptions, OrdValue, TableGrantSpec, Value};
+    use std::time::Instant;
+
+    let dir = TestDir::new("fi36_index_seeding");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        always_buffer_logical_deltas: true,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&*dir, cfg).unwrap());
+
+    let (tid, _) = db
+        .create_table_with_indexes(
+            "tasks",
+            vec![
+                ColumnDef::new("id", DataType::Int64, false),
+                ColumnDef::new("space", DataType::Int64, false),
+                ColumnDef::new("list", DataType::Int64, false),
+                ColumnDef::new("score", DataType::Float64, true),
+                ColumnDef::new("tag", DataType::VarChar, true),
+            ],
+            vec![
+                ("tasks_pkey".into(), vec![0], true, true),
+                ("idx_space_list".into(), vec![1, 2], false, false),
+                ("idx_score".into(), vec![3], false, false),
+            ],
+        )
+        .unwrap();
+
+    // Insert 40,000 rows across 500 spaces × 20 lists so (space=7, list=3) matches only ~4 rows.
+    let total_rows = 40_000i64;
+    for chunk in 0..40 {
+        let mut txn = db.begin_txn();
+        for j in 0..1_000i64 {
+            let id = chunk * 1_000 + j;
+            let space = id % 500;
+            let list = (id / 500) % 20;
+            let score = match id % 2000 {
+                0 => Value::Null,
+                1 => Value::Float64(-0.0),
+                2 => Value::Float64(0.0),
+                3 => Value::Float64(f64::NAN),
+                _ => Value::Float64((id % 1000) as f64 * 0.5),
+            };
+            txn.insert(
+                tid,
+                vec![
+                    Value::Int64(id),
+                    Value::Int64(space),
+                    Value::Int64(list),
+                    score,
+                    Value::VarChar(format!("t{}", id % 7)),
+                ],
+            )
+            .unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    // Create multiple MVCC versions of rows in space=7, list=3 so the index contains duplicate
+    // RowIds that must be deduplicated cleanly against the snapshot.
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute("UPDATE tasks SET tag = 'v2' WHERE space = 7 AND list = 3")
+        .unwrap();
+    host.execute("UPDATE tasks SET tag = 'v3', score = 99.5 WHERE space = 7 AND list = 3")
+        .unwrap();
+
+    let normalize = |mut rs: Vec<Vec<Value>>| -> Vec<Vec<OrdValue>> {
+        let mut out: Vec<Vec<OrdValue>> = rs
+            .drain(..)
+            .map(|r| r.into_iter().map(OrdValue).collect())
+            .collect();
+        out.sort();
+        out
+    };
+    let select_rows = |sess: &mut SqlSession, sql: &str| -> Vec<Vec<OrdValue>> {
+        match sess.execute(sql).unwrap() {
+            fdb::SqlResult::Query { rows, .. } => normalize(rows),
+            other => panic!("expected query, got {other:?}"),
+        }
+    };
+
+    // 1. Selective aggregate, DISTINCT, LIMIT, IN-list, OR, self-join, and float edge cases must
+    //    use index-backed seeding and finish rapidly.
+    let selective_queries = [
+        (
+            "v_cnt",
+            "SELECT COUNT(*), SUM(id) FROM tasks WHERE space = 7 AND list = 3",
+        ),
+        (
+            "v_in",
+            "SELECT space, COUNT(*) FROM tasks WHERE space IN (7, 8, 9) AND list = 3 GROUP BY space",
+        ),
+        (
+            "v_or",
+            "SELECT id, tag FROM tasks WHERE (space = 7 OR space = 8) AND list = 3",
+        ),
+        (
+            "v_range",
+            "SELECT COUNT(*) FROM tasks WHERE space = 7 AND list >= 2 AND list <= 4",
+        ),
+        (
+            "v_distinct",
+            "SELECT DISTINCT tag FROM tasks WHERE space = 7 AND list = 3",
+        ),
+        (
+            "v_topk",
+            "SELECT id, score FROM tasks WHERE space = 7 AND list = 3 ORDER BY id DESC LIMIT 3",
+        ),
+        (
+            "v_self_join",
+            "SELECT a.id, b.id FROM tasks a JOIN tasks b ON a.list = b.list \
+             WHERE a.space = 7 AND a.list = 3 AND b.space = 8 AND b.list = 3",
+        ),
+        (
+            "v_neg_zero",
+            "SELECT id, score FROM tasks WHERE score = -0.0",
+        ),
+        (
+            "v_empty",
+            "SELECT COUNT(*) FROM tasks WHERE space = 999999 AND list = 3",
+        ),
+    ];
+
+    let before_idx = db.stats().view_seeds.index_seeded_scans;
+    let before_full = db.stats().view_seeds.full_seeded_scans;
+    let start = Instant::now();
+    for (name, sql) in selective_queries {
+        let v = db
+            .create_in_memory_view(name, sql, ViewRefreshMode::Sync, None)
+            .unwrap();
+        assert_eq!(
+            normalize(v.materialize_rows().unwrap()),
+            select_rows(&mut host, sql),
+            "initial seed mismatch for {name}"
+        );
+    }
+    let elapsed = start.elapsed();
+    let after_idx = db.stats().view_seeds.index_seeded_scans;
+    let after_full = db.stats().view_seeds.full_seeded_scans;
+    // 9 views, one of which is a self-join (2 scans) = 10 index-seeded scans, 0 full scans!
+    assert_eq!(
+        after_idx - before_idx,
+        10,
+        "all selective scans should use indexes"
+    );
+    assert_eq!(
+        after_full - before_full,
+        0,
+        "no selective scan should fall back to full scan"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "9 selective views over {total_rows} rows took too long: {elapsed:?}"
+    );
+
+    // 2. User row-level grant `space IN (7, 8)` + parameterized view `WHERE list = $1` uses the
+    //    composite index `(space, list)` via multi-probe seeding!
+    db.set_user_grants(
+        "app",
+        &[Action::CreateView],
+        &[TableGrantSpec {
+            relation: "tasks".into(),
+            actions: vec![(
+                Action::Select,
+                Some(vec![
+                    "id".into(),
+                    "space".into(),
+                    "list".into(),
+                    "tag".into(),
+                ]),
+            )],
+            condition: Some("space IN (7, 8)".into()),
+        }],
+    )
+    .unwrap();
+    let mut app = SqlSession::new(Arc::clone(&db));
+    app.set_user(Some("app")).unwrap();
+    let pre_user_idx = db.stats().view_seeds.index_seeded_scans;
+    let pre_user_full = db.stats().view_seeds.full_seeded_scans;
+    app.create_in_memory_view_params(
+        "v_user_rights",
+        "SELECT space, COUNT(*) FROM tasks WHERE list = $1 GROUP BY space",
+        &[Value::Int64(3)],
+        InMemoryViewOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        db.stats().view_seeds.index_seeded_scans - pre_user_idx,
+        1,
+        "user row-level IN grant + list=$1 should seed via composite index"
+    );
+    assert_eq!(db.stats().view_seeds.full_seeded_scans - pre_user_full, 0);
+    assert_eq!(
+        select_rows(&mut app, "SELECT * FROM v_user_rights"),
+        select_rows(
+            &mut app,
+            "SELECT space, COUNT(*) FROM tasks WHERE list = 3 GROUP BY space"
+        )
+    );
+    drop(app);
+
+    // 3. Unselective predicate (matches ~90% of rows) automatically falls back to full PAX scan.
+    let pre_un_full = db.stats().view_seeds.full_seeded_scans;
+    let v_wide = db
+        .create_in_memory_view(
+            "v_wide",
+            "SELECT COUNT(*) FROM tasks WHERE space >= 50",
+            ViewRefreshMode::Sync,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        db.stats().view_seeds.full_seeded_scans - pre_un_full,
+        1,
+        "unselective filter should fall back to full PAX scan"
+    );
+    assert_eq!(
+        normalize(v_wide.materialize_rows().unwrap()),
+        select_rows(&mut host, "SELECT COUNT(*) FROM tasks WHERE space >= 50")
+    );
+    drop(v_wide);
+
+    // 4. Dropping the index does NOT invalidate any index-seeded view, and subsequent mutations
+    //    keep all views 100% consistent with live SELECT.
+    db.drop_index("idx_space_list").unwrap();
+    host.execute("INSERT INTO tasks VALUES (90001, 7, 3, -0.0, 'new'), (90002, 8, 3, 1.0, 'new')")
+        .unwrap();
+    host.execute("DELETE FROM tasks WHERE space = 7 AND list = 3 AND id < 5000")
+        .unwrap();
+    host.execute("UPDATE tasks SET list = 3 WHERE id = 10")
+        .unwrap();
+
+    for (name, sql) in selective_queries {
+        let v = db.get_view(name).unwrap();
+        assert_eq!(
+            normalize(v.materialize_rows().unwrap()),
+            select_rows(&mut host, sql),
+            "post-drop-index incremental mismatch for {name}"
+        );
+    }
+
+    // 5. Durable view recovery also reuses index-backed seeding cleanly.
+    db.create_index("idx_space_list_2", tid, vec![1, 2], false)
+        .unwrap();
+    let dv = db
+        .create_materialized_view(
+            "v_durable_idx",
+            "SELECT COUNT(*) FROM tasks WHERE space = 7 AND list = 3",
+            ViewRefreshMode::Sync,
+        )
+        .unwrap();
+    assert_eq!(
+        normalize(dv.materialize_rows().unwrap()),
+        select_rows(
+            &mut host,
+            "SELECT COUNT(*) FROM tasks WHERE space = 7 AND list = 3"
+        )
+    );
+    drop(dv);
+
+    drop(host);
+    drop(db);
+}

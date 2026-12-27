@@ -705,8 +705,9 @@ impl Database {
                 Reseed::Upstream => stats.reseeded_upstream += 1,
             }
         }
+        let graph = Arc::clone(v.view.optimized_graph());
         v.view
-            .with_private_circuit(|c| self.seed_view_circuit_locked(c, true))?;
+            .with_private_circuit(|c| self.seed_view_circuit_locked(c, &graph, true))?;
         v.view.finish_seeding(head);
         // The old checkpoint stays current until a new one replaces it. After another crash it
         // is judged again, and may be usable then.

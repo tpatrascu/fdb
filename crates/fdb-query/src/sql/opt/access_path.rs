@@ -13,10 +13,37 @@ use std::fmt;
 use crate::sql::expr::BinaryOp;
 use crate::sql::expr::BoundExpr;
 use crate::sql::ir::{
-    ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, PlanGraph, RelNode, TableColRef,
+    ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode,
+    TableColRef,
 };
 use crate::sql::opt::stats::{IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes};
-use crate::types::{DataType, IndexDef};
+use crate::types::{DataType, IndexDef, IndexId};
+
+/// Maximum total index probes produced by expanding `IN (...)` / `OR`-equality predicates
+/// during ephemeral index-backed seeding of a materialized view.
+pub const MAX_SEED_IN_PROBES: usize = 64;
+
+/// A single constant-expression probe against an index during view seeding.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SeedIndexProbe {
+    pub eq_prefix: Vec<BoundExpr>,
+    pub range_lower: Option<(BoundExpr, bool)>,
+    pub range_upper: Option<(BoundExpr, bool)>,
+}
+
+/// Ephemeral index-backed scan plan selected for one `RelNode::Scan` during materialized view
+/// bootstrap. Never persisted in the circuit so dropping an index never invalidates a view.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct SeedIndexPlan {
+    pub index_id: IndexId,
+    pub index_name: String,
+    pub key_col_types: Vec<DataType>,
+    pub probes: Vec<SeedIndexProbe>,
+    pub est_matches: f64,
+    pub cost: AccessCost,
+}
 
 /// Cost units are microseconds of wall time, fitted with the `tiny` and `index_*` cells of
 /// `a1_2_bench` (see the A5 results). Only their ratios matter.
@@ -492,6 +519,397 @@ fn path_matches(
     )
 }
 
+/// Select selective index-backed seed plans for every `RelNode::Scan` in `graph` whose
+/// `pushed_filters` match an available index and beat a full PAX scan under `provider`.
+///
+/// Supports equality prefixes, bounded `IN (lit1, ...)` / `OR`-equality multi-probe lists
+/// (up to [`MAX_SEED_IN_PROBES`] probes, covering row-level rights such as `space IN (...)`
+/// combined with `list = 7`), and trailing range bounds (`>=`, `>`, `<=`, `<`, `BETWEEN`).
+#[doc(hidden)]
+pub fn extract_seed_index_plans(
+    graph: &PlanGraph,
+    provider: &dyn TableStatsProvider,
+) -> HashMap<NodeId, SeedIndexPlan> {
+    let mut plans = HashMap::new();
+    let col_infos = &graph.cols;
+
+    for (raw_id, node) in graph.nodes.iter().enumerate() {
+        let RelNode::Scan {
+            table_id,
+            cols,
+            pushed_filters,
+            ..
+        } = node
+        else {
+            continue;
+        };
+        if pushed_filters.is_empty() {
+            continue;
+        }
+        let Some(tstats) = provider.table_stats(*table_id) else {
+            continue;
+        };
+        if tstats.indexes.is_empty() {
+            continue;
+        }
+        let mut col_to_user: HashMap<ColId, usize> = HashMap::new();
+        for &(tcr, cid) in cols {
+            if let TableColRef::User(u) = tcr {
+                col_to_user.insert(cid, u);
+            }
+        }
+        let projected_bytes: usize = cols
+            .iter()
+            .map(|&(_, cid)| estimate_type_bytes(col_infos[cid.0 as usize].data_type))
+            .sum();
+
+        if let Some(plan) = pick_seed_index_plan(
+            &tstats,
+            &col_to_user,
+            pushed_filters,
+            col_infos,
+            projected_bytes,
+            provider,
+        ) {
+            plans.insert(NodeId(raw_id as u32), plan);
+        }
+    }
+    plans
+}
+
+fn is_const_index_expr(expr: &MirExpr, col_type: DataType, col_infos: &[ColInfo]) -> bool {
+    !expr.has_cols()
+        && !expr.has_params()
+        && mir_expr_compatible_with_index_col(expr, col_type, col_infos)
+}
+
+/// Extract `col = const1 OR col = const2 ...` on a single user column into `(user_idx, values)`.
+fn extract_or_eq_list(
+    expr: &MirExpr,
+    col_to_user: &HashMap<ColId, usize>,
+    col_types: &[DataType],
+    col_infos: &[ColInfo],
+) -> Option<(usize, Vec<MirExpr>)> {
+    let mut stack = vec![expr];
+    let mut target_col: Option<usize> = None;
+    let mut values = Vec::new();
+    while let Some(cur) = stack.pop() {
+        match cur {
+            MirExpr::Binary {
+                left,
+                op: BinaryOp::Or,
+                right,
+            } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            MirExpr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } => {
+                let (user_idx, val) = match (left.as_ref(), right.as_ref()) {
+                    (MirExpr::Col(c), rhs) if col_to_user.contains_key(c) => (col_to_user[c], rhs),
+                    (lhs, MirExpr::Col(c)) if col_to_user.contains_key(c) => (col_to_user[c], lhs),
+                    _ => return None,
+                };
+                if let Some(prev) = target_col
+                    && prev != user_idx
+                {
+                    return None;
+                }
+                if !is_const_index_expr(val, col_types[user_idx], col_infos) {
+                    return None;
+                }
+                target_col = Some(user_idx);
+                if values.len() >= MAX_SEED_IN_PROBES {
+                    return None;
+                }
+                values.push(val.clone());
+            }
+            _ => return None,
+        }
+    }
+    let user_idx = target_col?;
+    (values.len() >= 2).then_some((user_idx, values))
+}
+
+fn dedup_mir_exprs(exprs: Vec<MirExpr>) -> Vec<MirExpr> {
+    let mut out = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    out
+}
+
+fn pick_seed_index_plan(
+    tstats: &TableStats,
+    col_to_user: &HashMap<ColId, usize>,
+    filters: &[MirExpr],
+    col_infos: &[ColInfo],
+    projected_bytes: usize,
+    provider: &dyn TableStatsProvider,
+) -> Option<SeedIndexPlan> {
+    let col_types = &tstats.col_types;
+    let mut eq_map: HashMap<usize, MirExpr> = HashMap::new();
+    let mut in_map: HashMap<usize, Vec<MirExpr>> = HashMap::new();
+    let mut lower_map: HashMap<usize, (MirExpr, bool)> = HashMap::new();
+    let mut upper_map: HashMap<usize, (MirExpr, bool)> = HashMap::new();
+
+    for conj in filters {
+        match conj {
+            MirExpr::Binary {
+                op: BinaryOp::Or, ..
+            } => {
+                if let Some((user_idx, vals)) =
+                    extract_or_eq_list(conj, col_to_user, col_types, col_infos)
+                {
+                    let vals = dedup_mir_exprs(vals);
+                    if !vals.is_empty() && vals.len() <= MAX_SEED_IN_PROBES {
+                        let replace = in_map
+                            .get(&user_idx)
+                            .is_none_or(|prev| vals.len() < prev.len());
+                        if replace {
+                            in_map.insert(user_idx, vals);
+                        }
+                    }
+                }
+            }
+            MirExpr::Binary { left, op, right } => {
+                let (user_idx, eff_op, val_expr) = match (left.as_ref(), right.as_ref()) {
+                    (MirExpr::Col(c), rhs) if col_to_user.contains_key(c) => {
+                        (col_to_user[c], *op, rhs)
+                    }
+                    (lhs, MirExpr::Col(c)) if col_to_user.contains_key(c) => {
+                        let flipped = match op {
+                            BinaryOp::Eq => BinaryOp::Eq,
+                            BinaryOp::Lt => BinaryOp::Gt,
+                            BinaryOp::Le => BinaryOp::Ge,
+                            BinaryOp::Gt => BinaryOp::Lt,
+                            BinaryOp::Ge => BinaryOp::Le,
+                            _ => continue,
+                        };
+                        (col_to_user[c], flipped, lhs)
+                    }
+                    _ => continue,
+                };
+                let col_type = col_types[user_idx];
+                if !is_const_index_expr(val_expr, col_type, col_infos) {
+                    continue;
+                }
+                match eff_op {
+                    BinaryOp::Eq => {
+                        eq_map.entry(user_idx).or_insert_with(|| val_expr.clone());
+                    }
+                    BinaryOp::Ge => {
+                        lower_map
+                            .entry(user_idx)
+                            .or_insert((val_expr.clone(), true));
+                    }
+                    BinaryOp::Gt => {
+                        lower_map
+                            .entry(user_idx)
+                            .or_insert((val_expr.clone(), false));
+                    }
+                    BinaryOp::Le => {
+                        upper_map
+                            .entry(user_idx)
+                            .or_insert((val_expr.clone(), true));
+                    }
+                    BinaryOp::Lt => {
+                        upper_map
+                            .entry(user_idx)
+                            .or_insert((val_expr.clone(), false));
+                    }
+                    _ => {}
+                }
+            }
+            MirExpr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } => {
+                if let MirExpr::Col(c) = expr.as_ref()
+                    && let Some(&user_idx) = col_to_user.get(c)
+                {
+                    let col_type = col_types[user_idx];
+                    if is_const_index_expr(low, col_type, col_infos) {
+                        lower_map.entry(user_idx).or_insert(((**low).clone(), true));
+                    }
+                    if is_const_index_expr(high, col_type, col_infos) {
+                        upper_map
+                            .entry(user_idx)
+                            .or_insert(((**high).clone(), true));
+                    }
+                }
+            }
+            MirExpr::InList {
+                expr,
+                list,
+                negated: false,
+            } => {
+                if let MirExpr::Col(c) = expr.as_ref()
+                    && let Some(&user_idx) = col_to_user.get(c)
+                    && !list.is_empty()
+                    && list.len() <= MAX_SEED_IN_PROBES
+                {
+                    let col_type = col_types[user_idx];
+                    if list
+                        .iter()
+                        .all(|item| is_const_index_expr(item, col_type, col_infos))
+                    {
+                        let vals = dedup_mir_exprs(list.clone());
+                        let replace = in_map
+                            .get(&user_idx)
+                            .is_none_or(|prev| vals.len() < prev.len());
+                        if replace {
+                            in_map.insert(user_idx, vals);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let empty_slots = BTreeMap::new();
+    let bind = |e: &MirExpr| e.to_bound_expr(&empty_slots, col_infos).ok();
+    let mut best: Option<(SeedIndexPlan, ScanScore)> = None;
+
+    for idx in &tstats.indexes {
+        let mut prefix_lists: Vec<Vec<BoundExpr>> = Vec::new();
+        let mut key_col_types: Vec<DataType> = Vec::new();
+        let mut total_probes: usize = 1;
+        let mut single_eq_count: usize = 0;
+
+        for &col_idx in &idx.column_indices {
+            if let Some(expr) = eq_map.get(&col_idx) {
+                let Some(bound) = bind(expr) else { break };
+                prefix_lists.push(vec![bound]);
+                key_col_types.push(col_types[col_idx]);
+                single_eq_count += 1;
+            } else if let Some(list) = in_map.get(&col_idx) {
+                let Some(next_total) = total_probes.checked_mul(list.len()) else {
+                    break;
+                };
+                if next_total > MAX_SEED_IN_PROBES {
+                    break;
+                }
+                let Some(bound_list) = list.iter().map(bind).collect::<Option<Vec<_>>>() else {
+                    break;
+                };
+                total_probes = next_total;
+                prefix_lists.push(bound_list);
+                key_col_types.push(col_types[col_idx]);
+            } else {
+                break;
+            }
+        }
+
+        let mut range_lower = None;
+        let mut range_upper = None;
+        if prefix_lists.len() < idx.column_indices.len() {
+            let next_col = idx.column_indices[prefix_lists.len()];
+            if let Some((e, inc)) = lower_map.get(&next_col) {
+                range_lower = bind(e).map(|b| (b, *inc));
+            }
+            if let Some((e, inc)) = upper_map.get(&next_col) {
+                range_upper = bind(e).map(|b| (b, *inc));
+            }
+            if range_lower.is_some() || range_upper.is_some() {
+                key_col_types.push(col_types[next_col]);
+            }
+        }
+
+        if prefix_lists.is_empty() && range_lower.is_none() && range_upper.is_none() {
+            continue;
+        }
+
+        // Expand bounded Cartesian product of equality/IN columns into concrete probes.
+        let mut prefixes: Vec<Vec<BoundExpr>> = vec![Vec::with_capacity(prefix_lists.len())];
+        for col_vals in &prefix_lists {
+            let mut next = Vec::with_capacity(prefixes.len() * col_vals.len());
+            for prefix in &prefixes {
+                for val in col_vals {
+                    let mut extended = prefix.clone();
+                    extended.push(val.clone());
+                    next.push(extended);
+                }
+            }
+            prefixes = next;
+        }
+
+        let probes: Vec<SeedIndexProbe> = prefixes
+            .into_iter()
+            .map(|eq_prefix| SeedIndexProbe {
+                eq_prefix,
+                range_lower: range_lower.clone(),
+                range_upper: range_upper.clone(),
+            })
+            .collect();
+
+        let mut est_matches = 0.0f64;
+        let mut all_estimated = true;
+        for probe in &probes {
+            let Some(m) = provider.index_matches(
+                idx,
+                &IndexProbe {
+                    key_col_types: &key_col_types,
+                    eq_prefix: &probe.eq_prefix,
+                    range_lower: probe.range_lower.as_ref(),
+                    range_upper: probe.range_upper.as_ref(),
+                },
+            ) else {
+                all_estimated = false;
+                break;
+            };
+            if !m.is_finite() {
+                all_estimated = false;
+                break;
+            }
+            est_matches += m;
+        }
+        if !all_estimated {
+            continue;
+        }
+        // Account for per-probe B+ tree descent overhead beyond the first probe.
+        let effective_matches = est_matches + probes.len().saturating_sub(1) as f64;
+        let cost = AccessCost::new(effective_matches, tstats, projected_bytes, 0);
+        if !cost.prefers_index() {
+            continue;
+        }
+
+        let score = scan_score(
+            idx,
+            single_eq_count,
+            range_lower.is_some(),
+            range_upper.is_some(),
+        );
+        let plan = SeedIndexPlan {
+            index_id: idx.index_id,
+            index_name: idx.name.clone(),
+            key_col_types,
+            probes,
+            est_matches,
+            cost,
+        };
+        let replace = match &best {
+            None => true,
+            Some((prev, prev_score)) => (plan.cost.index.total_cmp(&prev.cost.index))
+                .then_with(|| Reverse(score).cmp(&Reverse(*prev_score)))
+                .is_lt(),
+        };
+        if replace {
+            best = Some((plan, score));
+        }
+    }
+
+    best.map(|(plan, _)| plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,5 +1335,131 @@ mod tests {
         assert_eq!(idx.index_name, "items_pkey");
         assert!(idx.is_unique);
         assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(42))]);
+    }
+
+    struct FixedMatchProvider {
+        tables: HashMap<TableId, TableStats>,
+        per_probe_matches: f64,
+    }
+
+    impl TableStatsProvider for FixedMatchProvider {
+        fn table_stats(&self, id: TableId) -> Option<TableStats> {
+            self.tables.get(&id).cloned()
+        }
+        fn index_matches(&self, _index: &IndexDef, _probe: &IndexProbe<'_>) -> Option<f64> {
+            Some(self.per_probe_matches)
+        }
+    }
+
+    #[test]
+    fn seed_index_plans_expand_in_list_and_or_equality_prefixes() {
+        let mut g = PlanGraph::new();
+        let c_space = g.mint_col("space", DataType::Int64, false);
+        let c_list = g.mint_col("list", DataType::Int64, false);
+        let c_ts = g.mint_col("ts", DataType::Int64, false);
+        let scan_in = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "tasks".into(),
+            schema_version: 1,
+            cols: vec![
+                (TableColRef::User(0), c_space),
+                (TableColRef::User(1), c_list),
+                (TableColRef::User(2), c_ts),
+            ],
+            row_id_range: None,
+            pushed_filters: vec![
+                MirExpr::InList {
+                    expr: Box::new(MirExpr::Col(c_space)),
+                    list: vec![
+                        MirExpr::Literal(Value::Int64(1)),
+                        MirExpr::Literal(Value::Int64(2)),
+                        MirExpr::Literal(Value::Int64(3)),
+                    ],
+                    negated: false,
+                },
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_list)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(7))),
+                },
+                MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_ts)),
+                    op: BinaryOp::Ge,
+                    right: Box::new(MirExpr::Literal(Value::Int64(100))),
+                },
+            ],
+            index_hint: None,
+        });
+        let scan_or = g.add_node(RelNode::Scan {
+            table_id: TableId(1),
+            table_name: "tasks".into(),
+            schema_version: 1,
+            cols: vec![
+                (TableColRef::User(0), c_space),
+                (TableColRef::User(1), c_list),
+            ],
+            row_id_range: None,
+            pushed_filters: vec![MirExpr::Binary {
+                left: Box::new(MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_space)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(10))),
+                }),
+                op: BinaryOp::Or,
+                right: Box::new(MirExpr::Binary {
+                    left: Box::new(MirExpr::Col(c_space)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(MirExpr::Literal(Value::Int64(20))),
+                }),
+            }],
+            index_hint: None,
+        });
+        g.root = scan_in;
+        g.output_cols = vec![c_space];
+
+        let mut tables = HashMap::new();
+        tables.insert(
+            TableId(1),
+            TableStats {
+                est_rows: 1_000_000.0,
+                est_leaves: 2_000.0,
+                cached_share: 0.5,
+                avg_row_bytes: 32,
+                indexes: vec![IndexDef {
+                    index_id: IndexId(1),
+                    table_id: TableId(1),
+                    name: "idx_space_list_ts".into(),
+                    column_indices: vec![0, 1, 2],
+                    unique: false,
+                    is_primary: false,
+                }],
+                col_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
+                col_nullable: vec![false, false, false],
+                col_stats: Vec::new(),
+            },
+        );
+
+        let selective = FixedMatchProvider {
+            tables: tables.clone(),
+            per_probe_matches: 10.0,
+        };
+        let plans = extract_seed_index_plans(&g, &selective);
+        let p_in = plans.get(&scan_in).expect("selective IN+EQ+range plan");
+        assert_eq!(p_in.probes.len(), 3);
+        assert_eq!(p_in.key_col_types.len(), 3);
+        for probe in &p_in.probes {
+            assert_eq!(probe.eq_prefix.len(), 2);
+            assert!(probe.range_lower.is_some());
+        }
+        let p_or = plans.get(&scan_or).expect("selective OR plan");
+        assert_eq!(p_or.probes.len(), 2);
+        assert_eq!(p_or.key_col_types.len(), 1);
+
+        // Non-selective index must fall back to full PAX scan.
+        let unselective = FixedMatchProvider {
+            tables,
+            per_probe_matches: 500_000.0,
+        };
+        assert!(extract_seed_index_plans(&g, &unselective).is_empty());
     }
 }

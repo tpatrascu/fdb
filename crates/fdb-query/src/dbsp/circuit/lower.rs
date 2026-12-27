@@ -279,6 +279,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                     });
                 }
                 ops.push(CircuitOp::Scan {
+                    plan_node_id: node_id,
                     table_id: *table_id,
                     table_name: table_name.clone(),
                     cols: scan_sources,

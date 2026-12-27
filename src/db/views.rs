@@ -1,15 +1,20 @@
 use super::*;
+use crate::btree::point_get_with_sweeper;
 use crate::dbsp::checkpoint::{ViewCapture, ViewStore};
 use crate::dbsp::step::{CommitSteps, StepFlag, StepLimit, check_time_limits_supported};
 use crate::dbsp::usage::ViewUsage;
 use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::error::{EvictionReason, MemoryLimitScope};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
+use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch, zero_col_record_batch};
+use crate::exec::storage::index_key_bounds;
+use crate::index::index_scan_range;
 use crate::page::meta::{
     InMemoryViewOptions, RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding,
 };
 use crate::panics::contained;
 use crate::rights::ViewSources;
+use crate::sql::opt::access_path::{SeedIndexPlan, extract_seed_index_plans};
 use crate::types::UserId;
 
 /// The store of a view that is not registered yet. Its files go with it unless it is kept.
@@ -676,7 +681,7 @@ impl Database {
                         self.view_seeds.lock().unwrap().gated_enrollment_failures += 1;
                         let seed_ts = self
                             .run_gated(name, view_id, &mut circuit, step_limit.as_ref(), |c| {
-                                self.seed_view_circuit_locked(c, false)
+                                self.seed_view_circuit_locked(c, &effective_graph, false)
                             })
                             .map_err(out_of_memory)?;
                         let store = draft.as_mut().map(|d| d.store(self, seed_ts));
@@ -748,8 +753,16 @@ impl Database {
                     hook();
                 }
             }
-            contained(|| self.bootstrap_view_circuit(&mut circuit, &snapshot, &upstream, false))
-                .map_err(out_of_memory)?;
+            contained(|| {
+                self.bootstrap_view_circuit(
+                    &mut circuit,
+                    &effective_graph,
+                    &snapshot,
+                    &upstream,
+                    false,
+                )
+            })
+            .map_err(out_of_memory)?;
             drop(upstream);
             pin.finish_txn();
             let store = draft.as_mut().map(|d| d.store(self, seed_ts));
@@ -987,7 +1000,7 @@ impl Database {
                     (circuit, link) = lower()?;
                     let seed_ts = self
                         .run_gated(name, view_id, &mut circuit, step_limit.as_ref(), |c| {
-                            self.seed_view_circuit_locked(c, false)
+                            self.seed_view_circuit_locked(c, &effective_graph, false)
                         })
                         .map_err(out_of_memory)?;
                     (seed_ts, draft.as_mut().map(|d| d.store(self, seed_ts)))
@@ -1353,6 +1366,7 @@ impl Database {
     pub(super) fn seed_view_circuit_locked(
         &self,
         circuit: &mut DbspCircuit,
+        graph: &PlanGraph,
         recovering: bool,
     ) -> Result<u64> {
         let seed_ts = self.committed_ts();
@@ -1365,21 +1379,38 @@ impl Database {
             upstream.insert(*id, v.snapshot_uncounted()?);
         }
         let snap = self.txn_mgr.snapshot_at(seed_ts);
-        self.bootstrap_view_circuit(circuit, &snap, &upstream, recovering)?;
+        self.bootstrap_view_circuit(circuit, graph, &snap, &upstream, recovering)?;
         Ok(seed_ts)
     }
 
     /// The only place that reads base tables for a view.
+    ///
+    /// Ephemerally selects selective secondary/primary index probes for each scan using live table
+    /// statistics (without storing any index dependency in the persistent circuit). Falls back
+    /// transparently to a full PAX table scan whenever no selective index applies, an index is
+    /// dropped concurrently, key evaluation errors, or candidates exceed the fallback cap.
     fn bootstrap_view_circuit(
         &self,
         circuit: &mut DbspCircuit,
+        graph: &PlanGraph,
         snap: &Snapshot,
         upstream: &HashMap<ViewId, SpineSnapshot>,
         recovering: bool,
     ) -> Result<()> {
-        circuit.bootstrap_from_snapshot(
+        let seed_plans = extract_seed_index_plans(graph, self);
+        let cancelled = Arc::clone(circuit.cancellation());
+        circuit.bootstrap_from_snapshot_indexed(
+            |node_id, table_id, projection, emit| {
+                let Some(plan) = seed_plans.get(&node_id) else {
+                    return Ok(false);
+                };
+                self.seed_scan_via_index(
+                    plan, table_id, projection, snap, recovering, &cancelled, emit,
+                )
+            },
             |id, projection, emit| {
                 let handle = self.get_table_handle(id)?;
+                self.view_seeds.lock().unwrap().full_seeded_scans += 1;
                 if recovering {
                     self.view_recovery.lock().unwrap().base_scans += 1;
                 }
@@ -1409,6 +1440,181 @@ impl Database {
         // Everything the view has read is part of its state now. The rest has to fit.
         circuit.seal_ram_only();
         Ok(())
+    }
+
+    /// Attempt to seed one `CircuitOp::Scan` using `plan`. Returns `Ok(true)` if the scan was
+    /// completely satisfied via the index, or `Ok(false)` to fall back cleanly to a full PAX scan.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_scan_via_index(
+        &self,
+        plan: &SeedIndexPlan,
+        table_id: TableId,
+        projection: &[usize],
+        snap: &Snapshot,
+        recovering: bool,
+        cancelled: &AtomicBool,
+        emit: &mut dyn FnMut(arrow_array::RecordBatch) -> Result<()>,
+    ) -> Result<bool> {
+        let mut ranges = Vec::with_capacity(plan.probes.len());
+        for probe in &plan.probes {
+            match index_key_bounds(
+                &plan.key_col_types,
+                &probe.eq_prefix,
+                probe.range_lower.as_ref(),
+                probe.range_upper.as_ref(),
+                &[],
+            ) {
+                Ok(Some(range)) => ranges.push(range),
+                Ok(None) => {}
+                // Preserve exact filter/error semantics by letting full scan evaluate errors.
+                Err(_) => return Ok(false),
+            }
+        }
+        if ranges.is_empty() {
+            self.view_seeds.lock().unwrap().index_seeded_scans += 1;
+            if recovering {
+                self.view_recovery.lock().unwrap().base_scans += 1;
+            }
+            return Ok(true);
+        }
+
+        let index_handle = match self.get_index_handle(plan.index_id) {
+            Ok(h) => h,
+            Err(Error::IndexIdNotFound(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+        let table_handle = self.get_table_handle(table_id)?;
+        let table_schema = table_handle.schema_snapshot();
+        let proj_fields: Vec<(&str, DataType, bool)> = projection
+            .iter()
+            .map(|&ci| {
+                let c = &table_schema.columns[ci];
+                (c.name.as_str(), c.data_type, c.nullable)
+            })
+            .collect();
+        let arrow_schema = arrow_schema_from_types(&proj_fields);
+
+        let batch_cap = self.config.exec.target_batch_size.clamp(256, 4096);
+        let max_candidates = ((plan.cost.table_rows as usize) / 4).max(4096);
+
+        let mut seen = HashSet::<RowId>::new();
+        let mut seen_res =
+            self.memory_mgr
+                .reserve_with_kind("view_seed_index_dedup", ReservationKind::Olap, None);
+        let mut reserved_cap = 0usize;
+        let mut batch_rids: Vec<RowId> = Vec::with_capacity(batch_cap.min(1024));
+        let mut rows_buf: Vec<Vec<Value>> = Vec::with_capacity(batch_cap.min(1024));
+        let mut fallback = false;
+
+        let flush_batch = |batch_rids: &mut Vec<RowId>,
+                           rows_buf: &mut Vec<Vec<Value>>,
+                           emit: &mut dyn FnMut(arrow_array::RecordBatch) -> Result<()>|
+         -> Result<()> {
+            if batch_rids.is_empty() {
+                return Ok(());
+            }
+            // Sort by RowId so adjacent lookups share PAX leaf pages.
+            batch_rids.sort_unstable();
+            if projection.is_empty() {
+                let mut visible_count = 0usize;
+                for &rid in batch_rids.iter() {
+                    if cancelled.load(AtomicOrdering::Acquire) {
+                        return Err(Error::Cancelled);
+                    }
+                    stop::check()?;
+                    if point_get_with_sweeper(
+                        &self.bp,
+                        &self.txn_mgr,
+                        &table_handle,
+                        rid,
+                        Some(projection),
+                        snap,
+                        None,
+                    )?
+                    .is_some()
+                    {
+                        visible_count += 1;
+                    }
+                }
+                batch_rids.clear();
+                if visible_count > 0 {
+                    let batch = zero_col_record_batch(Arc::clone(&arrow_schema), visible_count)?;
+                    if recovering {
+                        self.view_recovery.lock().unwrap().base_rows += visible_count as u64;
+                    }
+                    emit(batch)?;
+                }
+            } else {
+                rows_buf.clear();
+                for &rid in batch_rids.iter() {
+                    if cancelled.load(AtomicOrdering::Acquire) {
+                        return Err(Error::Cancelled);
+                    }
+                    stop::check()?;
+                    if let Some(row) = point_get_with_sweeper(
+                        &self.bp,
+                        &self.txn_mgr,
+                        &table_handle,
+                        rid,
+                        Some(projection),
+                        snap,
+                        None,
+                    )? {
+                        rows_buf.push(row.values);
+                    }
+                }
+                batch_rids.clear();
+                if !rows_buf.is_empty() {
+                    let batch = rows_to_record_batch(&arrow_schema, rows_buf)?;
+                    if recovering {
+                        self.view_recovery.lock().unwrap().base_rows += batch.num_rows() as u64;
+                    }
+                    emit(batch)?;
+                    rows_buf.clear();
+                }
+            }
+            Ok(())
+        };
+
+        for (lower, upper) in &ranges {
+            index_scan_range(&self.bp, &index_handle, lower, upper.as_deref(), |rid| {
+                if cancelled.load(AtomicOrdering::Acquire) {
+                    return Err(Error::Cancelled);
+                }
+                stop::check()?;
+                if !seen.insert(rid) {
+                    return Ok(true);
+                }
+                if seen.len() > max_candidates {
+                    fallback = true;
+                    return Ok(false);
+                }
+                let cap = seen.capacity();
+                if cap > reserved_cap {
+                    let delta = (cap - reserved_cap).saturating_mul(size_of::<RowId>() * 2);
+                    if seen_res.try_grow(delta).is_err() {
+                        fallback = true;
+                        return Ok(false);
+                    }
+                    reserved_cap = cap;
+                }
+                batch_rids.push(rid);
+                if batch_rids.len() >= batch_cap {
+                    flush_batch(&mut batch_rids, &mut rows_buf, emit)?;
+                }
+                Ok(true)
+            })?;
+            if fallback {
+                return Ok(false);
+            }
+        }
+
+        flush_batch(&mut batch_rids, &mut rows_buf, emit)?;
+        self.view_seeds.lock().unwrap().index_seeded_scans += 1;
+        if recovering {
+            self.view_recovery.lock().unwrap().base_scans += 1;
+        }
+        Ok(true)
     }
 
     /// One sampled frontier per round. Between bursts the cursor is always the last

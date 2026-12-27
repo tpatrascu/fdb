@@ -188,6 +188,10 @@ pub struct ViewSeedStats {
     pub gated_long_tails: u64,
     /// Work under the gate that ended early because of the time limit of its view.
     pub gated_timeouts: u64,
+    /// Base-table scans during view seeding that were satisfied via a selective secondary/primary index.
+    pub index_seeded_scans: u64,
+    /// Base-table scans during view seeding that fell back to a full PAX table scan.
+    pub full_seeded_scans: u64,
 }
 
 struct SeedTimer<'a> {
