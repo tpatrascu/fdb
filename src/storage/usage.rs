@@ -172,6 +172,9 @@ pub(crate) struct DiskUsage {
     state: Mutex<State>,
     /// Taken before `state`.
     last_scan: Mutex<LastScan>,
+    /// How large the log may become with what is set aside, and by how much it was larger.
+    #[cfg(test)]
+    log_bound: (AtomicU64, AtomicU64),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -278,6 +281,8 @@ impl DiskUsage {
                 ..State::default()
             }),
             last_scan: Mutex::default(),
+            #[cfg(test)]
+            log_bound: Default::default(),
         }))
     }
 
@@ -306,6 +311,12 @@ impl DiskUsage {
 
     pub(crate) fn log_grew(&self, bytes: u64) {
         self.log.fetch_add(bytes, Ordering::AcqRel);
+        #[cfg(test)]
+        {
+            let log = self.log.load(Ordering::Acquire);
+            let excess = log.saturating_sub(self.log_bound.0.load(Ordering::Acquire));
+            self.log_bound.1.fetch_max(excess, Ordering::AcqRel);
+        }
     }
 
     pub(crate) fn set_log(&self, bytes: u64) {
@@ -475,6 +486,21 @@ impl DiskUsage {
         }
     }
 
+    #[cfg(test)]
+    fn set_log_bound(&self, state: &State) {
+        let bound = self.log.load(Ordering::Acquire) + state.log;
+        self.log_bound.0.store(bound, Ordering::Release);
+    }
+
+    /// The most that `work` logs without having set it aside, for tests. Nothing else may run.
+    #[cfg(test)]
+    pub(crate) fn log_excess(&self, work: impl FnOnce()) -> u64 {
+        self.set_log_bound(&lock(&self.state));
+        self.log_bound.1.store(0, Ordering::Release);
+        work();
+        self.log_bound.1.load(Ordering::Acquire)
+    }
+
     /// Bytes that are set aside, for tests.
     #[cfg(test)]
     pub(crate) fn set_aside(&self) -> (u64, u64, u64) {
@@ -543,6 +569,8 @@ impl Room {
             state.log += need.log;
             state.pages += need.pages;
             state.files += need.files;
+            #[cfg(test)]
+            self.usage.set_log_bound(state);
         })?;
         self.held.log += need.log;
         self.held.pages += need.pages;
@@ -570,6 +598,8 @@ impl Drop for Room {
         state.log -= self.held.log;
         state.pages -= self.held.pages;
         state.files -= self.held.files;
+        #[cfg(test)]
+        self.usage.set_log_bound(&state);
     }
 }
 

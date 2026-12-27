@@ -1969,6 +1969,13 @@ impl<'a> PaxLeafMut<'a> {
         self.bump_max_commit_ts(commit_ts);
     }
 
+    /// Forget all hints. They only save looking up how transactions have ended.
+    pub(crate) fn clear_hints(&mut self) {
+        self.xmin_hint_bitmap_mut().fill(0);
+        self.xmax_hint_bitmap_mut().fill(0);
+        self.set_max_commit_ts(0);
+    }
+
     /// OR a batch of committed `xmin` hint words into `xmin_committed_hint` and bump `max_commit_ts`.
     pub fn apply_xmin_hints(&mut self, hint_words: &[u64], max_commit_ts: u64) {
         let hints = self.xmin_hint_bitmap_mut();

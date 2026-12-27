@@ -231,9 +231,11 @@ fn commit_need(deltas: u64) -> Need {
     }
 }
 
-/// What index entries with keys of these lengths need in the log.
-fn index_log_bytes(keys: impl Iterator<Item = usize>) -> u64 {
-    keys.map(|len| len as u64 + RECORD_BYTES).sum()
+/// What index entries with keys of these lengths need in the log. Each can move all offsets in its
+/// leaf.
+fn index_log_bytes(keys: impl Iterator<Item = usize>, page_size: usize) -> u64 {
+    keys.map(|len| len as u64 + RECORD_BYTES + image_log_bytes(page_size))
+        .sum()
 }
 
 /// What the columns of an update need in the log besides the row.
@@ -409,8 +411,9 @@ impl TxnState {
         room.grow_to(commit_need(bytes.next_multiple_of(4096)))
     }
 
-    /// Set aside room for writing one row, before anything of it is written: `log` bytes, and up to
-    /// three page images. Splitting pages and long values ask for more themselves.
+    /// Set aside room for writing one row, before anything of it is written: `log` bytes, and
+    /// `images` page images or old bytes of a leaf. Splitting pages and long values ask for more
+    /// themselves.
     fn admit_row(&mut self, db: &RowStorage<'_>, images: usize, log: u64) -> Result<Option<Room>> {
         if db.temp.is_some() || !db.db.usage.is_limited() {
             return Ok(None);
@@ -557,9 +560,10 @@ impl TxnState {
             prepared_entries.push((Arc::clone(idx), entry, has_null));
         }
 
-        // The row itself, its anchor if values are outside of the page, and the catalog.
+        // The old bytes or the image of the leaf, its anchor if values are outside of the page, and the
+        // catalog.
         let keys = prepared_entries.iter().map(|(_, entry, _)| entry.len());
-        let _room = self.admit_row(db, 3, index_log_bytes(keys))?;
+        let _room = self.admit_row(db, 3, index_log_bytes(keys, db.bp.page_size()))?;
 
         // Hold the table's index maintenance exclusion across uniqueness validation, the base
         // write and the secondary insertions, so `VACUUM` cannot decide an entry is dead and
@@ -741,7 +745,7 @@ impl TxnState {
         }
 
         let keys = changed_indexes.iter().map(|(_, entry, _)| entry.len());
-        let bytes = index_log_bytes(keys) + update_log_bytes(updates);
+        let bytes = index_log_bytes(keys, db.bp.page_size()) + update_log_bytes(updates);
         let _room = self.admit_row(db, 3, bytes)?;
 
         // Keep successful index writes journaled even when a later index split
@@ -837,6 +841,7 @@ impl TxnState {
             .is_none()
             .then(|| db.db.checkpoint_gate.read().unwrap());
         let handle = db.writable_table(table_id, self)?;
+        // Few bytes of the leaf change.
         let _room = self.admit_row(db, 0, RECORD_BYTES)?;
         let capture_old_values = !table_id.is_temp() && self.recording_policy.buffers(table_id);
         let outcome = self.write_row(db, &handle, row_id, |db, snap| {

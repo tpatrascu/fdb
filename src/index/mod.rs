@@ -18,7 +18,6 @@ use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
-use crate::storage::usage::RECORD_BYTES;
 use crate::types::{DataType, IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
 use crate::wal::record::WalRecord;
 
@@ -226,22 +225,23 @@ pub fn index_insert(
         let _smo = index.smo_lock.read().unwrap();
         let (leaf_id, _) = descend_to_leaf(bp, index, entry_key)?;
         let mut guard = bp.fetch_write(leaf_id)?;
-        let res = guard.with_mut(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
+        let res = guard.change(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
         match res {
-            Ok(false) => {
+            Ok((false, _)) => {
                 return Ok(IndexInsertOutcome {
                     inserted: false,
                     root_changed: false,
                 });
             }
-            Ok(true) => {
-                let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexInsert {
+            Ok((true, old)) => {
+                let record = WalRecord::IndexInsert {
                     table_id: index.table_id(),
                     index_id: index.index_id(),
                     page_id: leaf_id,
                     key: entry_key.to_vec(),
-                })?;
-                guard.set_lsn(lsn);
+                    old,
+                };
+                guard.log_change(TxnId::NONE, record)?;
                 return Ok(IndexInsertOutcome {
                     inserted: true,
                     root_changed: false,
@@ -270,22 +270,23 @@ fn insert_under_smo_write(
     // Try direct insert or compaction first.
     {
         let mut guard = bp.fetch_write(leaf_id)?;
-        let direct = guard.with_mut(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
+        let direct = guard.change(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
         match direct {
-            Ok(false) => {
+            Ok((false, _)) => {
                 return Ok(IndexInsertOutcome {
                     inserted: false,
                     root_changed,
                 });
             }
-            Ok(true) => {
-                let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexInsert {
+            Ok((true, old)) => {
+                let record = WalRecord::IndexInsert {
                     table_id: index.table_id(),
                     index_id: index.index_id(),
                     page_id: leaf_id,
                     key: entry_key.to_vec(),
-                })?;
-                guard.set_lsn(lsn);
+                    old,
+                };
+                guard.log_change(TxnId::NONE, record)?;
                 return Ok(IndexInsertOutcome {
                     inserted: true,
                     root_changed,
@@ -309,22 +310,23 @@ fn insert_under_smo_write(
             });
             guard.replace_buf(compacted, compact_lsn);
 
-            let after = guard.with_mut(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
+            let after = guard.change(|b| IndexLeafMut::open(b)?.insert_key(entry_key));
             match after {
-                Ok(false) => {
+                Ok((false, _)) => {
                     return Ok(IndexInsertOutcome {
                         inserted: false,
                         root_changed,
                     });
                 }
-                Ok(true) => {
-                    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexInsert {
+                Ok((true, old)) => {
+                    let record = WalRecord::IndexInsert {
                         table_id: index.table_id(),
                         index_id: index.index_id(),
                         page_id: leaf_id,
                         key: entry_key.to_vec(),
-                    })?;
-                    guard.set_lsn(lsn);
+                        old,
+                    };
+                    guard.log_change(TxnId::NONE, record)?;
                     return Ok(IndexInsertOutcome {
                         inserted: true,
                         root_changed,
@@ -457,17 +459,18 @@ pub fn index_delete(bp: &BufferPool, index: &IndexHandle, entry_key: &[u8]) -> R
     let _smo = index.smo_lock.read().unwrap();
     let (leaf_id, _) = descend_to_leaf(bp, index, entry_key)?;
     let mut guard = bp.fetch_write(leaf_id)?;
-    let deleted = guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(entry_key))?;
+    let (deleted, old) = guard.change(|b| IndexLeafMut::open(b)?.delete_key(entry_key))?;
     if !deleted {
         return Ok(false);
     }
-    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexDelete {
+    let record = WalRecord::IndexDelete {
         table_id: index.table_id(),
         index_id: index.index_id(),
         page_id: leaf_id,
         key: entry_key.to_vec(),
-    })?;
-    guard.set_lsn(lsn);
+        old,
+    };
+    guard.log_change(TxnId::NONE, record)?;
     Ok(true)
 }
 
@@ -488,16 +491,18 @@ pub(crate) fn index_delete_all(
         // The descent led here for the first key, whatever the high key is.
         let mut next = keys.next();
         while let Some(key) = next {
-            let _room = bp.admit(0, 0, key.len() as u64)?;
+            let _room = bp.admit(0, 1, key.len() as u64)?;
             bp.make_log_room()?;
-            if guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(&key))? {
-                let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexDelete {
+            let (deleted, old) = guard.change(|b| IndexLeafMut::open(b)?.delete_key(&key))?;
+            if deleted {
+                let record = WalRecord::IndexDelete {
                     table_id: index.table_id(),
                     index_id: index.index_id(),
                     page_id: leaf_id,
                     key,
-                })?;
-                guard.set_lsn(lsn);
+                    old,
+                };
+                guard.log_change(TxnId::NONE, record)?;
             }
             next = keys.next_if(|key| end.as_ref().is_none_or(|end| key < end));
         }
@@ -782,26 +787,21 @@ pub(crate) fn prune_index_entries(
     let _smo = index.smo_lock.write().unwrap();
     let mut reclaimed = 0usize;
     let mut touched_leaves = HashSet::new();
-    let _room = bp.admit(
-        0,
-        0,
-        (dead_keys.iter())
-            .map(|key| key.len() as u64 + RECORD_BYTES)
-            .sum(),
-    )?;
     for key in dead_keys {
+        let _room = bp.admit(0, 1, key.len() as u64)?;
         bp.make_log_room()?;
         let (leaf_id, _) = descend_to_leaf(bp, index, key)?;
         let mut guard = bp.fetch_write(leaf_id)?;
-        let deleted = guard.with_mut(|b| IndexLeafMut::open(b)?.delete_key(key))?;
+        let (deleted, old) = guard.change(|b| IndexLeafMut::open(b)?.delete_key(key))?;
         if deleted {
-            let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexDelete {
+            let record = WalRecord::IndexDelete {
                 table_id: index.table_id(),
                 index_id: index.index_id(),
                 page_id: leaf_id,
                 key: key.clone(),
-            })?;
-            guard.set_lsn(lsn);
+                old,
+            };
+            guard.log_change(TxnId::NONE, record)?;
             reclaimed += 1;
             touched_leaves.insert(leaf_id);
         }

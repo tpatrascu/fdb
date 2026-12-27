@@ -13,6 +13,7 @@ use crate::page::{
 use crate::storage::disk::DiskManager;
 use crate::types::{IndexId, Lsn, PageId, TableId, TableSchema, TxnId, Value};
 use crate::wal::manager::WalManager;
+use crate::wal::old_bytes::DamagedLeaf;
 use crate::wal::record::{WalFrame, WalRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,6 +125,7 @@ pub fn recover(
     let mut frames = wal.frame_iter()?;
     // Newest `PageImage(META)`: `(lsn, image)`. Validated after the pass, as before.
     let mut last_meta_image: Option<(Lsn, Vec<u8>)> = None;
+    let mut log_start = None;
     let mut max_lsn = 0u64;
     let mut next_txn_id = 0u64;
     let mut next_commit_ts = 0u64;
@@ -161,6 +163,7 @@ pub fn recover(
                 recovered_ddls.push((commit_ts, offset));
             }
         }
+        log_start.get_or_insert(frame.lsn);
         if frame.lsn.0 > max_lsn {
             max_lsn = frame.lsn.0;
         }
@@ -389,6 +392,9 @@ pub fn recover(
 
     // A later full image includes all earlier changes to its page. Install images first
     // so slot records only replay against the page layout that originally received them.
+    //
+    // Partly written leaves are repaired in this pass too, see `crate::wal::old_bytes`.
+    let mut damaged = HashMap::<PageId, DamagedLeaf>::new();
     let mut frames = wal.frame_iter()?;
     while let Some(frame) = frames.next_frame()? {
         if frame.byte_offset >= valid_len {
@@ -396,6 +402,29 @@ pub fn recover(
         }
         let frame = &frame;
         let images: &[(_, _)] = match &frame.record {
+            WalRecord::InsertSlot { page_id, old, .. }
+            | WalRecord::UpdateColumns { page_id, old, .. }
+            | WalRecord::MarkDeleted { page_id, old, .. }
+            | WalRecord::IndexInsert { page_id, old, .. }
+            | WalRecord::IndexDelete { page_id, old, .. } => {
+                if let Entry::Vacant(entry) = damaged.entry(*page_id) {
+                    // Whether anything needs the leaf is only known at the end. So this is no error
+                    // yet.
+                    if load_page(disk, &mut page_cache, *page_id).is_ok() {
+                        continue;
+                    }
+                    let Ok(page) = disk.read_page_raw(*page_id) else {
+                        continue;
+                    };
+                    entry.insert(DamagedLeaf::new(page));
+                }
+                let leaf = damaged.get_mut(page_id).expect("it was added above");
+                leaf.put_back(old).map_err(|err| Error::CorruptWal {
+                    offset: frame.byte_offset,
+                    reason: err.to_string(),
+                })?;
+                continue;
+            }
             WalRecord::PageImage {
                 page_id: PageId::META,
                 ..
@@ -690,6 +719,16 @@ pub fn recover(
         }
     }
 
+    for (page_id, leaf) in damaged {
+        // An image that came later is as good. If a leaf cannot be repaired, reading it fails.
+        if let Entry::Vacant(entry) = page_cache.entry(page_id)
+            && let Some(page) = leaf.repaired()
+        {
+            entry.insert(page);
+            dirty_pages.insert(page_id);
+        }
+    }
+
     let mut catalog = CatalogData::read_from(load_page(disk, &mut page_cache, PageId::CATALOG)?)?;
     let mut catalog_updated = false;
     if !root_changes.is_empty() {
@@ -743,6 +782,10 @@ pub fn recover(
         .into_iter()
         .map(|entry| (entry.schema.table_id, entry.schema))
         .collect();
+    let is_retired = |page_id, lsn| {
+        let retired = retired_pages.get(&page_id);
+        retired.is_some_and(|&(_, retired_lsn)| lsn < retired_lsn)
+    };
 
     let mut frames = wal.frame_iter()?;
     while let Some(frame) = frames.next_frame()? {
@@ -756,12 +799,14 @@ pub fn recover(
                 index_id,
                 page_id,
                 key,
+                ..
             }
             | WalRecord::IndexDelete {
                 table_id,
                 index_id,
                 page_id,
                 key,
+                ..
             } => {
                 if dropped_tables
                     .get(table_id)
@@ -780,6 +825,10 @@ pub fn recover(
                     .entry(*index_id)
                     .or_insert_with(|| IndexBuildTrace::new(*table_id))
                     .touch(*page_id, frame.lsn);
+                // A crash can tear a leaf that is free by now, see below.
+                if is_retired(*page_id, frame.lsn) {
+                    continue;
+                }
                 let buf = load_page(disk, &mut page_cache, *page_id)?;
                 dirty_pages.insert(*page_id);
                 if PageHeader::read_lsn(buf) >= frame.lsn {
@@ -853,10 +902,7 @@ pub fn recover(
             continue;
         }
         // The same holds for the leaves of a collapsed tree and for unlinked ones.
-        if retired_pages
-            .get(&page_id)
-            .is_some_and(|&(_, retired_lsn)| frame.lsn < retired_lsn)
-        {
+        if is_retired(page_id, frame.lsn) {
             continue;
         }
         let buf = load_page(disk, &mut page_cache, page_id)?;
@@ -979,6 +1025,7 @@ pub fn recover(
         disk.write_page_prechecksummed(PageId::META, image)?;
     }
     wal.set_next_lsn(Lsn(max_lsn + 1));
+    wal.set_log_start(log_start.unwrap_or(Lsn(max_lsn + 1)));
     if !retired_pages.is_empty() || (!meta.free_list_head.is_none() && max_lsn > meta.lsn.0) {
         recover_free_list(disk, wal, final_next_page_id, &meta, retired_pages)?;
     } else {

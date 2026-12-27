@@ -372,6 +372,16 @@ pub fn stamp_page_checksum(buf: &mut [u8]) {
     buf[4..8].copy_from_slice(&csum.to_le_bytes());
 }
 
+/// The checksum of a page without what changes without a record in the log: the stored checksum and
+/// the hints of a leaf. Clears both.
+pub(crate) fn checksum_without_hints(buf: &mut [u8]) -> Result<u32> {
+    if PageHeader::read_from(buf, None)?.page_type == PageType::PaxLeaf {
+        pax_leaf::PaxLeafMut::open(buf)?.clear_hints();
+    }
+    buf[4..8].fill(0);
+    Ok(compute_page_checksum(buf))
+}
+
 /// Verify that a page's stored checksum matches its contents.
 pub fn verify_page_checksum(buf: &[u8], expected_page_id: Option<PageId>) -> Result<PageHeader> {
     let hdr = PageHeader::read_from(buf, expected_page_id)?;

@@ -134,6 +134,8 @@ pub struct WalManager {
     /// Whether `pending` has reached [`GroupCommitConfig::auto_flush_bytes`]. Only changes while
     /// `append_buf` is locked.
     buffer_full: AtomicBool,
+    /// See [`Self::log_start`].
+    log_start: AtomicU64,
     flushed_lsn: AtomicU64,
     durable_lsn: AtomicU64,
     /// The last commit that was published without waiting for a sync although `sync_on_flush` is
@@ -262,6 +264,7 @@ impl WalManager {
                 spare: Vec::with_capacity(64 * 1024),
             }),
             buffer_full: AtomicBool::new(false),
+            log_start: AtomicU64::new(u64::MAX),
             flushed_lsn: AtomicU64::new(0),
             durable_lsn: AtomicU64::new(0),
             unsynced_commit: AtomicU64::new(0),
@@ -350,6 +353,17 @@ impl WalManager {
         file_state.written_unsynced_commits = 0;
         self.flushed_lsn.store(last, Ordering::Release);
         self.durable_lsn.store(last, Ordering::Release);
+    }
+
+    /// The first LSN of the log. What has an older one is not in it. Until opening the database has
+    /// called [`Self::set_log_start`], that is everything.
+    #[inline]
+    pub(crate) fn log_start(&self) -> Lsn {
+        Lsn(self.log_start.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn set_log_start(&self, lsn: Lsn) {
+        self.log_start.store(lsn.0, Ordering::Release);
     }
 
     pub fn current_lsn(&self) -> Lsn {
@@ -1004,6 +1018,7 @@ impl WalManager {
         self.records_appended.fetch_add(2, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
+        self.set_log_start(lsn);
         // The replacement file was synced before rename; only its directory is pending.
         file_state.written_lsn = meta_lsn.0;
         file_state.synced_lsn = meta_lsn.0;

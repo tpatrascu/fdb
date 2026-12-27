@@ -478,7 +478,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 4      | 4    | `crc32c`      | CRC32C of bytes `8..32 + payload_len` |
 | 8      | 8    | `lsn`         | Monotonic Log Sequence Number |
 | 16     | 8    | `txn_id`      | Originating `TxnId` (`0` for system/checkpoint/SMO/DDL) |
-| 24     | 1    | `record_type` | `WalRecordType` discriminator (`1..=19`) |
+| 24     | 1    | `record_type` | `WalRecordType` discriminator (`1..=22`) |
 | 25     | 3    | `reserved`    | Zero |
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
@@ -490,16 +490,16 @@ Sequential stream of CRC32C-checksummed frames:
 
 | Type | Record | Payload |
 | ---: | --- | --- |
-| 1 | `InsertSlot` | `table_id: u32`, `page_id: u32`, `slot: u16`, `row_id: u64`, `encoded Values` (`count: u16`, then tagged `Value` records; empty values act as an undo anchor when followed by `PageImage` for overflow rows) |
-| 2 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order |
-| 3 | `MarkDeleted` | `table_id: u32`, `page_id: u32`, `slot: u16`, `xmax: u64` |
+| 1 | `InsertSlot` | `table_id: u32`, `page_id: u32`, `slot: u16`, `row_id: u64`, `encoded Values` (`count: u16`, then tagged `Value` records; empty values act as an undo anchor when followed by `PageImage` for overflow rows), and [`old_bytes`](#old-bytes) |
+| 2 | `UpdateColumns` | `table_id: u32`, `page_id: u32`, `slot: u16`, `update_count: u32`, then `(column_index: u16, encoded Value)` in write order, and [`old_bytes`](#old-bytes) |
+| 3 | `MarkDeleted` | `table_id: u32`, `page_id: u32`, `slot: u16`, `xmax: u64`, and [`old_bytes`](#old-bytes) |
 | 4 | `ClearSlot` | `table_id: u32`, `page_id: u32`, `slot: u16` |
 | 5 | `PageImage` | `page_id: u32`, `image_len: u32`, full page bytes |
 | 6 | `LeafCompaction` | `table_id: u32`, `page_id: u32`, `image_len: u32`, compacted leaf image, then a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) naming **every page of the overflow chains the image abandons**, not just their heads. If the image replaces a whole system table by one leaf, the list names all other pages of its tree |
 | 7 | `TreeSplit` | `table_id: u32`, `new_root: u32` (`PageId::NONE` if unchanged), `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
 | 8 | `DropTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image, and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired table + index pages |
-| 9 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
-| 10 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes |
+| 9 | `IndexInsert` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes, and [`old_bytes`](#old-bytes) |
+| 10 | `IndexDelete` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_len: u32`, `key` bytes, and [`old_bytes`](#old-bytes) |
 | 11 | `IndexTreeSplit` | `table_id: u32`, `index_id: u32`, `new_root: u32`, `page_count: u32`, then `(page_id: u32, image_len: u32, image)` |
 | 12 | `DropIndex` | `table_id: u32`, `index_id: u32`, `catalog_image_len: u32`, catalog image, and retired index page list/bitmap |
 | 13 | `IndexBuildBegin` | `table_id: u32`, `index_id: u32`, `root_page_id: u32` |
@@ -531,6 +531,22 @@ retired). `LeafCompaction` enumerates the **whole** overflow chains its image ab
 their heads, because an eager in-memory reclamation overwrites the `next` links recovery would
 otherwise have to walk. Redo skips older slot records of retired pages, because a crash can tear
 those pages while they are written to the free list.
+
+### Old bytes
+
+Records 1, 2, 3, 9 and 10 end with what the bytes of the leaf were before the change
+([`wal/old_bytes.rs`](../src/wal/old_bytes.rs)). Recovery uses them to
+[repair a partly written leaf](TRANSACTIONS.md#a-partly-written-leaf).
+
+| Size | Field | Description |
+| ---: | --- | --- |
+| 1 | `flags` | Bit 0: there are runs. Bit 1: there is a checksum. The others are zero |
+| 4 | `checksum` | Only with bit 1, which the first change of a leaf since the log began has. CRC32C of the whole leaf before it. Its stored checksum and, in a `PaxLeaf`, both hint bitmaps and `max_commit_ts` count as zero |
+| 4 | `runs_len` | Only with bit 0. Length of the runs in bytes |
+| `runs_len` | `runs` | `first_word: u16`, `word_count: u16` (at least 1), then `word_count` words of 8 bytes. Word `n` begins at offset `8 * n` of the page |
+
+A word is only there if its value has changed and no earlier record of the log has it. The first change
+also has word 2, the old LSN. If the log has an image of the leaf already, both bits are zero.
 
 A `DropTable` frame atomically records catalog removal and retired tree/overflow/index pages.
 `IndexBuildBegin` reserves an `IndexId` and its root page before any index page image is logged so
@@ -953,5 +969,9 @@ historical WAL frame magic `"WAL1"` no longer decodes. There is no migration pat
 be exported with a build that reads that format. Because `MetaPage` identity rejection happens
 before recovery reads or truncates `wal.log`, a failed open leaves both files byte-identical.
 
+Not every change of a layout can be recognized. The records of changed rows and index entries got
+[old bytes](#old-bytes) on 2026-12-27. In a log from before, they look like a damaged tail, which
+recovery cuts off. So run `CHECKPOINT` without open transactions and close the database with the old
+build first. Then the log has none of these records.
 
 Recursive checkpoint slots use tags 10 through 13 for candidates, discoveries, independent sides and feedback inputs. Temporal joins reuse both join slots. Frame units use tags 0 for ROWS, 1 for RANGE and 2 for timestamp RANGE with microsecond offsets. Reclamation changes trace content versions while preserving output fingerprints and shared block encodings.

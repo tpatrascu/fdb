@@ -6,6 +6,7 @@ use crate::types::{
     IndexId, Lsn, PageId, RowId, TableId, TxnId, Value, decode_bytes, decode_values, encode_bytes,
     encode_values, read_u8, read_u16, read_u32, read_u64,
 };
+use crate::wal::old_bytes::OldBytes;
 
 pub const WAL_MAGIC: u32 = 0x5741_4C32; // "WAL2"
 pub const WAL_FRAME_HEADER_SIZE: usize = 32;
@@ -72,18 +73,21 @@ impl WalRecordType {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum WalRecord {
+    // The records that change a part of a leaf also have what these bytes were before, in `old`.
     InsertSlot {
         table_id: TableId,
         page_id: PageId,
         slot: u16,
         row_id: RowId,
         values: Vec<Value>,
+        old: OldBytes,
     },
     MarkDeleted {
         table_id: TableId,
         page_id: PageId,
         slot: u16,
         xmax: TxnId,
+        old: OldBytes,
     },
     ClearSlot {
         table_id: TableId,
@@ -135,6 +139,7 @@ pub enum WalRecord {
         page_id: PageId,
         slot: u16,
         updates: Vec<(u16, Value)>,
+        old: OldBytes,
     },
     DropTable {
         table_id: TableId,
@@ -155,12 +160,14 @@ pub enum WalRecord {
         index_id: IndexId,
         page_id: PageId,
         key: Vec<u8>,
+        old: OldBytes,
     },
     IndexDelete {
         table_id: TableId,
         index_id: IndexId,
         page_id: PageId,
         key: Vec<u8>,
+        old: OldBytes,
     },
     IndexTreeSplit {
         table_id: TableId,
@@ -303,23 +310,27 @@ impl WalRecord {
                 slot,
                 row_id,
                 values,
+                old,
             } => {
                 out.extend_from_slice(&table_id.0.to_le_bytes());
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 out.extend_from_slice(&slot.to_le_bytes());
                 out.extend_from_slice(&row_id.0.to_le_bytes());
                 encode_values(values, out);
+                old.encode(out);
             }
             WalRecord::MarkDeleted {
                 table_id,
                 page_id,
                 slot,
                 xmax,
+                old,
             } => {
                 out.extend_from_slice(&table_id.0.to_le_bytes());
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 out.extend_from_slice(&slot.to_le_bytes());
                 out.extend_from_slice(&xmax.0.to_le_bytes());
+                old.encode(out);
             }
             WalRecord::ClearSlot {
                 table_id,
@@ -377,6 +388,7 @@ impl WalRecord {
                 page_id,
                 slot,
                 updates,
+                old,
             } => {
                 out.extend_from_slice(&table_id.0.to_le_bytes());
                 out.extend_from_slice(&page_id.0.to_le_bytes());
@@ -386,6 +398,7 @@ impl WalRecord {
                     out.extend_from_slice(&col.to_le_bytes());
                     value.encode(out);
                 }
+                old.encode(out);
             }
             WalRecord::DropTable {
                 table_id,
@@ -406,17 +419,20 @@ impl WalRecord {
                 index_id,
                 page_id,
                 key,
+                old,
             }
             | WalRecord::IndexDelete {
                 table_id,
                 index_id,
                 page_id,
                 key,
+                old,
             } => {
                 out.extend_from_slice(&table_id.0.to_le_bytes());
                 out.extend_from_slice(&index_id.0.to_le_bytes());
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 encode_bytes(key, out);
+                old.encode(out);
             }
             WalRecord::IndexTreeSplit {
                 table_id,
@@ -529,12 +545,14 @@ impl WalRecord {
                 let slot = read_u16(&mut input).map_err(map_err)?;
                 let row_id = RowId(read_u64(&mut input).map_err(map_err)?);
                 let values = decode_values(&mut input).map_err(map_err)?;
+                let old = OldBytes::decode(&mut input).map_err(map_err)?;
                 Ok(WalRecord::InsertSlot {
                     table_id,
                     page_id,
                     slot,
                     row_id,
                     values,
+                    old,
                 })
             }
             WalRecordType::MarkDeleted => {
@@ -542,11 +560,13 @@ impl WalRecord {
                 let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
                 let slot = read_u16(&mut input).map_err(map_err)?;
                 let xmax = TxnId(read_u64(&mut input).map_err(map_err)?);
+                let old = OldBytes::decode(&mut input).map_err(map_err)?;
                 Ok(WalRecord::MarkDeleted {
                     table_id,
                     page_id,
                     slot,
                     xmax,
+                    old,
                 })
             }
             WalRecordType::ClearSlot => {
@@ -647,11 +667,13 @@ impl WalRecord {
                     let value = Value::decode(&mut input).map_err(map_err)?;
                     updates.push((col, value));
                 }
+                let old = OldBytes::decode(&mut input).map_err(map_err)?;
                 Ok(WalRecord::UpdateColumns {
                     table_id,
                     page_id,
                     slot,
                     updates,
+                    old,
                 })
             }
             WalRecordType::DropTable => {
@@ -691,11 +713,13 @@ impl WalRecord {
                 let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
                 let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
                 let key = decode_bytes(&mut input).map_err(map_err)?;
+                let old = OldBytes::decode(&mut input).map_err(map_err)?;
                 Ok(WalRecord::IndexInsert {
                     table_id,
                     index_id,
                     page_id,
                     key,
+                    old,
                 })
             }
             WalRecordType::IndexDelete => {
@@ -703,11 +727,13 @@ impl WalRecord {
                 let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
                 let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
                 let key = decode_bytes(&mut input).map_err(map_err)?;
+                let old = OldBytes::decode(&mut input).map_err(map_err)?;
                 Ok(WalRecord::IndexDelete {
                     table_id,
                     index_id,
                     page_id,
                     key,
+                    old,
                 })
             }
             WalRecordType::IndexTreeSplit => {
@@ -1274,12 +1300,14 @@ mod tests {
                 index_id: IndexId(5),
                 page_id: PageId(11),
                 key: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+                old: OldBytes::default(),
             },
             WalRecord::IndexDelete {
                 table_id: TableId(2),
                 index_id: IndexId(5),
                 page_id: PageId(11),
                 key: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+                old: OldBytes::default(),
             },
             WalRecord::IndexTreeSplit {
                 table_id: TableId(2),

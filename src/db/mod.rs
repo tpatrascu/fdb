@@ -81,7 +81,7 @@ use crate::rights::RightsStore;
 use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::stats::{CatalogStats, compute_meta};
 use crate::sql::views::BoundViewPlan;
-use crate::storage::buffer_pool::{BufferPool, BufferPoolStats};
+use crate::storage::buffer_pool::{BufferPool, BufferPoolStats, image_log_bytes};
 use crate::storage::disk::DiskManager;
 use crate::storage::syncs::Syncs;
 use crate::storage::usage::{
@@ -636,6 +636,7 @@ impl Database {
             disk.write_page_prechecksummed(PageId::CATALOG, &cat_buf)?;
             disk.sync()?;
             File::open(&dir)?.sync_all()?;
+            wal.set_log_start(Lsn(wal.current_lsn().0 + 1));
             cdc.apply_config(cat.cdc_config.clone());
             (None, meta, cat)
         } else {

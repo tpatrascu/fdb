@@ -617,12 +617,28 @@ Redo uses a local `page_cache: HashMap<PageId, PageBuf>` and runs in **two passe
 - **Pass 2a (Full page images and structural records):**
   - Replays `PageImage` (skipping `PageId::META`), `LeafCompaction` (recording `retired_overflow` when `frame.lsn > meta.lsn`), `DropTable`, `DropIndex`, `TreeSplit`, `TreeUnlink` and `IndexTreeUnlink` (recording `retired` in the same way), and `IndexTreeSplit` whenever `PageHeader::read_lsn(existing) < frame.lsn`.
   - Records `IndexBuildBegin` and per-page ownership (`IndexBuildTrace`, including bare `PageImage`s via `index_page_owner`) so `next_index_id` never reuses an identity and abandoned builds can be reclaimed.
+  - Repairs leaves that were only [partly written](#a-partly-written-leaf): collects the old bytes of all records of a leaf whose checksum is wrong, and puts them back at the end of the pass. An image of the leaf in the log makes that unnecessary.
   - Reloads `PageId::CATALOG`, installs latest `root_changes` for tables and owner-verified `index_root_changes` for surviving indexes, and writes the updated `CatalogPage` if needed.
 - **Pass 2b (Physiological slot and index records):**
   - Replays `IndexInsert`, `IndexDelete`, `InsertSlot` (skipping empty-value overflow undo anchors), `UpdateColumns` (verifying `is_occupied(slot) && xmin == frame.txn_id`), `MarkDeleted`, and `ClearSlot` whenever `PageHeader::read_lsn(page) < frame.lsn`.
-  - Skips records whose `frame.lsn < drop_lsn` for a dropped table or index, and slot records older than the retirement of their page.
+  - Skips records whose `frame.lsn < drop_lsn` for a dropped table or index, and slot and index records older than the retirement of their page.
   - Handles lazy `ALTER TABLE ADD COLUMN` by replaying older records against the `page.num_columns()` prefix stored on the leaf.
   - Retires all pages traced to any `index_builds` entry absent from `surviving_indexes` (reclaiming abandoned `CREATE INDEX` trees).
+
+### A partly written leaf
+
+A page has 32 KB by default, but a disk usually guarantees only blocks of 4 KB or even 512 bytes. If the power fails or the operating system crashes while a page is being written, some of its blocks can be new and others old. Records of rows and index entries describe only a part of a leaf, so they need the rest of it from `data.pax`.
+
+Each of these records therefore also has the [old bytes](STORAGE_FORMAT.md#old-bytes) of what it changes ([old_bytes.rs](../src/wal/old_bytes.rs)). A leaf is a mixture of the versions since the log began, and they only differ where something has changed. Recovery puts back the oldest value of every such byte, which gives the leaf as it was when the log began. The first record of a leaf also has a checksum of that state. If it does not match, something else is damaged, and `Database::open` returns `CorruptPage`.
+
+This depends on two rules:
+
+- **Every change of a leaf is logged.** It goes through `PageWriteGuard::change` and `log_change`, or through an image of the whole leaf. A change that fails is taken back. The only exceptions are the stored checksum and the hints (`xmin_hint`, `xmax_hint` and `max_commit_ts`). The checksum in the record leaves them out, and the repair clears them.
+- **Replaying a record changes the same bytes as the change itself.** The power can fail during recovery too, and then the leaf also has blocks from there.
+
+Each byte is only logged once for each log. The buffer pool remembers for every frame which ones the log has (`LoggedWords`). If a leaf is evicted, it forgets that, and logs some again.
+
+Not covered is a leaf of which only hints have changed, if the disk does not even write 4 KB as a whole. No record names it.
 
 ### Phase 3: Logical Undo
 
@@ -700,7 +716,7 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 
 With `DbConfig::max_database_bytes`, everything that makes a file grow first asks `DiskUsage::admit` ([usage.rs](../src/storage/usage.rs)) for the most that it can need. It holds the `Room` until the files have grown.
 
-- **A row.** Before a row is written, the transaction gets room for the record and the page images, and for what the row adds to the commit: its delta in the log and in the CDC log. Splits, overflow chains and index entries ask before they change a page.
+- **A row.** Before a row is written, the transaction gets room for the record, the old bytes and the page images, and for what the row adds to the commit: its delta in the log and in the CDC log. Splits, overflow chains and index entries ask before they change a page.
 - **The commit** uses the room that the rows got, so it cannot be refused halfway. `ROLLBACK`, `CHECKPOINT` and `VACUUM` use the [reserve](OPERATIONS.md#a-full-database). If there is no room to undo everything, the rest of an aborted transaction stays invisible until a vacuum removes it, as after a crash.
 - **Counting.** `data.pax`, `wal.log` and temporary files are counted exactly. For temporary files and saved views, the spill layer asks through the trait [`SpillAccounting`](../crates/fdb-query/src/exec/spill/accounting.rs). Files in `cdc/` and `views/` are counted when they grow. That some are gone is noticed by looking at the directories, at the latest before something is refused.
 

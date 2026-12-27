@@ -48,6 +48,7 @@ use crate::storage::usage::Room;
 use crate::types::{
     Lsn, PageId, Row, RowId, SubscriptionId, TableId, TableSchema, TxnId, UserId, Value,
 };
+use crate::wal::old_bytes::OldBytes;
 use crate::wal::record::WalRecord;
 
 /// Live in-memory handle for a table's clustered B+ tree.
@@ -1008,12 +1009,12 @@ pub fn insert_row(
         };
         if can_fit {
             let mut ovf = bp.overflow_store();
-            let res = guard.with_mut(|b| -> Result<u16> {
+            let res = guard.change(|b| {
                 let mut leaf = PaxLeafMut::open(b)?;
                 leaf.insert_row(&schema, row_id, txn_id, values, &mut ovf)
             });
             match res {
-                Ok(slot) => {
+                Ok((slot, old)) => {
                     log_inserted_slot(
                         bp,
                         &mut guard,
@@ -1024,6 +1025,7 @@ pub fn insert_row(
                         &schema,
                         values,
                         txn_id,
+                        old,
                     )?;
                     return Ok(InsertOutcome {
                         page_id: leaf_id,
@@ -1056,6 +1058,7 @@ fn log_inserted_slot(
     schema: &TableSchema,
     values: &[Value],
     txn_id: TxnId,
+    old: OldBytes,
 ) -> Result<()> {
     if row_has_overflow(bp.page_size(), schema, values) {
         // Log undo anchor with txn_id first, then full page image with exact overflow VarSlot pointers.
@@ -1065,21 +1068,25 @@ fn log_inserted_slot(
             slot,
             row_id,
             values: Vec::new(),
+            // The image comes before the leaf can be written.
+            old: OldBytes::default(),
         })?;
         let img_lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::PageImage {
             page_id,
             image: guard.to_vec(),
         })?;
         guard.set_lsn(img_lsn);
+        guard.image_logged(img_lsn);
     } else {
-        let lsn = bp.append_wal_buffered(txn_id, || WalRecord::InsertSlot {
+        let record = WalRecord::InsertSlot {
             table_id,
             page_id,
             slot,
             row_id,
             values: values.to_vec(),
-        })?;
-        guard.set_lsn(lsn);
+            old,
+        };
+        guard.log_change(txn_id, record)?;
     }
     Ok(())
 }
@@ -1093,7 +1100,7 @@ fn can_widen(leaf: &PaxLeafRef<'_>, table: &TableHandle, schema: &TableSchema) -
 
 // Only a full leaf warrants a retry. In particular a rejected overflow allocation
 // must return to the transaction without attempting a compaction or split.
-fn slot_if_fits(result: Result<u16>) -> Result<Option<u16>> {
+fn slot_if_fits(result: Result<(u16, OldBytes)>) -> Result<Option<(u16, OldBytes)>> {
     match result {
         Ok(slot) => Ok(Some(slot)),
         Err(Error::PageFull { .. }) => Ok(None),
@@ -1122,11 +1129,11 @@ fn insert_row_under_smo_write(
         {
             let mut guard = bp.fetch_write(leaf_id)?;
             let mut ovf = bp.overflow_store();
-            let direct = guard.with_mut(|b| -> Result<u16> {
+            let direct = guard.change(|b| {
                 let mut leaf = PaxLeafMut::open(b)?;
                 leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
             });
-            if let Some(slot) = slot_if_fits(direct)? {
+            if let Some((slot, old)) = slot_if_fits(direct)? {
                 log_inserted_slot(
                     bp,
                     &mut guard,
@@ -1137,6 +1144,7 @@ fn insert_row_under_smo_write(
                     schema,
                     values,
                     txn_id,
+                    old,
                 )?;
                 return Ok(InsertOutcome {
                     page_id: leaf_id,
@@ -1197,11 +1205,11 @@ fn insert_row_under_smo_write(
 
                 // Retry insert after compaction!
                 let mut ovf = bp.overflow_store();
-                let after_compact = guard.with_mut(|b| -> Result<u16> {
+                let after_compact = guard.change(|b| {
                     let mut leaf = PaxLeafMut::open(b)?;
                     leaf.insert_row(schema, row_id, txn_id, values, &mut ovf)
                 });
-                if let Some(slot) = slot_if_fits(after_compact)? {
+                if let Some((slot, old)) = slot_if_fits(after_compact)? {
                     log_inserted_slot(
                         bp,
                         &mut guard,
@@ -1212,6 +1220,7 @@ fn insert_row_under_smo_write(
                         schema,
                         values,
                         txn_id,
+                        old,
                     )?;
                     return Ok(InsertOutcome {
                         page_id: leaf_id,
@@ -1422,12 +1431,12 @@ pub fn update_row(
         // Fast path A: Same-transaction in-place update!
         if same_txn && !row_has_overflow(bp.page_size(), &schema, &new_vals) {
             let mut ovf_writer = bp.overflow_store();
-            let inplace_res = guard.with_mut(|b| -> Result<()> {
+            let inplace_res = guard.change(|b| {
                 let mut leaf = PaxLeafMut::open(b)?;
                 leaf.update_in_place(&schema, found_slot, updates, &mut ovf_writer)
             });
-            if inplace_res.is_ok() {
-                let lsn = bp.append_wal_buffered(snap.own_txn_id, || WalRecord::UpdateColumns {
+            if let Ok(((), old)) = inplace_res {
+                let record = WalRecord::UpdateColumns {
                     table_id: table.table_id,
                     page_id: leaf_id,
                     slot: found_slot,
@@ -1435,8 +1444,9 @@ pub fn update_row(
                         .iter()
                         .map(|(col, value)| (*col as u16, value.clone()))
                         .collect(),
-                })?;
-                guard.set_lsn(lsn);
+                    old,
+                };
+                guard.log_change(snap.own_txn_id, record)?;
                 return Ok(Some(UpdateOutcome {
                     page_id: leaf_id,
                     old_values: old_vals.clone(),
@@ -1449,26 +1459,27 @@ pub fn update_row(
 
         // Cross-transaction MVCC path (or same-txn that needs compaction/split):
         // Mark old version deleted under exclusive leaf latch first so no concurrent writer races.
-        guard.with_mut(|b| -> Result<()> {
+        let ((), old) = guard.change(|b| {
             let mut leaf = PaxLeafMut::open(b)?;
             leaf.mark_deleted(found_slot, snap.own_txn_id);
             Ok(())
         })?;
-        let del_lsn = bp.append_wal_buffered(snap.own_txn_id, || WalRecord::MarkDeleted {
+        let record = WalRecord::MarkDeleted {
             table_id: table.table_id,
             page_id: leaf_id,
             slot: found_slot,
             xmax: snap.own_txn_id,
-        })?;
-        guard.set_lsn(del_lsn);
+            old,
+        };
+        guard.log_change(snap.own_txn_id, record)?;
 
         // Fast path B: Try inserting the new MVCC version into the SAME leaf while still latched!
         let mut ovf_writer = bp.overflow_store();
-        let same_page_ins = guard.with_mut(|b| -> Result<u16> {
+        let same_page_ins = guard.change(|b| {
             let mut leaf = PaxLeafMut::open(b)?;
             leaf.insert_row(&schema, row_id, snap.own_txn_id, &new_vals, &mut ovf_writer)
         });
-        if let Some(new_slot) = slot_if_fits(same_page_ins)? {
+        if let Some((new_slot, old)) = slot_if_fits(same_page_ins)? {
             log_inserted_slot(
                 bp,
                 &mut guard,
@@ -1479,6 +1490,7 @@ pub fn update_row(
                 &schema,
                 &new_vals,
                 snap.own_txn_id,
+                old,
             )?;
             return Ok(Some(UpdateOutcome {
                 page_id: leaf_id,
@@ -1548,18 +1560,19 @@ pub fn delete_row(
         }
     };
 
-    guard.with_mut(|b| -> Result<()> {
+    let ((), old) = guard.change(|b| {
         let mut leaf = PaxLeafMut::open(b)?;
         leaf.mark_deleted(found_slot, snap.own_txn_id);
         Ok(())
     })?;
-    let lsn = bp.append_wal_buffered(snap.own_txn_id, || WalRecord::MarkDeleted {
+    let record = WalRecord::MarkDeleted {
         table_id: table.table_id,
         page_id: leaf_id,
         slot: found_slot,
         xmax: snap.own_txn_id,
-    })?;
-    guard.set_lsn(lsn);
+        old,
+    };
+    guard.log_change(snap.own_txn_id, record)?;
 
     Ok(Some(DeleteOutcome {
         old_values: old_vals,

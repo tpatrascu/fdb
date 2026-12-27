@@ -772,6 +772,52 @@ fn a_commit_never_writes_more_than_was_set_aside_for_it() {
     }
 }
 
+/// The first change of a leaf since a checkpoint also logs what was there before. An index entry
+/// moves the offsets of all entries after it, so with many indexes that is much.
+#[test]
+fn a_change_never_logs_more_than_was_set_aside_for_it() {
+    let fx = Fixture::with("full_old_bytes", limited(64 << 20));
+    let mut session = SqlSession::new(Arc::clone(&fx.db));
+    let indexes: Vec<_> = (0..80)
+        .map(|i| format!("CREATE INDEX t{i} ON t (n, k);"))
+        .collect();
+    session
+        .execute_batch(&format!(
+            "CREATE TABLE t (k BIGINT NOT NULL PRIMARY KEY, n BIGINT, v VARCHAR); {}",
+            indexes.concat()
+        ))
+        .unwrap();
+    for from in (10..1000).step_by(90) {
+        let rows: Vec<_> = (from..from + 90)
+            .map(|k| format!("({k}, {k}, 'text')"))
+            .collect();
+        session
+            .execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+            .unwrap();
+    }
+    for sql in [
+        "INSERT INTO t VALUES (1, 1, 'first')",
+        "UPDATE t SET n = 0 WHERE k = 500",
+        "UPDATE t SET v = 'other' WHERE k = 600",
+        "DELETE FROM t WHERE k < 300",
+        "VACUUM t",
+        "CREATE INDEX late ON t (v, n)",
+    ] {
+        session.execute("CHECKPOINT").unwrap();
+        let before = fx.db.stats().size.wal_bytes;
+        let excess = fx
+            .db
+            .usage
+            .log_excess(|| drop(session.execute(sql).unwrap()));
+        let logged = fx.db.stats().size.wal_bytes - before;
+        println!("{sql}: {logged} bytes");
+        assert_eq!(excess, 0, "{sql}");
+        check_idle(&fx.db);
+    }
+    drop(session);
+    fx.close();
+}
+
 /// Statements of all kinds at the limit, with crashes. Whatever is refused has changed nothing,
 /// and the files never exceed the limit.
 #[test]

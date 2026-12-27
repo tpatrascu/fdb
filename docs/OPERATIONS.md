@@ -125,6 +125,9 @@ Key operational properties verified in [`Database::checkpoint`](../src/db/mod.rs
 - **Backup meta page inside WAL.** Even a truncated checkpoint WAL retains two frames:
   `Checkpoint` followed by a full checksummed `PageImage` for `PageId(0)` (`MetaPage`), so recovery
   can restore a torn meta page write.
+- **What a new log costs.** The first change of a byte in a leaf since the log began also logs its
+  [old value](TRANSACTIONS.md#a-partly-written-leaf). So the log grows faster after a checkpoint than
+  later on, mostly with indexes. For each leaf that is at most a little more than the leaf itself.
 
 ### Vacuum (`VACUUM;` / `Database::vacuum(table_id)`)
 

@@ -772,8 +772,8 @@ Every secondary index WAL record is logged under **`TxnId::NONE`** (structural /
 | :--- | ---: | :--- | :--- |
 | `IndexBuildBegin` | `13` | `begin_index_build` allocates root page (before root `PageImage`) | Advances `next_index_id` watermark; starts `IndexBuildTrace` for orphan cleanup |
 | `PageImage` | `5` | New index root page (`begin_index_build`), leaf compaction (`insert_under_smo_write`, `prune_index_entries`), catalog publication | Installed in pass 1 if `page.lsn < frame.lsn`; attributed to owning `(TableId, IndexId)` via `index_page_owner` |
-| `IndexInsert` | `9` | Non-splitting `index_insert` on a leaf | Replayed idempotently via `IndexLeafMut::insert_key` in pass 2 if `page.lsn < frame.lsn` |
-| `IndexDelete` | `10` | `index_delete` (rollback of inserted row) or `prune_index_entries` (`VACUUM`) | Replayed idempotently via `IndexLeafMut::delete_key` in pass 2 if `page.lsn < frame.lsn` |
+| `IndexInsert` | `9` | Non-splitting `index_insert` on a leaf | Replayed idempotently via `IndexLeafMut::insert_key` in pass 2 if `page.lsn < frame.lsn`. Its [old bytes](TRANSACTIONS.md#a-partly-written-leaf) repair a partly written leaf in pass 1 |
+| `IndexDelete` | `10` | `index_delete` (rollback of inserted row) or `prune_index_entries` (`VACUUM`) | Replayed idempotently via `IndexLeafMut::delete_key` in pass 2 if `page.lsn < frame.lsn`. Its old bytes are used in the same way |
 | `IndexTreeUnlink` | `22` | `free_empty_index_leaves` (`VACUUM`) | Page images are replayed in pass 1, and the freed pages go to the free list |
 | `IndexTreeSplit` | `11` | Multi-level split in `insert_under_smo_write` | Installs all page images atomically in pass 1; records `(TableId, IndexId) -> new_root` |
 | `DropIndex` | `12` | `Database::drop_index` | Installs post-drop `CATALOG` image; retires all index pages; skips pre-drop leaf deltas |

@@ -23,10 +23,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use fdb::{CdcSubscription, Database, DbConfig, Error, SqlResult, SqlSession, Value};
 use support::Rng;
 
+/// Of the page cache. A page of `data.pax` consists of several, so only some of them may be written.
 const PAGE: u64 = 4096;
-/// Pages of `data.pax` are written as a whole or not at all: recovery cannot repair a page of which
-/// only some parts are old.
-const DATA_PAGE: u64 = 32 << 10;
 
 struct File4k {
     /// Keeps the inode from being used for another file.
@@ -70,13 +68,6 @@ fn watched(fd: c_int) -> Option<(Arc<Mutex<Disk>>, PathBuf, u64)> {
     Some((Arc::clone(disk), path, ino))
 }
 
-fn unit(path: &Path) -> u64 {
-    match path.ends_with("data.pax") {
-        true => DATA_PAGE,
-        false => PAGE,
-    }
-}
-
 impl Disk {
     fn file(&mut self, path: &Path, ino: u64) -> &mut File4k {
         self.files.entry(ino).or_insert_with(|| File4k {
@@ -96,7 +87,7 @@ impl Disk {
         file.disk.resize(len as usize, 0);
         let mut left = BTreeSet::new();
         for at in std::mem::take(&mut file.dirty) {
-            let end = len.min(at + unit(path));
+            let end = len.min(at + PAGE);
             if at >= end {
                 continue;
             }
@@ -157,12 +148,7 @@ impl Disk {
         for file in self.files.values_mut() {
             let len = file.file.metadata().unwrap().len();
             for at in std::mem::take(&mut file.lost) {
-                let size = if len.is_multiple_of(DATA_PAGE) && at.is_multiple_of(DATA_PAGE) {
-                    DATA_PAGE
-                } else {
-                    PAGE
-                };
-                let end = len.min(at + size).min(file.disk.len() as u64);
+                let end = len.min(at + PAGE).min(file.disk.len() as u64);
                 if at >= end || rng.below(2) == 0 {
                     continue;
                 }
@@ -231,7 +217,7 @@ fn track(fd: c_int, at: i64, len: usize, write: impl FnOnce() -> isize) -> isize
     let written = write();
     if written > 0 {
         assert!(written as usize <= len);
-        let unit = unit(&path);
+        let unit = PAGE;
         let (first, last) = (at as u64 / unit, (at as u64 + written as u64 - 1) / unit);
         let pages = (first..=last).map(|page| page * unit);
         disk.file(&path, ino).dirty.extend(pages);

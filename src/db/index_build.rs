@@ -346,6 +346,7 @@ impl<'a> IndexBuild<'a> {
                         continue;
                     }
                     stop::check()?;
+                    let _room = db.bp.admit(0, 1, 0)?;
                     index_insert(&db.bp, &self.index, entry)?;
                     last = entry;
                 }

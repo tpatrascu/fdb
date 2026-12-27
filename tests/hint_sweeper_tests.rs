@@ -567,6 +567,7 @@ fn crash_aborted_delete_xmax_cleared_by_vacuum_restores_fast_path() {
                     page_id: leaf_pid,
                     slot: 0,
                     xmax: fdb::TxnId(999),
+                    old: Default::default(),
                 },
             )
             .unwrap();

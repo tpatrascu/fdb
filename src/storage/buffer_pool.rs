@@ -9,6 +9,7 @@
 //!   scan still holds a snapshot of that exact page.
 //! - Eviction uses Clock-Sweep and enforces WAL-before-data (`wal.sync_up_to(page.lsn)`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -23,8 +24,9 @@ use crate::page::varlen::{overflow_page_capacity, read_overflow_page, write_over
 use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::disk::DiskManager;
 use crate::storage::usage::{Need, RECORD_BYTES, Room};
-use crate::types::{Lsn, PageId, TableId};
+use crate::types::{Lsn, PageId, TableId, TxnId};
 use crate::wal::manager::WalManager;
+use crate::wal::old_bytes::{LoggedWords, OldBytes};
 use crate::wal::record::WalRecord;
 
 const INVALID_PAGE_RAW: u32 = u32::MAX;
@@ -53,6 +55,8 @@ struct Frame {
     dirty: AtomicBool,
     ref_bit: AtomicBool,
     lsn: AtomicU64,
+    /// Only used with `data` locked for writing.
+    logged: Mutex<LoggedWords>,
 }
 
 impl Frame {
@@ -64,6 +68,17 @@ impl Frame {
             dirty: AtomicBool::new(false),
             ref_bit: AtomicBool::new(false),
             lsn: AtomicU64::new(0),
+            logged: Mutex::default(),
+        }
+    }
+
+    /// The log has an image of the page with this LSN. Call with `data` locked for writing.
+    fn image_logged(&self, page_id: PageId, lsn: Lsn, wal: Option<&Arc<WalManager>>) {
+        if let Some(wal) = wal
+            && lsn >= wal.log_start()
+        {
+            let mut logged = self.logged.lock().unwrap();
+            logged.image_logged(page_id, wal.log_start());
         }
     }
 }
@@ -100,6 +115,12 @@ pub struct BufferPoolStats {
     pub arrow_snapshots: u64,
     pub inplace_mutations: u64,
     pub cow_clones: u64,
+}
+
+/// At most what an image of a page needs in the log, or the [`OldBytes`] of a leaf.
+pub(crate) fn image_log_bytes(page_size: usize) -> u64 {
+    const { assert!(OldBytes::max_len(0) as u64 <= RECORD_BYTES) };
+    page_size as u64 + RECORD_BYTES
 }
 
 pub struct BufferPool {
@@ -224,14 +245,15 @@ impl BufferPool {
     }
 
     /// Set aside room before some work adds up to `pages` pages and writes `images` page images and
-    /// `log` more bytes to the log. Fails if the database is full. `None` without a limit, and for
-    /// temporary tables, whose pages count on their own.
+    /// `log` more bytes to the log. The [`OldBytes`] of a changed leaf take at most as much as an
+    /// image. Fails if the database is full. `None` without a limit, and for temporary tables, whose
+    /// pages count on their own.
     pub(crate) fn admit(&self, pages: usize, images: usize, log: u64) -> Result<Option<Room>> {
         if self.wal.is_none() || !self.disk.is_limited() {
             return Ok(None);
         }
         self.disk.admit(Need {
-            log: images as u64 * (self.page_size() as u64 + RECORD_BYTES) + log + RECORD_BYTES,
+            log: images as u64 * image_log_bytes(self.page_size()) + log + RECORD_BYTES,
             pages: pages as u64,
             files: 0,
         })
@@ -811,6 +833,7 @@ impl BufferPool {
                         let frame = &self.frames[fid];
                         let mut guard = frame.data.write().unwrap();
                         *guard = new_buf;
+                        frame.image_logged(page_id, lsn, self.wal());
                         frame.lsn.fetch_max(lsn.0, Ordering::AcqRel);
                         frame.dirty.store(true, Ordering::Release);
                     }
@@ -862,6 +885,7 @@ impl BufferPool {
                     {
                         let mut data = frame.data.write().unwrap();
                         *data = new_buf;
+                        frame.image_logged(page_id, lsn, self.wal());
                         frame.lsn.store(lsn.0, Ordering::Release);
                         frame.dirty.store(true, Ordering::Release);
                         frame.page_id.store(page_id.0, Ordering::Release);
@@ -878,6 +902,7 @@ impl BufferPool {
                     {
                         let mut data = frame.data.write().unwrap();
                         *data = new_buf;
+                        frame.image_logged(page_id, lsn, self.wal());
                         frame.lsn.store(lsn.0, Ordering::Release);
                         frame.dirty.store(true, Ordering::Release);
                         frame.page_id.store(page_id.0, Ordering::Release);
@@ -1259,10 +1284,63 @@ impl<'a> PageWriteGuard<'a> {
             .store(true, Ordering::Release);
     }
 
+    /// Change a leaf, and find out what the record of the change needs, see [`OldBytes`]. The caller
+    /// has to log it with [`Self::log_change`] before the latch is given up. If `change` fails, the
+    /// leaf stays as it was, because nobody would log what has changed until then.
+    pub(crate) fn change<T>(
+        &mut self,
+        change: impl FnOnce(&mut [u8]) -> Result<T>,
+    ) -> Result<(T, OldBytes)> {
+        thread_local! {
+            static BEFORE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+        }
+        let pool = self.pool;
+        let Some(wal) = pool.wal() else {
+            return Ok((self.with_mut(change)?, OldBytes::default()));
+        };
+        let mut before = BEFORE.take();
+        before.clear();
+        before.extend_from_slice(&self.guard);
+        let result = match self.with_mut(change) {
+            Ok(done) => {
+                let mut logged = pool.frames[self.frame_id].logged.lock().unwrap();
+                let old = logged.old_bytes(&mut before, &self.guard, wal.log_start());
+                old.map(|old| (done, old))
+            }
+            Err(err) => {
+                self.with_mut(|bytes| bytes.copy_from_slice(&before));
+                Err(err)
+            }
+        };
+        BEFORE.set(before);
+        result
+    }
+
+    /// Log what [`Self::change`] has done.
+    pub(crate) fn log_change(&mut self, txn: TxnId, record: WalRecord) -> Result<()> {
+        match self.pool.append_wal_buffered(txn, || record) {
+            Ok(lsn) => {
+                self.set_lsn(lsn);
+                Ok(())
+            }
+            Err(err) => {
+                let frame = &self.pool.frames[self.frame_id];
+                frame.logged.lock().unwrap().forget();
+                Err(err)
+            }
+        }
+    }
+
     /// Set the page header's redo LSN and retain any newer frame WAL dependency.
     pub fn set_lsn(&mut self, lsn: Lsn) {
         self.with_mut(|b| PageHeader::write_lsn(b, lsn));
         self.bump_wal_lsn(lsn);
+    }
+
+    /// The log has an image of the page as it is now, with this LSN.
+    pub(crate) fn image_logged(&mut self, lsn: Lsn) {
+        let page_id = PageHeader::read_page_id(&self.guard);
+        self.pool.frames[self.frame_id].image_logged(page_id, lsn, self.pool.wal());
     }
 
     /// Advance only the in-memory frame WAL LSN watermark (`max(frame.lsn, lsn)`) without
@@ -1279,9 +1357,11 @@ impl<'a> PageWriteGuard<'a> {
         }
     }
 
-    /// Replace the entire `PageBuf` while holding the exclusive latch.
+    /// Replace the entire `PageBuf` while holding the exclusive latch. The log has it as an image
+    /// with this LSN.
     pub fn replace_buf(&mut self, buf: PageBuf, lsn: Lsn) {
         *self.guard = buf;
+        self.image_logged(lsn);
         self.bump_wal_lsn(lsn);
         self.mark_dirty();
     }
@@ -1353,6 +1433,25 @@ mod tests {
         let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
         let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
         (dir, BufferPool::new(16, Arc::new(disk), Arc::new(wal)))
+    }
+
+    /// For example, if a long value needs more pages than there are. Nobody logs what has changed until
+    /// then, so recovery could not repair it.
+    #[test]
+    fn a_failed_change_leaves_the_leaf_as_it_was() {
+        let (dir, pool) = test_pool("failed_change");
+        let root = init_empty_table_root(&pool, &test_leaf_schema(), 16).unwrap();
+        let mut page = pool.fetch_write(root).unwrap();
+        let before = page.to_vec();
+        let failed = page.change(|bytes| -> Result<()> {
+            bytes[4000..5000].fill(7);
+            Err(Error::PageFull { page_id: root })
+        });
+        assert!(matches!(failed, Err(Error::PageFull { .. })));
+        assert_eq!(page.to_vec(), before);
+        drop(page);
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The thread that evicts a page pins its frame. Nobody uses the page, so freeing it must

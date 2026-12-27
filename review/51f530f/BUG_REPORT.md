@@ -4,7 +4,7 @@
 | --- | --- |
 | **Severity** | High: after a power failure, the whole database can be unusable. The data is not silently wrong |
 | **Found** | 2026-12-26, while fixing [failed syncs](../66196af/BUG_REPORT.md) |
-| **Status** | Open. Reproduced at `51f530f` with constructed files, not with a real power failure |
+| **Status** | Fixed on 2026-12-27, see [Fix](#fix). Reproduced at `51f530f` with constructed files, not with a real power failure |
 | **Affected** | Every table and index whose rows were changed since the last checkpoint. Only `51f530f` was tested here |
 
 ## Summary
@@ -42,7 +42,7 @@ How often it happens with a real disk is not known. The disk of the test compute
 
 **Random histories.** The random test of [`failed_sync_tests.rs`](../../tests/failed_sync_tests.rs) normally treats a page as a whole (`DATA_PAGE`). Without failed syncs and with blocks of 4 KB instead, **52 of 60 histories** ended with `CorruptPage` when opening. With whole pages, none of the 60 did. This shows how easily the state is reached in the simulation, not how likely it is on a real disk.
 
-To run the tests, of which three fail until this is fixed:
+To run the tests at `51f530f`, where three of them fail:
 
 ```sh
 cp review/51f530f/torn_page.rs tests/
@@ -55,6 +55,48 @@ TMPDIR=/path/on/a/local/disk cargo test --locked --test torn_page
 2. **The log rarely has the whole page.** Splits, compactions and rows with overflow log an image. Ordinary changes do not: `InsertSlot`, `UpdateColumns`, `MarkDeleted`, `IndexInsert` and `IndexDelete`, in ten places in [`btree/mod.rs`](../../src/btree/mod.rs) and [`index/mod.rs`](../../src/index/mod.rs).
 
 `apply_page_image` in recovery already accepts a page that cannot be read. The meta page has a copy in the log for the same reason.
+
+## Fix
+
+The fix is the one [proposed below](#proposed-fix), in [`old_bytes.rs`](../../src/wal/old_bytes.rs). The old bytes are part of the record of the change. [`docs/TRANSACTIONS.md`](../../docs/TRANSACTIONS.md#a-partly-written-leaf) describes the repair, and [`docs/STORAGE_FORMAT.md`](../../docs/STORAGE_FORMAT.md#old-bytes) the format. These things differ from the proposal or were added:
+
+- **Each word is only logged once for each log.** The buffer pool remembers for every leaf in memory which words of 8 bytes the log has. Nothing is logged for a leaf after an image of it. This makes indexes much cheaper than in the trial.
+- **A failed change is taken back.** Before, a row whose long value found no room could leave bytes in the leaf that no record names. Such a leaf could not have been repaired.
+- **Index records of freed leaves are skipped,** as those of rows already were. A leaf that is free by now may be damaged in any way.
+- **Changes are still found by comparing** the leaf with a copy from before, as in the trial. That cannot miss a byte, but costs time at every change.
+
+**Tests.** `tests/torn_page_tests.rs` has the cases of `torn_page.rs`, freed leaves, and random mixtures of 4 KB and 512 byte blocks from before a checkpoint, from the checkpoint and from an interrupted recovery. `tests/failed_sync_tests.rs` now writes `data.pax` in blocks of 4 KB as well. For each of these parts, at least one test fails if only that part is missing: the first LSN of the log, the first value of a word, once for each log, taking back a failed change, skipping freed leaves, and setting aside room in the log.
+
+**Longer runs** lost no commit: 105 random mixtures, and 160 random histories of `failed_sync_tests.rs`, 100 of them with blocks of 4 KB and 60 with 512 bytes. In two of these histories, no sync happened to fail.
+
+**Cost,** with the same program as [below](#cost). The median of three runs, in turns with the version before the fix:
+
+| Case | Log for each commit | Time for each commit |
+| --- | --- | --- |
+| No other index, checkpoint after 100 commits | 0.28 → 0.57 KB | 226 → 236 µs |
+| No other index, after 1,000 | 0.28 → 0.53 KB | 144 → 161 µs |
+| No other index, after 4,000 | 0.28 → 0.49 KB | 142 → 149 µs |
+| The same ten rows, after 1,000 | 0.56 → 0.59 KB | 160 → 162 µs |
+| Two indexes, both changed, after 1,000 | 0.40 → 1.47 KB | 160 → 195 µs |
+| 8 threads, after 8,000 | 0.87 → 1.05 KB | 98 → 111 µs |
+| With sync, one thread, after 1,000 | 0.28 → 0.53 KB | 4.63 → 4.69 ms |
+| With sync, 8 threads, after 4,000 | 0.28 → 0.49 KB | 1.08 → 1.10 ms |
+
+Opening a copy of the files of a running database, whose leaves are whole, did not become slower: the medians were between 79 and 240 ms with the fix, and between 117 and 257 ms before. One of the 24 openings with the fix took 992 ms, for which no cause was found.
+
+**Bulk changes take longer.** `ingest-bench apply`, 10,000 rows in a table of 1,000,000, time to apply without the commit, average of two runs:
+
+| Rows found through | Insert | Update | Delete |
+| --- | --- | --- | --- |
+| Primary key | 136 → 154 ms | 172 → 188 ms | 80 → 93 ms |
+| Non-unique index | 67 → 88 ms | 243 → 308 ms | 490 → 497 ms |
+| No index | 48 → 58 ms | 301 → 325 ms | 258 → 267 ms |
+
+For single rows in `ingest-bench apply` and `live-view-bench views`, the differences are not larger than those between two runs.
+
+**An older log is not read.** Run `CHECKPOINT` and close the database with the old build before using the new one, see [`docs/STORAGE_FORMAT.md`](../../docs/STORAGE_FORMAT.md#9-format-versions-and-compatibility).
+
+**What remains:** a leaf of which only hint bits have changed, on a disk that only guarantees 512 bytes, see [Not checked](#not-checked). No real power failure was tested.
 
 ## Proposed fix
 
