@@ -734,7 +734,7 @@ Representative output (`<...>` values depend on the earlier writes):
 
 ```text
 === B+ Tree for table 'items' (root=Page 2) ===
-[PaxLeaf Page 2 | slots=7/404 | heap_used=0B free=13008B dead=0B | fence=[0, 18446744073709551615) | prev=0 next=0]
+[PaxLeaf Page 2 | slots=7/404 | heap_used=0B free=12992B dead=0B | fence=[0, 18446744073709551615) | prev=0 next=0]
 === Secondary Index B+ Tree for 'idx_cat_price' (root=Page 3) ===
 [IndexLeaf Page 3 | index_id=1 | entries=8 | free=32512B dead=0B | prev=0 next=0 | high_key=+inf]
 === Page 2 (PaxLeaf) | CRC32C: OK ===
@@ -742,13 +742,13 @@ LSN=67 | table_id=1 | schema_version=1 | flags=0x0000
 ┌──────────────────────────────────────────────────────────┐
 │ PAX Leaf: N=404   occupied=7     cols=3                    │
 │ Fence: [0, 18446744073709551615) | prev=0 next=0  │
-│ Heap: lower=19760 upper=32768 free=13008B used=0B dead=0B ovf_refs=0 │
+│ Heap: lower=19776 upper=32768 free=12992B used=0B dead=0B ovf_refs=0 │
 │ MVCC: active_deletes=2 max_commit_ts=2 xmin_hinted=4/7 │
 ├──────────────────────────────────────────────────────────┤
 │ Column Directory (16-byte Arrow aligned):                │
-│   [0] id (INT32)               val_off=10064  valid_bm_off=0      │
-│   [1] category (VARCHAR)       val_off=11680  valid_bm_off=0      │
-│   [2] price (INT32)            val_off=18144  valid_bm_off=304    │
+│   [0] id (INT32)               val_off=10080  valid_bm_off=0      │
+│   [1] category (VARCHAR)       val_off=11696  valid_bm_off=0      │
+│   [2] price (INT32)            val_off=18160  valid_bm_off=320    │
 └──────────────────────────────────────────────────────────┘
 Arrow ByteView Breakdown: inline(<=12B)=7, heap(buf0)=0, overflow=0
 Sample occupied slots (up to 10):
@@ -765,7 +765,7 @@ Sample occupied slots (up to 10):
 
 - **Columnar PAX layout:** each column lives in its own 16-byte-aligned mini-page (`val_off`).
   Because `id` and `category` are `NOT NULL`, they have no validity bitmap (`valid_bm_off=0`),
-  while nullable `price` has one at `valid_bm_off=304`.
+  while nullable `price` has one at `valid_bm_off=320`.
 - **Inline `ByteView` strings:** `'book'` and `'game'` are 4 bytes each (≤ 12 bytes), so all 7
   strings live inline inside their 16-byte Arrow `Utf8View` slots (`heap_used=0B`,
   `inline(<=12B)=7`).

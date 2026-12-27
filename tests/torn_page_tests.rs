@@ -29,7 +29,14 @@ impl Drop for Dir {
 }
 
 fn open(dir: &Path) -> fdb::Result<SqlSession> {
-    let mut config = DbConfig::default();
+    open_with(dir, PAGE)
+}
+
+fn open_with(dir: &Path, page_size: usize) -> fdb::Result<SqlSession> {
+    let mut config = DbConfig {
+        page_size,
+        ..DbConfig::default()
+    };
     // Hints are only written where a test wants them.
     config.hint_sweeper.enabled = false;
     config.hint_sweeper.quiet_read_stamping = false;
@@ -234,6 +241,76 @@ fn only_hints() {
     crash.check("only_hints", 2);
 }
 
+/// The rows were saved by a checkpoint, and then only hints change. No record names such a leaf, so
+/// recovery cannot repair it. A disk with blocks of 512 bytes must not be able to tear it.
+#[test]
+fn only_hints_in_blocks_of_512_bytes() {
+    const BLOCK: usize = 512;
+    // In all but the last, the hints were in the second block when they came after the directory.
+    for (page, columns) in [
+        (8, 50),
+        (16, 50),
+        (32, 48),
+        (32, 60),
+        (64, 1),
+        (64, 44),
+        (32, 3),
+    ] {
+        let name = format!("{columns} columns in {page} KB");
+        let page = page << 10;
+        let base = Dir(directory(&format!("hints_{page}_{columns}")));
+        let _ = std::fs::remove_dir_all(&base.0);
+        let db = base.0.join("db");
+        std::fs::create_dir_all(&db).unwrap();
+        let mut session = open_with(&db, page).unwrap();
+        let more: String = (1..columns).map(|no| format!(", c{no} INT")).collect();
+        session
+            .execute_batch(&format!(
+                "CREATE TABLE t (id BIGINT PRIMARY KEY{more});
+                 INSERT INTO t (id) SELECT g FROM generate_series(1, 5000) AS s(g);
+                 CHECKPOINT;"
+            ))
+            .unwrap();
+        copy(&db, &base.0.join("before"));
+        session.db().sweep_all_hints().unwrap();
+        session.execute("CHECKPOINT").unwrap();
+        drop(session);
+
+        let old = std::fs::read(base.0.join("before/data.pax")).unwrap();
+        let new = std::fs::read(db.join("data.pax")).unwrap();
+        let mut leaves = 0;
+        // Of each leaf, the first block is new and the others are old, and the other way round.
+        let (mut first, mut others) = (old.clone(), old.clone());
+        for at in (0..old.len()).step_by(page) {
+            let (old, new) = (&old[at..at + page], &new[at..at + page]);
+            if old == new || old[1] != 2 {
+                continue;
+            }
+            assert_eq!(
+                number(old, 16),
+                number(new, 16),
+                "{name}: a change was logged"
+            );
+            first[at..at + BLOCK].copy_from_slice(&new[..BLOCK]);
+            others[at + BLOCK..at + page].copy_from_slice(&new[BLOCK..]);
+            leaves += 1;
+        }
+        assert!(leaves > 2, "{name}: only {leaves} leaves have new hints");
+        let dir = base.0.join("after");
+        for data in [first, others] {
+            copy(&base.0.join("before"), &dir);
+            std::fs::write(dir.join("data.pax"), data).unwrap();
+            let mut session = open_with(&dir, page).unwrap();
+            let rows = read(&mut session, "SELECT id, id + 1 FROM t")
+                .unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert!(
+                rows.into_iter().eq((1..=5000).map(|id| (id, id + 1))),
+                "{name}"
+            );
+        }
+    }
+}
+
 /// `VACUUM` logs the whole page.
 #[test]
 fn page_with_an_image() {
@@ -297,6 +374,14 @@ fn random_changes(session: &mut SqlSession, rng: &mut Rng) {
              CREATE INDEX ws ON w (s); CREATE INDEX wa ON w (a, c);",
         )
         .unwrap();
+    // So many columns that the directory alone fills most of the first 512 bytes.
+    let more: String = (1..60).map(|no| format!(", c{no} INT")).collect();
+    session
+        .execute_batch(&format!(
+            "CREATE TABLE wide (id BIGINT PRIMARY KEY{more});
+             INSERT INTO wide (id, c59) SELECT g, g FROM generate_series(1, 2000) AS s(g);"
+        ))
+        .unwrap();
     let value = |rng: &mut Rng| match rng.below(5) {
         0 => "NULL".into(),
         // In the slot, on the page and outside of it.
@@ -310,11 +395,13 @@ fn random_changes(session: &mut SqlSession, rng: &mut Rng) {
         // Leaves with an image are repaired in another way.
         if step == 40 {
             session.execute("CHECKPOINT").unwrap();
+            // Of most leaves of `wide`, nothing else changes afterwards.
+            session.db().sweep_all_hints().unwrap();
         }
         session.execute("BEGIN").unwrap();
         for _ in 0..1 + rng.below(4) {
             let id = rng.below(new + 1);
-            let sql = match rng.below(12) {
+            let sql = match rng.below(13) {
                 0..5 => {
                     new += 1;
                     let (a, s) = (rng.below(50), value(rng));
@@ -333,6 +420,7 @@ fn random_changes(session: &mut SqlSession, rng: &mut Rng) {
                     value(rng)
                 ),
                 9 => format!("DELETE FROM t WHERE id % 211 = {id}"),
+                10 => format!("UPDATE wide SET c7 = {id} WHERE id = {id}"),
                 _ => format!("UPDATE w SET a = a + 1, c = NULL WHERE id = {id}"),
             };
             session.execute(&sql).unwrap();
@@ -360,6 +448,7 @@ fn everything(session: &mut SqlSession) -> Vec<String> {
         "SELECT * FROM t ORDER BY id",
         "SELECT id, n FROM t WHERE n >= 0 ORDER BY n, id",
         "SELECT * FROM w ORDER BY id",
+        "SELECT id, c7, c59 FROM wide ORDER BY id",
         "SELECT id, s FROM w WHERE s >= '' ORDER BY s, id",
         "SELECT id, a FROM w WHERE a >= 0 ORDER BY a, id",
     ]

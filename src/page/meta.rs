@@ -15,11 +15,11 @@ pub use crate::types::{ViewRefreshMode, ViewTableBinding};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-pub const FILE_MAGIC: &[u8; 8] = b"PAXDB002";
+pub const FILE_MAGIC: &[u8; 8] = b"PAXDB003";
 /// Historical magics that must fail closed, never be reinterpreted: `format_version` numbers
 /// have been reused across mutually incompatible layouts, so file identity -- not the version
 /// number -- is what distinguishes an older on-disk format from this one.
-const LEGACY_FILE_MAGICS: &[&[u8; 8]] = &[b"PAXDB001"];
+const LEGACY_FILE_MAGICS: &[&[u8; 8]] = &[b"PAXDB001", b"PAXDB002"];
 /// On-disk format version (Format v1: pure relational PAX B+ tree, IEEE-754 total-order
 /// secondary indexes, durable view catalog, and logical Z-set CDC metadata).
 /// Read paths require exact equality in both directions; there is no in-place migration or

@@ -114,10 +114,12 @@ Traditional row stores (`NSM`) suffer on analytical scans because every cache li
 │ PAX Leaf Header (56 B): prev/next leaf, [min_key, max_key), N, occupied,   │
 │   num_columns, overflow_ref_count, heap_lower/upper/dead, max_commit_ts    │
 ├────────────────────────────────────────────────────────────────────────────┤
+│ xmin_hint bitmap (in the first 512 B, which a disk writes as a whole)      │
+├────────────────────────────────────────────────────────────────────────────┤
 │ Column Directory ([ColumnDirEntry; num_columns], 8 B each)                 │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ 16B-Aligned Bitmaps (W = ceil(N/64) u64 words):                            │
-│   occupancy | xmin_hint | xmax_hint | validity_bitmap[nullable cols]       │
+│   occupancy | xmax_hint | validity_bitmap[nullable cols]                   │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ 16B-Aligned Typed Column Arrays (length N):                                │
 │   row_ids [u64; N] | xmin [u64; N] | xmax [u64; N]  (no Z-set weights)     │

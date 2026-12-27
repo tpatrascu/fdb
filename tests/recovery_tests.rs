@@ -1442,11 +1442,17 @@ fn checkpointed_fixture(name: &str, cfg: &DbConfig) -> (std::path::PathBuf, Vec<
 
 /// F-003: version `1` was a real historical on-disk format, so the `format_version` gate alone
 /// cannot distinguish a legacy database from this one -- file identity has to. A page 0 bearing
-/// the historical `"PAXDB001"` magic must fail closed, and because the rejection is decided
+/// a historical magic must fail closed, and because the rejection is decided
 /// before recovery reads the log, the failed open must leave `wal.log` byte-identical rather
 /// than truncating a log it cannot parse.
 #[test]
 fn a_legacy_file_magic_fails_closed_and_leaves_the_wal_byte_identical() {
+    for legacy in [b"PAXDB001", b"PAXDB002"] {
+        legacy_file_magic_fails_closed(legacy);
+    }
+}
+
+fn legacy_file_magic_fails_closed(legacy: &[u8; 8]) {
     use fdb::Error;
     use fdb::page::meta::{FILE_MAGIC, FORMAT_VERSION};
 
@@ -1460,7 +1466,7 @@ fn a_legacy_file_magic_fails_closed_and_leaves_the_wal_byte_identical() {
     // Stamp the legacy identity onto a page whose header and CRC are otherwise genuine, so
     // only the magic can be what rejects it.
     let mut page = original.clone();
-    page[32..40].copy_from_slice(b"PAXDB001");
+    page[32..40].copy_from_slice(legacy);
     page[40..44].copy_from_slice(&1u32.to_le_bytes());
     fdb::page::stamp_page_checksum(&mut page[..cfg.page_size]);
     let header =
@@ -1474,15 +1480,15 @@ fn a_legacy_file_magic_fails_closed_and_leaves_the_wal_byte_identical() {
     };
     match err {
         Error::UnsupportedFileFormat { found, expected } => {
-            assert_eq!(&found, b"PAXDB001");
+            assert_eq!(&found, legacy);
             assert_eq!(expected, FILE_MAGIC);
             assert_ne!(
-                expected, b"PAXDB001",
+                expected, legacy,
                 "the current magic must not be a legacy one"
             );
             let text = err.to_string();
             for expect in [
-                "PAXDB001",
+                std::str::from_utf8(legacy).unwrap(),
                 "incompatible",
                 "no in-place migration",
                 "export",

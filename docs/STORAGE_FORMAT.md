@@ -52,7 +52,7 @@ UPDATE items SET price = 25 WHERE id = 2;
 CHECKPOINT;
 ```
 
-For the dumps of the meta page, the WAL and the CDC log, `ALTER DATABASE SET CDC CAPTURE ALL TABLES`
+For the dumps of the meta page, the PAX leaf, the WAL and the CDC log, `ALTER DATABASE SET CDC CAPTURE ALL TABLES`
 ran before these statements.
 
 ---
@@ -125,7 +125,7 @@ Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts i
 
 | Offset | Size | Field                   | Description |
 |-------:|-----:|-------------------------|-------------|
-| 32     | 8    | `file_magic`            | ASCII `"PAXDB002"` (`50 41 58 44 42 30 30 32`) |
+| 32     | 8    | `file_magic`            | ASCII `"PAXDB003"` (`50 41 58 44 42 30 30 33`) |
 | 40     | 4    | `format_version`        | `1` (see [§9 Format versions](#9-format-versions-and-compatibility)) |
 | 44     | 4    | `page_size`             | Page size in bytes (`8192`, `16384`, `32768`, or `65536`) |
 | 48     | 4    | `next_page_id`          | Total allocated page count (high-water mark) |
@@ -149,27 +149,27 @@ Bytes `132..page_size` are zero-filled.
 Captured with `xxd -l 128 data.pax` after the checkpoint.
 
 ```text
-00000000: 5000 0000 494a 98c3 0000 0000 0000 0000  P...IJ..........
+00000000: 5000 0000 bca3 7f13 0000 0000 0000 0000  P...............
 00000010: 1f00 0000 0000 0000 0100 0000 0000 0000  ................
-00000020: 5041 5844 4230 3032 0100 0000 0020 0000  PAXDB002..... ..
+00000020: 5041 5844 4230 3033 0100 0000 0020 0000  PAXDB003..... ..
 00000030: 0500 0000 0000 0000 0100 0000 0200 0000  ................
 00000040: 1e00 0000 0000 0000 0300 0000 0000 0000  ................
 00000050: 0400 0000 0000 0000 0300 0000 0100 0000  ................
 00000060: 0300 0000 0000 0000 0300 0000 0000 0000  ................
-00000070: 4f0c dd32 fdd4 872e 82fa 0a54 ee54 776c  O..2.......T.Twl
+00000070: 2d29 2a41 13b9 9950 f28d 496c e759 6e98  -)*A...P..Il.Yn.
 ```
 
 | Offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..2` | `50 00` | `page_magic_type` | `0x50` (`'P'`), `PageType::Meta` (`0`) |
 | `2..4` | `00 00` | `flags` | `0` |
-| `4..8` | `49 4a 98 c3` | `checksum` | `0xc3984a49` (verified CRC32C of 8192 B page with `4..8` zeroed) |
+| `4..8` | `bc a3 7f 13` | `checksum` | `0x137fa3bc` (verified CRC32C of 8192 B page with `4..8` zeroed) |
 | `8..12` | `00 00 00 00` | `page_id` | `PageId(0)` |
 | `12..16` | `00 00 00 00` | `table_id` | `TableId(0)` |
 | `16..24` | `1f 00 00 00 00 00 00 00` | `lsn` | `Lsn(31)` (LSN of checkpoint's `PageImage(META)` frame) |
 | `24..28` | `01 00 00 00` | `schema_version` | `1` (`FORMAT_VERSION`) |
 | `28..32` | `00 00 00 00` | `reserved` | `0` |
-| `32..40` | `50 41 58 44 42 30 30 32` | `file_magic` | `"PAXDB002"` |
+| `32..40` | `50 41 58 44 42 30 30 33` | `file_magic` | `"PAXDB003"` |
 | `40..44` | `01 00 00 00` | `format_version` | `1` |
 | `44..48` | `00 20 00 00` | `page_size` | `8192` (`0x2000`) |
 | `48..52` | `05 00 00 00` | `next_page_id` | `5` (pages `0..=4` allocated) |
@@ -183,7 +183,7 @@ Captured with `xxd -l 128 data.pax` after the checkpoint.
 | `92..96` | `01 00 00 00` | `next_view_id` | `1` |
 | `96..104` | `03 00 00 00 00 00 00 00` | `cdc_flushed_commit_ts` | `3` |
 | `104..112` | `03 00 00 00 00 00 00 00` | `committed_head` | `3` |
-| `112..128` | `4f 0c dd 32 fd d4 87 2e 82 fa 0a 54 ee 54 77 6c` | `database_id` | `4f0cdd32fdd4872e82fa0a54ee54776c`, random |
+| `112..128` | `2d 29 2a 41 13 b9 99 50 f2 8d 49 6c e7 59 6e 98` | `database_id` | `2d292a4113b99950f28d496ce7596e98`, random |
 | `128..132` | `00 00 00 00` | `free_pages` | `0` |
 
 ### Catalog Page (`PageId(1)`, `PageType::Catalog`)
@@ -255,8 +255,9 @@ Implemented in [`page/pax_leaf.rs`](../src/page/pax_leaf.rs). Every bitmap and c
 ```mermaid
 flowchart LR
     HDR["0..32\nCommon Header\n(32 B)"] --> PHDR["32..88\nPAX Leaf Header\n(56 B)"]
-    PHDR --> DIR["88..88+8C\nColumn Directory\n+ pad to 16 B"]
-    DIR --> BM["Bitmaps (16 B aligned)\noccupancy, xmin_hint,\nxmax_hint, nullable validities"]
+    PHDR --> HINT["96..96+S\nxmin_hint bitmap\n(16 B aligned)"]
+    HINT --> DIR["96+S..96+S+8C\nColumn Directory\n+ pad to 16 B"]
+    DIR --> BM["Bitmaps (16 B aligned)\noccupancy, xmax_hint,\nnullable validities"]
     BM --> SYS["System Arrays (16 B aligned)\nrow_ids[N], xmin[N], xmax[N]"]
     SYS --> COLS["User Column Arrays\n(16 B aligned)\nends at heap_lower"]
     COLS --> FREE["Free Space\nheap_lower..heap_upper"]
@@ -281,36 +282,49 @@ flowchart LR
 | 76     | 4    | `active_delete_cnt`   | Count of occupied slots with `xmax != 0` (`0` enables all-visible fast path) |
 | 80     | 8    | `max_commit_ts`       | Upper bound on commit timestamps of versions on this page |
 
-### 3.2 Column Directory (offset `88`, `8 * num_columns` bytes)
+### 3.2 Hints and Column Directory
+
+`xmin_committed_hint` begins at offset `96` (`PAX_XMIN_HINT_OFFSET`) and takes
+`S = align_up(ceil(N / 64) * 8, 16)` bytes, like every other bitmap. The column directory follows at
+`96 + S` with `8 * num_columns` bytes. Bytes `88..96` are zero.
+
+**The hints come first so that a disk writes all that they change as a whole.** Hints are set
+without a record in the log. If the power fails while such a leaf is written, recovery does not know
+about it and cannot repair it. Setting hints only changes `checksum`, `max_commit_ts` and this
+bitmap, and the bitmap ends at byte `448` even with the most slots that a page of 64 KB can have. So
+all of it is in the first 512 bytes (`ATOMIC_WRITE_BYTES`), which are either all old or all new after
+a power failure. A compile-time check in [`page/pax_leaf.rs`](../src/page/pax_leaf.rs) keeps it that
+way. Anything else that changes without a record has to fit in there too.
 
 Each `ColumnDirEntry` (8 bytes, `#[repr(C)]`):
 - `value_offset: u32` — 16-byte aligned byte offset from page start to column value array.
 - `validity_bitmap_offset: u32` — 16-byte aligned offset to Arrow validity bitmap (`1 = valid`, `0 = null`), or `0` if `NOT NULL`.
 
-### Annotated Hex Dump: PAX Leaf Header + Column Directory (`data.pax`, Page 2, file offset `0x4000..0x4080`)
+### Annotated Hex Dump: PAX Leaf Header + Column Directory (`data.pax`, Page 2, file offset `0x4000..0x4090`)
 
-Captured with `xxd -s 16384 -l 128 data.pax` from the reference database (`items` table root leaf,
+Captured with `xxd -s 16384 -l 144 data.pax` from the reference database (`items` table root leaf,
 before `VACUUM`):
 
 ```text
-00004000: 5002 0000 9656 7b3c 0200 0000 0100 0000  P....V{<........
-00004010: 1800 0000 0000 0000 0100 0000 0000 0000  ................
+00004000: 5002 0000 a14b 7120 0200 0000 0100 0000  P....Kq ........
+00004010: 1900 0000 0000 0000 0100 0000 0000 0000  ................
 00004020: 0000 0000 0000 0000 0000 0000 0000 0000  ................
 00004030: ffff ffff ffff ffff 3e00 0500 0400 0000  ........>.......
 00004040: 6010 0000 bb1f 0000 0000 0000 0100 0000  `...............
-00004050: 0000 0000 0000 0000 a006 0000 0000 0000  ................
-00004060: a007 0000 0000 0000 800b 0000 b000 0000  ................
-00004070: 800c 0000 c000 0000 0000 0000 0000 0000  ................
+00004050: 0200 0000 0000 0000 0000 0000 0000 0000  ................
+00004060: 0f00 0000 0000 0000 0000 0000 0000 0000  ................
+00004070: a006 0000 0000 0000 a007 0000 0000 0000  ................
+00004080: 800b 0000 b000 0000 800c 0000 c000 0000  ................
 ```
 
 | Page offset | Hex bytes (LE) | Field | Decoded value |
 | ---: | --- | --- | --- |
 | `0..2` | `50 02` | `page_magic_type` | `0x50` (`'P'`), `PageType::PaxLeaf` (`2`) |
 | `2..4` | `00 00` | `flags` | `0` |
-| `4..8` | `96 56 7b 3c` | `checksum` | `0x3c7b5696` (verified CRC32C of 8192 B page with `4..8` zeroed) |
+| `4..8` | `a1 4b 71 20` | `checksum` | `0x20714ba1` (verified CRC32C of 8192 B page with `4..8` zeroed) |
 | `8..12` | `02 00 00 00` | `page_id` | `PageId(2)` |
 | `12..16` | `01 00 00 00` | `table_id` | `TableId(1)` (`items`) |
-| `16..24` | `18 00 00 00 00 00 00 00` | `lsn` | `Lsn(24)` (last WAL mutation: `UPDATE`'s `InsertSlot`) |
+| `16..24` | `19 00 00 00 00 00 00 00` | `lsn` | `Lsn(25)` (last WAL mutation: `UPDATE`'s `InsertSlot`) |
 | `24..28` | `01 00 00 00` | `schema_version` | `1` |
 | `28..32` | `00 00 00 00` | `reserved` | `0` |
 | `32..36` | `00 00 00 00` | `prev_leaf` | `PageId(0)` (none) |
@@ -325,16 +339,19 @@ before `VACUUM`):
 | `68..72` | `bb 1f 00 00` | `heap_upper` | `8123` (`0x1fbb`; `8192 - 8123 = 69 B` used in heap) |
 | `72..76` | `00 00 00 00` | `heap_dead_bytes` | `0` |
 | `76..80` | `01 00 00 00` | `active_delete_cnt` | `1` (superseded slot from `UPDATE`) |
-| `80..88` | `00 00 00 00 00 00 00 00` | `max_commit_ts` | `0` (not yet hint-swept) |
-| `88..96` | `a0 06 00 00 00 00 00 00` | `col_dir[0]` (`id INT32 NOT NULL`) | `value_offset = 1696` (`0x06a0`), `validity_bitmap_offset = 0` |
-| `96..104` | `a0 07 00 00 00 00 00 00` | `col_dir[1]` (`category VARCHAR NOT NULL`) | `value_offset = 1952` (`0x07a0`), `validity_bitmap_offset = 0` |
-| `104..112` | `80 0b 00 00 b0 00 00 00` | `col_dir[2]` (`price INT32 NULL`) | `value_offset = 2944` (`0x0b80`), `validity_bitmap_offset = 176` (`0x00b0`) |
-| `112..120` | `80 0c 00 00 c0 00 00 00` | `col_dir[3]` (`note VARCHAR NULL`) | `value_offset = 3200` (`0x0c80`), `validity_bitmap_offset = 192` (`0x00c0`) |
-| `120..128` | `00 00 00 00 00 00 00 00` | alignment pad | 8 zero bytes aligning `occupancy_bitmap` to `128` (`0x0080`) |
+| `80..88` | `02 00 00 00 00 00 00 00` | `max_commit_ts` | `2` (of the `INSERT`) |
+| `88..96` | `00 00 00 00 00 00 00 00` | alignment pad | 8 zero bytes aligning the hints to `96` (`0x0060`) |
+| `96..104` | `0f 00 00 00 00 00 00 00` | `xmin_committed_hint` | Slots `0..=3`, the rows of the `INSERT`. The one of the `UPDATE` in slot `4` has no hint yet |
+| `104..112` | `00 00 00 00 00 00 00 00` | alignment pad | Stride of a bitmap is `16` |
+| `112..120` | `a0 06 00 00 00 00 00 00` | `col_dir[0]` (`id INT32 NOT NULL`) | `value_offset = 1696` (`0x06a0`), `validity_bitmap_offset = 0` |
+| `120..128` | `a0 07 00 00 00 00 00 00` | `col_dir[1]` (`category VARCHAR NOT NULL`) | `value_offset = 1952` (`0x07a0`), `validity_bitmap_offset = 0` |
+| `128..136` | `80 0b 00 00 b0 00 00 00` | `col_dir[2]` (`price INT32 NULL`) | `value_offset = 2944` (`0x0b80`), `validity_bitmap_offset = 176` (`0x00b0`) |
+| `136..144` | `80 0c 00 00 c0 00 00 00` | `col_dir[3]` (`note VARCHAR NULL`) | `value_offset = 3200` (`0x0c80`), `validity_bitmap_offset = 192` (`0x00c0`) |
 
 Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(62 / 64) = 1`,
 `bitmap_stride = align_up(8, 16) = 16`, `sys_stride = align_up(62 * 8, 16) = 496`):
-- `occupancy_bitmap`: `128..144`, `xmin_committed_hint`: `144..160`, `xmax_committed_hint`: `160..176`
+- `xmin_committed_hint`: `96..112`, column directory: `112..144`
+- `occupancy_bitmap`: `144..160`, `xmax_committed_hint`: `160..176`
 - `price` validity: `176..192`, `note` validity: `192..208`
 - `row_ids`: `208..704`, `xmin`: `704..1200`, `xmax`: `1200..1696`
 - `id`: `1696..1944` (padded to `1952`), `category`: `1952..2944`, `price`: `2944..3192` (padded to `3200`), `note`: `3200..4192` (`heap_lower = 4192`).
@@ -342,8 +359,8 @@ Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(6
 ### 3.3 Bitmaps Section (each 16-byte aligned, `W = ceil(N / 64)` `u64` words; stride = `align_up(W * 8, 16)`)
 
 1. `occupancy_bitmap: [u64; W]` — bit `i` is `1` iff slot `i` holds a row version.
-2. `xmin_committed_hint: [u64; W]` — hint bit: `xmin[i]` is known committed.
-3. `xmax_committed_hint: [u64; W]` — reserved hint bit: `xmax[i]` is known committed (allocated, cleared on mutations, and preserved across compaction/splits; not currently set or read by visibility checks, which use `active_delete_count == 0`).
+2. `xmin_committed_hint: [u64; W]` — hint bit: `xmin[i]` is known committed. It is not next to the others but [before the column directory](#32-hints-and-column-directory).
+3. `xmax_committed_hint: [u64; W]` — reserved hint bit: `xmax[i]` is known committed (allocated, cleared on mutations, and preserved across compaction/splits; not currently set or read by visibility checks, which use `active_delete_count == 0`). If it is ever set without a record in the log, it has to move into the first 512 bytes too.
 4. Per-column Arrow `validity_bitmap: [u64; W]` for every nullable column (`1 = non-null / valid`, `0 = NULL` or unoccupied slot).
 
 ### 3.4 Typed Column Arrays (each 16-byte aligned, length `N`)
@@ -483,7 +500,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
-> **Byte-order note on `WAL_MAGIC`:** Unlike `FILE_MAGIC` (`b"PAXDB002"`) and the CDC/Run byte-array
+> **Byte-order note on `WAL_MAGIC`:** Unlike `FILE_MAGIC` (`b"PAXDB003"`) and the CDC/Run byte-array
 > magics (`b"FDBC"`, `b"CFRM"`, `b"FDBB"`, `b"FDSM"`, `b"FDBR"`), `WAL_MAGIC` is defined as the
 > `u32` constant `0x5741_4C32` and written with `.to_le_bytes()`. In a hex dump, every WAL frame
 > therefore starts with `32 4c 41 57` (`"2LAW"`).
@@ -963,15 +980,15 @@ version other than `1` with `Error::UnsupportedFormatVersion`.
 
 Because `format_version` numbers have been reused across mutually incompatible layouts, file
 identity -- not the version number -- is what separates this format from its predecessors. The
-historical MetaPage magic `"PAXDB001"` is rejected with
+historical MetaPage magics `"PAXDB001"` and `"PAXDB002"` (the hints of a leaf came after its column
+directory, until 2026-12-27) are rejected with
 `Error::UnsupportedFileFormat { found, expected }` instead of being reinterpreted, and the
 historical WAL frame magic `"WAL1"` no longer decodes. There is no migration path: the data must
 be exported with a build that reads that format. Because `MetaPage` identity rejection happens
 before recovery reads or truncates `wal.log`, a failed open leaves both files byte-identical.
 
-Not every change of a layout can be recognized. The records of changed rows and index entries got
-[old bytes](#old-bytes) on 2026-12-27. In a log from before, they look like a damaged tail, which
-recovery cuts off. So run `CHECKPOINT` without open transactions and close the database with the old
-build first. Then the log has none of these records.
+Not every change of a layout can be recognized by itself. The records of changed rows and index
+entries got [old bytes](#old-bytes) on 2026-12-27. In a log from before, they would look like a
+damaged tail. Such a database has the magic `"PAXDB002"`, so it is refused before its log is read.
 
 Recursive checkpoint slots use tags 10 through 13 for candidates, discoveries, independent sides and feedback inputs. Temporal joins reuse both join slots. Frame units use tags 0 for ROWS, 1 for RANGE and 2 for timestamp RANGE with microsecond offsets. Reclamation changes trace content versions while preserving output fingerprints and shared block encodings.

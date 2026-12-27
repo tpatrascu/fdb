@@ -633,7 +633,7 @@ Each of these records therefore also has the [old bytes](STORAGE_FORMAT.md#old-b
 
 This depends on two rules:
 
-- **Every change of a leaf is logged.** It goes through `PageWriteGuard::change` and `log_change`, or through an image of the whole leaf. A change that fails is taken back. The only exceptions are the stored checksum and the hints (`xmin_hint`, `xmax_hint` and `max_commit_ts`). The checksum in the record leaves them out, and the repair clears them.
+- **Every change of a leaf is logged.** It goes through `PageWriteGuard::change` and `log_change`, or through an image of the whole leaf. A change that fails is taken back. The only exceptions are the stored checksum and the hints (`xmin_hint`, `xmax_hint` and `max_commit_ts`). The checksum in the record leaves them out, and the repair clears them. If only these have changed, no record names the leaf. That is why they are all in the [first 512 bytes](STORAGE_FORMAT.md#32-hints-and-column-directory), which a disk writes as a whole.
 - **Replaying a record changes the same bytes as the change itself.** The power can fail during recovery too, and then the leaf also has blocks from there.
 
 Each byte is only logged once for each log. The buffer pool remembers for every frame which ones the log has (`LoggedWords`). If a leaf is evicted, it forgets that, and logs some again.

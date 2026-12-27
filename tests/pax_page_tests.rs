@@ -328,12 +328,81 @@ fn blank_leaf_page(page_size: usize) -> PageBuf {
     page
 }
 
+fn col_dir_offset(page: &PageBuf) -> usize {
+    let dir = PaxLeafRef::new(page).unwrap().col_dir().as_ptr();
+    dir as usize - page.as_ptr() as usize
+}
+
+/// Hints change without a record in the log, so a disk must write all that they change as a whole.
+/// Otherwise a power failure can leave a leaf that nothing can repair.
+#[test]
+fn hints_only_change_what_a_disk_writes_as_a_whole() {
+    use fdb::page::pax_leaf::ATOMIC_WRITE_BYTES;
+
+    assert_eq!(ATOMIC_WRITE_BYTES, 512);
+    let mut slots = Vec::new();
+    for page_size in [8192, 16384, 32768, 65536] {
+        for data_type in [DataType::Bool, DataType::Int32, DataType::VarChar] {
+            for columns in [1, 2, 3, 7, 40, 47, 48, 49, 50, 64, 100, 400, 498, 1000] {
+                let schema = TableSchema {
+                    columns: (0..columns)
+                        .map(|no| ColumnDef::new(format!("c{no}"), data_type, no % 2 == 1))
+                        .collect(),
+                    ..sample_schema()
+                };
+                // Too many columns for a page of this size.
+                let Ok(layout) = PaxLayout::compute(page_size, &schema, 32) else {
+                    continue;
+                };
+                slots.push(layout.slot_capacity);
+                let mut page = PageBuf::new(page_size);
+                page.with_mut(|bytes| {
+                    let none = PageId::NONE;
+                    let (min, max) = (RowId(0), RowId(u64::MAX));
+                    PaxLeafMut::init(
+                        bytes,
+                        PageId(2),
+                        &schema,
+                        &layout,
+                        none,
+                        none,
+                        min,
+                        max,
+                        Lsn(1),
+                    );
+                    stamp_page_checksum(bytes);
+                });
+                let before = page.to_vec();
+                page.with_mut(|bytes| {
+                    let words = vec![u64::MAX; layout.bitmap_words];
+                    PaxLeafMut::open(bytes)
+                        .unwrap()
+                        .apply_xmin_hints(&words, u64::MAX);
+                    stamp_page_checksum(bytes);
+                });
+                let leaf = PaxLeafRef::new(&page).unwrap();
+                assert!(leaf.xmin_hint_bitmap().iter().all(|&word| word == u64::MAX));
+                assert_eq!(leaf.occupied_count(), 0);
+                assert!(leaf.occupancy_bitmap().iter().all(|&word| word == 0));
+                assert_eq!(leaf.col_dir(), layout.col_dir);
+                assert!(
+                    page[ATOMIC_WRITE_BYTES..] == before[ATOMIC_WRITE_BYTES..],
+                    "{columns} columns of {data_type:?} in {page_size} bytes"
+                );
+            }
+        }
+    }
+    // Among them are leaves with nearly the most and with the fewest slots.
+    assert!(slots.iter().any(|&slots| slots > 2600), "{slots:?}");
+    assert!(slots.iter().any(|&slots| slots < 10), "{slots:?}");
+}
+
 #[test]
 fn malformed_pax_structure_is_rejected_before_typed_access() {
     use fdb::Error;
-    use fdb::page::pax_leaf::PAX_COL_DIR_OFFSET;
 
     let valid = blank_leaf_page(8192);
+    let col_dir = col_dir_offset(&valid);
     let corruptions = [
         ("zero capacity", 56, 0u16.to_le_bytes().to_vec()),
         ("oversized capacity", 56, u16::MAX.to_le_bytes().to_vec()),
@@ -344,24 +413,16 @@ fn malformed_pax_structure_is_rejected_before_typed_access() {
         ("heap upper", 68, 0u32.to_le_bytes().to_vec()),
         ("heap upper past page", 68, 8193u32.to_le_bytes().to_vec()),
         ("active deletes", 76, 1u32.to_le_bytes().to_vec()),
-        (
-            "unaligned column",
-            PAX_COL_DIR_OFFSET,
-            129u32.to_le_bytes().to_vec(),
-        ),
-        (
-            "column past page",
-            PAX_COL_DIR_OFFSET,
-            u32::MAX.to_le_bytes().to_vec(),
-        ),
+        ("unaligned column", col_dir, 129u32.to_le_bytes().to_vec()),
+        ("column past page", col_dir, u32::MAX.to_le_bytes().to_vec()),
         (
             "column overlaps system arrays",
-            PAX_COL_DIR_OFFSET,
+            col_dir,
             16u32.to_le_bytes().to_vec(),
         ),
         (
             "validity bitmap",
-            PAX_COL_DIR_OFFSET + 4,
+            col_dir + 4,
             u32::MAX.to_le_bytes().to_vec(),
         ),
     ];
@@ -611,8 +672,6 @@ fn assert_every_schema_aware_op_rejects(page: &PageBuf, case: &str) {
 /// path where `Error::CorruptPage` is required.
 #[test]
 fn undersized_column_extents_report_corrupt_page_instead_of_panicking() {
-    use fdb::page::pax_leaf::PAX_COL_DIR_OFFSET;
-
     const PAGE_SIZE: usize = 8192;
     let (valid, layout) = one_row_leaf_page(PAGE_SIZE);
     // Sanity: the pristine page is accepted and readable, so each case below isolates one
@@ -646,7 +705,7 @@ fn undersized_column_extents_report_corrupt_page_instead_of_panicking() {
     );
     let mut shifted = PageBuf::from_bytes(&valid);
     shifted.with_mut(|bytes| {
-        let at = PAX_COL_DIR_OFFSET + 2 * 8;
+        let at = layout.col_dir_off + 2 * 8;
         bytes[at..at + 4].copy_from_slice(&((price_off + 16) as u32).to_le_bytes());
         stamp_page_checksum(bytes);
     });
@@ -669,7 +728,7 @@ fn undersized_column_extents_report_corrupt_page_instead_of_panicking() {
         bytes[64..68].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         bytes[68..72].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         bytes[72..76].copy_from_slice(&0u32.to_le_bytes()); // heap_dead_bytes
-        let at = PAX_COL_DIR_OFFSET + 4 * 8;
+        let at = layout.col_dir_off + 4 * 8;
         bytes[at..at + 4].copy_from_slice(&(last_off as u32).to_le_bytes());
         stamp_page_checksum(bytes);
     });
@@ -686,7 +745,6 @@ fn undersized_column_extents_report_corrupt_page_instead_of_panicking() {
 #[test]
 fn overlapping_column_arrays_are_rejected_without_a_schema() {
     use fdb::Error;
-    use fdb::page::pax_leaf::PAX_COL_DIR_OFFSET;
 
     let (valid, layout) = one_row_leaf_page(8192);
     // Move `code` (column 3) backwards so it starts inside `price`'s (column 2) array, leaving
@@ -696,7 +754,7 @@ fn overlapping_column_arrays_are_rejected_without_a_schema() {
     assert!(code_off - price_off > layout.bitmap_stride);
     let mut overlapped = PageBuf::from_bytes(&valid);
     overlapped.with_mut(|bytes| {
-        let at = PAX_COL_DIR_OFFSET + 3 * 8;
+        let at = layout.col_dir_off + 3 * 8;
         bytes[at..at + 4].copy_from_slice(&(price_off as u32).to_le_bytes());
         stamp_page_checksum(bytes);
     });

@@ -226,7 +226,7 @@ Reusable streaming k-way heap merge over any mix of in-memory sorted `ExecBatch`
 - **Docs:** [EXECUTION.md](EXECUTION.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### `MetaPage`
-Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGIC = b"PAXDB002"`), `FORMAT_VERSION = 1`, `page_size`, `next_page_id`, `free_list_head`, `free_pages`, `checkpoint_lsn`, `cdc_flushed_commit_ts`, and catalog page pointer. `Database::open` validates `FILE_MAGIC` (rejecting legacy `PAXDB001` with `Error::UnsupportedFileFormat`) and `FORMAT_VERSION` (rejecting mismatches with `Error::UnsupportedFormatVersion`) before reading or truncating `wal.log`.
+Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGIC = b"PAXDB003"`), `FORMAT_VERSION = 1`, `page_size`, `next_page_id`, `free_list_head`, `free_pages`, `checkpoint_lsn`, `cdc_flushed_commit_ts`, and catalog page pointer. `Database::open` validates `FILE_MAGIC` (rejecting legacy `PAXDB001` with `Error::UnsupportedFileFormat`) and `FORMAT_VERSION` (rejecting mismatches with `Error::UnsupportedFormatVersion`) before reading or truncating `wal.log`.
 - **Code:** [src/page/meta.rs](../src/page/meta.rs) (`MetaPageData`, `FILE_MAGIC`, `FORMAT_VERSION`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [OPERATIONS.md](OPERATIONS.md)
 
@@ -264,7 +264,7 @@ Hybrid page layout that groups a horizontal slice of rows (a contiguous `RowId` 
 - **Docs:** [ARCHITECTURE.md](ARCHITECTURE.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### `PaxLeaf` (`PaxLeafRef` / `PaxLeafMut`)
-Read-only (`PaxLeafRef`) and mutable (`PaxLeafMut`) zero-copy views over a `PageType::PaxLeaf` (`2`) page buffer. Each leaf contains a 56-byte leaf header, an 8-byte-per-column directory (`ColumnDirEntry`), 16-byte-aligned bitmaps (`occupancy`, `xmin_hint`, `xmax_hint`, and per-nullable-column Arrow validity bitmaps), 16-byte-aligned `row_ids`/`xmin`/`xmax` and typed user column arrays (1-bit packed `Bool`, fixed scalars, 16B `VarSlot`s), and a downward-growing variable-length heap. `PaxLeaf` pages carry **no** Z-set weight column.
+Read-only (`PaxLeafRef`) and mutable (`PaxLeafMut`) zero-copy views over a `PageType::PaxLeaf` (`2`) page buffer. Each leaf contains a 56-byte leaf header, the `xmin_hint` bitmap, an 8-byte-per-column directory (`ColumnDirEntry`), further 16-byte-aligned bitmaps (`occupancy`, `xmax_hint`, and per-nullable-column Arrow validity bitmaps), 16-byte-aligned `row_ids`/`xmin`/`xmax` and typed user column arrays (1-bit packed `Bool`, fixed scalars, 16B `VarSlot`s), and a downward-growing variable-length heap. `PaxLeaf` pages carry **no** Z-set weight column.
 - **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs) (`PaxLeafRef`, `PaxLeafMut`, `ColumnDirEntry`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 

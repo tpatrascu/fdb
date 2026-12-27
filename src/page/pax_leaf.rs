@@ -21,19 +21,38 @@ use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, ScalarBuffer};
 use crate::error::{Error, Result};
 use crate::page::varlen::{INLINE_MAX_LEN, VarKind, VarSlot, overflow_threshold};
 use crate::page::{
-    PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, Pod, align_up, aligned_slice,
+    MAX_PAGE_SIZE, PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, Pod, align_up, aligned_slice,
     aligned_slice_mut, stamp_page_checksum,
 };
 use crate::types::{ColumnDef, DataType, Lsn, PageId, RowId, TableId, TableSchema, TxnId, Value};
 
 pub const PAX_LEAF_HEADER_OFFSET: usize = PAGE_HEADER_SIZE; // 32
 pub const PAX_LEAF_HEADER_SIZE: usize = 56; // 32..88
-pub const PAX_COL_DIR_OFFSET: usize = PAX_LEAF_HEADER_OFFSET + PAX_LEAF_HEADER_SIZE; // 88
+const PAX_LEAF_HEADER_END: usize = PAX_LEAF_HEADER_OFFSET + PAX_LEAF_HEADER_SIZE; // 88
+/// The `xmin` hints begin here, before the column directory. Hints change without a record in the
+/// log, so recovery cannot repair a leaf of which only some of them have reached the disk. All that
+/// they change (these, `max_commit_ts` and the checksum) must therefore be in the first
+/// [`ATOMIC_WRITE_BYTES`].
+pub const PAX_XMIN_HINT_OFFSET: usize = align_up(PAX_LEAF_HEADER_END, COL_ALIGN); // 96
+/// Every disk writes at least this much as a whole.
+pub const ATOMIC_WRITE_BYTES: usize = 512;
+/// `row_ids`, `xmin` and `xmax` alone take this much for each slot.
+const MIN_SLOT_BYTES: usize = 24;
 pub const MIN_SLOT_CAPACITY: usize = 4;
 pub const DEFAULT_AVG_VARLEN_BUDGET: u32 = 32;
 pub const COL_ALIGN: usize = 16;
 
-/// 8-byte column directory entry stored at `PAX_COL_DIR_OFFSET + col * 8`.
+/// Bytes that each bitmap takes in a leaf with `slots` slots.
+const fn bitmap_stride_of(slots: usize) -> usize {
+    align_up(slots.div_ceil(64) * 8, COL_ALIGN)
+}
+
+// The hints of the largest leaf are written as a whole, and so are those of all others.
+const _: () = assert!(
+    PAX_XMIN_HINT_OFFSET + bitmap_stride_of(MAX_PAGE_SIZE / MIN_SLOT_BYTES) <= ATOMIC_WRITE_BYTES
+);
+
+/// 8-byte column directory entry stored at `PaxLayout::col_dir_off + col * 8`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ColumnDirEntry {
@@ -53,8 +72,9 @@ pub struct PaxLayout {
     pub bitmap_words: usize,
     pub bitmap_stride: usize,
     pub num_columns: usize,
-    pub occupancy_off: usize,
     pub xmin_hint_off: usize,
+    pub col_dir_off: usize,
+    pub occupancy_off: usize,
     pub xmax_hint_off: usize,
     pub col_dir: Vec<ColumnDirEntry>,
     pub row_ids_off: usize,
@@ -74,7 +94,7 @@ impl PaxLayout {
 
         // Strings <= 12B live inline inside the 16-byte Arrow ByteView; reserve budget for > 12B heap strings.
         let varlen_reserve_per_row = varlen_col_count * (avg_varlen_budget as usize);
-        let max_candidate = (page_size / 24).min(u16::MAX as usize);
+        let max_candidate = (page_size / MIN_SLOT_BYTES).min(u16::MAX as usize);
 
         let mut lo = MIN_SLOT_CAPACITY;
         let mut hi = max_candidate;
@@ -121,14 +141,14 @@ impl PaxLayout {
     pub fn try_for_capacity(page_size: usize, schema: &TableSchema, n: usize) -> Self {
         let num_columns = schema.columns.len();
         let bitmap_words = n.div_ceil(64);
-        let bitmap_stride = align_up(bitmap_words * 8, COL_ALIGN);
+        let bitmap_stride = bitmap_stride_of(n);
 
-        let dir_end = PAX_COL_DIR_OFFSET + num_columns * std::mem::size_of::<ColumnDirEntry>();
+        let xmin_hint_off = PAX_XMIN_HINT_OFFSET;
+        let col_dir_off = xmin_hint_off + bitmap_stride;
+        let dir_end = col_dir_off + num_columns * std::mem::size_of::<ColumnDirEntry>();
         let mut cursor = align_up(dir_end, COL_ALIGN);
 
         let occupancy_off = cursor;
-        cursor += bitmap_stride;
-        let xmin_hint_off = cursor;
         cursor += bitmap_stride;
         let xmax_hint_off = cursor;
         cursor += bitmap_stride;
@@ -163,8 +183,9 @@ impl PaxLayout {
             bitmap_words,
             bitmap_stride,
             num_columns,
-            occupancy_off,
             xmin_hint_off,
+            col_dir_off,
+            occupancy_off,
             xmax_hint_off,
             col_dir,
             row_ids_off,
@@ -243,13 +264,12 @@ impl<'a> PaxLeafRef<'a> {
             page_id: hdr.page_id,
             reason: reason.into(),
         };
-        if buf.len() < PAX_COL_DIR_OFFSET || !(buf.as_ptr() as usize).is_multiple_of(COL_ALIGN) {
+        if buf.len() < PAX_LEAF_HEADER_END || !(buf.as_ptr() as usize).is_multiple_of(COL_ALIGN) {
             return Err(corrupt("truncated or unaligned PAX leaf header"));
         }
         let leaf = Self { buf };
         let n = leaf.slot_capacity();
-        let dir_end =
-            PAX_COL_DIR_OFFSET + leaf.num_columns() * std::mem::size_of::<ColumnDirEntry>();
+        let dir_end = leaf.col_dir_end();
         if n == 0
             || leaf.occupied_count() > n
             || leaf.active_delete_count() as usize > leaf.occupied_count()
@@ -260,11 +280,11 @@ impl<'a> PaxLeafRef<'a> {
             ));
         }
         let bitmap_stride = leaf.bitmap_stride();
-        let bitmap_end = leaf.bitmaps_start() + 3 * bitmap_stride;
+        let bitmap_end = leaf.bitmaps_start() + 2 * bitmap_stride;
         if bitmap_end > buf.len() {
             return Err(corrupt("PAX bitmaps exceed page bounds"));
         }
-        // Nullable bitmaps are stored in column order immediately after the hint bitmaps.
+        // Nullable bitmaps are stored in column order immediately after the `xmax` hints.
         let mut nullable_end = bitmap_end;
         for entry in leaf.col_dir() {
             if entry.validity_bitmap_offset != 0 {
@@ -438,7 +458,7 @@ impl<'a> PaxLeafRef<'a> {
 
     #[inline]
     pub fn col_dir(&self) -> &'a [ColumnDirEntry] {
-        aligned_slice(self.buf, PAX_COL_DIR_OFFSET, self.num_columns())
+        aligned_slice(self.buf, self.col_dir_offset(), self.num_columns())
     }
 
     #[inline]
@@ -448,7 +468,7 @@ impl<'a> PaxLeafRef<'a> {
 
     #[inline]
     fn bitmap_stride(&self) -> usize {
-        align_up(self.bitmap_words() * 8, COL_ALIGN)
+        bitmap_stride_of(self.slot_capacity())
     }
 
     #[inline]
@@ -457,11 +477,19 @@ impl<'a> PaxLeafRef<'a> {
     }
 
     #[inline]
+    fn col_dir_offset(&self) -> usize {
+        PAX_XMIN_HINT_OFFSET + self.bitmap_stride()
+    }
+
+    #[inline]
+    fn col_dir_end(&self) -> usize {
+        self.col_dir_offset() + self.num_columns() * std::mem::size_of::<ColumnDirEntry>()
+    }
+
+    /// Where the bitmaps after the column directory begin: occupancy, `xmax` hints and validity.
+    #[inline]
     fn bitmaps_start(&self) -> usize {
-        align_up(
-            PAX_COL_DIR_OFFSET + self.num_columns() * std::mem::size_of::<ColumnDirEntry>(),
-            COL_ALIGN,
-        )
+        align_up(self.col_dir_end(), COL_ALIGN)
     }
 
     #[inline]
@@ -471,7 +499,7 @@ impl<'a> PaxLeafRef<'a> {
             .iter()
             .filter(|e| e.validity_bitmap_offset != 0)
             .count();
-        self.bitmaps_start() + (3 + nullable_count) * self.bitmap_stride()
+        self.bitmaps_start() + (2 + nullable_count) * self.bitmap_stride()
     }
 
     #[inline]
@@ -481,13 +509,12 @@ impl<'a> PaxLeafRef<'a> {
 
     #[inline]
     pub fn xmin_hint_bitmap(&self) -> &'a [u64] {
-        let off = self.bitmaps_start() + self.bitmap_stride();
-        aligned_slice(self.buf, off, self.bitmap_words())
+        aligned_slice(self.buf, PAX_XMIN_HINT_OFFSET, self.bitmap_words())
     }
 
     #[inline]
     pub fn xmax_hint_bitmap(&self) -> &'a [u64] {
-        let off = self.bitmaps_start() + 2 * self.bitmap_stride();
+        let off = self.bitmaps_start() + self.bitmap_stride();
         aligned_slice(self.buf, off, self.bitmap_words())
     }
 
@@ -1478,7 +1505,7 @@ impl<'a> PaxLeafMut<'a> {
         buf[76..80].copy_from_slice(&0u32.to_le_bytes()); // active_delete_cnt
         buf[80..88].copy_from_slice(&0u64.to_le_bytes()); // max_commit_ts
 
-        let dir = aligned_slice_mut::<ColumnDirEntry>(buf, PAX_COL_DIR_OFFSET, layout.num_columns);
+        let dir = aligned_slice_mut::<ColumnDirEntry>(buf, layout.col_dir_off, layout.num_columns);
         dir.copy_from_slice(&layout.col_dir);
 
         Self { buf }
@@ -1566,15 +1593,13 @@ impl<'a> PaxLeafMut<'a> {
     }
 
     fn xmin_hint_bitmap_mut(&mut self) -> &mut [u64] {
-        let stride = self.as_ref().bitmap_stride();
-        let off = self.as_ref().bitmaps_start() + stride;
         let words = self.as_ref().bitmap_words();
-        aligned_slice_mut(self.buf, off, words)
+        aligned_slice_mut(self.buf, PAX_XMIN_HINT_OFFSET, words)
     }
 
     fn xmax_hint_bitmap_mut(&mut self) -> &mut [u64] {
         let stride = self.as_ref().bitmap_stride();
-        let off = self.as_ref().bitmaps_start() + 2 * stride;
+        let off = self.as_ref().bitmaps_start() + stride;
         let words = self.as_ref().bitmap_words();
         aligned_slice_mut(self.buf, off, words)
     }

@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "PAX_COL_DIR_OFFSET",
+        "PaxLayout::col_dir_off, the directory comes after the xmin hints",
+    ),
+    (
         "truncate_to",
         "WalManager::renew, recovery writes a new log",
     ),

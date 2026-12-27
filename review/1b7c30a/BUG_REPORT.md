@@ -4,7 +4,7 @@
 | --- | --- |
 | **Severity** | Medium: after a power failure, a table can be unreadable for good. Its rows are intact, but fdb has no way to repair the leaf. Only some tables are affected |
 | **Found** | 2026-12-27, as the case that the fix for [partly written leaves](../51f530f/BUG_REPORT.md#not-checked) does not cover |
-| **Status** | Open. Reproduced at `1b7c30a` with constructed files, not with a real power failure |
+| **Status** | Fixed on 2026-12-27, see [Fix](#fix). Reproduced at `1b7c30a` with constructed files, not with a real power failure |
 | **Affected** | Disks that only guarantee blocks of 512 bytes: tables with about 48 columns or more, and in pages of 64 KB also tables with one or two. Blocks of 4 KB: only tables with about 500 columns |
 
 ## Summary
@@ -77,6 +77,24 @@ With `-- --ignored --nocapture`, it prints the limits above, which takes about a
 - `compute_page_checksum` in [`page/mod.rs`](../../src/page/mod.rs) covers the hints too. So they have to reach the disk together with the checksum.
 - `PaxLayout::try_for_capacity` in [`pax_leaf.rs`](../../src/page/pax_leaf.rs) puts the hints after the directory of the columns (8 bytes for each) and `occupancy_bitmap`. Nothing keeps them in the first 512 bytes.
 
+## Fix
+
+The fix is the one [proposed below](#proposed-fix), in [`pax_leaf.rs`](../../src/page/pax_leaf.rs). [`docs/STORAGE_FORMAT.md`](../../docs/STORAGE_FORMAT.md#32-hints-and-column-directory) has the new layout. These things were added:
+
+- **The compiler checks that it fits.** If a larger page size or a longer header pushed the hints of any leaf out of the first 512 bytes, fdb would not build.
+- **The magic of `data.pax` is `PAXDB003`.** A database of an older build is refused with `UnsupportedFileFormat`, and its files stay as they are. Otherwise its leaves would have looked damaged. There is no migration.
+- **A leaf with an odd number of columns needs 16 bytes more,** because the directory is now aligned at its beginning too. With an even number, nothing gets larger.
+
+**Tests:**
+
+- `hints_only_change_what_a_disk_writes_as_a_whole` in `tests/pax_page_tests.rs` sets all hints of leaves of 8 to 64 KB with 1 to 1,000 columns of three types. Nothing after byte 511 may change.
+- `only_hints_in_blocks_of_512_bytes` in `tests/torn_page_tests.rs` tears every leaf of a table, for the limits [above](#which-tables), and reads all rows. It fails with the old layout.
+- `random_blocks` there now has a table with 60 columns whose hints are set after the checkpoint. It fails with the old layout too. With the fix, 32 more seeds passed.
+
+`torn_hints.rs` is kept as it was, for `1b7c30a`. With the fix, its test `the_rows_are_intact` fails, because it can no longer damage a leaf. `many_columns_in_the_background` can fail with `no leaf has new hints`, with and without the fix, if the sweeper is done before the test copies the files. That happened in 1 of 12 runs.
+
+**What remains:** a disk that does not even write 512 bytes as a whole. No real power failure was tested.
+
 ## Proposed fix
 
 **Put `xmin_committed_hint` directly after the fixed header,** before the directory of the columns. Everything that a hint changes is then in the first 512 bytes, which a disk writes as a whole. It can only be completely old or completely new, and both are right.
@@ -87,8 +105,6 @@ With `-- --ignored --nocapture`, it prints the limits above, which takes about a
 - **What stays:** the log, recovery, the cost of a commit and the size of a leaf, apart from alignment.
 - **`xmax_committed_hint` can stay where it is,** because nothing sets it. If that changes, it has to move as well. It would not fit into 512 bytes in pages of 64 KB.
 - **The format of `data.pax` changes.** By the [policy of the project](../../AGENTS.md#backwards-compatibility-policy), old files need not be readable.
-
-This is not tried yet.
 
 ### Alternatives
 
