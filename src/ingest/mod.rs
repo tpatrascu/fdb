@@ -54,9 +54,9 @@ pub use crate::error::{ConflictKind, RowConflict};
 use crate::error::{Error, Result};
 use crate::exec::ExecBatch;
 use crate::rights::{RightsStamp, WriteAccess};
-use crate::types::{IndexDef, IndexId, TableId, TableSchema};
+use crate::types::{IndexDef, IndexId, TableId, TableSchema, Value, Weight};
 pub(crate) use apply::ApplyContext;
-use apply::TargetRows;
+use apply::{TargetInput, TargetRows};
 use view::{ResolvedView, ViewTarget};
 
 /// Conflicts that [`Error::IngestConflict`] describes in detail. It counts all of them.
@@ -91,6 +91,7 @@ impl Default for IngestConfig {
 /// created also does if the rights of the creator change, because the view writes with them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestTarget {
+    db_instance_id: u64,
     relation: String,
     schema: SchemaRef,
     /// The table that is written. For a view, the one it reads.
@@ -112,14 +113,33 @@ impl IngestTarget {
         &self.schema
     }
 
+    /// Returns `true` if this target still matches `db`'s current catalog, indexes, views,
+    /// and (when user-scoped) rights.
+    ///
+    /// For a [`SqlSession`](crate::SqlSession) that may switch users or have an open
+    /// transaction, prefer [`SqlSession::is_ingest_target_valid`](crate::SqlSession::is_ingest_target_valid).
+    pub fn is_valid(&self, db: &Database) -> bool {
+        self.check(db, u64::MAX).is_ok()
+    }
+
     /// The user that the target belongs to.
-    fn stamp(&self) -> Option<RightsStamp> {
+    pub(crate) fn stamp(&self) -> Option<RightsStamp> {
         self.view.as_ref()?.user
+    }
+
+    pub(crate) fn is_valid_at(&self, db: &Database, read_ts: u64) -> bool {
+        self.check(db, read_ts).is_ok()
     }
 
     /// The current schema and indexes of the table, if they are still those the target was
     /// resolved with. A transaction that reads the state at `read_ts` gets the indexes for it.
     fn check(&self, db: &Database, read_ts: u64) -> Result<(TableSchema, Vec<IndexDef>)> {
+        if self.db_instance_id != db.instance_id() {
+            return Err(Error::IngestTargetInvalid(format!(
+                "target '{}' belongs to another database instance",
+                self.relation
+            )));
+        }
         if let Some(view) = &self.view {
             view.check(db)?;
         }
@@ -161,6 +181,16 @@ pub struct IngestDelta {
     /// The columns of the target in order, with matching names and types. Rows of a batch
     /// without weights count as `+1`.
     pub rows: ExecBatch,
+}
+
+/// Signed row changes for one target supplied directly as `(row, weight)` slices without
+/// constructing an Arrow `RecordBatch`.
+#[derive(Debug, Clone, Copy)]
+pub struct IngestRowsDelta<'a> {
+    pub target: &'a IngestTarget,
+    /// Each row must have the exact column count and types of `target.schema()`.
+    /// Zero-weight entries are ignored after validation; duplicate rows fold by summing weights.
+    pub rows: &'a [(Vec<Value>, Weight)],
 }
 
 /// Row operations performed by [`OwnedTransaction::apply_zset`].
@@ -211,6 +241,7 @@ impl Database {
             indexes,
         } = resolved.ok_or_else(|| Error::TableNotFound(relation.into()))?;
         Ok(IngestTarget {
+            db_instance_id: self.instance_id(),
             relation: relation.into(),
             schema: columns,
             table_id: table.table_id,
@@ -226,6 +257,7 @@ impl Database {
         let table = self.table_schema(table_id)?;
         let indexes = self.list_indexes(table_id)?;
         Ok(IngestTarget {
+            db_instance_id: self.instance_id(),
             relation: table.name.clone(),
             schema: table.to_arrow_schema(None, false),
             table_id,
@@ -298,6 +330,22 @@ impl OwnedTransaction {
         self.write_statement(|txn| apply::apply(txn, &target_rows(delta), context))
     }
 
+    /// Like [`Self::apply_zset`], taking row slices directly without constructing Arrow batches.
+    pub fn apply_zset_rows(&mut self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts> {
+        let context = ApplyContext::host(self.db());
+        self.apply_zset_rows_with(delta, context)
+    }
+
+    /// The same with the rights of a user.
+    pub(crate) fn apply_zset_rows_with(
+        &mut self,
+        delta: &[IngestRowsDelta<'_>],
+        context: ApplyContext,
+    ) -> Result<IngestCounts> {
+        self.ensure_active()?;
+        self.write_statement(|txn| apply::apply(txn, &target_row_slices(delta), context))
+    }
+
     /// What [`Self::apply_zset_with`] would return, without writing.
     pub(crate) fn check_zset(
         &self,
@@ -307,12 +355,38 @@ impl OwnedTransaction {
         self.ensure_active()?;
         apply::check(self, &target_rows(delta), context)
     }
+
+    /// What [`Self::apply_zset_rows`] would return, without writing.
+    pub fn check_zset_rows(&self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts> {
+        let context = ApplyContext::host(self.db());
+        self.check_zset_rows_with(delta, context)
+    }
+
+    /// The same with the rights of a user.
+    pub(crate) fn check_zset_rows_with(
+        &self,
+        delta: &[IngestRowsDelta<'_>],
+        context: ApplyContext,
+    ) -> Result<IngestCounts> {
+        self.ensure_active()?;
+        apply::check(self, &target_row_slices(delta), context)
+    }
 }
 
 fn target_rows(delta: &[IngestDelta]) -> Vec<TargetRows<'_>> {
     let rows = delta.iter().map(|delta| TargetRows {
         target: &delta.target,
-        batches: std::slice::from_ref(&delta.rows),
+        input: TargetInput::Batches(std::slice::from_ref(&delta.rows)),
     });
     rows.collect()
+}
+
+fn target_row_slices<'a>(delta: &'a [IngestRowsDelta<'a>]) -> Vec<TargetRows<'a>> {
+    delta
+        .iter()
+        .map(|delta| TargetRows {
+            target: delta.target,
+            input: TargetInput::Rows(delta.rows),
+        })
+        .collect()
 }

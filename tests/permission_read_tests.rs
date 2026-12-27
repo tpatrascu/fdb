@@ -1324,3 +1324,233 @@ fn last_original_error_is_cleared_on_every_user_call_and_stream_pull() {
     assert!(vrows.next_batch().unwrap().is_some());
     assert!(s.last_original_error().is_none());
 }
+
+#[test]
+fn get_by_key_and_get_many_by_key_enforce_rights_and_match_select() {
+    let db = TestDb::new("get_by_key_rights");
+    db.sql(EXAMPLE);
+    db.sql(
+        "CREATE TABLE no_pk (a BIGINT, b VARCHAR);
+         INSERT INTO no_pk VALUES (1, 'x');
+         CREATE TABLE i32_pk (k INT PRIMARY KEY, v VARCHAR NOT NULL);
+         INSERT INTO i32_pk VALUES (7, 'seven');
+         CREATE VIEW tasks_v AS SELECT space, id, title FROM tasks;
+         CREATE USER no_pk_col;
+         GRANT SELECT (space, title, done) ON tasks TO no_pk_col;
+         CREATE USER del_only;
+         GRANT DELETE ON tasks TO del_only;
+         GRANT SELECT ON tasks_v TO reports;
+         GRANT SELECT ON no_pk TO reports;
+         GRANT SELECT ON i32_pk TO reports;",
+    );
+
+    // 1. Host lookups: composite PK, missing key, NULL, numeric coercion, errors.
+    let mut host = session(&db, None);
+    assert_eq!(
+        host.get_by_key("tasks", &[int(1), int(1)]).unwrap(),
+        Some(vec![
+            int(1),
+            int(1),
+            text("Paint"),
+            int(50),
+            Value::Bool(false),
+            Value::Bool(false),
+        ])
+    );
+    assert_eq!(host.get_by_key("tasks", &[int(1), int(999)]).unwrap(), None);
+    assert_eq!(
+        host.get_by_key("tasks", &[int(1), Value::Null]).unwrap(),
+        None
+    );
+    // Cross-width numeric coercion: Int64 -> INT32 in range matches, out of range returns None.
+    assert_eq!(
+        host.get_by_key("i32_pk", &[int(7)]).unwrap(),
+        Some(vec![Value::Int32(7), text("seven")])
+    );
+    assert_eq!(host.get_by_key("i32_pk", &[int(i64::MAX)]).unwrap(), None);
+    assert!(matches!(
+        host.get_by_key("tasks", &[int(1)]),
+        Err(Error::SqlPlan(_))
+    ));
+    assert!(matches!(
+        host.get_by_key("tasks", &[text("bad"), int(1)]),
+        Err(Error::SqlExec(_))
+    ));
+    assert!(matches!(
+        host.get_by_key("no_pk", &[int(1)]),
+        Err(Error::SqlPlan(_))
+    ));
+    assert!(matches!(
+        host.get_by_key("missing", &[int(1)]),
+        Err(Error::TableNotFound(_))
+    ));
+
+    // 2. User `reports`: readable columns only, row filter hides archived & other space.
+    let reports = session(&db, Some("reports"));
+    let k_visible = [int(1), int(1)];
+    let k_archived = [int(1), int(2)];
+    let k_other_space = [int(2), int(3)];
+    let k_missing = [int(1), int(999)];
+    let k_null = [int(1), Value::Null];
+
+    let batch = reports
+        .get_many_by_key(
+            "tasks",
+            &[
+                &k_visible,
+                &k_archived,
+                &k_other_space,
+                &k_missing,
+                &k_null,
+                &k_visible,
+            ],
+        )
+        .unwrap();
+    let expected_visible = vec![int(1), int(1), text("Paint"), Value::Bool(false)];
+    assert_eq!(
+        batch,
+        vec![
+            Some(expected_visible.clone()),
+            None,
+            None,
+            None,
+            None,
+            Some(expected_visible.clone()),
+        ]
+    );
+
+    // Compare directly against parameterized SELECT on every probe key.
+    let mut reports_sql = session(&db, Some("reports"));
+    let prepared = reports_sql
+        .prepare("SELECT * FROM tasks WHERE space = $1 AND id = $2")
+        .unwrap();
+    for key in [
+        &k_visible[..],
+        &k_archived[..],
+        &k_other_space[..],
+        &k_missing[..],
+        &k_null[..],
+    ] {
+        let SqlResult::Query { rows, .. } = reports_sql.execute_prepared(&prepared, key).unwrap()
+        else {
+            panic!("expected query result");
+        };
+        assert_eq!(
+            reports.get_by_key("tasks", key).unwrap(),
+            rows.into_iter().next()
+        );
+    }
+
+    // Hidden table fails identically to missing table; DELETE-only table returns AccessDenied;
+    // view returns SqlPlan.
+    assert!(is_missing(
+        &reports
+            .get_by_key("members", &[int(1), text("ana")])
+            .unwrap_err(),
+        "members"
+    ));
+    assert!(is_missing(
+        &reports.get_by_key("nothing", &[int(1)]).unwrap_err(),
+        "nothing"
+    ));
+    let del_only = session(&db, Some("del_only"));
+    assert!(is_denied(
+        &del_only.get_by_key("tasks", &[int(1), int(1)]).unwrap_err()
+    ));
+    assert!(matches!(
+        reports.get_by_key("tasks_v", &[int(1), int(1)]),
+        Err(Error::SqlPlan(_))
+    ));
+
+    // 3. Hidden primary key column MUST return AccessDenied even before checking key arity!
+    let no_pk_col = session(&db, Some("no_pk_col"));
+    assert!(is_denied(
+        &no_pk_col
+            .get_by_key("tasks", &[int(1), int(1)])
+            .unwrap_err()
+    ));
+    assert!(is_denied(
+        &no_pk_col.get_by_key("tasks", &[int(1)]).unwrap_err()
+    ));
+    assert!(is_denied(
+        &no_pk_col.get_many_by_key("tasks", &[]).unwrap_err()
+    ));
+
+    // 4. Explicit transaction visibility and MVCC updates.
+    host.execute("BEGIN").unwrap();
+    host.execute("UPDATE tasks SET title = 'Repaint', done = TRUE WHERE space = 1 AND id = 1")
+        .unwrap();
+    host.execute("INSERT INTO tasks VALUES (1, 10, 'Fresh', 5, FALSE, FALSE)")
+        .unwrap();
+    // Uncommitted writes visible inside the same session (even when switched to `reports`!).
+    host.set_user(Some("reports")).unwrap();
+    assert_eq!(
+        host.get_by_key("tasks", &[int(1), int(1)]).unwrap(),
+        Some(vec![int(1), int(1), text("Repaint"), Value::Bool(true)])
+    );
+    assert_eq!(
+        host.get_by_key("tasks", &[int(1), int(10)]).unwrap(),
+        Some(vec![int(1), int(10), text("Fresh"), Value::Bool(false)])
+    );
+    // Invisible to another session before commit.
+    assert_eq!(
+        reports.get_by_key("tasks", &[int(1), int(10)]).unwrap(),
+        None
+    );
+    host.set_user(None).unwrap();
+    host.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        reports.get_by_key("tasks", &[int(1), int(1)]).unwrap(),
+        Some(expected_visible.clone())
+    );
+
+    // 5. StatementKind::Query, CancelToken, and clearing `last_original_error`.
+    let mut restricted = session(&db, Some("reports"));
+    restricted.set_allowed(&[fdb::StatementKind::Write]);
+    assert!(matches!(
+        restricted.get_by_key("tasks", &[int(1), int(1)]),
+        Err(Error::StatementNotAllowed(fdb::StatementKind::Query))
+    ));
+    restricted.set_allowed(&[fdb::StatementKind::Query]);
+    let cancel = fdb::CancelToken::new();
+    cancel.cancel();
+    restricted.set_cancel_token(Some(cancel));
+    assert!(matches!(
+        restricted.get_by_key("tasks", &[int(1), int(1)]),
+        Err(Error::Cancelled)
+    ));
+    restricted.set_cancel_token(None);
+    // Trigger an error so `last_original_error` is populated, then verify `get_by_key` clears it.
+    let _ = restricted.execute("SELECT * FROM members");
+    assert!(restricted.last_original_error().is_some());
+    assert_eq!(
+        restricted.get_by_key("tasks", &[int(1), int(1)]).unwrap(),
+        Some(expected_visible)
+    );
+    assert!(restricted.last_original_error().is_none());
+
+    // 6. Twin / zero-leakage check: two databases differing ONLY in hidden rows and hidden
+    //    columns must yield identical results for `reports`.
+    let twin = TestDb::new("get_by_key_twin");
+    twin.sql(EXAMPLE);
+    twin.sql(
+        "UPDATE tasks SET price = 999999 WHERE space = 1 AND id = 1;
+         DELETE FROM tasks WHERE space = 2;
+         INSERT INTO tasks VALUES (1, 20, 'HiddenArchived', 1, FALSE, TRUE),
+                                  (2, 3, 'DifferentSecret', 42, TRUE, FALSE);",
+    );
+    let twin_reports = session(&twin, Some("reports"));
+    for key in [
+        &[int(1), int(1)][..],
+        &[int(1), int(2)][..],
+        &[int(1), int(20)][..],
+        &[int(2), int(3)][..],
+        &[int(9), int(9)][..],
+    ] {
+        assert_eq!(
+            reports.get_by_key("tasks", key).unwrap(),
+            twin_reports.get_by_key("tasks", key).unwrap(),
+            "twin mismatch on key {key:?}"
+        );
+    }
+}

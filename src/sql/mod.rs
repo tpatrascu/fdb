@@ -37,11 +37,16 @@ use std::sync::Arc;
 use crate::db::{Database, OwnedTransaction};
 use crate::dbsp::usage::ViewUses;
 use crate::error::{Error, Result};
+use crate::exec::storage::coerce_index_eq_value;
 use crate::exec::{ExecutionStats, stop};
-use crate::ingest::{ApplyContext, IngestCounts, IngestDelta, IngestTarget};
+use crate::index::key::{encode_key_prefix, encode_row_key_prefix, prefix_successor};
+use crate::ingest::{
+    ApplyContext, IngestCounts, IngestDelta, IngestRowsDelta, IngestTarget, RelationId,
+};
 use crate::page::meta::{InMemoryViewOptions, ViewOptions};
 use crate::rights::{
-    Call, Caller, LastOriginalError, NamedUser, Rights, UserErrors, recording_creators,
+    Action, Call, Caller, LastOriginalError, NamedUser, Rights, UserErrors, recording_creators,
+    row_condition,
 };
 pub use crate::sql::binder::StatementKind;
 use crate::sql::binder::{AllowedKinds, BoundStatement};
@@ -49,6 +54,7 @@ pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
+use crate::sql::expr::eval_predicate;
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::statement_plan::{
     NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode,
@@ -846,7 +852,201 @@ impl SqlSession {
         self.returned(opened, Call::ViewReader)
     }
 
-    /// Resolve a permanent table or a view as a target for [`Self::apply_zset`].
+    /// Look up a single row of permanent table `table` by its primary key, enforcing the
+    /// session user's `SELECT` column and row rights without SQL parsing or pipeline setup.
+    ///
+    /// Returns `Ok(Some(row))` with the readable columns of `table` in ascending table column
+    /// order when a matching visible row exists, or `Ok(None)` when no matching row exists or
+    /// the row is hidden by the user's `SELECT` condition. All primary key columns must be
+    /// readable by the session user; otherwise this fails with [`Error::AccessDenied`].
+    pub fn get_by_key(&self, table: &str, key: &[Value]) -> Result<Option<Vec<Value>>> {
+        let mut rows = self.get_many_by_key(table, &[key])?;
+        Ok(rows.pop().flatten())
+    }
+
+    /// Look up multiple rows of permanent table `table` by primary key under a single MVCC
+    /// snapshot (the open transaction if any, or one autocommit read snapshot), returning
+    /// results in the same positional order as `keys`.
+    ///
+    /// Enforces [`StatementKind::Query`], the session's [`CancelToken`], and the active user's
+    /// `SELECT` table, column, and row rights identically to parameterized
+    /// `SELECT <readable columns> FROM <table> WHERE <pk> = $1`, and re-checks the user's
+    /// rights before returning so revoked rows are never exposed.
+    pub fn get_many_by_key(
+        &self,
+        table: &str,
+        keys: &[&[Value]],
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        self.clear_last_original_error();
+        let result = Self::cancellable(self.cancel.as_ref(), || {
+            self.get_many_by_key_inner(table, keys)
+        });
+        self.returned(result, Call::Statement)
+    }
+
+    fn get_many_by_key_inner(
+        &self,
+        table: &str,
+        keys: &[&[Value]],
+    ) -> Result<Vec<Option<Vec<Value>>>> {
+        stop::check()?;
+        self.allowed.check(StatementKind::Query)?;
+        let rights = self.rights()?;
+        let caller_ref = rights.as_ref().map(caller);
+        let caller_stamp = caller_ref.map(|c| c.stamp());
+
+        let (table_id, read_right) = match caller_ref {
+            Some(c) => {
+                let rr = c.read_right(&self.db, table)?;
+                let RelationId::Table(table_id) = rr.relation else {
+                    return Err(Error::SqlPlan(format!(
+                        "'{table}' is not a permanent table"
+                    )));
+                };
+                (table_id, Some(rr))
+            }
+            None => (self.db.table_id(table)?, None),
+        };
+
+        let mut owned_guard = None;
+        let txn: &OwnedTransaction = match &self.active_txn {
+            Some(txn) => {
+                txn.ensure_active()?;
+                txn
+            }
+            None => owned_guard
+                .insert(ReadOnlyGuard::new(self.db.begin_owned_txn()))
+                .txn()
+                .expect("fresh ReadOnlyGuard holds transaction"),
+        };
+
+        let schema = self.db.table_schema(table_id)?;
+        let indexes = self.db.list_indexes_at(table_id, txn.read_ts())?;
+        let pk = indexes
+            .iter()
+            .find(|idx| idx.is_primary)
+            .ok_or_else(|| Error::SqlPlan(format!("table '{table}' has no primary key")))?;
+
+        if let Some(rr) = &read_right
+            && !pk.column_indices.iter().all(|&col| rr.shows_column(col))
+        {
+            return Err(Error::AccessDenied {
+                action: Action::Select.name().into(),
+                relation: Some(table.into()),
+            });
+        }
+
+        let (cond, readable_cols) = match &read_right {
+            Some(rr) => {
+                let col_metas: Vec<ColumnMeta> = schema
+                    .columns
+                    .iter()
+                    .map(|c| ColumnMeta {
+                        name: c.name.clone(),
+                        data_type: c.data_type,
+                        nullable: c.nullable,
+                    })
+                    .collect();
+                let cond = row_condition(rr.right(), &col_metas)?;
+                let readable: Vec<usize> = (0..schema.columns.len())
+                    .filter(|&c| rr.shows_column(c))
+                    .collect();
+                (cond, readable)
+            }
+            None => (None, (0..schema.columns.len()).collect()),
+        };
+
+        let all_readable = readable_cols.len() == schema.columns.len();
+        let (fetch_cols, pk_slots_in_fetch, needs_project) = if cond.is_some() || all_readable {
+            let all: Vec<usize> = (0..schema.columns.len()).collect();
+            (all, pk.column_indices.clone(), !all_readable)
+        } else {
+            let pk_slots = pk
+                .column_indices
+                .iter()
+                .map(|col| {
+                    readable_cols
+                        .binary_search(col)
+                        .expect("primary key column was checked readable")
+                })
+                .collect();
+            (readable_cols.clone(), pk_slots, false)
+        };
+
+        let mut out = Vec::with_capacity(keys.len());
+        let mut coerced = Vec::with_capacity(pk.column_indices.len());
+        for key in keys {
+            stop::check()?;
+            if key.len() != pk.column_indices.len() {
+                return Err(Error::SqlPlan(format!(
+                    "table '{table}' primary key expects {} column(s), got {}",
+                    pk.column_indices.len(),
+                    key.len()
+                )));
+            }
+            coerced.clear();
+            let mut matchable = true;
+            for (val, &col_idx) in key.iter().zip(&pk.column_indices) {
+                match coerce_index_eq_value(val.clone(), schema.columns[col_idx].data_type)? {
+                    Some(v) => {
+                        if matchable {
+                            coerced.push(v);
+                        }
+                    }
+                    None => {
+                        matchable = false;
+                    }
+                }
+            }
+            if !matchable {
+                out.push(None);
+                continue;
+            }
+            let encoded_key = encode_key_prefix(&coerced);
+            let upper = prefix_successor(&encoded_key);
+            let mut found = None;
+            txn.index_scan_range(pk.index_id, &encoded_key, upper.as_deref(), |row_id| {
+                stop::check()?;
+                let row = txn.get_projected(table_id, row_id, Some(&fetch_cols))?;
+                found = row.filter(|row| {
+                    encode_row_key_prefix(&row.values, &pk_slots_in_fetch) == encoded_key
+                });
+                Ok(found.is_none())
+            })?;
+            let Some(row) = found else {
+                out.push(None);
+                continue;
+            };
+            if let Some(cond) = &cond
+                && !eval_predicate(cond, &row.values, &[])?
+            {
+                out.push(None);
+                continue;
+            }
+            let values = if needs_project {
+                readable_cols
+                    .iter()
+                    .map(|&col| row.values[col].clone())
+                    .collect()
+            } else {
+                row.values
+            };
+            out.push(Some(values));
+        }
+
+        if let Some(guard) = owned_guard {
+            guard.finish()?;
+        }
+        if let Some(stamp) = caller_stamp
+            && !self.db.rights().are_unchanged([&stamp])
+        {
+            return Err(Error::RightsChanged("the statement".into()));
+        }
+        Ok(out)
+    }
+
+    /// Resolve a permanent table or a view as a target for [`Self::apply_zset`] or
+    /// [`Self::apply_zset_rows`].
     ///
     /// Without a user, this is [`Database::ingest_target`]. A user needs the `SELECT` right, and
     /// the target has only the columns and rows that it reads. They must include the primary key, or
@@ -873,6 +1073,26 @@ impl SqlSession {
         };
         let target = Self::cancellable(self.cancel.as_ref(), resolve);
         self.returned(target, call.get())
+    }
+
+    /// Returns `true` if `target` is still valid for this session's current database, active
+    /// user (or host), open transaction snapshot (if any), schema, indexes, views, and rights.
+    ///
+    /// Callers caching [`IngestTarget`] across batches can check this cheaply and re-resolve via
+    /// [`Self::ingest_target`] only when it returns `false`.
+    pub fn is_ingest_target_valid(&self, target: &IngestTarget) -> bool {
+        let Ok(rights) = self.rights() else {
+            return false;
+        };
+        let caller_stamp = rights.as_ref().map(|r| caller(r).stamp());
+        if target.stamp() != caller_stamp {
+            return false;
+        }
+        let read_ts = self
+            .active_txn
+            .as_ref()
+            .map_or(u64::MAX, |txn| txn.read_ts());
+        target.is_valid_at(&self.db, read_ts)
     }
 
     /// [`OwnedTransaction::apply_zset`] in the open transaction of the session, or in one of its
@@ -932,6 +1152,56 @@ impl SqlSession {
         }
         let txn = self.db.begin_owned_txn();
         let counts = txn.check_zset(delta, context);
+        txn.finish_readonly()?;
+        counts
+    }
+
+    /// Like [`Self::apply_zset`], taking direct `(row, weight)` slices without constructing
+    /// Arrow `RecordBatch`es.
+    ///
+    /// Enforces the exact same rights, conflict detection, `IngestConfig::max_rows_per_txn`,
+    /// target freshness, and transaction semantics as [`Self::apply_zset`].
+    pub fn apply_zset_rows(&mut self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts> {
+        self.clear_last_original_error();
+        let token = self.cancel.clone();
+        let result = Self::cancellable(token.as_ref(), || {
+            stop::check()?;
+            self.allowed.check(StatementKind::Write)?;
+            self.apply_zset_rows_inner(delta)
+        });
+        self.returned(result, Call::Zset)
+    }
+
+    fn apply_zset_rows_inner(&mut self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts> {
+        let context = self.apply_context()?;
+        if let Some(txn) = &mut self.active_txn {
+            return txn.apply_zset_rows_with(delta, context);
+        }
+        let mut txn = self.db.begin_owned_txn();
+        let counts = txn.apply_zset_rows_with(delta, context)?;
+        txn.commit()?;
+        Ok(counts)
+    }
+
+    /// Like [`Self::check_zset`], taking direct `(row, weight)` slices without constructing
+    /// Arrow `RecordBatch`es.
+    pub fn check_zset_rows(&self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts> {
+        self.clear_last_original_error();
+        let result = Self::cancellable(self.cancel.as_ref(), || {
+            stop::check()?;
+            self.allowed.check(StatementKind::Write)?;
+            self.check_zset_rows_inner(delta)
+        });
+        self.returned(result, Call::Zset)
+    }
+
+    fn check_zset_rows_inner(&self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts> {
+        let context = self.apply_context()?;
+        if let Some(txn) = &self.active_txn {
+            return txn.check_zset_rows_with(delta, context);
+        }
+        let txn = self.db.begin_owned_txn();
+        let counts = txn.check_zset_rows_with(delta, context);
         txn.finish_readonly()?;
         counts
     }

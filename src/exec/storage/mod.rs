@@ -10,8 +10,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 pub use inlj::IndexNestedLoopJoinOp;
-pub(crate) use scan::index_key_bounds;
 pub use scan::{IndexScanSource, KeyRange, PaxMorselSource};
+pub(crate) use scan::{coerce_index_eq_value, index_key_bounds};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};

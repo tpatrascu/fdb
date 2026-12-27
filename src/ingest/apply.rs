@@ -20,8 +20,8 @@ use crate::index::key::{
 };
 use crate::rights::{RightsStamp, WritePolicy};
 use crate::types::{
-    DataType, IndexDef, IndexId, OrdValue, RowId, RowTuple, TableId, TableSchema, Value, Weight,
-    row_bytes, same_values, values_to_tuple,
+    ColumnDef, DataType, IndexDef, IndexId, OrdValue, RowId, RowTuple, TableId, TableSchema, Value,
+    Weight, row_bytes, same_values, values_to_tuple,
 };
 
 /// Input rows converted at a time.
@@ -29,10 +29,16 @@ pub(super) const CHUNK_ROWS: usize = 1024;
 /// Approximate bytes a stored row or key needs in a map besides its own contents.
 pub(super) const ENTRY_BYTES: usize = 64;
 
-/// The changes for one target, which may be split over several batches.
+/// How a delta supplies its weighted rows for one target.
+pub(super) enum TargetInput<'a> {
+    Batches(&'a [ExecBatch]),
+    Rows(&'a [(Vec<Value>, Weight)]),
+}
+
+/// The changes for one target, supplied either as Arrow batches or as direct row slices.
 pub(super) struct TargetRows<'a> {
     pub(super) target: &'a IngestTarget,
-    pub(super) batches: &'a [ExecBatch],
+    pub(super) input: TargetInput<'a>,
 }
 
 /// A folded delta for one table and how it will be written.
@@ -470,7 +476,7 @@ fn fold_input(
     let mut total = 0u64;
     let mut seen = HashSet::new();
     let mut tables = Vec::with_capacity(delta.len());
-    for TargetRows { target, batches } in delta {
+    for TargetRows { target, input } in delta {
         let (schema, indexes) = target.check(db, read_ts)?;
         let relation = target.relation();
         if !seen.insert(target.table_id) {
@@ -483,19 +489,25 @@ fn fold_input(
                 },
             ));
         }
-        for rows in *batches {
-            check_shape(relation, &target.schema, rows)?;
-        }
         let checked = target.view.is_none().then_some(&schema);
-
-        let folded = fold_weighted_rows(
-            batches.iter().flat_map(|rows| input_rows(checked, rows)),
-            |row| {
-                let bytes = ENTRY_BYTES + row_bytes(row.iter().map(|value| &value.0));
-                memory.try_grow(bytes).map(|_| ())
-            },
-            || rejected(relation, "the weights of a row overflow"),
-        )?;
+        let folded = match *input {
+            TargetInput::Batches(batches) => {
+                for rows in batches {
+                    check_shape(relation, &target.schema, rows)?;
+                }
+                fold_weighted_rows(
+                    batches.iter().flat_map(|rows| input_rows(checked, rows)),
+                    |row| {
+                        let bytes = ENTRY_BYTES + row_bytes(row.iter().map(|value| &value.0));
+                        memory.try_grow(bytes).map(|_| ())
+                    },
+                    || rejected(relation, "the weights of a row overflow"),
+                )?
+            }
+            TargetInput::Rows(rows) => {
+                fold_row_slices(relation, &target.schema, checked, rows, memory)?
+            }
+        };
         let mut table = TableDelta {
             relation: relation.into(),
             id: target.table_id,
@@ -579,6 +591,77 @@ fn check_shape(relation: &str, schema: &ArrowSchema, rows: &ExecBatch) -> Result
         return Err(rejected(relation, "a row has no weight"));
     }
     Ok(())
+}
+
+/// Fold and validate direct `(row, weight)` slices without constructing an Arrow `RecordBatch`.
+fn fold_row_slices(
+    relation: &str,
+    target_schema: &ArrowSchema,
+    table_schema: Option<&TableSchema>,
+    rows: &[(Vec<Value>, Weight)],
+    memory: &mut MemoryReservation,
+) -> Result<BTreeMap<RowTuple, Weight>> {
+    let expected_cols = target_schema.fields().len();
+    let shown_cols: Option<Vec<ColumnDef>> = match table_schema {
+        Some(_) => None,
+        None => {
+            let mut cols = Vec::with_capacity(expected_cols);
+            for field in target_schema.fields() {
+                let dt = DataType::from_arrow_type(field.data_type()).ok_or_else(|| {
+                    rejected(
+                        relation,
+                        format!(
+                            "column '{}' has unsupported Arrow type {}",
+                            field.name(),
+                            field.data_type()
+                        ),
+                    )
+                })?;
+                // Views and user-scoped targets validate NOT NULL during `translate()` so hidden
+                // columns map to `AccessDenied` identically to `apply_zset`.
+                cols.push(ColumnDef::new(field.name(), dt, true));
+            }
+            Some(cols)
+        }
+    };
+    let iter = rows.iter().map(|(values, weight)| {
+        stop::check()?;
+        if values.len() != expected_cols {
+            return Err(rejected(
+                relation,
+                format!(
+                    "a row has {} columns, the target has {expected_cols}",
+                    values.len()
+                ),
+            ));
+        }
+        if let Some(schema) = table_schema {
+            schema.validate_row(values)?;
+        } else if let Some(cols) = &shown_cols {
+            for (val, col) in values.iter().zip(cols) {
+                val.validate_for_column(col).map_err(|err| match err {
+                    Error::TypeMismatch {
+                        column,
+                        expected,
+                        actual,
+                    } => rejected(
+                        relation,
+                        format!("column '{column}' expected {expected}, got {actual}"),
+                    ),
+                    other => other,
+                })?;
+            }
+        }
+        Ok((values.iter().cloned().map(OrdValue).collect(), *weight))
+    });
+    fold_weighted_rows(
+        iter,
+        |row| {
+            let bytes = ENTRY_BYTES + row_bytes(row.iter().map(|value| &value.0));
+            memory.try_grow(bytes).map(|_| ())
+        },
+        || rejected(relation, "the weights of a row overflow"),
+    )
 }
 
 /// The rows of a batch with their weights, checked against the columns of `schema` if given.
@@ -717,7 +800,7 @@ pub(super) fn table_delta(
     let rows = ExecBatch::with_weights(batch, weights.into()).unwrap();
     let delta = [TargetRows {
         target: &target,
-        batches: &[rows],
+        input: TargetInput::Batches(&[rows]),
     }];
     fold_input(db, u64::MAX, &delta, memory).unwrap().remove(0)
 }

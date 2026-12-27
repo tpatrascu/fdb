@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::{Field, Schema};
 
-use super::apply::{ApplyContext, TargetRows, apply};
+use super::apply::{ApplyContext, TargetInput, TargetRows, apply};
 use super::frame::{CommitPart, FrameEntry};
 use super::positions::{Position, PositionValue, SUBSCRIPTION_PREFIX};
 use super::retry::{Retry, is_temporary};
@@ -930,7 +930,10 @@ fn write_changes(
         .collect::<Result<Vec<_>>>()?;
     let delta: Vec<_> = targets
         .iter()
-        .map(|(target, batches)| TargetRows { target, batches })
+        .map(|(target, batches)| TargetRows {
+            target,
+            input: TargetInput::Batches(batches),
+        })
         .collect();
     let context = ApplyContext::host(txn.db());
     txn.write_statement(|txn| apply(txn, &delta, context))

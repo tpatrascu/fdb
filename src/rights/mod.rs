@@ -311,7 +311,7 @@ impl Caller<'_> {
         self.read_right(db, name)?.access()
     }
 
-    fn read_right(&self, db: &Database, name: &str) -> Result<ReadRight> {
+    pub(crate) fn read_right(&self, db: &Database, name: &str) -> Result<ReadRight> {
         let relation = db.relation_id(name)?;
         let creator = db.relation_creator(relation);
         match (self.rights).access(self.user, relation, creator, Action::Select) {

@@ -31,7 +31,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Execution telemetry | `RecursionProgress`, `ExecutionProgress`, `RecursiveTelemetry`, `RecursionTermination`, `StageTelemetry`, `StageKey`, `AnalyzeTelemetry` | [exec/telemetry.rs](../crates/fdb-query/src/exec/telemetry.rs) |
 | SQL engine | `SqlSession`, `SqlResult`, `SqlBatchStream`, `PreparedStatement`, `ColumnMeta`, `CancelToken`, `ReadOnlyGuard`, `StatementKind`, `ViewReader`, `ViewRows`, `ViewChange` | [sql/mod.rs](../src/sql/mod.rs), [executor.rs](../src/sql/executor.rs), [statement_plan.rs](../src/sql/statement_plan.rs), [sql/types.rs](../crates/fdb-query/src/sql/types.rs) |
 | Logical CDC | `CdcConfig`, `CdcCaptureMode`, `CdcRecordingScope`, `CdcRetentionOverride`, `CdcEffectiveRetention`, `CdcLog`, `CdcReader`, `CdcBatch`, `CdcEntry`, `CdcDdlEvent`, `CdcSlot`, `CdcViewSnapshot`, `CdcStats`, `ViewCdcStats`, `CdcDegradation`, `DEFAULT_CDC_SEGMENT_SIZE_BYTES`, `DEFAULT_CDC_MAX_RETENTION_BYTES`, `DEFAULT_CDC_WAL_CHUNK_ROWS`, `DEFAULT_CDC_WAL_CHUNK_BYTES`, `MIN_CDC_WAL_CHUNK_BYTES`, `DEFAULT_CDC_MAX_TXN_DELTA_ROWS`, `DEFAULT_CDC_MAX_TXN_DELTA_BYTES`, `MAX_FRAME_PAYLOAD_LEN` | [cdc/mod.rs](../src/cdc/mod.rs), [cdc/log.rs](../src/cdc/log.rs), [cdc/reader.rs](../src/cdc/reader.rs) |
-| Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
+| Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestRowsDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
 | Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState`, `RestrictedScope`, `SlotRights` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs), [rights/scope.rs](../src/rights/scope.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../crates/fdb-query/src/dbsp/zset.rs), [operator.rs](../crates/fdb-query/src/dbsp/operator.rs), [circuit.rs](../crates/fdb-query/src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../crates/fdb-query/src/exec/spill/spine/mod.rs) |
 
@@ -277,6 +277,8 @@ Both `Transaction<'db>` and `OwnedTransaction` expose the same core methods (plu
 | `abort` | `(mut self) -> Result<()>` | Consumes the handle, logs `WalRecord::TxnAbort`, undoes all in-page writes, and deletes newly inserted index entries. |
 | `finish_readonly` | `(mut self) -> Result<()>` *(only on `OwnedTransaction`)* | Removes the transaction from the active set without writing a WAL record. If any rows were written, falls back to normal `abort()`. |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` *(only on `OwnedTransaction`)* | Changes tables by exactly the given Z-set deltas or changes nothing. See [Applying Z-set deltas](#applying-z-set-deltas-ingestmodrs). |
+| `apply_zset_rows` | `(&mut self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts>` *(only on `OwnedTransaction`)* | Like `apply_zset`, accepting direct `(Vec<Value>, Weight)` row slices without building Arrow `RecordBatch`es. |
+| `check_zset_rows` | `(&self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts>` *(only on `OwnedTransaction`)* | Runs all validation and conflict checks of `apply_zset_rows` without writing. |
 
 ### Insert, update, index lookup, and read example
 
@@ -877,8 +879,13 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `set_allowed` | `(&mut self, kinds: &[StatementKind])` | Allows only these [kinds of statements](#allow-only-some-statements) from now on. |
 | `last_original_error` | `(&self) -> Option<Arc<Error>>` | The full error behind the last failing call or stream pull while a user is set. Cleared at the start of every subsequent user call or stream pull so stale errors never leak across calls; left untouched when `user()` is `None`. |
 | `ingest_target` | `(&self, relation: &str) -> Result<IngestTarget>` | Like `Database::ingest_target`, but with a user only for [what it reads](#z-sets-of-a-user). |
+| `is_ingest_target_valid` | `(&self, target: &IngestTarget) -> bool` | Cheap freshness check for a cached `IngestTarget` against this session's database, active user, open transaction snapshot, schema, indexes, views, and rights (see also `IngestTarget::is_valid`). |
 | `apply_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | Like `OwnedTransaction::apply_zset`, in the open transaction or in one of its own. With a user, checks every row. |
 | `check_zset` | `(&mut self, delta: &[IngestDelta]) -> Result<IngestCounts>` | The counts or the error of `apply_zset`, without writing. |
+| `apply_zset_rows` | `(&mut self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts>` | Like `apply_zset`, taking direct `(Vec<Value>, Weight)` slices without constructing Arrow `RecordBatch`es. |
+| `check_zset_rows` | `(&self, delta: &[IngestRowsDelta<'_>]) -> Result<IngestCounts>` | Like `check_zset`, taking direct `(Vec<Value>, Weight)` slices without writing. |
+| `get_by_key` | `(&self, table: &str, key: &[Value]) -> Result<Option<Vec<Value>>>` | Primary-key point lookup on a permanent table enforcing `StatementKind::Query`, cancellation, and the active user's `SELECT` column and row rights without SQL parsing or pipeline setup. |
+| `get_many_by_key` | `(&self, table: &str, keys: &[&[Value]]) -> Result<Vec<Option<Vec<Value>>>>` | Batched primary-key lookups under one MVCC snapshot (the open transaction or a single autocommit snapshot), enforcing the same user rights as `get_by_key`. |
 | `create_in_memory_view_params` | `(&self, name: &str, sql_query: &str, params: &[Value], options: InMemoryViewOptions) -> Result<()>` | Create a parameterized in-memory materialized view (`$1`, `$2`, ...) without formatting parameter values into SQL text. Enforces `StatementKind::Schema`, the session's `CancelToken`, and the active user's `CREATE VIEW` and `SELECT` rights. |
 | `open_view_cdc_reader` | `(&self, view: &str) -> Result<ViewReader>` | The changes of a materialized view after the `position()` of the reader, without its rows. Needs the same rights as the next one. Also for a view [without contents](#follow-a-view-without-contents). |
 | `open_view_cdc_reader_with_snapshot` | `(&self, view: &str) -> Result<(ViewReader, ViewRows)>` | The rows of a materialized view and all later changes, with a user only as long as it [reads the same as the creator](#follow-a-view-with-the-rights-of-a-user). |
@@ -931,8 +938,8 @@ session.set_allowed(&[StatementKind::Query, StatementKind::Write, StatementKind:
 
 | `StatementKind` | Statements |
 | --- | --- |
-| `Query` | `SELECT`, `VALUES`, also `open_view_cdc_reader` and `open_view_cdc_reader_with_snapshot` |
-| `Write` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, also `apply_zset` and `check_zset` |
+| `Query` | `SELECT`, `VALUES`, `get_by_key`, `get_many_by_key`, also `open_view_cdc_reader` and `open_view_cdc_reader_with_snapshot` |
+| `Write` | `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, also `apply_zset`, `check_zset`, `apply_zset_rows`, and `check_zset_rows` |
 | `Transaction` | `BEGIN`, `COMMIT`, `ROLLBACK` |
 | `Show` | `SHOW`, `DESCRIBE` |
 | `Schema` | `CREATE`, `ALTER TABLE` and `DROP` for tables, views, indexes and triggers, also `CREATE TABLE ... AS`, `SELECT ... INTO`, and `create_in_memory_view_params` |

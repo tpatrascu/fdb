@@ -1223,3 +1223,251 @@ fn random_deltas_agree_with_a_model_that_checks_each_row() {
     assert!(total[0] * 8 > all && total[1] * 8 > all, "{total:?}");
     assert!(total[2] * 40 > all && total[3] * 200 > all, "{total:?}");
 }
+
+#[test]
+fn zset_rows_and_ingest_target_is_valid_match_arrow_zset() {
+    let db = TestDb::new("zset_rows_and_validity");
+    db.sql(EXAMPLE);
+    db.sql(
+        "CREATE TABLE kv (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, code BIGINT);
+         CREATE UNIQUE INDEX kv_code ON kv (code);
+         INSERT INTO kv VALUES (1, 'one', 10), (2, 'two', 20);
+         CREATE USER other_user;
+         CREATE VIEW tasks_v AS SELECT space, id, title, done FROM tasks WHERE space = 1;
+         GRANT SELECT, UPDATE (done) ON tasks_v TO reports;",
+    );
+
+    // 1. `IngestTarget::is_valid` and `SqlSession::is_ingest_target_valid` across DBs,
+    //    users, unrelated rights, own rights, schema changes, and indexes.
+    let other_db = TestDb::new("zset_rows_other_db");
+    other_db.sql(EXAMPLE);
+    other_db.sql(
+        "CREATE TABLE kv (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, code BIGINT);
+         CREATE UNIQUE INDEX kv_code ON kv (code);",
+    );
+
+    let host_kv = db.ingest_target("kv").unwrap();
+    assert!(host_kv.is_valid(&db));
+    assert!(!host_kv.is_valid(&other_db));
+
+    let mut host_s = session(&db, None);
+    assert!(host_s.is_ingest_target_valid(&host_kv));
+
+    let mut rep_s = session(&db, Some("reports"));
+    let rep_tasks = rep_s.ingest_target("tasks").unwrap();
+    assert!(rep_tasks.is_valid(&db));
+    assert!(!rep_tasks.is_valid(&other_db));
+    assert!(rep_s.is_ingest_target_valid(&rep_tasks));
+    // Host target is rejected for a user session, and user target is rejected for host/other user.
+    assert!(!rep_s.is_ingest_target_valid(&host_kv));
+    assert!(!host_s.is_ingest_target_valid(&rep_tasks));
+    let tasks_app_s = session(&db, Some("tasks_app"));
+    assert!(!tasks_app_s.is_ingest_target_valid(&rep_tasks));
+
+    // Changing another user's rights keeps `reports`'s target valid.
+    db.sql("GRANT SELECT ON kv TO other_user");
+    assert!(rep_tasks.is_valid(&db));
+    assert!(rep_s.is_ingest_target_valid(&rep_tasks));
+
+    // Changing `reports`'s own rights invalidates `rep_tasks`.
+    db.sql("GRANT SELECT ON kv TO reports");
+    assert!(!rep_tasks.is_valid(&db));
+    assert!(!rep_s.is_ingest_target_valid(&rep_tasks));
+    let rep_tasks = rep_s.ingest_target("tasks").unwrap();
+    assert!(rep_s.is_ingest_target_valid(&rep_tasks));
+
+    // 2. Host `OwnedTransaction::{check_zset_rows, apply_zset_rows}`: insert, update, delete,
+    //    canceling duplicates (net 0), zero-weight entries, unique conflict, type/arity errors.
+    let host_rows = vec![
+        // Update id=1 in place
+        (vec![int(1), text("one"), int(10)], -1),
+        (vec![int(1), text("ONE"), int(10)], 1),
+        // Delete id=2
+        (vec![int(2), text("two"), int(20)], -1),
+        // Insert id=3
+        (vec![int(3), text("three"), int(30)], 1),
+        // Duplicate insert+retract that cancel to weight 0
+        (vec![int(99), text("cancel"), int(99)], 1),
+        (vec![int(99), text("cancel"), int(99)], -1),
+        // Explicit zero weight row (still validated!)
+        (vec![int(100), text("zero"), Value::Null], 0),
+    ];
+    let mut txn = db.begin_owned_txn();
+    let checked = txn
+        .check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &host_rows,
+        }])
+        .unwrap();
+    assert_eq!(checked, counts(1, 1, 1));
+    let applied = txn
+        .apply_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &host_rows,
+        }])
+        .unwrap();
+    assert_eq!(applied, counts(1, 1, 1));
+    txn.commit().unwrap();
+    assert_eq!(
+        query(&db, "SELECT id, name, code FROM kv ORDER BY id"),
+        vec![
+            vec![int(1), text("ONE"), int(10)],
+            vec![int(3), text("three"), int(30)],
+        ]
+    );
+
+    // Unique conflict matches `apply_zset`:
+    let conflict_rows = [(vec![int(4), text("dup"), int(30)], 1)];
+    let arrow_err = host_s
+        .check_zset(&[delta_for(&host_kv, &conflict_rows)])
+        .unwrap_err();
+    let slice_err = host_s
+        .check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &conflict_rows,
+        }])
+        .unwrap_err();
+    assert_eq!(format!("{arrow_err:?}"), format!("{slice_err:?}"));
+
+    // Validation errors on host table: wrong column count, NOT NULL, wrong type.
+    assert!(matches!(
+        host_s.check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &[(vec![int(5), text("short")], 1)],
+        }]),
+        Err(Error::IngestRejected { .. })
+    ));
+    assert!(matches!(
+        host_s.check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &[(vec![int(5), Value::Null, int(50)], 1)],
+        }]),
+        Err(Error::NotNullViolation { column }) if column == "name"
+    ));
+    assert!(matches!(
+        host_s.check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &[(vec![int(5), int(123), int(50)], 1)],
+        }]),
+        Err(Error::TypeMismatch { column, .. }) if column == "name"
+    ));
+
+    // 3. User `SqlSession::{check_zset_rows, apply_zset_rows}`: identical rights & errors.
+    let paint_false = task(1, 1, "Paint", false);
+    let paint_true = task(1, 1, "Paint", true);
+    let ok_delta = [(paint_false.clone(), -1), (paint_true.clone(), 1)];
+    let rep_checked = rep_s
+        .check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &rep_tasks,
+            rows: &ok_delta,
+        }])
+        .unwrap();
+    assert_eq!(rep_checked, counts(0, 1, 0));
+    let rep_applied = rep_s
+        .apply_zset_rows(&[fdb::IngestRowsDelta {
+            target: &rep_tasks,
+            rows: &ok_delta,
+        }])
+        .unwrap();
+    assert_eq!(rep_applied, counts(0, 1, 0));
+    // Hidden column `price` is preserved.
+    assert_eq!(
+        query(&db, "SELECT price, done FROM tasks WHERE id = 1"),
+        vec![vec![int(50), Value::Bool(true)]]
+    );
+
+    // Denied actions, hidden rows, NOT NULL on shown column, wrong type, wrong width.
+    let denied_update = [(paint_true.clone(), -1), (task(1, 1, "Other", true), 1)];
+    assert_denied(
+        rep_s.apply_zset_rows(&[fdb::IngestRowsDelta {
+            target: &rep_tasks,
+            rows: &denied_update,
+        }]),
+        "UPDATE",
+        "tasks",
+    );
+    let hidden_edit = [
+        (task(2, 3, "Gift", false), -1),
+        (task(2, 3, "Gift", true), 1),
+    ];
+    let hidden_arrow = rep_s
+        .check_zset(&[delta_for(&rep_tasks, &hidden_edit)])
+        .unwrap_err();
+    let hidden_rows = rep_s
+        .check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &rep_tasks,
+            rows: &hidden_edit,
+        }])
+        .unwrap_err();
+    assert_eq!(format!("{hidden_arrow:?}"), format!("{hidden_rows:?}"));
+    // Wrong column type on user target returns sanitized IngestRejected (not Withheld).
+    assert!(matches!(
+        rep_s.check_zset_rows(&[fdb::IngestRowsDelta {
+            target: &rep_tasks,
+            rows: &[(vec![int(1), int(1), int(999), Value::Bool(true)], 1)],
+        }]),
+        Err(Error::IngestRejected { relation, .. }) if relation == "tasks"
+    ));
+
+    // View target works through `apply_zset_rows`.
+    let rep_view = rep_s.ingest_target("tasks_v").unwrap();
+    let back_delta = [(paint_true, -1), (paint_false, 1)];
+    assert_eq!(
+        rep_s
+            .apply_zset_rows(&[fdb::IngestRowsDelta {
+                target: &rep_view,
+                rows: &back_delta,
+            }])
+            .unwrap(),
+        counts(0, 1, 0)
+    );
+
+    // 4. Schema/index changes invalidate cached target; `is_ingest_target_valid` reports false.
+    db.sql("CREATE INDEX kv_name ON kv (name)");
+    assert!(!host_kv.is_valid(&db));
+    assert!(!host_s.is_ingest_target_valid(&host_kv));
+    assert!(matches!(
+        host_s.apply_zset_rows(&[fdb::IngestRowsDelta {
+            target: &host_kv,
+            rows: &[],
+        }]),
+        Err(Error::IngestTargetInvalid(_))
+    ));
+
+    // 5. `StatementKind::Write`, `CancelToken`, and `last_original_error` clearing.
+    rep_s.set_allowed(&[fdb::StatementKind::Query]);
+    assert!(matches!(
+        rep_s.apply_zset_rows(&[]),
+        Err(Error::StatementNotAllowed(fdb::StatementKind::Write))
+    ));
+    assert!(matches!(
+        rep_s.check_zset_rows(&[]),
+        Err(Error::StatementNotAllowed(fdb::StatementKind::Write))
+    ));
+    rep_s.set_allowed(&[fdb::StatementKind::Write]);
+    let _ = rep_s.execute("SELECT * FROM members");
+    assert!(rep_s.last_original_error().is_some());
+    rep_s.check_zset_rows(&[]).unwrap();
+    assert!(rep_s.last_original_error().is_none());
+
+    // 6. `IngestConfig::max_rows_per_txn` is enforced identically.
+    let limited = TestDb::with_config(
+        "zset_rows_limit",
+        fdb::DbConfig {
+            ingest: fdb::IngestConfig {
+                max_rows_per_txn: 2,
+            },
+            ..Default::default()
+        },
+    );
+    limited.sql("CREATE TABLE lim (id BIGINT PRIMARY KEY)");
+    let lim_target = limited.ingest_target("lim").unwrap();
+    let mut lim_s = session(&limited, None);
+    assert!(matches!(
+        lim_s.apply_zset_rows(&[fdb::IngestRowsDelta {
+            target: &lim_target,
+            rows: &[(vec![int(1)], 1), (vec![int(2)], 1), (vec![int(3)], 1)],
+        }]),
+        Err(Error::IngestRejected { .. })
+    ));
+}

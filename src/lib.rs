@@ -80,10 +80,11 @@ pub use exec::{
 };
 pub use ingest::{
     AbandonedSlot, ConflictKind, DatabaseSource, Frame, FrameDecoder, IngestConfig, IngestCounts,
-    IngestDelta, IngestPosition, IngestStream, IngestStreamInfo, IngestTarget, OnDrop, PushOutcome,
-    ReplicationScope, ReplicationSource, RowConflict, SnapshotEvent, SourceEvent, SourceIdentity,
-    SourceSlotState, StepOutcome, Subscription, SubscriptionActivity, SubscriptionEntry,
-    SubscriptionOptions, SubscriptionState, SubscriptionStatus, SubscriptionWorker,
+    IngestDelta, IngestPosition, IngestRowsDelta, IngestStream, IngestStreamInfo, IngestTarget,
+    OnDrop, PushOutcome, ReplicationScope, ReplicationSource, RowConflict, SnapshotEvent,
+    SourceEvent, SourceIdentity, SourceSlotState, StepOutcome, Subscription, SubscriptionActivity,
+    SubscriptionEntry, SubscriptionOptions, SubscriptionState, SubscriptionStatus,
+    SubscriptionWorker,
 };
 pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStats};
 pub use page::DEFAULT_PAGE_SIZE;

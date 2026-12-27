@@ -350,7 +350,10 @@ type ColumnStatsCache = Mutex<
 pub struct Database {
     // Dropped first so the background sweeper thread exits before storage handles close.
     hint_sweeper: HintSweeper,
+    /// Persisted database identifier (copied if the directory is copied).
     database_id: DatabaseId,
+    /// Process-unique identifier for this opened `Database` instance.
+    instance_id: u64,
     dir: PathBuf,
     config: DbConfig,
     disk: Arc<DiskManager>,
@@ -955,9 +958,11 @@ impl Database {
             published_frontier_cv: Arc::clone(&published_frontier_cv),
         });
         let view_ttl = Arc::new(ViewTtlSweeper::new(Arc::clone(&view_dropper)));
+        static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
         let db = Self {
             hint_sweeper,
             database_id: meta.database_id,
+            instance_id: NEXT_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             dir,
             config,
             disk,
@@ -1081,6 +1086,10 @@ impl Database {
     /// The random ID that this database got when it was created. A copy of its files has the same.
     pub fn database_id(&self) -> DatabaseId {
         self.database_id
+    }
+
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     pub fn memory_manager(&self) -> &Arc<MemoryManager> {
