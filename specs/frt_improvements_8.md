@@ -1,6 +1,6 @@
 # Improvements for FRT, part 8: `LIMIT` views, the log of index builds, and tests with real failures
 
-**Status:** proposed on 2026-12-28. Only the defect in [FI-48](#fi-48-fuzz-everything-that-decodes-bytes) is fixed. The numbers continue those of [part 7](frt_improvements_7.md).
+**Status:** proposed on 2026-12-28. Only the defect in [FI-48](#fi-48-fuzz-everything-that-decodes-bytes) is fixed. The numbers continue those of [part 7](frt_improvements_7.md). Corrected on the same day after reading the code for the [implementation plan](../plans/frt_improvements_8_plan.md), mainly FI-45, FI-46 and FI-49.
 **Based on:** fdb `ceda72d`, plus trials with a changed copy of it ([appendix A](#appendix-a-trials)). Nothing in this repository has been changed for them.
 
 With part 7, everything that was planned is implemented. This part has what earlier parts put off or only noticed, now measured and with a proposal for each.
@@ -39,32 +39,44 @@ The queries themselves take about 30 ms for the whole table and 17 ms for one li
 
 - **State.** The rows up to a *boundary*, which is a key in the order of the spine (order key, then the whole row), and whether these are all rows. The rule is: **every row of the input up to the boundary is in the state.** Start with 1,000 spare rows, about 80 KB for the rows above. `live-view-bench` should decide the number.
 - **Changes** after the boundary are dropped. Changes before it are applied. If the state gets larger than twice its normal size, cut it and move the boundary back.
-- **Creating.** While the table is read, keep only the smallest keys. Memory then depends on the limit and not on the table.
-- **Refilling.** If fewer rows are left than `OFFSET + LIMIT` and the boundary is not the end, read the rows after the boundary. This can use the path that fills new views, `bootstrap_view_circuit`, including its choice of an index. Compare encoded keys, not SQL values, so that `NULL`, `NaN` and equal rows are ordered as in the spine.
-- **In a commit** the refill reads the state before that commit, and then applies the changes of the commit to the new rows too, also those after the old boundary. It counts toward `limit_step_ms`.
-- **Refill early.** Once half of the spare rows are gone, let a background thread read the next ones without a lock. Meanwhile, the operator remembers changes after the boundary and applies them at the end. A commit then only has to wait if it removes more than the other half.
+- **Creating.** Read the first rows with the query engine, with the same `ORDER BY` and a limit. Memory then depends on the limit and not on the table. The path that fills views today, `bootstrap_view_circuit`, is too slow for this, because it uses one thread and fetches indexed rows one at a time:
 
-**Which views.** Only those where nothing but a scan, filters and expressions over one table is below the `LIMIT`, and whose sort keys call no native function. The view must be in memory or `REFRESH SYNC`. All others stay as they are:
+  | Reading | Path that fills views | Query engine, 1,020 rows |
+  | --- | --- | --- |
+  | The whole table | 102 ms | 24 to 27 ms |
+  | One list | 76 ms | 14 ms |
+
+- **Equal sort values.** The engine does not order rows with the same sort value, so some of the last ones can be missing. Read one row more than needed, and drop all rows with the last sort value. If too few are left, read with the slower path, which compares the encoded keys of the spine.
+- **Refilling.** If fewer rows are left than `OFFSET + LIMIT` and the boundary is not the end, read the first rows again *from the start*, and replace the state. Reading only the rows after the boundary would save nothing, because the table is read completely either way. It would also need the boundary as a condition in SQL, with the right order for `NULL`, `NaN` and equal rows.
+- **In a commit** the refill reads the state before that commit, with as many rows more as the commit deletes, and then applies its changes. So one refill is always enough. Its result is kept if the commit has to prepare its views again, and is dropped if the commit fails.
+- **Refill early.** Once half of the spare rows are gone, the commit that caused it reads new ones after it has released its locks. Meanwhile, the operator remembers all changes and applies them at the end. A commit then only has to refill while it holds its locks if it removes more than the other half. A background thread cannot do this, because it must not hold the `Database`, which the query engine needs.
+
+**Which views.** Only those where nothing but a scan, filters and expressions over one table is below the `LIMIT`, and whose sort keys call no native function. The view must be `REFRESH SYNC`, in memory or stored. All others stay as they are:
 
 - **Joins, groups and other views as a source:** a refill would have to compute the whole input again.
+- **Views without a database,** as in [local.rs](../crates/fdb-query/src/local.rs): they have no table that could be read again.
 - **`REFRESH ASYNC`:** the view may be behind, and `VACUUM` may have removed the version of the table that it would need.
 
-**Restoring a stored view.** Its checkpoint has the boundary too. If a refill becomes necessary while `open` replays later commits, the tables are already newer than the view. Fill the view again from its table then, as for a [view with another layout](../plans/frt_improvements_7_results.md#p3-filters-from-join-keys-fi-43). That is fast now.
+**Restoring a stored view.** Its checkpoint only needs to say whether the state has all rows. If not, the largest key in it is a correct boundary. If a refill becomes necessary while `open` replays later commits, the tables are already newer than the view. Fill the view again from its table then, as for a [view with another layout](../plans/frt_improvements_7_results.md#p3-filters-from-join-keys-fi-43), and also the views that read from it. Their subscribers have to start anew.
 
-**To check first.** Whether an operator can read the table while a commit is prepared without waiting for a lock that the commit holds. Filling a new view does it at another point.
+**The same happens while a view is created:** after the first fill, it applies the commits that came meanwhile, and the table is newer then too. Start again with a new snapshot, and after two attempts fill the view while commits wait.
+
+**Checked by reading the code:** an operator can read the table while a commit is prepared. The commit holds its view's `fallback_lock` until it is published, so no other commit that concerns the view comes in between, and reading a table needs none of the locks that the commit holds. It has to read at `latest_commit_ts()`. `published_view_frontier()` can still lack the last commit.
 
 **Risks.**
 
-- A commit that deletes most of the window has to read the table, 30 ms or more without a suitable index. That is once per 1,000 deleted rows at most, but it can exceed a tight `limit_step_ms`, and the view is then evicted. Today such a view cannot exist at all.
-- An app could provoke refills. `limit_step_ms` limits each one, and `DatabaseStats` should count them.
+- **A commit that deletes more rows than are spare has to read the table while it holds its locks.** That takes about 25 ms for a million rows, and by estimate ten times as long for 10 million. FRT allows 50 ms for all live queries of an app, so the view would then be evicted. More spare rows make this less likely. Today such a view cannot exist at all.
+- `limit_step_ms` only counts the CPU time of the thread that commits, not that of the other workers of a refill.
+- An app could provoke refills. `DatabaseStats` should count them, so that the host can see it.
 
 **Done when**
 
 - the first view in the table can be created in memory with 10 million rows, needs less than 1 MiB, and takes at most twice as long to create as its query;
 - the view of one list is created in less than 40 ms;
-- random inserts, updates and deletes, with equal keys, `NULL`, `NaN`, several copies of a row, `OFFSET`, and spare rows between 0 and 3, give the same rows as the query after every commit. Some run with concurrent writers, some while a background refill is running;
+- random inserts, updates and deletes, with equal keys, `NULL`, `NaN`, several copies of a row, `OFFSET`, and spare rows between 0 and 3, give the same rows as the query after every commit. Some run with concurrent writers, some while a refill after a commit is running;
 - a failed commit during a refill changes nothing;
-- a stored view gives the same rows after a crash at any point of a refill, and after a reopen that has to refill;
+- 5,000 single deletions from the start of the window cause no refill while a commit holds its locks;
+- a stored view gives the same rows after a crash at any point of a refill, and after a reopen that has to refill. A new view does too if 3,000 rows are deleted while it is being created;
 - commits next to a `LIMIT` view are not slower than today in the `limit` part of `live-view-bench`.
 
 ### FI-46: Start a new log during an index build
@@ -75,12 +87,17 @@ A device with little space can fail because of this although the index itself wo
 
 **Proposal.** Store in the catalog what only the log knows today. The catalog already has something very similar: a `PendingDropEntry` has the root page of a dropped index, and `open` frees the whole tree.
 
-- When a checkpoint begins while indexes are being built or were abandoned, the catalog page that it writes gets a `PendingDropEntry` of kind `Index` for each, with the root page at that time.
-- `keeps_log` then no longer asks for unfinished builds.
-- **After a crash,** the entry is still there, so `open` frees the tree like that of a dropped index. Recovery already keeps the trees of such entries intact and applies later changes to them.
+- **Every catalog page** that is written while indexes are being built or were abandoned gets a `PendingDropEntry` of kind `Index` for each, with the root page at that time. The checkpoint alone is not enough, because every DDL statement writes the whole catalog and would remove the entries again.
+- `keeps_log` then no longer asks for unfinished builds. **One case remains:** if a page could not be replaced after its split was logged (`structure_failed`), only the log has it, and the checkpoint must keep the log.
+- **After a crash,** the entry is still there, so `open` frees the tree like that of a dropped index. Recovery keeps the trees of such entries intact and applies the page images of later splits. It skips `IndexInsert` and `IndexDelete`, which is enough, because only the tree above the leaves has to be right.
 - **When the index is finished,** the same catalog page removes the entry and adds the index, so there is no moment with both or neither.
-- **While fdb runs,** `reclaim_ready_pending_drops_locked` must not touch an index that is still being built. This needs a mark in memory, not in the file.
-- `AbandonedBuild` can become an ordinary pending drop. That would remove `unfinished_index_builds` and `free_abandoned_index_builds`.
+- **While fdb runs,** `reclaim_ready_pending_drops_locked` must not touch an index that is still being built. So the entries are only added to the page, and not to the list of pending drops in memory.
+
+**Abandoned builds** cannot become ordinary pending drops. Those are freed in one go while all commits wait, and an abandoned index is freed in batches to avoid that. But today a batch is not logged. With a new log, a crash between two batches would leave an entry whose tree has free pages, and **the database could not be opened.** Keeping the log does not help, because recovery ignores freed pages from before the last checkpoint. So:
+
+- Free the leaves first, in batches as today. Log each batch in a `FreePages` record and sync it before its pages are freed. The record needs the ID of the table, because recovery refuses pages that belong to another one.
+- Free the few pages above the leaves at the end, with one `DropIndex` record that also removes the entry.
+- `open` skips leaves of such an entry that are already free or belong to something else. The ID of an index is never used again, so it cannot confuse them.
 
 **Recovery needs one addition.** The root page can change after the checkpoint, through an `IndexTreeSplit` with a new root. `recover` applies `index_root_changes` only to finished indexes, because a dropped one never changes. It must do so for these entries too, with the same check of the page's owner. Otherwise `open` frees only a part of the tree.
 
@@ -90,8 +107,8 @@ fdb never makes a checkpoint by itself, so the host has to do it during the buil
 
 - `live-view-bench index` makes a checkpoint whenever the log exceeds 256 MiB, and the log never exceeds 320 MiB with 10 million rows;
 - no commit takes longer than 100 ms because of these checkpoints, if the disk alone is fast enough at that time;
-- a crash after any record between the beginning and the end of a build, with 0 to 3 checkpoints in between, leaves a database without pages that belong to nobody (`pax-inspect verify`), and the same index can be created afterwards. The same holds for cancelled builds, unique indexes and two builds at once;
-- [STORAGE_FORMAT.md](../docs/STORAGE_FORMAT.md) describes the new use of the entry.
+- a crash after any record between the beginning and the end of a build, with 0 to 3 checkpoints in between, leaves a database without pages that belong to nobody (`pax-inspect verify`), and the same index can be created afterwards. The same holds for cancelled builds, also between two batches of freed pages, for unique indexes, for two builds at once and for other DDL during a build;
+- [STORAGE_FORMAT.md](../docs/STORAGE_FORMAT.md) describes the new use of the entry and the changed `FreePages` record.
 
 ### FI-47: Sync the log before evictions need it
 
@@ -113,6 +130,8 @@ Before a changed page can be evicted, the log has to be on disk up to its last c
 - **The order of the rows is not the cause.** Deltas are already applied in the order of their contents. Sorting them by the primary key changed nothing.
 
 **Proposal.** Whenever evictions have written 1 MiB, ask a thread to sync the log up to its current end, as `start_writeback` does for pages. If a request is already waiting, do nothing. The thread `fdb-writeback` could do both, but then a slow writeback would delay the log. A second thread is better, and like the first, it should only start when it is needed.
+
+The thread can use `sync_without_blocking`, as the trial did. That leaves `durable_lsn` alone on purpose, so an eviction still syncs once more, but only for a short time.
 
 An error reaches the next one who writes or syncs through `syncs`, as for the writeback.
 
@@ -151,6 +170,7 @@ The second one is a real defect. When decoding a `Checkpoint` record, `committed
    | SQL text up to the finished plan, as a user without rights | Any app can send it |
    | `WalRecord`, the catalog and meta pages, leaves of tables and indexes | Decide whether a database can be opened |
    | CDC segments and manifest, checkpoints and runs of views | The same |
+   | A small database with one damaged page or record, then `open` and `verify` | Finds records that are valid alone but do not fit together |
 
 3. **Checksums.** Each target puts in the right checksums, as in the trial. Otherwise nearly every input ends there.
 4. **What counts as a failure:** a panic, more than 512 MiB in one allocation, more than 5 s for one input, and a record that changes when it is encoded and decoded again.
@@ -179,8 +199,10 @@ With a buffer pool of eight times the size, the numbers were the same. With keys
 **Proposal.** The entries of a portion are already sorted, but `add_portion` still adds them one by one. Add all entries for the same leaf together instead:
 
 - **They fit:** change the leaf once and write one record with all of them.
-- **They do not fit:** distribute the old and new entries over as many leaves as necessary, and write one `IndexTreeSplit` with each new page once. Today, a leaf that ends up as five leaves is split four times, and its pages are logged each time.
-- `FILL_BATCH` stays the limit for how much happens while `checkpoint_gate` is held. A large split counts by its number of pages.
+- **They do not fit:** do the usual splits on copies of the pages, and write one `IndexTreeSplit` with each changed page once. Today, a leaf that ends up as five leaves is split four times, and its pages are logged each time. The tree stays the same as today, so it needs no new way to distribute entries and no more pages.
+- **Neighboring leaves that overflow too** belong in the same split. Each split logs two leaves, the next leaf and the parent, and for neighbors the last two are often the same page.
+- `FILL_BATCH` is 256 entries today, which is less than a leaf's share of a portion. The new limit for how much happens while `checkpoint_gate` is held is 16 changed pages or 256 KiB of entries.
+- Recovery and `pax-inspect` have to know the new record wherever they know `IndexInsert`, also when they repair partly written leaves and look for the pages of unfinished builds.
 - Ordinary writes stay as they are.
 
 Building the whole tree from the bottom would need even less log. But writers add their entries from the beginning of the build, so it would need a second place for these, and a step that merges both. **That is not worth it before this is measured.**
@@ -189,7 +211,7 @@ Building the whole tree from the bottom would need even less log. But writers ad
 
 - the log of the build above is at most half as large, 290 MiB;
 - the build is not slower, and commits next to it are not either;
-- the finished index has at most 5 % more pages than today;
+- the finished index has the same entries in each leaf as if they had been added one by one;
 - random builds with concurrent writers, crashes and partly written leaves give the same index as before, checked by the existing tests in `src/db/tests/index_build.rs` with the new record.
 
 ### FI-50: Test with a real file system that fails
@@ -209,6 +231,8 @@ The [reports](../review/51f530f/BUG_REPORT.md) about partly written pages also s
 3. **A disk with errors.** `dm-flakey` lets writes fail for a few seconds, as a check of the model in `failed_sync_tests.rs`.
 
 It only touches a loop device that it has created itself, in a directory below `$TMPDIR`. It refuses to start if a device or mount with its name already exists, and removes both at the end, also after an error. Its size counts toward the disk space that `bench_tmp::local_tmp` checks.
+
+**Needs a decision first.** It loads two kernel modules, and creates loop devices and mounts as root. All of that is temporary, but it concerns the whole computer.
 
 **Not tried.** The kernel of this computer has the modules `dm-log-writes` and `dm-flakey`. The program that replays such a recording is not installed. It belongs to xfstests, and a small one of our own would be enough.
 
@@ -240,6 +264,7 @@ It only touches a loop device that it has created itself, in a directory below `
 Made on 2026-12-28 on a virtual machine with 7 processors, 15 GiB of memory and a local ext4 disk. A sync of the disk alone took between 1.1 and 6.5 ms, depending on the time of day. Single runs unless noted. The programs are not part of the repository.
 
 - **`LIMIT` views (FI-45):** release build with `fdb-sql`. `tasks` has a `BIGINT` key, two numbers, a flag and a short text, and indexes on `(votes)` and `(list, votes)`. The views and queries return `id`, `votes` and `title`.
+- **Reading the first rows (FI-45):** the same table and build, median of 5 runs through the path that fills views and of 15 with the query engine. More numbers are in the [plan](../plans/frt_improvements_8_plan.md#appendix-a-measurements-for-this-plan).
 - **Evictions (FI-47):** release build without LTO. Timers around the log syncs, writes and reads of evictions. Modes in the order 0, 1, 2, 3, 3, 2, 1, 0, which was repeated 12 times. An early sync was requested after every 32 written pages of 32 KiB.
 - **Fuzzing (FI-48):** `libfuzzer-sys` 0.4 with inputs up to 8 KiB, and checks for overflows switched on. The input for the defect, with the type of the record as its first byte, is `12`, any 48 bytes, and `00 00 00 7a`, which stands for 2,046,820,352 transactions.
 - **Log of a build (FI-49):** release build without LTO, `live-view-bench index rows=3000000` with `pages=154` and `pages=1229`, and portions of 19 MiB. The table of its log adds up the records by type.
