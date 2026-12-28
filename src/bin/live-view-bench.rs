@@ -12,13 +12,17 @@
 //! | `skip` | Commits that change no row of 0 to 500 views (FI-26) |
 //! | `create` | How long creating an expensive view takes, and cancelling that (FI-3) |
 //! | `maintenance` | Commits during `CHECKPOINT`, `VACUUM`, `CREATE INDEX` and creating a view (FI-11) |
-//! | `index` | Building an index that is larger than the buffer pool, and the checkpoint after it (FI-18) |
+//! | `open` | One app opens and drops views of 100 rows without pause, and another one commits (FI-42, FI-43) |
+//! | `index` | Building an index that is larger than the buffer pool, and the checkpoint after it (FI-18, FI-41) |
+//! | `cancel` | Cancelling the build of an index (FI-18) |
 //! | `idle` | Wakeups per second of an open database that nobody uses (FI-12, Linux only) |
 //!
 //! Name parts as arguments to run only those. `rows=N` sets the size of the table for
-//! `maintenance`, `index`, `create` and `changes`, and `secs=N` how long `idle` counts. All parts take
-//! about seven minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a
-//! directory of its own under `$TMPDIR`, which has to be on a local disk.
+//! `maintenance`, `open`, `index`, `cancel`, `create` and `changes`, and `secs=N` how long `idle` counts.
+//! `pages=N` sets the buffer pool of `open`, `index` and `cancel`, which is that of a new database
+//! otherwise, and `rounds=N` how often `index` builds the same index. All parts take about eight
+//! minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a directory
+//! of its own under `$TMPDIR`, which has to be on a local disk.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +30,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fdb::{CancelToken, Database, DbConfig, Error, Result, RowId, SqlSession, TableId, Value};
+use fdb::{
+    CancelToken, Database, DatabaseStats, DbConfig, Error, Result, RowId, SqlSession, TableId,
+    Value,
+};
 
 mod bench_tmp;
 
@@ -41,7 +48,7 @@ const RAM: u64 = 1 << 30;
 /// and used 0.5 GiB of memory.
 const DISK_PER_ROW: u64 = 2 << 10;
 const RAM_PER_ROW: u64 = 1 << 10;
-const PARTS: [&str; 11] = [
+const PARTS: [&str; 13] = [
     "views",
     "pool",
     "limit",
@@ -51,7 +58,9 @@ const PARTS: [&str; 11] = [
     "skip",
     "create",
     "maintenance",
+    "open",
     "index",
+    "cancel",
     "idle",
 ];
 
@@ -71,11 +80,13 @@ struct Args {
     parts: Vec<String>,
     rows: Option<u32>,
     secs: u32,
+    pages: Option<u32>,
+    rounds: u32,
 }
 
 fn arguments() -> Args {
     let mut parts = Vec::new();
-    let (mut rows, mut secs) = (None, 20);
+    let (mut rows, mut secs, mut pages, mut rounds) = (None, 20, None, 1);
     for arg in std::env::args().skip(1) {
         let number = |text: &str| text.parse().ok().filter(|&n: &u32| n > 0);
         let known = match arg.split_once('=') {
@@ -84,11 +95,18 @@ fn arguments() -> Args {
                 rows.is_some()
             }
             Some(("secs", n)) => number(n).map(|n| secs = n).is_some(),
+            Some(("pages", n)) => {
+                // 4096 pages are 128 MiB, as in the other parts.
+                pages = number(n).filter(|&n| n <= 4096);
+                pages.is_some()
+            }
+            Some(("rounds", n)) => number(n).map(|n| rounds = n).is_some(),
             _ => PARTS.contains(&arg.as_str()),
         };
         if !known {
             eprintln!(
-                "usage: live-view-bench [{}] [rows=N] [secs=N]",
+                "usage: live-view-bench [{}] [rows=N] [secs=N] [pages=N, at most 4096] \
+                 [rounds=N]",
                 PARTS.join("] [")
             );
             std::process::exit(2);
@@ -97,11 +115,23 @@ fn arguments() -> Args {
             parts.push(arg);
         }
     }
-    Args { parts, rows, secs }
+    Args {
+        parts,
+        rows,
+        secs,
+        pages,
+        rounds,
+    }
 }
 
 fn run(dir: &Path, args: &Args) -> Result<()> {
-    let Args { parts, rows, secs } = args;
+    let Args {
+        parts,
+        rows,
+        secs,
+        pages,
+        rounds,
+    } = args;
     let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
     if wanted("views") {
         views(dir)?;
@@ -130,8 +160,14 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
     if wanted("maintenance") {
         maintenance(dir, rows.unwrap_or(300_000) as usize)?;
     }
+    if wanted("open") {
+        open(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
+    }
     if wanted("index") {
-        index(dir, rows.unwrap_or(1_000_000) as usize)?;
+        index(dir, rows.unwrap_or(1_000_000) as usize, *pages, *rounds)?;
+    }
+    if wanted("cancel") {
+        cancel(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
     }
     if wanted("idle") {
         idle(dir, Duration::from_secs((*secs).into()))?;
@@ -776,34 +812,77 @@ fn maintenance(dir: &Path, rows: usize) -> Result<()> {
     Ok(())
 }
 
-/// With the buffer pool and the synced commits that a database has by default.
-fn index(dir: &Path, rows: usize) -> Result<()> {
+/// Synced commits as a database has by default, and also its buffer pool without `pages`.
+fn synced(pages: Option<u32>) -> DbConfig {
+    let mut config = DbConfig::default();
+    config.hint_sweeper.enabled = false;
+    if let Some(pages) = pages {
+        config.buffer_pool_pages = pages as usize;
+    }
+    config
+}
+
+/// A table of which column `n` has other values in each row, and neighbours are far from each other.
+fn random_tasks(dir: &Path, rows: usize, pages: Option<u32>) -> Result<Tasks> {
+    // The multiplier is odd, so all numbers differ.
+    let random = |id: usize| (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64;
+    let mut tasks = Tasks::with(dir, rows, synced(pages), random)?;
+    tasks.sql("CHECKPOINT")?;
+    Ok(tasks)
+}
+
+/// How long syncing a small file takes by itself, to compare with. The median and p99.
+fn sync_alone(dir: &Path) -> Result<(Duration, Duration)> {
+    let path = dir.join("sync");
+    let file = std::fs::File::create(&path)?;
+    let mut times = Vec::new();
+    for i in 0..200 {
+        std::os::unix::fs::FileExt::write_all_at(&file, &[1; 4096], i * 4096)?;
+        let start = Instant::now();
+        file.sync_data()?;
+        times.push(start.elapsed());
+    }
+    std::fs::remove_file(path)?;
+    times.sort_unstable();
+    Ok((times[100], times[198]))
+}
+
+fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32) -> Result<()> {
     title(&format!(
         "Building an index on {rows} rows while an app changes 50 rows per second"
     ));
-    let mut config = DbConfig::default();
-    config.hint_sweeper.enabled = false;
-    // The multiplier is odd, so all numbers differ, and neighbours are far from each other.
-    let random = |id: usize| (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) as i64;
-    let mut tasks = Tasks::with(dir, rows, config, random)?;
-    tasks.sql("CHECKPOINT")?;
+    let mut tasks = random_tasks(dir, rows, pages)?;
+    let (median, p99) = sync_alone(dir)?;
     println!(
-        "| Work | Took ms | CPU ms | p50 commit ms | p99 commit ms | Longest commit ms | Commits | Above 100 ms | MiB written to data.pax | MiB in wal.log |"
+        "A sync of the disk alone takes {:.1} ms, p99 {:.1} ms.\n",
+        ms(median),
+        ms(p99)
     );
-    println!("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
-    let mut build_time = Duration::ZERO;
-    for (name, sql) in [
+    println!(
+        "| Work | Took ms | CPU ms | p50 commit ms | p99 commit ms | Longest commit ms | Commits | Above 100 ms | MiB written to data.pax | Changed pages evicted, MiB | New pages, MiB | MiB in wal.log |"
+    );
+    println!("|{}", " --- |".repeat(12));
+    let random = [
         ("CREATE INDEX, random keys", "CREATE INDEX i ON tasks (n)"),
         ("CHECKPOINT after it", "CHECKPOINT"),
         ("", "DROP INDEX i"),
+    ];
+    let ordered = [
         (
             "CREATE INDEX, keys in the order of the rows",
             "CREATE INDEX i ON tasks (id)",
         ),
         ("CHECKPOINT after it", "CHECKPOINT"),
-    ] {
+    ];
+    let mut kept = false;
+    for (name, sql) in std::iter::repeat_n(random, rounds as usize)
+        .flatten()
+        .chain(ordered)
+    {
         if name.is_empty() {
             tasks.sql(sql)?;
+            // So that each round adds as many pages as the first.
+            tasks.sql("CHECKPOINT")?;
             continue;
         }
         let stop = Arc::new(AtomicBool::new(false));
@@ -821,7 +900,7 @@ fn index(dir: &Path, rows: usize) -> Result<()> {
                 Ok(times)
             }
         });
-        let written = tasks.db.stats().data_bytes_written;
+        let before = tasks.db.stats();
         let (start, cpu) = (Instant::now(), cpu_time());
         let result = tasks.sql(sql);
         let (took, cpu) = (start.elapsed(), cpu_time() - cpu);
@@ -837,8 +916,11 @@ fn index(dir: &Path, rows: usize) -> Result<()> {
                 times[((times.len() - 1) * num) / den]
             }
         };
+        let evicted = stats.buffer_pool.written_evictions - before.buffer_pool.written_evictions;
+        let evicted = evicted * tasks.db.config().page_size as u64;
+        let new = used_bytes(&stats).saturating_sub(used_bytes(&before));
         println!(
-            "| {name} | {:.0} | {:.0} | {:.2} | {:.2} | {:.0} | {} | {} | {} | {} |",
+            "| {name} | {:.0} | {:.0} | {:.2} | {:.2} | {:.0} | {} | {} | {} | {} | {} | {} |",
             ms(took),
             ms(cpu),
             ms(pct(50, 100)),
@@ -846,15 +928,35 @@ fn index(dir: &Path, rows: usize) -> Result<()> {
             ms(times.last().copied().unwrap_or_default()),
             times.len(),
             times.iter().filter(|t| t.as_millis() >= 100).count(),
-            (stats.data_bytes_written - written) >> 20,
+            (stats.data_bytes_written - before.data_bytes_written) >> 20,
+            evicted >> 20,
+            new >> 20,
             stats.size.wal_bytes >> 20
         );
-        if name.contains("random") {
-            build_time = took;
-        }
+        kept |= sql.starts_with("CREATE") && evicted * 2 < new;
     }
+    if kept {
+        println!(
+            "\nThe buffer pool kept more than half of an index until it was written on purpose. Use \
+             more rows, or fewer `pages`, to measure evictions."
+        );
+    }
+    Ok(())
+}
+
+/// The pages of `data.pax` that are not free.
+fn used_bytes(stats: &DatabaseStats) -> u64 {
+    stats.size.data_bytes - stats.size.free_data_bytes
+}
+
+fn cancel(dir: &Path, rows: usize, pages: Option<u32>) -> Result<()> {
+    title(&format!("Cancelling the build of an index on {rows} rows"));
+    let mut tasks = random_tasks(dir, rows, pages)?;
+    let start = Instant::now();
+    tasks.sql("CREATE INDEX i ON tasks (n)")?;
+    let build_time = start.elapsed();
     tasks.sql("DROP INDEX i")?;
-    println!("\n| Cancelled after ms | Ended ms later |\n| --- | --- |");
+    println!("| Cancelled after ms | Ended ms later |\n| --- | --- |");
     for percent in [3, 10, 25, 45, 65, 85] {
         let token = CancelToken::new();
         tasks.session.set_cancel_token(Some(token.clone()));
@@ -880,6 +982,198 @@ fn index(dir: &Path, rows: usize) -> Result<()> {
             ms(end.saturating_duration_since(at))
         );
     }
+    Ok(())
+}
+
+/// The live queries of an app that shows one list. Each has 100 rows, `$s` and `$l` say of which list.
+const LIVE_QUERIES: [(&str, &str); 5] = [
+    (
+        "total",
+        "SELECT COUNT(*) AS c, SUM(votes) AS v FROM tasks WHERE space = $s AND list = $l",
+    ),
+    (
+        "DISTINCT",
+        "SELECT DISTINCT votes FROM tasks WHERE space = $s AND list = $l",
+    ),
+    (
+        "LIMIT",
+        "SELECT id, votes FROM tasks WHERE space = $s AND list = $l ORDER BY votes DESC, id LIMIT 20",
+    ),
+    (
+        "join, filters repeated",
+        "SELECT t.id, t.votes, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list
+         WHERE t.space = $s AND t.list = $l AND l.space = $s AND l.id = $l",
+    ),
+    (
+        "join",
+        "SELECT t.id, t.votes, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list
+         WHERE t.space = $s AND t.list = $l",
+    ),
+];
+
+/// Creates view `v` for one of [`LIVE_QUERIES`], and drops it. Returns how long creating it took and
+/// the memory it used.
+fn open_view(session: &mut SqlSession, sql: &str, list: usize) -> Result<(Duration, usize)> {
+    let sql = sql
+        .replace("$s", &(list % 2).to_string())
+        .replace("$l", &(list / 2).to_string());
+    let sql = format!("CREATE MATERIALIZED VIEW v REFRESH SYNC IN MEMORY AS {sql}");
+    let start = Instant::now();
+    session.execute(&sql)?;
+    let took = start.elapsed();
+    let used = session.db().view_memory_stats("v")?.used_bytes;
+    session.execute("DROP MATERIALIZED VIEW v")?;
+    Ok((took, used))
+}
+
+fn open(dir: &Path, rows: usize, pages: Option<u32>) -> Result<()> {
+    const PER_LIST: usize = 100;
+    let lists = (rows / PER_LIST).max(2);
+    title(&format!(
+        "Opening views of {PER_LIST} of {rows} rows, which an index finds, with {lists} lists"
+    ));
+    let dir = dir.join("db");
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, synced(pages))?);
+    let mut session = SqlSession::new(Arc::clone(&db));
+    session.execute(
+        "CREATE TABLE lists (space BIGINT NOT NULL, id BIGINT NOT NULL, name VARCHAR NOT NULL,
+                             PRIMARY KEY (space, id))",
+    )?;
+    session.execute(
+        "CREATE TABLE tasks (id BIGINT PRIMARY KEY, space BIGINT NOT NULL, list BIGINT NOT NULL,
+                             votes BIGINT NOT NULL, title VARCHAR NOT NULL)",
+    )?;
+    let list = |i: usize| {
+        vec![
+            Value::Int64((i % 2) as i64),
+            Value::Int64((i / 2) as i64),
+            Value::VarChar(format!("list {i}")),
+        ]
+    };
+    let task = |id: usize| {
+        let list = id % lists;
+        vec![
+            Value::Int64(id as i64),
+            Value::Int64((list % 2) as i64),
+            Value::Int64((list / 2) as i64),
+            Value::Int64((id / lists % 10) as i64),
+            new_title(0).1,
+        ]
+    };
+    let mut row_ids = Vec::new();
+    for (name, count, row) in [
+        ("lists", lists, &list as &dyn Fn(usize) -> Vec<Value>),
+        ("tasks", rows, &task),
+    ] {
+        row_ids.clear();
+        let table = db.table_id(name)?;
+        while row_ids.len() < count {
+            let mut txn = db.begin_txn();
+            for i in row_ids.len()..count.min(row_ids.len() + 20_000) {
+                row_ids.push(txn.insert(table, row(i))?);
+            }
+            txn.commit()?;
+        }
+    }
+    session.execute("CREATE INDEX tasks_list ON tasks (space, list)")?;
+    session.execute("CHECKPOINT")?;
+    let (median, p99) = sync_alone(&dir)?;
+    println!(
+        "A sync of the disk alone takes {:.1} ms, p99 {:.1} ms.\n",
+        ms(median),
+        ms(p99)
+    );
+
+    println!("| Query | Views | Median ms | p99 ms | Slowest ms | KiB of memory |");
+    println!("|{}", " --- |".repeat(6));
+    let next = |i: usize| i * STRIDE % lists;
+    for (name, sql) in LIVE_QUERIES {
+        // So that the first view of each kind does not wait for the pages of another.
+        open_view(&mut session, sql, next(1000))?;
+        let mut times = Vec::new();
+        let mut memory = 0;
+        let start = Instant::now();
+        while times.len() < 1000 && (times.len() < 20 || start.elapsed() < Duration::from_secs(5)) {
+            let (took, used) = open_view(&mut session, sql, next(times.len()))?;
+            times.push(took);
+            memory = memory.max(used);
+        }
+        times.sort_unstable();
+        let at = |percent| ms(times[(times.len() - 1) * percent / 100]);
+        println!(
+            "| {name} | {} | {:.2} | {:.2} | {:.2} | {} |",
+            times.len(),
+            at(50),
+            at(99),
+            at(100),
+            memory >> 10
+        );
+    }
+
+    println!(
+        "\n| Another app | Views per second | Commits | Median ms | p99 ms | Slowest ms | Repeated |"
+    );
+    println!("|{}", " --- |".repeat(7));
+    let table = db.table_id("tasks")?;
+    // Alternate, so that a change of the disk hits both alike.
+    let mut results = [(); 2].map(|()| (0, Duration::ZERO, Vec::new(), 0));
+    for round in 0..6 {
+        let opens = round % 2 == 1;
+        let stop = AtomicBool::new(false);
+        let result = &mut results[usize::from(opens)];
+        let start = Instant::now();
+        let views = thread::scope(|scope| -> Result<usize> {
+            let app = scope.spawn(|| -> Result<usize> {
+                let mut session = SqlSession::new(Arc::clone(&db));
+                let mut views = 0;
+                while opens && !stop.load(Ordering::Relaxed) {
+                    // Without the last, which can take much longer.
+                    let (_, sql) = LIVE_QUERIES[views % (LIVE_QUERIES.len() - 1)];
+                    open_view(&mut session, sql, next(views))?;
+                    views += 1;
+                }
+                Ok(views)
+            });
+            let mut write = || -> Result<()> {
+                while start.elapsed() < Duration::from_secs(4) {
+                    let row = row_ids[result.2.len() * STRIDE % row_ids.len()];
+                    let begin = Instant::now();
+                    while let Err(e) = change(&db, table, row, 1) {
+                        if !matches!(e, Error::CdcConsumerRaced { .. }) {
+                            return Err(e);
+                        }
+                        result.3 += 1;
+                    }
+                    result.2.push(begin.elapsed());
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(())
+            };
+            let written = write();
+            stop.store(true, Ordering::Relaxed);
+            let views = app.join().expect("app panicked");
+            written.and(views)
+        })?;
+        result.0 += views;
+        result.1 += start.elapsed();
+    }
+    for (name, (views, time, mut times, repeated)) in
+        ["does nothing", "opens views"].into_iter().zip(results)
+    {
+        times.sort_unstable();
+        let at = |percent| ms(times[(times.len() - 1) * percent / 100]);
+        println!(
+            "| {name} | {:.0} | {} | {:.2} | {:.2} | {:.2} | {repeated} |",
+            views as f64 / time.as_secs_f64(),
+            times.len(),
+            at(50),
+            at(99),
+            at(100)
+        );
+    }
+    drop((session, db));
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }
 

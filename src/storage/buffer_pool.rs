@@ -112,6 +112,8 @@ pub struct BufferPoolStats {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    /// Evictions of pages that had changes and were written first.
+    pub written_evictions: u64,
     pub arrow_snapshots: u64,
     pub inplace_mutations: u64,
     pub cow_clones: u64,
@@ -138,6 +140,7 @@ pub struct BufferPool {
     hits: AtomicU64,
     misses: AtomicU64,
     evictions: AtomicU64,
+    written_evictions: AtomicU64,
     arrow_snapshots: AtomicU64,
     inplace_mutations: AtomicU64,
     cow_clones: AtomicU64,
@@ -190,6 +193,7 @@ impl BufferPool {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            written_evictions: AtomicU64::new(0),
             arrow_snapshots: AtomicU64::new(0),
             inplace_mutations: AtomicU64::new(0),
             cow_clones: AtomicU64::new(0),
@@ -277,6 +281,7 @@ impl BufferPool {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
+            written_evictions: self.written_evictions.load(Ordering::Relaxed),
             arrow_snapshots: self.arrow_snapshots.load(Ordering::Relaxed),
             inplace_mutations: self.inplace_mutations.load(Ordering::Relaxed),
             cow_clones: self.cow_clones.load(Ordering::Relaxed),
@@ -479,6 +484,7 @@ impl BufferPool {
                 self.sync_wal_up_to(Lsn(frame.lsn.load(Ordering::Acquire)))?;
                 self.disk.write_page(page_id, &mut page)?;
                 frame.dirty.store(false, Ordering::Release);
+                self.written_evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
         Ok(())

@@ -3,12 +3,13 @@
 //! copies catch up after many commits of their source, and follows a source while it is written.
 //!
 //! Name any of `apply`, `streams`, `catchup` and `live` as arguments to run only those parts.
-//! `commits=<n>` changes the number of source commits to catch up with, 100,000 by default. All parts
-//! take about two minutes. Uses up to about 1.1 GiB in a directory of its own under `$TMPDIR`, which
+//! `commits=<n>` changes the number of source commits to catch up with, 100,000 by default, and
+//! `pages=<n>` the size of the buffer pools, 4096 pages by default. All parts take about two minutes. Uses up to about 1.1 GiB in a directory of its own under `$TMPDIR`, which
 //! has to be on a local disk.
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,35 +37,63 @@ const DISK: u64 = 1200 << 20;
 /// What `catchup` needs on the source and the copy together for every commit it catches up with.
 const DISK_PER_COMMIT: u64 = 3 << 10;
 const RAM: u64 = 1 << 30;
+/// `pages=<n>`.
+static POOL_PAGES: AtomicUsize = AtomicUsize::new(4096);
 
 fn main() -> Result<()> {
-    let (parts, commits) = arguments();
+    let Args {
+        parts,
+        commits,
+        pages,
+    } = arguments();
     let disk = DISK.max(DISK_PER_COMMIT.saturating_mul(commits as u64));
     let dir =
         bench_tmp::local_tmp(disk, RAM).join(format!("fdb_ingest_bench_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    POOL_PAGES.store(pages, Ordering::Relaxed);
     let result = run(&dir, &parts, commits);
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
 
-/// The parts to run, all if empty, and the number of commits to catch up with.
-fn arguments() -> (Vec<String>, usize) {
-    let mut parts = Vec::new();
-    let mut commits = 100_000;
+struct Args {
+    /// All parts if empty.
+    parts: Vec<String>,
+    /// How many commits to catch up with.
+    commits: usize,
+    /// The size of every buffer pool.
+    pages: usize,
+}
+
+fn arguments() -> Args {
+    let mut args = Args {
+        parts: Vec::new(),
+        commits: 100_000,
+        pages: 4096,
+    };
     for arg in std::env::args().skip(1) {
-        match arg.strip_prefix("commits=").map(str::parse) {
-            Some(Ok(n)) if n > 0 => commits = n,
-            None if ["apply", "streams", "catchup", "live"].contains(&arg.as_str()) => {
-                parts.push(arg);
-            }
-            _ => {
-                eprintln!("usage: ingest-bench [apply] [streams] [catchup] [live] [commits=<n>]");
-                std::process::exit(2);
-            }
+        let number = |text: &str| text.parse().ok().filter(|&n: &usize| n > 0);
+        let known = match arg.split_once('=') {
+            Some(("commits", n)) => number(n).map(|n| args.commits = n).is_some(),
+            // Every page of the pool is in memory, so this is bounded like the default.
+            Some(("pages", n)) => number(n)
+                .filter(|&n| n <= 4096)
+                .map(|n| args.pages = n)
+                .is_some(),
+            _ => ["apply", "streams", "catchup", "live"].contains(&arg.as_str()),
+        };
+        if !known {
+            eprintln!(
+                "usage: ingest-bench [apply] [streams] [catchup] [live] [commits=<n>] \
+                 [pages=<n>, at most 4096]"
+            );
+            std::process::exit(2);
+        }
+        if !arg.contains('=') {
+            args.parts.push(arg);
         }
     }
-    (parts, commits)
+    args
 }
 
 fn run(dir: &Path, parts: &[String], commits: usize) -> Result<()> {
@@ -87,7 +116,7 @@ fn run(dir: &Path, parts: &[String], commits: usize) -> Result<()> {
 fn open(dir: &Path, name: &str, sync_on_commit: bool) -> Result<Arc<Database>> {
     let config = DbConfig {
         sync_on_commit,
-        buffer_pool_pages: 4096,
+        buffer_pool_pages: POOL_PAGES.load(Ordering::Relaxed),
         ..DbConfig::default()
     };
     Database::open(dir.join(name), config).map(Arc::new)
