@@ -25,8 +25,14 @@ and reopen after each injected checkpoint failure with a child view passed.
 ## P2. Query execution and early refills
 
 P1 is `2d89378`. A snapshot-backed table source shares the PAX morsel scan with queries.
-The current planner picks the access path. A plan choosing an index uses the indexed seed
-reader, which handles a concurrent index drop. Missing order, incompatible types and a tie
+A selective index is used by the indexed seed reader, which handles a concurrent index drop.
+At first, no such view used an index, because the plans of views do not name any. The full test
+suite found that, and a commit of its own corrects it. That reader takes 6 to 7 us per row, so it
+is used only if it is still cheaper then. One list of 10,000 rows among a million is read faster
+from the table: 12 ms instead of 60 to 68. Opening a database reads the rows of such a view to count
+them, and a test that expected no reads was adapted.
+
+Missing order, incompatible types and a tie
 across the last pair also use the seed reader. The detached read remembers up to 1 MiB
 of changes and drops its result when a synchronous refill overtakes it.
 

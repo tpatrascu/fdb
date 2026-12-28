@@ -2027,6 +2027,10 @@ impl Database {
     }
 }
 
+/// Cost of a row that [`Database::seed_scan_via_index`] reads, in the unit of `AccessCost`: about a
+/// microsecond.
+const SEED_ROW_FETCH: f64 = 7.0;
+
 pub(crate) struct ViewRows<'a> {
     pub db: &'a Database,
     pub graph: &'a PlanGraph,
@@ -2047,6 +2051,20 @@ impl ViewRows<'_> {
                 .snap
         })
     }
+
+    /// The index for the rows of the `LIMIT` at `node`, if one is selective enough. Chosen now, like
+    /// for all views, because their plans do not name indexes.
+    fn index_plan(&self, node: crate::sql::ir::NodeId) -> Option<SeedIndexPlan> {
+        use crate::sql::ir::RelNode;
+        let mut scan = node;
+        while let RelNode::TopK { input, .. }
+        | RelNode::Project { input, .. }
+        | RelNode::Filter { input, .. } = self.graph.node(scan)
+        {
+            scan = *input;
+        }
+        extract_seed_index_plans(self.graph, self.db).remove(&scan)
+    }
 }
 
 impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
@@ -2057,6 +2075,13 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
         count: usize,
         cancelled: &AtomicBool,
     ) -> Result<Option<Vec<ExecBatch>>> {
+        // `scan` uses the index, and can give up if that is dropped meanwhile. It is slower than an
+        // index scan of a query, which the costs are made for.
+        let seeds_faster =
+            |plan: SeedIndexPlan| plan.est_matches * SEED_ROW_FETCH <= plan.cost.scan;
+        if self.index_plan(node).is_some_and(seeds_faster) {
+            return Ok(None);
+        }
         let db = self.db;
         let catalog = crate::sql::temp_store::SessionCatalog::permanent(db);
         let Some(plan) = crate::sql::planner::prefix_plan(self.graph, node, count, &catalog)?
@@ -2098,20 +2123,9 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
         // The fallback lock excludes commits to this view. begin() atomically pins
         // latest_commit_ts for vacuum, even when the view frontier still lags.
         let snap = self.snapshot();
-        let mut scan = node;
-        loop {
-            use crate::sql::ir::RelNode;
-            match self.graph.node(scan) {
-                RelNode::TopK { input, .. }
-                | RelNode::Project { input, .. }
-                | RelNode::Filter { input, .. } => scan = *input,
-                _ => break,
-            }
-        }
-        let plans = extract_seed_index_plans(self.graph, db);
-        if let Some(plan) = plans.get(&scan) {
+        if let Some(plan) = self.index_plan(node) {
             if db.seed_scan_via_index(
-                plan,
+                &plan,
                 table,
                 projection,
                 snap,

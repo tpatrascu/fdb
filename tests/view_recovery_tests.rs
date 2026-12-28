@@ -1243,7 +1243,7 @@ fn a_killed_process_leaves_recoverable_views() {
 }
 
 /// Opening a database whose views are up to date reads file metadata only, and none of the
-/// saved state stays in memory.
+/// saved state stays in memory. Except for a view with `LIMIT`, which counts the few rows it keeps.
 #[test]
 fn a_clean_restore_decodes_no_saved_rows() {
     let dir = TestDir::new("lazy");
@@ -1257,13 +1257,13 @@ fn a_clean_restore_decodes_no_saved_rows() {
     let mut s = open(&dir);
     assert_no_reseed(recovery(&s), QUERIES.len() as u64);
     assert_eq!(recovery(&s).replayed_frames, 0);
-    assert_eq!(s.db().run_fd_pool().stats().blocks_decoded, 0);
+    assert_eq!(s.db().run_fd_pool().stats().blocks_decoded, 1);
     for (name, _) in QUERIES {
         let stats = s.db().get_view(name).unwrap().spine_stats();
         assert_eq!(stats.mem_runs, 0, "{name}");
     }
     check(&mut s, "grouped", QUERIES[11].1, "after reopen");
-    assert!(s.db().run_fd_pool().stats().blocks_decoded > 0);
+    assert!(s.db().run_fd_pool().stats().blocks_decoded > 1);
 }
 
 /// A subscription opened after a reopen starts there. Replayed changes are not sent again.
