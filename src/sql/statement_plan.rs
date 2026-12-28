@@ -40,6 +40,8 @@ use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
     pub plan: PhysicalPlan,
+    pub(crate) function_stamps: Vec<crate::exec::udf::FunctionId>,
+    pub(crate) live_functions: Vec<crate::exec::udf::FunctionId>,
     /// `(table_id, schema_version)` pairs validated before execution.
     pub schema_stamps: Vec<(TableId, u32)>,
     /// Named view registrations referenced by the bound statement.
@@ -71,6 +73,55 @@ pub struct PreparedStatement {
 }
 
 impl PreparedStatement {
+    /// Only after rights and permanent IDs have been checked. The pool rechecks
+    /// retirement under its own lock. Never retain a lease between operators.
+    pub(crate) fn start_functions(&self, db: &Database) -> Option<crate::udf::CallContextGuard> {
+        use crate::udf::{CallOptions, WorkerKey, with_call_context};
+        if self.live_functions.is_empty() || !self.plan.uses_views() {
+            return None;
+        }
+        let catalog = db.function_snapshot();
+        for (i, &id) in self.live_functions.iter().enumerate() {
+            if !self.live_functions[..i].contains(&id)
+                && let Some(def) = catalog.get_by_id(id)
+            {
+                db.udf_runtime().pre_wake(WorkerKey::host(db, id), def);
+            }
+        }
+        Some(with_call_context(
+            CallOptions {
+                last_use: self.single_native_call(),
+                deadline: None,
+            },
+            None,
+        ))
+    }
+
+    /// The final part of a single-row statement can put its worker to sleep
+    /// immediately. Keep normal polling whenever a later call is possible.
+    pub(crate) fn single_native_call(&self) -> bool {
+        self.live_functions.len() == 1
+            && match &self.plan {
+                PhysicalPlan::PointGet { .. }
+                | PhysicalPlan::PointUpdate { .. }
+                | PhysicalPlan::PointDelete { .. } => true,
+                PhysicalPlan::ValuesInsert { rows, .. } => rows.len() == 1,
+                PhysicalPlan::Query { plan, .. } => {
+                    plan.stages.is_empty()
+                        && plan.final_stage.ops.iter().all(|op| {
+                            matches!(
+                                op,
+                                OpDesc::Filter { .. }
+                                    | OpDesc::Project { .. }
+                                    | OpDesc::LimitOffset { .. }
+                            )
+                        })
+                        && matches!(&plan.final_stage.source, SourceDesc::Values { rows, .. } if rows.len() == 1)
+                }
+                _ => false,
+            }
+    }
+
     /// What the statement does. `EXPLAIN` has the kind of the statement that it explains.
     pub fn kind(&self) -> StatementKind {
         self.kind
@@ -497,11 +548,18 @@ pub(crate) fn plan_statement_with_mode(
     }
     let trigger_stamps = stmt.trigger_stamps().to_vec();
     let mut stamps = PlanStamps::default();
+    if let Some(bindings) = stmt.query_bindings() {
+        for func in bindings.functions.values() {
+            stamps.add_function(func.0.id, false);
+        }
+    }
     let plan = plan_stmt_inner(db, stmt, optimize_enabled, &mut stamps)?;
     // After planning, so that it covers every index that the plan may rely on.
     let unique_from = db.unique_from().min(db.read_ts.unwrap_or(u64::MAX));
     Ok(PreparedStatement {
         plan,
+        function_stamps: stamps.functions,
+        live_functions: stamps.live_functions,
         schema_stamps: stamps.tables,
         ordinary_stamps,
         trigger_stamps,
@@ -558,7 +616,27 @@ fn plan_stmt_inner(
         }),
         BoundStatement::ShowTriggers { view } => Ok(PhysicalPlan::ShowTriggers { view }),
         BoundStatement::Merge(merge) => {
+            use crate::sql::binder::BoundMergeAction;
             stamps.add_table(merge.table_id, merge.schema.version);
+            stamp_returning(stamps, &merge.returning);
+            for clause in &merge.clauses {
+                if let Some(expr) = &clause.predicate {
+                    stamps.add_scalar(expr);
+                }
+                match &clause.action {
+                    BoundMergeAction::Insert(values) => {
+                        for expr in values.iter().flatten() {
+                            stamps.add_scalar(expr);
+                        }
+                    }
+                    BoundMergeAction::Update(assignments) => {
+                        for (_, expr) in assignments {
+                            stamps.add_scalar(expr);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let mut plan = plan_rows(db, &merge.query, optimize_enabled, stamps)?.0;
             // Inserts assign `RowId`s in row order, as for `INSERT ... SELECT`.
             plan.serial = true;
@@ -982,6 +1060,14 @@ fn try_lower_point_get(
 // DML Planning (OLTP fast paths: ValuesInsert, InsertSelect, Point/Scan Update/Delete)
 // =========================================================================
 
+fn stamp_returning(stamps: &mut PlanStamps, returning: &Option<BoundReturning>) {
+    if let Some(ret) = returning {
+        for expr in &ret.exprs {
+            stamps.add_scalar(expr);
+        }
+    }
+}
+
 fn plan_insert(
     db: &SessionCatalog<'_>,
     ins: BoundInsert,
@@ -989,6 +1075,28 @@ fn plan_insert(
     stamps: &mut PlanStamps,
 ) -> Result<PhysicalPlan> {
     stamps.add_table(ins.table_id, ins.schema.version);
+    stamp_returning(stamps, &ins.returning);
+    if let BoundInsertSource::Values(rows) = &ins.source {
+        for expr in rows.iter().flatten() {
+            stamps.add_scalar(expr);
+        }
+    }
+    if let Some(BoundOnConflict {
+        action:
+            crate::sql::binder::BoundConflictAction::DoUpdate {
+                assignments,
+                selection,
+            },
+        ..
+    }) = &ins.on_conflict
+    {
+        for (_, expr) in assignments {
+            stamps.add_scalar(expr);
+        }
+        if let Some(expr) = selection {
+            stamps.add_scalar(expr);
+        }
+    }
     if let Some(ref oc) = ins.on_conflict
         && let BoundConflictTarget::Index { index_id, .. } = oc.target
     {
@@ -1065,6 +1173,23 @@ fn plan_view_write(
             }
         }
         BoundViewRoute::Trigger(trigger) => {
+            stamp_returning(stamps, &trigger.returning);
+            match &trigger.input {
+                BoundTriggerInput::Insert {
+                    source: BoundInsertSource::Values(rows),
+                    ..
+                } => {
+                    for expr in rows.iter().flatten() {
+                        stamps.add_scalar(expr);
+                    }
+                }
+                BoundTriggerInput::Update { assignments, .. } => {
+                    for (_, expr) in assignments {
+                        stamps.add_scalar(expr);
+                    }
+                }
+                _ => {}
+            }
             let mut plan_query =
                 |q: &BoundQuery| plan_serial_query(db, q, optimize_enabled, stamps).map(Box::new);
             let input = match trigger.input {
@@ -1117,6 +1242,13 @@ fn plan_update(
 ) -> Result<PhysicalPlan> {
     match upd {
         BoundUpdate::Single(upd) => {
+            stamp_returning(stamps, &upd.returning);
+            for (_, expr) in &upd.assignments {
+                stamps.add_scalar(expr);
+            }
+            if let Some(expr) = &upd.filter {
+                stamps.add_scalar(expr);
+            }
             stamps.add_table(upd.table_id, upd.schema.version);
             let row_id_slot = upd.relation.user_col_count;
             if checks.is_empty()
@@ -1168,6 +1300,7 @@ fn plan_update(
             })
         }
         BoundUpdate::Joined(upd) => {
+            stamp_returning(stamps, &upd.returning);
             stamps.add_table(upd.table_id, upd.schema.version);
             let plan = plan_rows(db, &upd.query, optimize_enabled, stamps)?.0;
             Ok(PhysicalPlan::JoinUpdate {
@@ -1192,6 +1325,10 @@ fn plan_delete(
 ) -> Result<PhysicalPlan> {
     match del {
         BoundDelete::Single(del) => {
+            stamp_returning(stamps, &del.returning);
+            if let Some(expr) = &del.filter {
+                stamps.add_scalar(expr);
+            }
             stamps.add_table(del.table_id, del.schema.version);
             let row_id_slot = del.relation.user_col_count;
             if let Some(ref filter) = del.filter
@@ -1297,6 +1434,31 @@ impl DmlRowLayout {
     }
 }
 
+/// Only the prefix can supply a storage predicate, point key or index bound.
+/// Move total guards ahead of immutable calls without crossing a volatile site.
+fn dml_predicates(filter: &BoundExpr) -> (Vec<BoundExpr>, usize) {
+    let mut terms = split_conjuncts(filter);
+    let Some(first) = terms.iter().position(BoundExpr::has_udf) else {
+        let n = terms.len();
+        return (terms, n);
+    };
+    let mut movable = true;
+    let (guards, suffix): (Vec<_>, Vec<_>) = terms.drain(first..).partition(|expr| {
+        expr.visit_nodes(&mut |node| match node {
+            BoundExpr::Udf { func, .. } => movable &= func.0.immutable,
+            BoundExpr::ScalarFunc { func, .. } => movable &= !func.is_non_deterministic(),
+            _ => {}
+        });
+        movable
+            && expr.inferred_type() == Some(DataType::Bool)
+            && !VecExpr::from_bound(expr).is_fallible()
+    });
+    terms.extend(guards);
+    let n = terms.len();
+    terms.extend(suffix);
+    (terms, n)
+}
+
 /// Scan `cols` and `_row_id` of the rows that match `filter`. Columns that only the filter reads
 /// are scanned but not returned.
 fn build_mapped_scan_for_dml(
@@ -1308,7 +1470,7 @@ fn build_mapped_scan_for_dml(
     stamps: &mut PlanStamps,
 ) -> Result<PipelinePlan> {
     let n_user = rel.user_col_count;
-    let conjuncts: Vec<BoundExpr> = filter.map(split_conjuncts).unwrap_or_default();
+    let (conjuncts, prefix) = filter.map(dml_predicates).unwrap_or_default();
     let mut scanned: BTreeSet<usize> = cols.iter().copied().collect();
     for conj in &conjuncts {
         conj.collect_col_refs(&mut scanned);
@@ -1335,23 +1497,33 @@ fn build_mapped_scan_for_dml(
 
     let mut bounds = RowIdBounds::default();
     let mut filters = Vec::with_capacity(conjuncts.len());
-    for conj in &conjuncts {
+    for conj in &conjuncts[..prefix] {
         extract_row_id_bound(conj, n_user, &mut bounds);
+    }
+    for conj in &conjuncts {
         filters.push(conj.remap_columns(&remap).ok_or_else(|| {
             Error::SqlExec("DML predicate reads a column outside its table".into())
         })?);
     }
 
+    // Keep the entire predicate suffix outside storage once a native
+    // expression occurs. This preserves guards and releases page latches.
+    let mut ops = Vec::new();
+    for expr in filters.drain(prefix..) {
+        ops.push(OpDesc::Filter {
+            predicate: VecExpr::from_bound(&expr),
+        });
+    }
     let projected_bytes = batch_col_types
         .iter()
         .map(|&ty| stats::estimate_type_bytes(ty))
         .sum();
     let row_id_bounds = usize::from(bounds.lower.is_some()) + usize::from(bounds.upper.is_some());
-    let picked = (!rel.indexes.is_empty() && !conjuncts.is_empty())
+    let picked = (!rel.indexes.is_empty() && prefix > 0)
         .then(|| db.table_stats(table_id))
         .flatten()
         .and_then(|tstats| {
-            let candidates = dml_index_candidates(db, rel, &conjuncts);
+            let candidates = dml_index_candidates(db, rel, &conjuncts[..prefix]);
             pick_index(candidates, &tstats, projected_bytes, row_id_bounds)
         });
     let (choice, cost) = picked.map_or((None, None), |(path, cost)| (Some(path), cost));
@@ -1423,6 +1595,11 @@ fn build_mapped_scan_for_dml(
     output_types.push(DataType::UInt64);
 
     let output_schema = Arc::new(Schema::new(out_fields));
+    ops.push(OpDesc::Project {
+        exprs: reorder_exprs,
+        output_schema: Arc::clone(&output_schema),
+        output_types,
+    });
     let plan = PipelinePlan {
         num_spools: 0,
         num_hash_joins: 0,
@@ -1432,14 +1609,7 @@ fn build_mapped_scan_for_dml(
         // `ScanUpdate` / `ScanDelete` apply row mutations and emit `RETURNING` rows in scan
         // order, so this plan must reproduce source order exactly on every execution.
         serial: true,
-        final_stage: StreamingStageDesc {
-            source,
-            ops: vec![OpDesc::Project {
-                exprs: reorder_exprs,
-                output_schema: Arc::clone(&output_schema),
-                output_types,
-            }],
-        },
+        final_stage: StreamingStageDesc { source, ops },
         output_schema,
     };
     // Trivially valid today (no spools or joins), but the check must not be skippable.
@@ -1606,10 +1776,10 @@ fn extract_row_id_point_lookup(
     filter: &BoundExpr,
     row_id_slot: usize,
 ) -> Option<(BoundExpr, Option<BoundExpr>)> {
-    let conjuncts = split_conjuncts(filter);
+    let (conjuncts, prefix) = dml_predicates(filter);
     let mut found_idx = None;
     let mut found_expr = None;
-    for (i, conj) in conjuncts.iter().enumerate() {
+    for (i, conj) in conjuncts[..prefix].iter().enumerate() {
         if let BoundExpr::Binary {
             left,
             op: BinaryOp::Eq,
@@ -1685,7 +1855,7 @@ fn extract_row_id_bound(conj: &BoundExpr, row_id_slot: usize, bounds: &mut RowId
 fn has_no_col_refs(expr: &BoundExpr) -> bool {
     let mut refs = BTreeSet::new();
     expr.collect_col_refs(&mut refs);
-    refs.is_empty()
+    refs.is_empty() && !expr.has_udf()
 }
 
 // =========================================================================
@@ -1768,8 +1938,12 @@ impl PhysicalPlan {
                 row_id_expr,
                 projection,
                 residual_filter,
+                output_exprs,
                 ..
             } => {
+                for expr in output_exprs.iter().filter(|e| e.has_udf()) {
+                    let _ = writeln!(out, "{pad}Project [{expr}]");
+                }
                 let _ = write!(
                     out,
                     "{pad}PointGet [table={table_name}, row_id={row_id_expr}, projection={projection:?}"

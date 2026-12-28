@@ -393,7 +393,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                         if let Some(e) = col_stats.get(src_c).copied() {
                             col_stats.insert(*out_c, e);
                         }
-                    } else if !expr.has_cols() && !expr.is_non_deterministic() {
+                    } else if !expr.has_cols() && !expr.has_udf() && !expr.is_non_deterministic() {
                         col_stats.insert(*out_c, constant_estimate(1.0));
                     }
                 }
@@ -883,7 +883,9 @@ fn eq_constrained_cols(predicates: &[MirExpr]) -> BTreeSet<ColId> {
         } = p
         {
             match (left.as_ref(), right.as_ref()) {
-                (MirExpr::Col(c), other) | (other, MirExpr::Col(c)) if !other.has_cols() => {
+                (MirExpr::Col(c), other) | (other, MirExpr::Col(c))
+                    if !other.has_cols() && !other.has_udf() =>
+                {
                     out.insert(*c);
                 }
                 _ => {}
@@ -980,11 +982,19 @@ fn recursive_member_estimate(
 
 /// Whether evaluating the plan below `root` twice could give two different results.
 pub(crate) fn subplan_is_non_deterministic(graph: &PlanGraph, root: NodeId) -> bool {
+    subplan_any_expr(graph, root, MirExpr::is_non_deterministic)
+}
+
+pub(crate) fn subplan_any_expr(
+    graph: &PlanGraph,
+    root: NodeId,
+    mut test: impl FnMut(&MirExpr) -> bool,
+) -> bool {
     let mut seen = BTreeSet::new();
     let mut work = vec![root];
     while let Some(id) = work.pop() {
         if seen.insert(id) {
-            if node_has_non_deterministic_expr(graph.node(id)) {
+            if node_any_expr(graph.node(id), &mut test) {
                 return true;
             }
             work.extend(graph.node(id).children());
@@ -995,34 +1005,32 @@ pub(crate) fn subplan_is_non_deterministic(graph: &PlanGraph, root: NodeId) -> b
 
 #[doc(hidden)]
 pub fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
+    node_any_expr(node, MirExpr::is_non_deterministic)
+}
+
+pub(crate) fn node_any_expr(node: &RelNode, mut test: impl FnMut(&MirExpr) -> bool) -> bool {
     match node {
-        RelNode::Scan { pushed_filters, .. } => {
-            pushed_filters.iter().any(MirExpr::is_non_deterministic)
-        }
-        RelNode::Values { rows, .. } => rows
-            .iter()
-            .any(|r| r.iter().any(MirExpr::is_non_deterministic)),
-        RelNode::TableFunc { args, .. } => args.iter().any(MirExpr::is_non_deterministic),
-        RelNode::Filter { predicates, .. } => predicates.iter().any(MirExpr::is_non_deterministic),
-        RelNode::Project { exprs, .. } => exprs.iter().any(|(_, e)| e.is_non_deterministic()),
+        RelNode::Scan { pushed_filters, .. } => pushed_filters.iter().any(&mut test),
+        RelNode::Values { rows, .. } => rows.iter().any(|r| r.iter().any(&mut test)),
+        RelNode::TableFunc { args, .. } => args.iter().any(&mut test),
+        RelNode::Filter { predicates, .. } => predicates.iter().any(&mut test),
+        RelNode::Project { exprs, .. } => exprs.iter().any(|(_, e)| test(e)),
         RelNode::Join {
             eq_keys,
             residual,
             range_pred,
             ..
         } => {
-            eq_keys
-                .iter()
-                .any(|k| k.left.is_non_deterministic() || k.right.is_non_deterministic())
-                || residual.iter().any(MirExpr::is_non_deterministic)
-                || range_pred.as_ref().is_some_and(|rp| {
-                    rp.left_ts.is_non_deterministic() || rp.right_ts.is_non_deterministic()
-                })
+            eq_keys.iter().any(|k| test(&k.left) || test(&k.right))
+                || residual.iter().any(&mut test)
+                || range_pred
+                    .as_ref()
+                    .is_some_and(|rp| test(&rp.left_ts) || test(&rp.right_ts))
         }
         RelNode::Aggregate { aggs, .. } => aggs.iter().any(|(_, a)| {
-            a.args.iter().any(MirExpr::is_non_deterministic)
-                || a.filter.as_ref().is_some_and(MirExpr::is_non_deterministic)
-                || a.order_by.iter().any(|o| o.expr.is_non_deterministic())
+            a.args.iter().any(&mut test)
+                || a.filter.as_ref().is_some_and(&mut test)
+                || a.order_by.iter().any(|o| test(&o.expr))
         }),
         RelNode::Window {
             partition_by,
@@ -1030,11 +1038,9 @@ pub fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
             funcs,
             ..
         } => {
-            partition_by.iter().any(MirExpr::is_non_deterministic)
-                || order_by.iter().any(|o| o.expr.is_non_deterministic())
-                || funcs
-                    .iter()
-                    .any(|(_, f)| f.args.iter().any(MirExpr::is_non_deterministic))
+            partition_by.iter().any(&mut test)
+                || order_by.iter().any(|o| test(&o.expr))
+                || funcs.iter().any(|(_, f)| f.args.iter().any(&mut test))
         }
         RelNode::TopK {
             order_by,
@@ -1042,18 +1048,22 @@ pub fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
             offset,
             ..
         } => {
-            order_by.iter().any(|o| o.expr.is_non_deterministic())
-                || limit.as_ref().is_some_and(MirExpr::is_non_deterministic)
-                || offset.as_ref().is_some_and(MirExpr::is_non_deterministic)
+            order_by.iter().any(|o| test(&o.expr))
+                || limit.as_ref().is_some_and(&mut test)
+                || offset.as_ref().is_some_and(&mut test)
         }
         RelNode::MultiwayJoin {
             var_predicates,
             residual,
             ..
-        } => var_predicates
-            .iter()
-            .chain(residual)
-            .any(MirExpr::is_non_deterministic),
+        } => var_predicates.iter().chain(residual).any(&mut test),
+        RelNode::Apply {
+            kind:
+                crate::sql::ir::ApplyKind::Mark {
+                    predicate: Some(p), ..
+                },
+            ..
+        } => test(p),
         RelNode::ViewScan { .. }
         | RelNode::Empty { .. }
         | RelNode::UnionAll { .. }
@@ -1147,10 +1157,12 @@ pub fn estimate_filter_selectivity(
             } => {
                 if let MirExpr::Col(c) = left.as_ref()
                     && !right.has_cols()
+                    && !right.has_udf()
                 {
                     eq_cols.insert(*c);
                 } else if let MirExpr::Col(c) = right.as_ref()
                     && !left.has_cols()
+                    && !left.has_udf()
                 {
                     eq_cols.insert(*c);
                 }

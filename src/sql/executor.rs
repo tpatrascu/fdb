@@ -358,14 +358,23 @@ impl<'a> SqlBatchStream<'a> {
         // blocked by its read snapshot. Terminating through `finish` keeps the MVCC snapshot
         // release on this path identical to every other failure exit.
         //
-        // `StreamInner::Static` is exempt by construction: `PointGet`, `EXPLAIN`, `SHOW` and
-        // `DESCRIBE` are fully materialized at open, so their batches already exist and nothing
-        // downstream still consults the catalog.
-        if matches!(self.inner, StreamInner::Pipeline { .. })
+        // Static results are materialized at open, but even a point result
+        // must not outlive a bound native function's permanent identity.
+        if (matches!(self.inner, StreamInner::Pipeline { .. })
+            || (!self.stamps.functions.is_empty() && matches!(self.inner, StreamInner::Static(_))))
             && let Err(e) = self.stamps.validate(&self.db)
         {
             return self.finish(Some(e));
         }
+        let _calls = self.stamps.single_native_call.then(|| {
+            crate::udf::with_call_context(
+                crate::udf::CallOptions {
+                    last_use: true,
+                    deadline: None,
+                },
+                None,
+            )
+        });
         match &mut self.inner {
             StreamInner::Done => None,
             StreamInner::Static(iter) => match iter.next() {
@@ -2521,6 +2530,8 @@ fn create_permanent_table(
 /// after the schema it was planned against is gone.
 #[derive(Debug, Clone, Default)]
 pub struct PreparedStamps {
+    pub(crate) functions: Vec<crate::exec::udf::FunctionId>,
+    pub(crate) single_native_call: bool,
     /// The user that the statement was prepared for.
     pub(crate) rights: Option<RightsStamp>,
     /// See [`PreparedStatement::creators`](crate::sql::statement_plan::PreparedStatement).
@@ -2543,6 +2554,8 @@ impl PreparedStamps {
         Self {
             rights: None,
             creators: Vec::new(),
+            functions: Vec::new(),
+            single_native_call: false,
             schema,
             views,
             ordinary,
@@ -2553,7 +2566,14 @@ impl PreparedStamps {
     /// Re-check every stamp against the live catalog.
     pub fn validate(&self, db: &Database) -> Result<()> {
         self.validate_rights(db)?;
-        validate_stamps(db, &self.schema, &self.views, &self.ordinary, &self.indexes)
+        validate_stamps(
+            db,
+            &self.schema,
+            &self.views,
+            &self.ordinary,
+            &self.indexes,
+            &self.functions,
+        )
     }
 }
 
@@ -2582,7 +2602,21 @@ pub(crate) fn validate_stamps(
     views: &[(String, u64)],
     ordinary: &[(String, ViewId)],
     indexes: &[(IndexId, TableId)],
+    functions: &[crate::exec::udf::FunctionId],
 ) -> Result<()> {
+    if !functions.is_empty() {
+        let catalog = db.function_snapshot();
+        if functions.iter().any(|&id| catalog.get_by_id(id).is_none()) {
+            return Err(Error::StatementInvalidated(
+                "native function dropped".into(),
+            ));
+        }
+        if !db.udf_runtime().is_enabled() {
+            return Err(Error::UdfUnavailable {
+                reason: crate::error::UdfUnavailableReason::Disabled,
+            });
+        }
+    }
     let vanished =
         |tid: TableId| Error::StatementInvalidated(format!("table id {} no longer exists", tid.0));
     for &(tid, expected_ver) in schema {

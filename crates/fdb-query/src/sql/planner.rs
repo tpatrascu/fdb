@@ -54,6 +54,10 @@ pub trait PlanCatalog: TableStatsProvider {
 /// What a plan was made for. If one of these has changed, the plan is not valid anymore.
 #[derive(Debug, Clone, Default)]
 pub struct PlanStamps {
+    /// All bound identities, even if an optimization removes the last use.
+    pub functions: Vec<crate::exec::udf::FunctionId>,
+    /// One entry per live call site, including repeated uses of a function.
+    pub live_functions: Vec<crate::exec::udf::FunctionId>,
     /// Tables with the version of their schema.
     pub tables: Vec<(TableId, u32)>,
     /// Materialized views with the ID of their registration.
@@ -63,6 +67,24 @@ pub struct PlanStamps {
 }
 
 impl PlanStamps {
+    #[doc(hidden)]
+    pub fn add_function(&mut self, id: crate::exec::udf::FunctionId, live: bool) {
+        if !self.functions.contains(&id) {
+            self.functions.push(id);
+        }
+        if live {
+            self.live_functions.push(id);
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn add_scalar(&mut self, expr: &crate::sql::expr::BoundExpr) {
+        expr.visit_nodes(&mut |node| {
+            if let crate::sql::expr::BoundExpr::Udf { func, .. } = node {
+                self.add_function(func.0.id, true);
+            }
+        });
+    }
     #[doc(hidden)]
     pub fn add_table(&mut self, tid: TableId, ver: u32) {
         if !self.tables.iter().any(|&(t, _)| t == tid) {
@@ -106,6 +128,10 @@ impl PlanStamps {
 
     #[doc(hidden)]
     pub fn add_all(&mut self, other: Self) {
+        for id in other.functions {
+            self.add_function(id, false);
+        }
+        self.live_functions.extend(other.live_functions);
         for (tid, ver) in other.tables {
             self.add_table(tid, ver);
         }
@@ -171,6 +197,23 @@ pub fn optimize_query(
         opt::decorrelate_only(raw)?
     };
     stamps.add_graph(&graph);
+    if let Some(bindings) = &query.bindings {
+        for func in bindings.functions.values() {
+            stamps.add_function(func.0.id, false);
+        }
+    }
+    if !stamps.functions.is_empty() {
+        for id in graph.topological_order()? {
+            opt::stats::node_any_expr(graph.node(id), |expr| {
+                expr.any(|e| {
+                    if let MirExpr::Udf { func, .. } = e {
+                        stamps.add_function(func.0.id, true);
+                    }
+                    false
+                })
+            });
+        }
+    }
     Ok(OptimizedQuery {
         graph,
         output_columns: query.output_columns.clone(),
@@ -2674,10 +2717,10 @@ impl<'a> PhysicalLowerer<'a> {
             } = conj
             {
                 let pair = match (left.as_ref(), right.as_ref()) {
-                    (MirExpr::Col(c), rhs) if !rhs.has_cols() => {
+                    (MirExpr::Col(c), rhs) if !rhs.has_cols() && !rhs.has_udf() => {
                         right_cid_to_user.get(c).map(|&u| (u, rhs))
                     }
-                    (lhs, MirExpr::Col(c)) if !lhs.has_cols() => {
+                    (lhs, MirExpr::Col(c)) if !lhs.has_cols() && !lhs.has_udf() => {
                         right_cid_to_user.get(c).map(|&u| (u, lhs))
                     }
                     _ => None,
@@ -2986,6 +3029,13 @@ mod tests {
     }
 
     impl RelationCatalog for Plain {
+        fn lookup_udf(
+            &self,
+            _name: &str,
+        ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+            Ok(None)
+        }
+
         fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
             Ok((name == "t").then(|| RelationTable {
                 table_id: TABLE,

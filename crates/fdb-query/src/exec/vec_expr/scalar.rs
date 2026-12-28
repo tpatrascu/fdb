@@ -833,12 +833,12 @@ fn eval_coalesce(
             break;
         }
         let rem_len = remaining.len();
-        let sub = (rem_len < len && arg.eval_properties().needs_selection())
-            .then(|| take_sub_batch(arg, batch, &remaining))
-            .transpose()?;
-        let arg_batch = sub.as_ref().unwrap_or(batch);
-        let arg_len = arg_batch.num_rows();
-        let val = arg.eval_non_empty(arg_batch, params)?;
+        let selected = rem_len < len && arg.eval_properties().needs_selection();
+        let (val, arg_len) = if selected {
+            (arg.eval_selected(batch, params, &remaining)?, rem_len)
+        } else {
+            (arg.eval_non_empty(batch, params)?, len)
+        };
         let is_null = eval_is_null_bool_buf(&val, arg_len);
         let null_cnt = is_null.count_set_bits();
         if null_cnt == arg_len {
@@ -859,7 +859,7 @@ fn eval_coalesce(
         let mut resolved_orig = Vec::with_capacity(max_resolved);
         let mut next_remaining = Vec::with_capacity(rem_len.min(null_cnt));
         for (pos, &orig) in remaining.iter().enumerate() {
-            let pos = if sub.is_some() { pos } else { orig as usize };
+            let pos = if selected { pos } else { orig as usize };
             if is_null.value(pos) {
                 next_remaining.push(orig);
             } else {
@@ -1217,8 +1217,7 @@ fn eval_substring(
     let start_sub = if active1.len() == len {
         args[1].eval_non_empty(batch, params)?
     } else {
-        let sub = take_sub_batch(&args[1], batch, &active1)?;
-        args[1].eval_non_empty(&sub, params)?
+        args[1].eval_selected(batch, params, &active1)?
     };
     let start_arr = start_sub.into_array(active1.len(), DataType::Int64)?;
     let starts = start_arr.as_any().downcast_ref::<Int64Array>().unwrap();
@@ -1237,8 +1236,7 @@ fn eval_substring(
         let len_val = if active2_orig.len() == len {
             args[2].eval_non_empty(batch, params)?
         } else {
-            let sub = take_sub_batch(&args[2], batch, &active2_orig)?;
-            args[2].eval_non_empty(&sub, params)?
+            args[2].eval_selected(batch, params, &active2_orig)?
         };
         let arr = len_val.into_array(active2_orig.len(), DataType::Int64)?;
         Some(arr.as_any().downcast_ref::<Int64Array>().unwrap().clone())

@@ -2731,7 +2731,11 @@ impl OpDesc {
                 let _ = write!(out, "Filter [predicate={predicate}]");
             }
             OpDesc::Project { exprs, .. } => {
-                let _ = write!(out, "Project [cols={}]", exprs.len());
+                let _ = write!(out, "Project [cols={}", exprs.len());
+                for expr in exprs.iter().filter(|e| e.has_udf()) {
+                    let _ = write!(out, ", {expr}");
+                }
+                out.push(']');
             }
             OpDesc::TableFunc { kind, .. } => {
                 let _ = write!(out, "TableFunc [{kind:?}]");

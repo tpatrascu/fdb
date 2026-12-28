@@ -41,12 +41,12 @@ pub(super) fn bind_insert(
         keys,
         ordinals.len(),
         ViewExpansion::default(),
-        &bind_expr_no_scope,
+        &|e| bind_statement_expr(db, e, &Scope::empty()),
     )?;
 
     let on_conflict = match ins.on {
         None => None,
-        Some(ast::OnInsert::OnConflict(oc)) => Some(bind_on_conflict(&target, oc)?),
+        Some(ast::OnInsert::OnConflict(oc)) => Some(bind_on_conflict(db, &target, oc)?),
         Some(other) => {
             return Err(Error::SqlPlan(format!(
                 "unsupported INSERT ON clause: {other} (use ON CONFLICT)"
@@ -56,7 +56,7 @@ pub(super) fn bind_insert(
 
     let returning = ins
         .returning
-        .map(|items| bind_returning(&target.relation, items))
+        .map(|items| bind_returning(db, &target.relation, items))
         .transpose()?;
 
     let insert = BoundInsert {
@@ -171,7 +171,11 @@ pub(super) fn bind_insert_source(
     Ok(BoundInsertSource::Query(Box::new(bound)))
 }
 
-fn bind_on_conflict(table: &TableTarget, oc: ast::OnConflict) -> Result<BoundOnConflict> {
+fn bind_on_conflict(
+    db: &SessionCatalog<'_>,
+    table: &TableTarget,
+    oc: ast::OnConflict,
+) -> Result<BoundOnConflict> {
     let (schema, target_rel) = (&table.schema, &table.relation);
     let shown = |column: usize| !target_rel.columns[column].hidden;
     let target = match oc.conflict_target {
@@ -289,13 +293,13 @@ fn bind_on_conflict(table: &TableTarget, oc: ast::OnConflict) -> Result<BoundOnC
                     )));
                 }
                 seen_cols.push(col_idx);
-                let rhs = bind_scalar_expr(&asgn.value, &scope)?;
+                let rhs = bind_statement_expr(db, &asgn.value, &scope)?;
                 assignments.push((col_idx, rhs));
             }
             let selection = do_upd
                 .selection
                 .as_ref()
-                .map(|e| bind_scalar_expr(e, &scope))
+                .map(|e| bind_statement_expr(db, e, &scope))
                 .transpose()?;
             BoundConflictAction::DoUpdate {
                 assignments,
@@ -379,18 +383,18 @@ pub(super) fn bind_update(
 
     let user = target.user.as_ref();
     let assignments = bind_assignments(upd.assignments, rel, user, "table", &|e| {
-        bind_scalar_expr(e, &scope)
+        bind_statement_expr(db, e, &scope)
     })?;
 
     let filter = upd
         .selection
         .as_ref()
-        .map(|e| bind_scalar_expr(e, &scope))
+        .map(|e| bind_statement_expr(db, e, &scope))
         .transpose()?;
 
     let returning = upd
         .returning
-        .map(|items| bind_returning(rel, items))
+        .map(|items| bind_returning(db, rel, items))
         .transpose()?;
 
     let update = BoundUpdate::Single(BoundSingleUpdate {
@@ -516,7 +520,7 @@ fn bind_update_from(
 
     let (ret_ref_cols, returning) = match returning_ast {
         Some(items) => {
-            let raw_ret = bind_returning_multi(&target_alias_for_check, &scope, items)?;
+            let raw_ret = bind_returning_multi(db, &target_alias_for_check, &scope, items)?;
             let mut refs = std::collections::BTreeSet::new();
             for e in &raw_ret.exprs {
                 e.collect_col_refs(&mut refs);
@@ -667,11 +671,11 @@ pub(super) fn bind_delete(
     let filter = del
         .selection
         .as_ref()
-        .map(|e| bind_scalar_expr(e, &scope))
+        .map(|e| bind_statement_expr(db, e, &scope))
         .transpose()?;
     let returning = del
         .returning
-        .map(|items| bind_returning(rel, items))
+        .map(|items| bind_returning(db, rel, items))
         .transpose()?;
 
     let delete = BoundDelete::Single(Box::new(BoundSingleDelete {
@@ -867,6 +871,7 @@ fn bind_delete_using(
 }
 
 pub(super) fn bind_returning_multi(
+    db: &SessionCatalog<'_>,
     target_rel: &BoundRelation,
     scope: &Scope<'_>,
     items: Vec<ast::SelectItem>,
@@ -930,7 +935,7 @@ pub(super) fn bind_returning_multi(
                     ));
                 }
                 let alias = default_expr_name(&e);
-                let bound = bind_scalar_expr(&e, scope)?;
+                let bound = bind_statement_expr(db, &e, scope)?;
                 let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
                 columns.push(ColumnMeta::new(alias, ty, true));
                 exprs.push(bound);
@@ -942,7 +947,7 @@ pub(super) fn bind_returning_multi(
                         "aggregate functions are not allowed in RETURNING".into(),
                     ));
                 }
-                let bound = bind_scalar_expr(&expr, scope)?;
+                let bound = bind_statement_expr(db, &expr, scope)?;
                 let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
                 columns.push(ColumnMeta::new(normalize_ident(&alias), ty, true));
                 exprs.push(bound);
@@ -958,6 +963,7 @@ pub(super) fn bind_returning_multi(
 }
 
 pub(super) fn bind_returning(
+    db: &SessionCatalog<'_>,
     rel: &BoundRelation,
     items: Vec<ast::SelectItem>,
 ) -> Result<BoundReturning> {
@@ -979,13 +985,13 @@ pub(super) fn bind_returning(
             ast::SelectItem::UnnamedExpr(e) => {
                 check_ast_expr_budget(&e)?;
                 let alias = default_expr_name(&e);
-                let bound = bind_scalar_expr(&e, &scope)?;
+                let bound = bind_statement_expr(db, &e, &scope)?;
                 let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
                 columns.push(ColumnMeta::new(alias, ty, true));
                 exprs.push(bound);
             }
             ast::SelectItem::ExprWithAlias { expr, alias } => {
-                let bound = bind_scalar_expr(&expr, &scope)?;
+                let bound = bind_statement_expr(db, &expr, &scope)?;
                 let ty = bound.inferred_type().unwrap_or(DataType::VarChar);
                 columns.push(ColumnMeta::new(normalize_ident(&alias), ty, true));
                 exprs.push(bound);

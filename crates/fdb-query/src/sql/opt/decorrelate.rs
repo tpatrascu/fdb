@@ -78,7 +78,7 @@ fn unnest_apply(
     outer: NodeId,
     inner: NodeId,
     kind: ApplyKind,
-    correlated_cols: Vec<ColId>,
+    mut correlated_cols: Vec<ColId>,
 ) -> Result<NodeId> {
     let schemas = graph.compute_output_schemas()?;
     let outer_cols = schemas[outer.0 as usize].clone();
@@ -168,12 +168,43 @@ fn unnest_apply(
 
     // Case 2: Direct fast-path unnesting when inner is a simple Filter (or Project over Filter)
     // over a non-correlated base subtree — avoids introducing a Distinct domain spool.
-    if let Some(fast) = try_direct_fast_unnest(graph, outer, inner, &kind, &corr_set, &outer_cols)?
+    let native = super::stats::subplan_any_expr(graph, inner, MirExpr::has_udf);
+    if !native
+        && let Some(fast) =
+            try_direct_fast_unnest(graph, outer, inner, &kind, &corr_set, &outer_cols)?
     {
         return Ok(fast);
     }
 
     // Case 3: General Neumann & Kemper unnesting with deduplicated domain `D`.
+    // Equal outer values can share a deterministic result. Give each outer
+    // row a distinct domain key when sharing would merge volatile calls.
+    let distinct_rows = native && super::stats::subplan_is_non_deterministic(graph, inner);
+    let outer = if distinct_rows {
+        let row = graph.mint_col("__corr_row", DataType::Int64, false);
+        correlated_cols.push(row);
+        graph.add_node(RelNode::Window {
+            input: outer,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            funcs: vec![(
+                row,
+                crate::sql::ir::MirWindowExpr {
+                    func: WindowFuncKind::RowNumber,
+                    args: Vec::new(),
+                    frame: WindowFrameSpec {
+                        units: WindowFrameUnits::Rows,
+                        start: WindowFrameBoundSpec::UnboundedPreceding,
+                        end: WindowFrameBoundSpec::CurrentRow,
+                    },
+                    output_type: DataType::Int64,
+                    nullable: false,
+                },
+            )],
+        })
+    } else {
+        outer
+    };
     let d_cols: Vec<ColId> = correlated_cols
         .iter()
         .map(|&c| {
@@ -218,7 +249,17 @@ fn unnest_apply(
         })
         .collect();
 
-    Ok(match kind {
+    let project_outer = distinct_rows
+        && matches!(
+            kind,
+            ApplyKind::Semi | ApplyKind::Anti | ApplyKind::Mark { .. }
+        );
+    let mark = if let ApplyKind::Mark { out_col, .. } = &kind {
+        Some(*out_col)
+    } else {
+        None
+    };
+    let result = match kind {
         ApplyKind::Inner => {
             let joined = graph.add_node(RelNode::Join {
                 left: outer,
@@ -326,7 +367,20 @@ fn unnest_apply(
                 range_pred: None,
             })
         }
-    })
+    };
+    if project_outer {
+        let exprs = outer_cols
+            .into_iter()
+            .chain(mark)
+            .map(|c| (c, MirExpr::Col(c)))
+            .collect();
+        Ok(graph.add_node(RelNode::Project {
+            input: result,
+            exprs,
+        }))
+    } else {
+        Ok(result)
+    }
 }
 
 fn try_direct_fast_unnest(

@@ -1018,7 +1018,7 @@ impl ViewTarget {
         };
         let returning = ins
             .returning
-            .map(|items| bind_returning(&returning_rel, items))
+            .map(|items| bind_returning(db, &returning_rel, items))
             .transpose()?;
         let expansion = ViewExpansion {
             depth: 0,
@@ -1026,7 +1026,7 @@ impl ViewTarget {
         };
         let source = bind_insert_source(db, *source, keys, ordinals.len(), expansion, &|e| {
             reject_default(e)?;
-            bind_expr_no_scope(e)
+            bind_statement_expr(db, e, &Scope::empty())
         })?;
         let sources = match &source {
             BoundInsertSource::Query(q) => q.bindings.as_deref().cloned().unwrap_or_default(),
@@ -1089,7 +1089,7 @@ impl ViewTarget {
         let assignments =
             bind_assignments(upd.assignments, &target.relation, user, "view", &|e| {
                 reject_default(e)?;
-                bind_scalar_expr(e, &scope)
+                bind_statement_expr(db, e, &scope)
             })?;
         match self.route(db, &target)? {
             Route::Automatic(mapping) => {
@@ -1105,11 +1105,11 @@ impl ViewTarget {
                 let predicate = upd
                     .selection
                     .as_ref()
-                    .map(|e| bind_scalar_expr(e, &scope))
+                    .map(|e| bind_statement_expr(db, e, &scope))
                     .transpose()?;
                 let returning = upd
                     .returning
-                    .map(|items| bind_returning(&target.relation, items))
+                    .map(|items| bind_returning(db, &target.relation, items))
                     .transpose()?;
                 let statement = BoundStatement::Update(BoundUpdate::Single(BoundSingleUpdate {
                     table_id: mapping.schema.table_id,
@@ -1130,7 +1130,7 @@ impl ViewTarget {
             } => {
                 let returning = upd
                     .returning
-                    .map(|items| bind_returning(&target.image(), items))
+                    .map(|items| bind_returning(db, &target.image(), items))
                     .transpose()?;
                 let query = self.candidates(db, target, upd.selection.as_ref(), keys)?;
                 let stamps = self.own_stamp();
@@ -1170,11 +1170,11 @@ impl ViewTarget {
                 let predicate = del
                     .selection
                     .as_ref()
-                    .map(|e| bind_scalar_expr(e, &scope))
+                    .map(|e| bind_statement_expr(db, e, &scope))
                     .transpose()?;
                 let returning = del
                     .returning
-                    .map(|items| bind_returning(&target.relation, items))
+                    .map(|items| bind_returning(db, &target.relation, items))
                     .transpose()?;
                 let statement =
                     BoundStatement::Delete(BoundDelete::Single(Box::new(BoundSingleDelete {
@@ -1194,7 +1194,7 @@ impl ViewTarget {
             } => {
                 let returning = del
                     .returning
-                    .map(|items| bind_returning(&target.image(), items))
+                    .map(|items| bind_returning(db, &target.image(), items))
                     .transpose()?;
                 let query = self.candidates(db, target, del.selection.as_ref(), keys)?;
                 let stamps = self.own_stamp();
@@ -1262,7 +1262,7 @@ impl ViewTarget {
         let columns = from.base.columns.iter().enumerate();
         let (output_columns, select_exprs): (Vec<_>, Vec<_>) = columns.map(all).unzip();
         Ok(Box::new(BoundQuery {
-            bindings: None,
+            bindings: Some(Box::new(ctx.bindings)),
             expanded_view: None,
             ctes: Vec::new(),
             body: BoundSetExpr::Select(Box::new(BoundSelect {

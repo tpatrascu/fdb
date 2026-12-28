@@ -74,6 +74,18 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
             }
         }
 
+        if let RelNode::Scan {
+            pushed_filters,
+            row_id_range,
+            ..
+        } = node
+            && (pushed_filters.iter().any(super::MirExpr::has_udf)
+                || row_id_range
+                    .iter()
+                    .any(|r| r.lower.iter().chain(&r.upper).any(|(e, _)| e.has_udf())))
+        {
+            return Err(Error::SqlPlan("native function inside storage scan".into()));
+        }
         // 4. Arity & node-specific checks.
         match node {
             RelNode::Values { cols, rows } => {

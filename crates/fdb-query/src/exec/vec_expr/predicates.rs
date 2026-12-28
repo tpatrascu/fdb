@@ -97,9 +97,8 @@ pub(super) fn eval_in_list(
                     active.push(i as u32);
                 }
             }
-            let sub_batch = take_sub_batch(item, batch, &active)?;
             let sub_lhs = take_columnar_value(&lhs, &active)?;
-            let sub_rhs = item.eval_non_empty(&sub_batch, params)?;
+            let sub_rhs = item.eval_selected(batch, params, &active)?;
             let eq = eval_binary_cmp(&sub_lhs, BinaryOp::Eq, &sub_rhs, active.len())?;
             for (sub_i, &idx) in active.iter().enumerate() {
                 let i = idx as usize;

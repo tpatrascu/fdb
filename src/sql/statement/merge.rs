@@ -112,7 +112,7 @@ pub(super) fn bind_merge(
         let predicate = clause
             .predicate
             .as_ref()
-            .map(|p| bind_scalar_expr(p, &clause_scope))
+            .map(|p| bind_statement_expr(db, p, &clause_scope))
             .transpose()?;
         if let Some(ty) = predicate.as_ref().and_then(BoundExpr::inferred_type)
             && ty != DataType::Bool
@@ -125,8 +125,12 @@ pub(super) fn bind_merge(
         let action = match clause.action {
             ast::MergeAction::DoNothing { .. } => BoundMergeAction::DoNothing,
             ast::MergeAction::Delete { .. } => BoundMergeAction::Delete,
-            ast::MergeAction::Update(update) => bind_merge_update(update, &table, &clause_scope)?,
-            ast::MergeAction::Insert(insert) => bind_merge_insert(insert, &table, &clause_scope)?,
+            ast::MergeAction::Update(update) => {
+                bind_merge_update(db, update, &table, &clause_scope)?
+            }
+            ast::MergeAction::Insert(insert) => {
+                bind_merge_insert(db, insert, &table, &clause_scope)?
+            }
         };
         clauses.push(BoundMergeClause {
             when,
@@ -138,7 +142,7 @@ pub(super) fn bind_merge(
     let returning = match merge.output {
         None => None,
         Some(ast::OutputClause::Returning { select_items, .. }) => {
-            Some(bind_merge_returning(&target, &scope, select_items)?)
+            Some(bind_merge_returning(db, &target, &scope, select_items)?)
         }
         Some(ast::OutputClause::Output { .. }) => {
             return Err(Error::SqlPlan(
@@ -258,6 +262,7 @@ fn mark_source(source: ast::TableFactor) -> Result<ast::TableFactor> {
 }
 
 fn bind_merge_update(
+    db: &SessionCatalog<'_>,
     update: ast::MergeUpdateExpr,
     table: &TableTarget,
     scope: &Scope<'_>,
@@ -281,12 +286,13 @@ fn bind_merge_update(
                 "column '{name}' assigned multiple times in MERGE UPDATE"
             )));
         }
-        sets.push((col, bind_scalar_expr(&assignment.value, scope)?));
+        sets.push((col, bind_statement_expr(db, &assignment.value, scope)?));
     }
     Ok(BoundMergeAction::Update(sets))
 }
 
 fn bind_merge_insert(
+    db: &SessionCatalog<'_>,
     insert: ast::MergeInsertExpr,
     table: &TableTarget,
     scope: &Scope<'_>,
@@ -335,7 +341,7 @@ fn bind_merge_insert(
     }
     let mut bound = vec![None; schema.columns.len()];
     for (expr, col) in row.content.iter().zip(columns) {
-        bound[col] = Some(bind_scalar_expr(expr, scope)?);
+        bound[col] = Some(bind_statement_expr(db, expr, scope)?);
     }
     for (i, (value, col)) in bound.iter().zip(&schema.columns).enumerate() {
         if value.is_none() && !col.nullable && col.default.is_none() {
@@ -348,6 +354,7 @@ fn bind_merge_insert(
 /// Bind `RETURNING` over the source and the new target row. As in PostgreSQL, `*` lists the
 /// source columns first.
 fn bind_merge_returning(
+    db: &SessionCatalog<'_>,
     target: &BoundRelation,
     scope: &Scope<'_>,
     items: Vec<ast::SelectItem>,
@@ -363,7 +370,7 @@ fn bind_merge_returning(
                 out.exprs.push(value.to_bound_expr()?);
             }
         } else {
-            let bound = bind_returning_multi(target, scope, vec![item])?;
+            let bound = bind_returning_multi(db, target, scope, vec![item])?;
             out.columns.extend(bound.columns);
             out.exprs.extend(bound.exprs);
         }

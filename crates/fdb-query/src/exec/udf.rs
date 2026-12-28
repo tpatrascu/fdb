@@ -78,7 +78,7 @@ pub enum ActiveRows<'a> {
     Selected(&'a [u32]),
 }
 
-/// The caller has already excluded inactive branches and rows with NULL
+/// At `Udf::call`, the caller has excluded inactive branches and rows with NULL
 /// arguments. Read only active lanes. Constants broadcast to all `rows`,
 /// including when there are no array arguments. Types are in `function.signature`.
 pub struct UdfBatch<'a> {
@@ -88,10 +88,72 @@ pub struct UdfBatch<'a> {
     pub active: ActiveRows<'a>,
 }
 
+/// Identity of one bound call. Cloning a plan preserves its call sites. Separate
+/// occurrences may compare equal only for the same immutable implementation
+/// in the same authorization context.
+#[derive(Clone)]
+pub struct UdfCall(pub Arc<ResolvedUdf>);
+
+impl PartialEq for UdfCall {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.immutable
+                && other.0.immutable
+                && self.0.id == other.0.id
+                && Arc::ptr_eq(&self.0.implementation, &other.0.implementation))
+    }
+}
+
+impl std::fmt::Debug for UdfCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.name)
+    }
+}
+
+impl UdfCall {
+    pub(crate) fn check_arity(&self, count: usize) -> Result<()> {
+        if count != self.0.signature.parameters().len() {
+            return Err(Error::InvalidFunction {
+                function: self.0.name.to_string(),
+                reason: InvalidFunctionReason::InvalidSignature,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn result_type(&self) -> DataType {
+        self.0.signature.result().to_data_type()
+    }
+}
+
 pub trait Udf: Send + Sync {
     /// Return an owned column of `rows` values, NULL for inactive lanes.
     /// Report failures in original (zero-based) row coordinates.
     fn call(&self, batch: UdfBatch<'_>) -> Result<ArrayRef>;
+
+    /// Intersect branch selection with validity before handing lanes to the provider.
+    /// A host with memory accounting may do this inside its own staging reservation.
+    #[doc(hidden)]
+    fn call_nullable(&self, batch: UdfBatch<'_>) -> Result<ArrayRef> {
+        let active = resolve_active_rows(&batch, |_| Ok(()))?;
+        if active.is_empty() {
+            return Ok(new_null_array(
+                &batch
+                    .function
+                    .signature
+                    .result()
+                    .to_data_type()
+                    .to_arrow_type(),
+                batch.rows,
+            ));
+        }
+        self.call(UdfBatch {
+            active: active
+                .indices()
+                .map_or(ActiveRows::All, ActiveRows::Selected),
+            ..batch
+        })
+    }
 }
 
 impl ResolvedUdf {
@@ -129,12 +191,24 @@ impl ResolvedUdf {
         {
             return Ok(new_null_array(&result.to_arrow_type(), rows));
         }
-        let column = self.implementation.call(UdfBatch {
-            rows,
-            function: self,
-            arguments,
-            active,
-        })?;
+        let column = self
+            .implementation
+            .call_nullable(UdfBatch {
+                rows,
+                function: self,
+                arguments,
+                active,
+            })
+            .map_err(|error| match error {
+                Error::UdfFailed {
+                    reason: UdfFailure::Row(row),
+                    ..
+                } if row >= rows => Error::UdfFailed {
+                    function: self.name.to_string(),
+                    reason: UdfFailure::InvalidOutput,
+                },
+                other => other,
+            })?;
         if column.len() != rows || DataType::from_arrow_type(column.data_type()) != Some(result) {
             return Err(Error::UdfFailed {
                 function: self.name.to_string(),
@@ -142,6 +216,133 @@ impl ResolvedUdf {
             });
         }
         Ok(column)
+    }
+}
+
+/// Active lane selection after intersecting `batch.active` with argument validity (NU-7).
+#[doc(hidden)]
+pub enum EffectiveRows<'a> {
+    All(usize),
+    Borrowed(&'a [u32]),
+    Filtered(Vec<u32>),
+}
+
+impl<'a> EffectiveRows<'a> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Borrowed(s) => s.len(),
+            Self::Filtered(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn indices(&self) -> Option<&[u32]> {
+        match self {
+            Self::All(_) => None,
+            Self::Borrowed(s) => Some(s),
+            Self::Filtered(v) => Some(v.as_slice()),
+        }
+    }
+}
+
+/// Intersect `batch.active` with argument validity so no row behind a NULL ever reaches the
+/// worker (NU-7). Fast path returns `All` or `Borrowed` without allocation when no argument has
+/// NULLs.
+#[doc(hidden)]
+pub fn resolve_active_rows<'a>(
+    batch: &'a UdfBatch<'a>,
+    reserve: impl FnOnce(usize) -> Result<()>,
+) -> Result<EffectiveRows<'a>> {
+    if batch.rows == 0 || matches!(batch.active, ActiveRows::Selected([])) {
+        return Ok(EffectiveRows::Borrowed(&[]));
+    }
+    if batch.rows > u32::MAX as usize {
+        return Err(Error::InvalidSchema("UDF batch exceeds u32".into()));
+    }
+    let mut has_array_nulls = false;
+    for arg in batch.arguments {
+        match arg {
+            ColumnarValue::Scalar(Value::Null) => return Ok(EffectiveRows::Borrowed(&[])),
+            ColumnarValue::Scalar(_) => {}
+            ColumnarValue::Array(arr) => {
+                if arr.null_count() > 0 {
+                    has_array_nulls = true;
+                }
+            }
+            ColumnarValue::Dynamic(vals) => {
+                if vals.iter().any(|v| matches!(v, Value::Null)) {
+                    has_array_nulls = true;
+                }
+            }
+        }
+    }
+    if !has_array_nulls {
+        return Ok(match batch.active {
+            ActiveRows::All => EffectiveRows::All(batch.rows),
+            ActiveRows::Selected(indices) => EffectiveRows::Borrowed(indices),
+        });
+    }
+
+    let cap = match batch.active {
+        ActiveRows::All => batch.rows,
+        ActiveRows::Selected(indices) => indices.len(),
+    };
+    let bytes = cap.saturating_mul(std::mem::size_of::<u32>());
+    reserve(bytes)?;
+    let mut filtered = Vec::with_capacity(cap);
+    let is_valid = |row: usize| -> bool {
+        batch.arguments.iter().all(|arg| match arg {
+            ColumnarValue::Scalar(Value::Null) => false,
+            ColumnarValue::Scalar(_) => true,
+            ColumnarValue::Array(arr) => arr.is_valid(row),
+            ColumnarValue::Dynamic(vals) => {
+                vals.get(row).is_some_and(|v| !matches!(v, Value::Null))
+            }
+        })
+    };
+    match batch.active {
+        ActiveRows::All => {
+            for row in 0..batch.rows {
+                if row % 4096 == 0 {
+                    super::stop::check()?;
+                }
+                if is_valid(row) {
+                    filtered.push(row as u32);
+                }
+            }
+        }
+        ActiveRows::Selected(indices) => {
+            for (k, &row) in indices.iter().enumerate() {
+                if k % 4096 == 0 {
+                    super::stop::check()?;
+                }
+                if is_valid(row as usize) {
+                    filtered.push(row);
+                }
+            }
+        }
+    }
+    Ok(EffectiveRows::Filtered(filtered))
+}
+
+/// Undo one level of Arrow selection or slicing for a reported worker row.
+pub(crate) fn map_row(error: Error, original: impl FnOnce(usize) -> usize) -> Error {
+    match error {
+        Error::UdfFailed {
+            function,
+            reason: UdfFailure::Row(row),
+        } => Error::UdfFailed {
+            function,
+            reason: UdfFailure::Row(original(row)),
+        },
+        other => other,
     }
 }
 

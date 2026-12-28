@@ -104,6 +104,13 @@ impl MemoryTables {
 }
 
 impl RelationCatalog for MemoryTables {
+    fn lookup_udf(
+        &self,
+        _name: &str,
+    ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+        Ok(None)
+    }
+
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let table = self.tables.iter().find(|t| t.schema.name == name);
         Ok(table.map(|t| RelationTable {

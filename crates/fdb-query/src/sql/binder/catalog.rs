@@ -55,6 +55,8 @@ pub fn has_column(columns: Option<&[u32]>, position: usize) -> bool {
 /// others for the stored definitions of views.
 #[doc(hidden)]
 pub trait RelationCatalog {
+    /// Resolve a callable in this binding context. Closed contexts and hidden names return None.
+    fn lookup_udf(&self, name: &str) -> Result<Option<crate::exec::udf::ResolvedUdf>>;
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>>;
     fn relation_view(&self, name: &str) -> Option<RelationView>;
     /// The views that are replaced by their definitions, if there can be any.

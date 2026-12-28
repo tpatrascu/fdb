@@ -179,6 +179,14 @@ pub fn simplify_exprs(graph: &mut PlanGraph) -> bool {
     changed
 }
 
+// A later false conjunct cannot erase a preceding volatile call.
+fn rejects_all_rows(predicates: &[MirExpr]) -> bool {
+    predicates
+        .iter()
+        .take_while(|p| !p.is_non_deterministic())
+        .any(|p| matches!(p, MirExpr::Literal(Value::Bool(false) | Value::Null)))
+}
+
 fn simplify_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
     let orig = preds.clone();
     let mut flat = Vec::with_capacity(preds.len());
@@ -193,10 +201,7 @@ fn simplify_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
             }
         }
     }
-    if flat
-        .iter()
-        .any(|p| matches!(p, MirExpr::Literal(Value::Bool(false) | Value::Null)))
-    {
+    if rejects_all_rows(&flat) {
         flat = vec![MirExpr::Literal(Value::Bool(false))];
     }
     *preds = flat;
@@ -416,6 +421,10 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
                 }
             }
         }
+        MirExpr::Udf { func, args } => MirExpr::Udf {
+            func,
+            args: args.into_iter().map(|a| simplify_expr(a, cols)).collect(),
+        },
         MirExpr::ScalarFunc { func, args } => {
             let args: Vec<MirExpr> = args.into_iter().map(|a| simplify_expr(a, cols)).collect();
             if func == ScalarFunc::Coalesce
@@ -448,6 +457,7 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
     if !matches!(simplified, MirExpr::Literal(_) | MirExpr::Duration(_))
         && !simplified.has_cols()
         && !simplified.has_params()
+        && !simplified.has_udf()
         && !simplified.is_non_deterministic()
     {
         let was_duration = simplified.is_duration();
@@ -549,6 +559,7 @@ fn expr_is_null_when_all_null(expr: &MirExpr, nullable_cols: &BTreeSet<ColId>) -
             expr_is_null_when_all_null(expr, nullable_cols)
                 || expr_is_null_when_all_null(pattern, nullable_cols)
         }
+        MirExpr::Udf { .. } => false,
         MirExpr::ScalarFunc { func, args } => match func {
             ScalarFunc::Lower
             | ScalarFunc::Upper
@@ -658,6 +669,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
             ..
         } = graph.node(id).clone()
             && !residual.is_empty()
+            && !residual.iter().any(MirExpr::has_udf)
         {
             let l_set: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
             let r_set: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
@@ -753,6 +765,28 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
             continue;
         }
 
+        // Keep native calls in their own operator. A cheap total predicate can
+        // narrow its input, but must never cross another native operator.
+        if super::stats::node_any_expr(graph.node(input), MirExpr::has_udf) {
+            continue;
+        }
+        if predicates.iter().any(MirExpr::has_udf) {
+            let mut can_move = true;
+            let (cheap, kept): (Vec<_>, Vec<_>) = predicates.into_iter().partition(|p| {
+                can_move &= !p.is_non_deterministic();
+                can_move && is_infallible_pred(p, &graph.cols)
+            });
+            if !cheap.is_empty() {
+                let input = add_filter_node(graph, &mut schemas, input, cheap);
+                *graph.node_mut(id) = RelNode::Filter {
+                    input,
+                    predicates: kept,
+                };
+                changed = true;
+                ref_counts = graph.compute_ref_counts();
+            }
+            continue;
+        }
         let mut step_changed = false;
         match graph.node(input).clone() {
             RelNode::Scan {
@@ -1648,9 +1682,7 @@ pub fn eliminate_redundant(
                     replace_node_uses(graph, id, input);
                     step_changed = true;
                 } else if matches!(graph.node(input), RelNode::Empty { .. })
-                    || predicates
-                        .iter()
-                        .any(|p| matches!(p, MirExpr::Literal(Value::Bool(false) | Value::Null)))
+                    || rejects_all_rows(&predicates)
                 {
                     *graph.node_mut(id) = RelNode::Empty { cols: out_cols };
                     step_changed = true;
@@ -1699,7 +1731,8 @@ pub fn eliminate_redundant(
                             let inner_map: BTreeMap<ColId, MirExpr> =
                                 inner_exprs.into_iter().collect();
                             let can_fuse = inner_map.iter().all(|(c, e)| {
-                                !e.is_non_deterministic()
+                                !e.has_udf()
+                                    && !e.is_non_deterministic()
                                     && (is_cheap_substitutable(e)
                                         || use_count.get(c).copied().unwrap_or(0) <= 1)
                             });
@@ -2497,7 +2530,7 @@ pub fn extract_band_joins(graph: &mut PlanGraph) -> Result<bool> {
         else {
             continue;
         };
-        if residual.is_empty() {
+        if residual.is_empty() || residual.iter().any(MirExpr::has_udf) {
             continue;
         }
         let l_set: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();

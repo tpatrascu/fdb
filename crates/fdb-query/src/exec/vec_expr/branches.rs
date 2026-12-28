@@ -120,24 +120,26 @@ pub(super) fn eval_case(
             Some(lhs) => properties.needs_comparison_selection(lhs),
             None => properties.needs_predicate_selection(),
         };
-        let sub = (remaining.len() < len && needs_selection)
-            .then(|| take_sub_batch(when_e, batch, &remaining))
-            .transpose()?;
-        let when_batch = sub.as_ref().unwrap_or(batch);
-        let when_val = when_e.eval_non_empty(when_batch, params)?;
-        let when_len = when_batch.num_rows();
+        let selected = remaining.len() < len && needs_selection;
+        let (when_val, when_len) = if selected {
+            (
+                when_e.eval_selected(batch, params, &remaining)?,
+                remaining.len(),
+            )
+        } else {
+            (when_e.eval_non_empty(batch, params)?, len)
+        };
         let cond_mask = match &op_val {
             Some(lhs) => {
-                let selected_lhs = sub
-                    .as_ref()
-                    .map(|_| take_columnar_value(lhs, &remaining))
+                let selected_lhs = selected
+                    .then(|| take_columnar_value(lhs, &remaining))
                     .transpose()?;
                 let lhs = selected_lhs.as_ref().unwrap_or(lhs);
                 bool_3vl_to_mask(&eval_binary_cmp(lhs, BinaryOp::Eq, &when_val, when_len)?)
             }
             None => when_val.into_bool_mask(when_len)?,
         };
-        let matched_at = |pos, orig| cond_mask.value(if sub.is_some() { pos } else { orig });
+        let matched_at = |pos, orig| cond_mask.value(if selected { pos } else { orig });
         let true_count = if when_len == remaining.len() {
             cond_mask.true_count()
         } else {
@@ -196,8 +198,7 @@ fn eval_case_result(
     } else {
         // WHEN and THEN can reference different operands even when every
         // remaining row matched. Gather the result's dependencies separately.
-        let sub = take_sub_batch(expr, batch, matched)?;
-        expr.eval_non_empty(&sub, params)
+        expr.eval_selected(batch, params, matched)
     }
 }
 

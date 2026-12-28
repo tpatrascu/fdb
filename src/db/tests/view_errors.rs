@@ -167,6 +167,13 @@ impl Interrupted<'_> {
 }
 
 impl RelationCatalog for Interrupted<'_> {
+    fn lookup_udf(
+        &self,
+        _name: &str,
+    ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+        Ok(None)
+    }
+
     fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
         self.catalog.ordinary_views()
     }

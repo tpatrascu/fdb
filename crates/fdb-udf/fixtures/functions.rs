@@ -59,3 +59,8 @@ fdb_udf::batch!(nonnegative(values: &[i32], out: fdb_udf::Nullable<i32>) -> Resu
     }
     Ok(())
 });
+
+// Bit-preserving identity functions for the remaining V1 column widths.
+fdb_udf::scalar!(copy_bool(x: bool) -> bool { x });
+fdb_udf::scalar!(copy_i32(x: i32) -> i32 { x });
+fdb_udf::scalar!(copy_f32(x: f32) -> f32 { x });

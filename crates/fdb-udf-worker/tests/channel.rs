@@ -275,24 +275,35 @@ fn failure_and_cancellation_discard_four_published_parts() {
         Err(Error::Failed(513))
     );
     assert_eq!(w.call(2048, &args, true, &|| false), Err(Error::Crash));
-    let mut w = start(
-        &files().rust,
-        "checked",
-        Config {
-            output: Kind::Int32,
-            ..Default::default()
-        },
-    );
-    let checks = std::cell::Cell::new(0);
-    // Initial check, one for each of four publications, then first retirement.
-    assert_eq!(
-        w.call(2048, &args, true, &|| {
-            checks.set(checks.get() + 1);
-            checks.get() == 6
-        }),
-        Err(Error::Cancelled)
-    );
-    assert_eq!(w.call(2048, &args, true, &|| false), Err(Error::Crash));
+    // A clean call of eight parts wraps the ring once. Sweep cancellation
+    // through the initial check, eight publications, eight receives and the
+    // final check. A delayed response may add extra wait checks.
+    let values = vec![0; 4 * 4096];
+    let args = [fixed(Kind::Int32, &values)];
+    for at in 1..=18 {
+        let mut w = start(
+            &files().rust,
+            "checked",
+            Config {
+                output: Kind::Int32,
+                ..Default::default()
+            },
+        );
+        let checks = std::cell::Cell::new(0);
+        assert_eq!(
+            w.call(4096, &args, true, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() == at
+            }),
+            Err(Error::Cancelled),
+            "cancellation check {at}"
+        );
+        if at == 1 {
+            assert!(w.call(4096, &args, true, &|| false).is_ok());
+        } else {
+            assert_eq!(w.call(4096, &args, true, &|| false), Err(Error::Crash));
+        }
+    }
 }
 
 #[test]

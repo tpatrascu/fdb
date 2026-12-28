@@ -13,6 +13,18 @@ pub fn bind_scalar_expr(expr: &AstExpr, scope: &Scope<'_>) -> Result<BoundExpr> 
     hir.to_bound_expr()
 }
 
+/// Statement expressions have a caller, but still cannot contain subqueries or windows.
+#[doc(hidden)]
+pub fn bind_statement_expr(
+    db: &dyn RelationCatalog,
+    expr: &AstExpr,
+    scope: &Scope<'_>,
+) -> Result<BoundExpr> {
+    let exts = CteExtensions::default();
+    let mut ctx = BinderCtx::new(db, &exts);
+    bind_hir_expr(&mut ctx, expr, scope, &[], ExprFlags::SCALAR_ONLY)?.to_bound_expr()
+}
+
 #[doc(hidden)]
 pub fn bind_hir_expr(
     ctx: &mut BinderCtx<'_>,
@@ -433,13 +445,12 @@ fn bind_hir_expr_node(
                 return Err(unsupported_row());
             }
             let raw_args = extract_function_args(&f.args)?;
-            let func = resolve_scalar_func(f, raw_args.len())?;
+            let func = resolve_scalar_func(ctx.as_deref_mut(), f, raw_args.len())?;
             let mut args = Vec::with_capacity(raw_args.len());
             for a in raw_args {
                 args.push(bind_hir_expr_inner(ctx, &a, scope, outer_scopes, flags)?);
             }
-            validate_scalar_call(func, &args)?;
-            Ok(HirExpr::ScalarFunc { func, args })
+            func.bind(args)
         }
         other => Err(Error::SqlPlan(format!(
             "unsupported SQL expression: {other}"
@@ -1088,10 +1099,96 @@ pub fn is_builtin_function_name(name: &str) -> bool {
         || matches!(name, "generate_series" | "unnest" | "array" | "row")
 }
 
-pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result<ScalarFunc> {
+pub(super) enum ScalarCall {
+    Builtin(ScalarFunc),
+    Native(crate::exec::udf::UdfCall),
+}
+
+impl ScalarCall {
+    pub(super) fn bind(self, mut args: Vec<HirExpr>) -> Result<HirExpr> {
+        match self {
+            Self::Builtin(func) => {
+                validate_scalar_call(func, &args)?;
+                Ok(HirExpr::ScalarFunc { func, args })
+            }
+            Self::Native(func) => {
+                for (i, (arg, ty)) in args
+                    .iter_mut()
+                    .zip(func.0.signature.parameters())
+                    .enumerate()
+                {
+                    let target = ty.to_data_type();
+                    match arg.inferred_expr_type() {
+                        Some(ExprType::Value(dt)) if dt == target => continue,
+                        Some(ExprType::Value(dt)) if promote_numeric_type(dt, target).is_some() => {
+                        }
+                        None => {}
+                        Some(actual) => {
+                            return Err(Error::SqlPlan(format!(
+                                "argument {} of '{}' requires {}, found {}",
+                                i + 1,
+                                func.0.name,
+                                target.name(),
+                                actual.name()
+                            )));
+                        }
+                    }
+                    // Make the ABI type explicit even for untyped parameters and NULL.
+                    let inner = std::mem::replace(arg, HirExpr::Literal(Value::Null));
+                    *arg = HirExpr::Cast {
+                        expr: Box::new(inner),
+                        target,
+                    };
+                }
+                Ok(HirExpr::Udf { func, args })
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_scalar_func(
+    ctx: Option<&mut BinderCtx<'_>>,
+    f: &ast::Function,
+    arg_count: usize,
+) -> Result<ScalarCall> {
+    use crate::exec::udf::UdfCall;
     let name = normalize_object_name(&f.name)?;
-    lookup_builtin_scalar_func(&name, arg_count)
-        .unwrap_or_else(|| Err(Error::SqlPlan(format!("unknown SQL function '{name}'"))))
+    if let Some(builtin) = lookup_builtin_scalar_func(&name, arg_count) {
+        return builtin.map(ScalarCall::Builtin);
+    }
+    let unknown = || Error::SqlPlan(format!("unknown SQL function '{name}'"));
+    let ctx = ctx
+        .filter(|_| !is_builtin_function_name(&name))
+        .ok_or_else(unknown)?;
+    let func = if let Some(cached) = ctx.bindings.functions.get(&name) {
+        cached.clone()
+    } else {
+        let resolved = ctx.db.lookup_udf(&name)?.ok_or_else(unknown)?;
+        let func = UdfCall(std::sync::Arc::new(resolved));
+        ctx.bindings.functions.insert(name.clone(), func.clone());
+        func
+    };
+    if !matches!(&f.args, ast::FunctionArguments::List(l) if l.duplicate_treatment.is_none() && l.clauses.is_empty())
+        || !matches!(f.parameters, ast::FunctionArguments::None)
+        || f.filter.is_some()
+        || !f.within_group.is_empty()
+        || f.null_treatment.is_some()
+    {
+        return Err(Error::SqlPlan(format!(
+            "unsupported modifiers for scalar function '{name}'"
+        )));
+    }
+    let expected = func.0.signature.parameters().len();
+    if arg_count != expected {
+        return Err(Error::SqlPlan(format!(
+            "function '{name}' expects {expected} arguments, got {arg_count}"
+        )));
+    }
+    Ok(ScalarCall::Native(if func.0.immutable {
+        func
+    } else {
+        UdfCall(std::sync::Arc::new((*func.0).clone()))
+    }))
 }
 
 pub(super) fn extract_function_args(args: &ast::FunctionArguments) -> Result<Vec<AstExpr>> {

@@ -271,6 +271,14 @@ fn hir_expr_eq_at_depth(inner: &HirExpr, outer_group: &HirExpr, target_depth: us
                 target: t2,
             },
         ) => t1 == t2 && hir_expr_eq_at_depth(e1, e2, target_depth),
+        (HirExpr::Udf { func: f1, args: a1 }, HirExpr::Udf { func: f2, args: a2 }) => {
+            f1 == f2
+                && a1.len() == a2.len()
+                && a1
+                    .iter()
+                    .zip(a2)
+                    .all(|(x, y)| hir_expr_eq_at_depth(x, y, target_depth))
+        }
         (
             HirExpr::ScalarFunc { func: f1, args: a1 },
             HirExpr::ScalarFunc { func: f2, args: a2 },
@@ -397,7 +405,7 @@ fn remap_post_agg_hir_node(
             }
             Ok(())
         }
-        HirExpr::ScalarFunc { args, .. } => {
+        HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
             for a in args {
                 remap_post_agg_hir_expr(a, group_by, target_depth)?;
             }
@@ -1078,7 +1086,7 @@ fn bind_post_agg_expr_node(
                 return Err(unsupported_row());
             }
             let raw_args = extract_function_args(&f.args)?;
-            let func = resolve_scalar_func(f, raw_args.len())?;
+            let func = resolve_scalar_func(Some(ctx), f, raw_args.len())?;
             let mut args = Vec::with_capacity(raw_args.len());
             for a in raw_args {
                 args.push(bind_post_agg_expr_inner(
@@ -1091,8 +1099,7 @@ fn bind_post_agg_expr_node(
                     allow_windows,
                 )?);
             }
-            validate_scalar_call(func, &args)?;
-            Ok(HirExpr::ScalarFunc { func, args })
+            func.bind(args)
         }
         other => Err(Error::SqlPlan(format!(
             "column or expression '{other}' must appear in GROUP BY or be used in an aggregate function"

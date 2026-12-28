@@ -319,6 +319,10 @@ pub enum BoundExpr {
         func: ScalarFunc,
         args: Vec<BoundExpr>,
     },
+    Udf {
+        func: crate::exec::udf::UdfCall,
+        args: Vec<BoundExpr>,
+    },
 }
 
 impl BoundExpr {
@@ -351,10 +355,17 @@ impl BoundExpr {
                     .map(|e| e.inferred_type()),
             ),
             BoundExpr::Cast { target, .. } => Some(*target),
+            BoundExpr::Udf { func, .. } => Some(func.result_type()),
             BoundExpr::ScalarFunc { func, args } => {
                 func.inferred_type(args.iter().map(BoundExpr::inferred_type))
             }
         }
+    }
+
+    pub fn has_udf(&self) -> bool {
+        let mut found = false;
+        self.visit_nodes(&mut |node| found |= matches!(node, Self::Udf { .. }));
+        found
     }
 
     /// Collect all referenced column indices in `self`.
@@ -436,7 +447,7 @@ impl BoundExpr {
                     e.visit_nodes(visit);
                 }
             }
-            BoundExpr::ScalarFunc { args, .. } => {
+            BoundExpr::ScalarFunc { args, .. } | BoundExpr::Udf { args, .. } => {
                 for arg in args {
                     arg.visit_nodes(visit);
                 }
@@ -510,7 +521,9 @@ impl BoundExpr {
                     .chain(when_then.iter().flat_map(|(w, t)| [w, t]))
                     .chain(else_expr.as_deref())
                     .for_each(push),
-                BoundExpr::ScalarFunc { args, .. } => args.iter().for_each(push),
+                BoundExpr::ScalarFunc { args, .. } | BoundExpr::Udf { args, .. } => {
+                    args.iter().for_each(push)
+                }
             }
         }
         (nodes, deepest)
@@ -619,6 +632,16 @@ impl BoundExpr {
                 expr: Box::new(expr.replace_columns(replace)?),
                 target: *target,
             },
+            BoundExpr::Udf { func, args } => {
+                let mut new_args = Vec::with_capacity(args.len());
+                for a in args {
+                    new_args.push(a.replace_columns(replace)?);
+                }
+                BoundExpr::Udf {
+                    func: func.clone(),
+                    args: new_args,
+                }
+            }
             BoundExpr::ScalarFunc { func, args } => {
                 let mut new_args = Vec::with_capacity(args.len());
                 for a in args {
@@ -695,6 +718,10 @@ impl fmt::Display for BoundExpr {
             }
             BoundExpr::Case { .. } => write!(f, "CASE ... END"),
             BoundExpr::Cast { expr, target } => write!(f, "CAST({expr} AS {})", target.name()),
+            BoundExpr::Udf { func, args } => {
+                let items: Vec<String> = args.iter().map(ToString::to_string).collect();
+                write!(f, "{func:?}({})", items.join(", "))
+            }
             BoundExpr::ScalarFunc { func, args } => {
                 let items: Vec<String> = args.iter().map(ToString::to_string).collect();
                 write!(f, "{func:?}({})", items.join(", "))
@@ -1010,6 +1037,19 @@ pub fn eval_expr(expr: &BoundExpr, row: &[Value], params: &[Value]) -> Result<Va
         BoundExpr::Cast { expr, target } => {
             let v = eval_expr(expr, row, params)?;
             coerce_value(v, *target)
+        }
+        BoundExpr::Udf { func, args } => {
+            use crate::exec::{ColumnarValue, udf::ActiveRows};
+            func.check_arity(args.len())?;
+            let args = args
+                .iter()
+                .zip(func.0.signature.parameters())
+                .map(|(a, ty)| {
+                    coerce_value(eval_expr(a, row, params)?, ty.to_data_type())
+                        .map(ColumnarValue::Scalar)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            ColumnarValue::Array(func.0.call(1, &args, ActiveRows::All)?).value_at(0)
         }
         BoundExpr::ScalarFunc { func, args } => eval_scalar_func(*func, args, row, params),
     }
@@ -2905,6 +2945,9 @@ pub fn try_to_view_predicate(expr: &BoundExpr, schema: &TableSchema) -> Option<C
 
 /// Evaluate an expression if it contains no `ColumnRef`s.
 pub fn eval_constant_expr(expr: &BoundExpr, params: &[Value]) -> Option<Value> {
+    if expr.has_udf() {
+        return None;
+    }
     let mut cols = BTreeSet::new();
     expr.collect_col_refs(&mut cols);
     if !cols.is_empty() {

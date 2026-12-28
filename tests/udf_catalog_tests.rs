@@ -814,3 +814,674 @@ fn n4_first_create_last_drop_teardown_reopen_empty_and_concurrent_ddl() {
         assert!(!summary_stdout.contains("7f454c46"));
     }
 }
+
+fn host_db(dir: &TestDir) -> Arc<Database> {
+    let mut cfg = enabled_cfg(8192);
+    cfg.udf.workers = 1;
+    let db = Arc::new(Database::open(dir.path(), cfg).unwrap());
+    register_positive(&db);
+    db
+}
+
+fn register_positive(db: &Database) {
+    let mut spec = FunctionSpec::new("positive", vec![DataType::Int64], DataType::Int64);
+    spec.immutable = true;
+    db.create_function(&spec, &fixtures().c).unwrap();
+}
+
+fn query(sql: &mut SqlSession, statement: &str) -> Vec<Vec<Value>> {
+    match sql
+        .execute(statement)
+        .unwrap_or_else(|e| panic!("{statement}: {e}"))
+    {
+        SqlResult::Query { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    }
+}
+
+#[test]
+fn native_sql_is_strict_fallible_and_never_runs_during_planning() {
+    let dir = TestDir::new("binding");
+    let db = host_db(&dir);
+    let mut sql = SqlSession::new(db.clone());
+    let before = db.udf_runtime().stats();
+    for invalid in [
+        "SELECT positive()",
+        "SELECT positive(1,2)",
+        "SELECT positive(true)",
+        "SELECT positive(DISTINCT 1)",
+        "SELECT log(1,2,3)",
+        "CREATE VIEW bad AS SELECT positive(1) AS x",
+        "CREATE MATERIALIZED VIEW bad AS SELECT positive(1) AS x",
+        "CREATE TABLE bad(x BIGINT DEFAULT positive(1))",
+    ] {
+        assert!(sql.prepare(invalid).is_err(), "{invalid}");
+    }
+    let failing = sql.prepare("SELECT positive(-1)").unwrap();
+    let stmt = sql
+        .prepare("SELECT positive($1), positive(CAST(4 AS INT)), positive(NULL)")
+        .unwrap();
+    assert!(failing.plan.explain().contains("positive"));
+    query(&mut sql, "EXPLAIN SELECT positive(-1)");
+    assert_eq!(db.udf_runtime().stats(), before);
+    assert!(!db.udf_runtime().has_pool_threads());
+    let SqlResult::Query { rows, .. } = sql.execute_prepared(&stmt, &[Value::Int32(2)]).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(rows, [vec![Value::Int64(2), Value::Int64(4), Value::Null]]);
+    assert_eq!(db.udf_runtime().stats().rows, 2);
+    assert!(matches!(
+        sql.execute_prepared(&failing, &[]),
+        Err(Error::UdfFailed {
+            reason: fdb::error::UdfFailure::Row(0),
+            ..
+        })
+    ));
+    assert_eq!(db.udf_runtime().stats().calls, 3);
+    assert_eq!(
+        query(
+            &mut sql,
+            "SELECT positive(sum(x)) FROM generate_series(1,5) AS g(x) HAVING positive(sum(x)) > 1"
+        ),
+        [vec![Value::Int64(15)]]
+    );
+    assert_eq!(
+        query(
+            &mut sql,
+            "SELECT positive(positive(x)) FROM generate_series(0,2) AS g(x) ORDER BY x"
+        ),
+        [
+            vec![Value::Null],
+            vec![Value::Int64(1)],
+            vec![Value::Int64(2)]
+        ]
+    );
+    db.change_rights(&["CREATE USER alice"]).unwrap();
+    let mut user = SqlSession::new(db.clone());
+    user.set_user(Some("alice")).unwrap();
+    assert!(user.execute_prepared(&stmt, &[Value::Int64(2)]).is_err());
+    assert!(
+        user.prepare("SELECT positive(1)")
+            .unwrap_err()
+            .to_string()
+            .contains("unknown SQL function")
+    );
+}
+
+#[test]
+fn native_calls_obey_guards_and_preserve_original_error_rows() {
+    let dir = TestDir::new("guards");
+    let db = host_db(&dir);
+    let mut sql = SqlSession::new(db.clone());
+    for statement in [
+        "SELECT CASE WHEN x>0 THEN positive(x) ELSE NULL END FROM generate_series(-3,3) AS g(x)",
+        "SELECT x>0 AND positive(x)>0 FROM generate_series(-3,3) AS g(x)",
+        "SELECT CASE WHEN x>0 THEN (SELECT positive(x)) END FROM generate_series(-3,3) AS g(x)",
+        "SELECT x<=0 OR positive(x)>0 FROM generate_series(-3,3) AS g(x)",
+        "SELECT coalesce(CASE WHEN x<=0 THEN 1 END,positive(x)) FROM generate_series(-3,3) AS g(x)",
+    ] {
+        let before = db.udf_runtime().stats();
+        assert_eq!(query(&mut sql, statement).len(), 7);
+        let after = db.udf_runtime().stats();
+        assert_eq!(after.rows - before.rows, 3, "{statement}");
+        assert_eq!(after.calls - before.calls, 1, "{statement}");
+    }
+    let error = sql
+        .execute(
+            "SELECT CASE WHEN x%2=0 THEN positive(CASE WHEN x=6 THEN -1 ELSE x END) END
+         FROM generate_series(1,8) AS g(x)",
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::UdfFailed {
+                reason: fdb::error::UdfFailure::Row(5),
+                ..
+            }
+        ),
+        "{error}"
+    );
+    sql.execute("CREATE TABLE nums (x BIGINT)").unwrap();
+    sql.execute("INSERT INTO nums VALUES (-1),(1),(2)").unwrap();
+    let stmt = sql
+        .prepare("SELECT x FROM nums WHERE positive(x)>0 AND x>0 ORDER BY x")
+        .unwrap();
+    assert!(
+        stmt.plan.explain().contains("Filter"),
+        "{}",
+        stmt.plan.explain()
+    );
+    let SqlResult::Query { rows, .. } = sql.execute_prepared(&stmt, &[]).unwrap() else {
+        panic!()
+    };
+    assert_eq!(rows, [vec![Value::Int64(1)], vec![Value::Int64(2)]]);
+    let stmt = sql
+        .prepare("SELECT x FROM nums WHERE _row_id=positive(1)")
+        .unwrap();
+    assert!(!stmt.plan.explain().contains("PointGet"));
+    assert!(matches!(
+        sql.execute("UPDATE nums SET x=x WHERE positive(x)>0 AND x>0")
+            .unwrap(),
+        SqlResult::Mutation { rows_affected: 2 }
+    ));
+    assert_eq!(
+        query(&mut sql, "SELECT positive(x) FROM nums WHERE _row_id=2"),
+        [vec![Value::Int64(1)]]
+    );
+}
+
+#[test]
+fn native_dml_and_streams_stamp_even_pruned_calls() {
+    let dir = TestDir::new("stamps");
+    {
+        let db = host_db(&dir);
+        let mut sql = SqlSession::new(db.clone());
+        sql.execute("CREATE TABLE t(x BIGINT)").unwrap();
+        assert_eq!(
+            query(
+                &mut sql,
+                "INSERT INTO t VALUES (positive(2)) RETURNING positive(x)"
+            ),
+            [vec![Value::Int64(2)]]
+        );
+        assert_eq!(
+            query(
+                &mut sql,
+                "UPDATE t SET x=positive(x+1) WHERE positive(x)>1 RETURNING positive(x)"
+            ),
+            [vec![Value::Int64(3)]]
+        );
+        sql.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
+        assert_eq!(
+            query(
+                &mut sql,
+                "UPDATE v SET x=positive(x+1) WHERE positive(x)>1 RETURNING positive(x)"
+            ),
+            [vec![Value::Int64(4)]]
+        );
+        let plans = [
+            "INSERT INTO t VALUES (positive(1))",
+            "UPDATE t SET x=positive(1)",
+            "DELETE FROM t RETURNING positive(x)",
+            "SELECT coalesce(42,positive(1))",
+            "SELECT positive(x) FROM t WHERE _row_id=1",
+        ]
+        .map(|s| sql.prepare(s).unwrap());
+        {
+            let mut stream = sql
+                .execute_stream("SELECT positive(x) FROM generate_series(1,100000) AS g(x)")
+                .unwrap();
+            assert!(stream.next_batch().unwrap().is_ok());
+            db.drop_function("positive").unwrap();
+            assert!(!db.udf_runtime().has_pool_threads());
+            register_positive(&db);
+            assert!(matches!(
+                stream.next_batch(),
+                Some(Err(Error::StatementInvalidated(_)))
+            ));
+        }
+        for stmt in &plans {
+            assert!(
+                matches!(
+                    sql.execute_prepared(stmt, &[]),
+                    Err(Error::StatementInvalidated(_))
+                ),
+                "{:?}",
+                stmt.plan
+            );
+        }
+        assert!(!db.udf_runtime().has_pool_threads());
+    }
+    let db = Arc::new(Database::open(dir.path(), DbConfig::default()).unwrap());
+    let sql = SqlSession::new(db.clone());
+    assert!(matches!(
+        sql.prepare("SELECT coalesce(42,positive(1))"),
+        Err(Error::UdfUnavailable {
+            reason: UdfUnavailableReason::Disabled
+        })
+    ));
+    assert_eq!(
+        db.udf_runtime().runtime_activity(),
+        UdfRuntimeActivity::default()
+    );
+}
+
+#[test]
+fn native_sliced_batches_match_recorded_lanes_and_builtin_case() {
+    check_sliced_batches(false);
+}
+
+#[test]
+#[ignore = "M2 exhaustive matrix, run in release mode"]
+fn native_all_lengths_types_and_selections() {
+    check_sliced_batches(true);
+}
+
+fn check_sliced_batches(exhaustive: bool) {
+    use DataType::*;
+    use arrow_array::{ArrayRef, BooleanArray, RecordBatch};
+    use fdb::exec::{
+        VecExpr,
+        batch::values_to_arrow_array,
+        udf::{UdfCall, recording::Recorder},
+    };
+    use fdb::sql::binder::RelationCatalog;
+    let dir = TestDir::new("types");
+    let db = host_db(&dir);
+    let mut random = 0x5eed_cafe_u32;
+    for (ty, export, mut samples) in [
+        (
+            Bool,
+            "copy_bool",
+            vec![Value::Bool(true), Value::Bool(false)],
+        ),
+        (
+            Int32,
+            "copy_i32",
+            vec![Value::Int32(i32::MAX), Value::Int32(i32::MIN)],
+        ),
+        (
+            Int64,
+            "bits",
+            vec![Value::Int64(i64::MAX), Value::Int64(i64::MIN)],
+        ),
+        (
+            UInt64,
+            "bits",
+            vec![Value::UInt64(u64::MAX), Value::UInt64(0)],
+        ),
+        (
+            Timestamp,
+            "bits",
+            vec![Value::Timestamp(i64::MIN), Value::Timestamp(i64::MAX)],
+        ),
+        (
+            Float32,
+            "copy_f32",
+            vec![
+                Value::Float32(-0.),
+                Value::Float32(f32::from_bits(0x7fc01234)),
+                Value::Float32(f32::MAX),
+            ],
+        ),
+        (
+            Float64,
+            "bits",
+            vec![
+                Value::Float64(-0.),
+                Value::Float64(f64::from_bits(0x7ff8000000001234)),
+                Value::Float64(f64::MIN),
+            ],
+        ),
+        (
+            VarChar,
+            "echo",
+            vec![
+                Value::VarChar(String::new()),
+                Value::VarChar("Καλημέρα 🌳 猫".into()),
+            ],
+        ),
+        (
+            VarBytes,
+            "echo",
+            vec![
+                Value::VarBytes(vec![]),
+                Value::VarBytes((0..=255).collect()),
+            ],
+        ),
+    ] {
+        let mut spec = FunctionSpec::new("identity_fn", vec![ty], ty);
+        spec.export = Some(export.into());
+        let file = if export.starts_with("copy_") {
+            &fixtures().rust
+        } else {
+            &fixtures().c
+        };
+        db.create_function(&spec, file).unwrap();
+        let mut sql = SqlSession::new(db.clone());
+        let stmt = sql.prepare("SELECT identity_fn($1)").unwrap();
+        for arg in [samples[0].clone(), Value::Null] {
+            let SqlResult::Query { columns, rows } = sql
+                .execute_prepared(&stmt, std::slice::from_ref(&arg))
+                .unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(columns[0].data_type, ty);
+            assert!(columns[0].nullable);
+            assert_eq!(rows, [vec![arg]]);
+        }
+        let native = db.lookup_udf("identity_fn").unwrap().unwrap();
+        let recorder = Arc::new(Recorder::default());
+        let mut recording = native.clone();
+        recording.implementation = recorder.clone();
+        let col = VecExpr::Column {
+            index: 0,
+            name: "x".into(),
+            data_type: ty,
+        };
+        let call = |func| VecExpr::Udf {
+            func: UdfCall(Arc::new(func)),
+            args: vec![col.clone()],
+        };
+        let branch = |expr| {
+            VecExpr::Case {
+                operand: None,
+                when_then: vec![(
+                    VecExpr::Column {
+                        index: 1,
+                        name: "keep".into(),
+                        data_type: Bool,
+                    },
+                    expr,
+                )],
+                else_expr: None,
+            }
+            .compile()
+        };
+        let worker = branch(call(native));
+        let record = branch(call(recording));
+        let reference = branch(col);
+        let dense = values_to_arrow_array(
+            &(0..4100)
+                .map(|i| samples[i % samples.len()].clone())
+                .collect::<Vec<_>>(),
+            ty,
+        )
+        .unwrap();
+        samples.extend([Value::Null, Value::Null, samples[0].clone()]);
+        let values = (0..4100)
+            .map(|i| samples[i % samples.len()].clone())
+            .collect::<Vec<_>>();
+        let nullable = values_to_arrow_array(&values, ty).unwrap();
+        let mut sizes = vec![0, 1, 2, 511, 512, 513, 2048, 2049, 4096];
+        if exhaustive || ty == Int64 {
+            sizes = (0..=4096).collect();
+        }
+        for n in sizes {
+            for mode in 0..5 {
+                if !exhaustive
+                    && ty == Int64
+                    && ![0, 1, 2, 511, 512, 513, 2048, 2049, 4096].contains(&n)
+                    && n % 5 != mode
+                {
+                    continue;
+                }
+                let array = if mode == 0 { &dense } else { &nullable };
+                let keep = BooleanArray::from(
+                    (0..n + 4)
+                        .map(|i| match mode {
+                            0 => true,
+                            1 => false,
+                            2 => i % 2 == 0,
+                            3 => i % 97 == 0,
+                            _ => {
+                                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                                random >> 31 != 0
+                            }
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let batch = RecordBatch::try_from_iter([
+                    ("x", array.slice(0, n + 4)),
+                    ("keep", Arc::new(keep.clone()) as ArrayRef),
+                ])
+                .unwrap()
+                .slice(3, n);
+                let expected = reference.eval_array(&batch, &[], ty).unwrap();
+                for (expr, canonical) in [(&record, false), (&worker, true)] {
+                    let actual = expr.eval_array(&batch, &[], ty).unwrap();
+                    // NU-12 canonicalizes worker NaNs. All other bits, including the sign of zero, survive.
+                    let same = match ty {
+                        Float32 => {
+                            let bits = |a: &ArrayRef, normalize: bool| {
+                                a.as_any()
+                                    .downcast_ref::<arrow_array::Float32Array>()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|x| {
+                                        x.map(|v| {
+                                            if normalize && v.is_nan() {
+                                                f32::NAN.to_bits()
+                                            } else {
+                                                v.to_bits()
+                                            }
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+                            bits(&actual, false) == bits(&expected, canonical)
+                        }
+                        Float64 => {
+                            let bits = |a: &ArrayRef, normalize: bool| {
+                                a.as_any()
+                                    .downcast_ref::<arrow_array::Float64Array>()
+                                    .unwrap()
+                                    .iter()
+                                    .map(|x| {
+                                        x.map(|v| {
+                                            if normalize && v.is_nan() {
+                                                f64::NAN.to_bits()
+                                            } else {
+                                                v.to_bits()
+                                            }
+                                        })
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+                            bits(&actual, false) == bits(&expected, canonical)
+                        }
+                        _ => actual.to_data() == expected.to_data(),
+                    };
+                    assert!(same, "{ty:?} {n} {mode}");
+                }
+                let calls = std::mem::take(&mut *recorder.calls.lock().unwrap());
+                let indices = (0..n)
+                    .filter(|i| keep.value(i + 3) && array.is_valid(i + 3))
+                    .collect::<Vec<_>>();
+                assert_eq!(calls.len(), usize::from(!indices.is_empty()));
+                assert!(calls.iter().flatten().map(|(i, _)| *i).eq(indices));
+                let source = ColumnarValue::Array(array.clone());
+                for (i, args) in calls.iter().flatten() {
+                    let value = source.value_at(i + 3).unwrap();
+                    match (&args[0], &value) {
+                        (Value::Float32(a), Value::Float32(b)) => {
+                            assert_eq!(a.to_bits(), b.to_bits())
+                        }
+                        (Value::Float64(a), Value::Float64(b)) => {
+                            assert_eq!(a.to_bits(), b.to_bits())
+                        }
+                        _ => assert_eq!(args, [value].as_slice()),
+                    }
+                }
+            }
+        }
+        db.drop_function("identity_fn").unwrap();
+    }
+}
+
+#[test]
+fn native_volatile_sites_are_distinct_and_not_probed_for_output_size() {
+    let dir = TestDir::new("volatile");
+    let db = host_db(&dir);
+    db.create_function(
+        &FunctionSpec::new("calls", vec![], DataType::Int64),
+        &fixtures().c,
+    )
+    .unwrap();
+    let mut sql = SqlSession::new(db.clone());
+    let rows = query(
+        &mut sql,
+        "SELECT calls(),calls(),concat('a','b') FROM generate_series(1,3)",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Value::Int64(1),
+                Value::Int64(2),
+                Value::VarChar("ab".into())
+            ];
+            3
+        ]
+    );
+    assert_eq!(db.udf_runtime().stats().rows, 6);
+    let rows = query(
+        &mut sql,
+        "SELECT sum(calls()),sum(calls()) FROM generate_series(1,3)",
+    );
+    assert_eq!(rows, [vec![Value::Int64(9), Value::Int64(12)]]);
+}
+
+#[test]
+fn native_nested_queries_share_one_worker_and_release_it_on_stream_drop() {
+    let dir = TestDir::new("threads");
+    let db = host_db(&dir);
+    db.create_function(
+        &FunctionSpec::new("gross", vec![DataType::Int64; 2], DataType::Int64),
+        &fixtures().rust,
+    )
+    .unwrap();
+    let start = Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let mut sql = SqlSession::new(db.clone());
+                start.wait();
+                let mut stream = sql
+                    .execute_stream(
+                        "SELECT positive(gross(x,100)) FROM generate_series(1,100000) AS g(x)",
+                    )
+                    .unwrap();
+                assert!(stream.next_batch().unwrap().is_ok());
+                drop(stream);
+                assert_eq!(
+                    query(
+                        &mut sql,
+                        "SELECT sum(positive(gross(x,100))) FROM generate_series(1,4096) AS g(x)"
+                    ),
+                    [vec![Value::Int64(4096 * 4097)]]
+                );
+            });
+        }
+    });
+    assert_eq!(db.udf_runtime().idle_worker_count(), 1);
+}
+
+#[test]
+fn native_correlated_volatile_calls_keep_duplicate_outer_rows() {
+    let dir = TestDir::new("correlated");
+    let db = host_db(&dir);
+    let mut spec = FunctionSpec::new("noisy", vec![DataType::Int64], DataType::Int64);
+    spec.export = Some("bits".into());
+    db.create_function(&spec, &fixtures().c).unwrap();
+    let mut sql = SqlSession::new(db.clone());
+    assert_eq!(
+        query(
+            &mut sql,
+            "SELECT (SELECT noisy(v.x)) FROM (VALUES (1),(1)) AS v(x)"
+        ),
+        [vec![Value::Int64(1)], vec![Value::Int64(1)]]
+    );
+    assert_eq!(db.udf_runtime().stats().rows, 2);
+    assert_eq!(
+        query(
+            &mut sql,
+            "SELECT (SELECT noisy(v.x) WHERE v.x>0) FROM (VALUES (1),(1)) AS v(x)"
+        ),
+        [vec![Value::Int64(1)], vec![Value::Int64(1)]]
+    );
+    assert_eq!(db.udf_runtime().stats().rows, 4);
+}
+
+#[test]
+fn native_merge_upsert_and_closed_predicate_contexts() {
+    let dir = TestDir::new("merge");
+    let db = host_db(&dir);
+    let mut sql = SqlSession::new(db.clone());
+    sql.execute_batch(
+        "CREATE TABLE t(id BIGINT PRIMARY KEY,x BIGINT);
+        CREATE VIEW v AS SELECT id,x FROM t;
+        INSERT INTO t VALUES (1,1)",
+    )
+    .unwrap();
+    db.change_rights(&["CREATE USER app"]).unwrap();
+    assert!(
+        db.change_rights(&["GRANT SELECT ON t TO app WHERE positive(x)>0"])
+            .is_err()
+    );
+    assert!(
+        sql.execute(
+            "CREATE TRIGGER ins INSTEAD OF INSERT ON v FOR EACH ROW
+         BEGIN INSERT INTO t VALUES (NEW.id,positive(NEW.x)); END"
+        )
+        .is_err()
+    );
+    let sub = fdb::CdcTableSubscription {
+        table_id: db.table_id("t").unwrap(),
+        predicate: Some("positive(x)>0".into()),
+    };
+    assert!(
+        db.create_cdc_slot_with_snapshot("closed", fdb::CdcSubscription::Tables(vec![sub]))
+            .is_err()
+    );
+    assert!(!db.udf_runtime().has_pool_threads());
+    sql.execute("INSERT INTO t VALUES (1,2) ON CONFLICT (id) DO UPDATE SET x=positive(excluded.x)")
+        .unwrap();
+    sql.execute(
+        "MERGE INTO t USING (VALUES (1,3),(2,4)) s(id,x) ON t.id=s.id
+        WHEN MATCHED AND positive(s.x)>0 THEN UPDATE SET x=positive(s.x+t.x)
+        WHEN NOT MATCHED THEN INSERT (id,x) VALUES (s.id,positive(s.x))",
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut sql, "SELECT x FROM t ORDER BY id"),
+        [vec![Value::Int64(5)], vec![Value::Int64(4)]]
+    );
+}
+
+#[test]
+fn native_nullable_logic_and_aggregate_filters_keep_active_lanes() {
+    let dir = TestDir::new("nullable");
+    let db = host_db(&dir);
+    let mut sql = SqlSession::new(db.clone());
+    let text = "SELECT b AND positive(x)>1, b OR positive(x)>1
+                FROM (VALUES (NULL,1),(NULL,2),(true,3),(false,4)) v(b,x) ORDER BY x";
+    for stmt in [
+        sql.prepare(text).unwrap(),
+        sql.prepare_unoptimized(text).unwrap(),
+    ] {
+        let before = db.udf_runtime().stats().rows;
+        let SqlResult::Query { rows, .. } = sql.execute_prepared(&stmt, &[]).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            rows,
+            [
+                vec![Value::Bool(false), Value::Null],
+                vec![Value::Null, Value::Bool(true)],
+                vec![Value::Bool(true), Value::Bool(true)],
+                vec![Value::Bool(false), Value::Bool(true)]
+            ]
+        );
+        assert_eq!(db.udf_runtime().stats().rows - before, 6);
+    }
+    for distinct in ["", "DISTINCT"] {
+        let sql_text = format!(
+            "SELECT sum({distinct} positive(x)) FILTER (WHERE x%2=0) FROM (VALUES (1),(2),(3),(-4)) v(x)"
+        );
+        let error = sql.execute(&sql_text).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::UdfFailed {
+                    reason: fdb::error::UdfFailure::Row(3),
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+}

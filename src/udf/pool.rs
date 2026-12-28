@@ -17,9 +17,7 @@ use fdb_udf_worker::{
     WorkerHandles, WorkerLauncher, WorkerProcess, worker_path,
 };
 
-use super::convert::{
-    map_worker_error, output_to_arrow, pack_arguments, resolve_active_rows, scalar_to_kind,
-};
+use super::convert::{map_worker_error, output_to_arrow, pack_arguments, scalar_to_kind};
 use super::{CallOptions, UdfConfig, UdfDefinition, UdfStats};
 
 /// Default idle timeout after which an unused worker is terminated and reaped (NU-5).
@@ -738,7 +736,9 @@ impl UdfRuntime {
         let mut stage_res =
             self.memory
                 .reserve_with_kind("udf_staging", ReservationKind::Olap, None);
-        let active = resolve_active_rows(&batch, &mut stage_res)?;
+        let active = crate::exec::udf::resolve_active_rows(&batch, |bytes| {
+            stage_res.try_grow(bytes).map(|_| ())
+        })?;
         if active.is_empty() {
             return Ok(arrow_array::new_null_array(
                 &def.signature.result().to_data_type().to_arrow_type(),
@@ -802,13 +802,15 @@ impl UdfRuntime {
                     drop(inputs);
                     drop(staged);
                     drop(stage_res);
-                    output_to_arrow(
+                    let column = output_to_arrow(
                         batch.rows,
                         def.signature.result(),
                         active.indices(),
                         output,
                         &self.memory,
-                    )
+                    )?;
+                    stop::check()?;
+                    Ok(column)
                 }
                 Err(err) => {
                     let keep_alive = matches!(err, WorkerError::Failed(_))

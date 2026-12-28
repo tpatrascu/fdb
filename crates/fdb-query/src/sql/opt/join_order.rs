@@ -219,6 +219,7 @@ pub(super) fn collect_inner_hypergraph(
             range_pred: None,
             ..
         } = graph.node(node_id)
+            && !residual.iter().any(MirExpr::has_udf)
         {
             internal_joins.push(node_id);
             for k in eq_keys {

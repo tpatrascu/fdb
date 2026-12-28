@@ -458,6 +458,8 @@ impl SqlSession {
             stmt.ordinary_stamps.clone(),
             stmt.index_stamps.clone(),
         );
+        stamps.functions.clone_from(&stmt.function_stamps);
+        stamps.single_native_call = stmt.single_native_call();
         stamps.rights = stmt.rights;
         stamps.creators.clone_from(&stmt.creators);
         stamps
@@ -568,6 +570,7 @@ impl SqlSession {
             &stmt.view_stamps,
             &stmt.ordinary_stamps,
             &stmt.index_stamps,
+            &stmt.function_stamps,
         )
     }
 
@@ -611,6 +614,7 @@ impl SqlSession {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
         self.validate_prepared(stmt, caller)?;
+        let _calls = stmt.start_functions(&self.db);
         let memory = self
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
@@ -711,6 +715,7 @@ impl SqlSession {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
         self.validate_prepared(stmt, caller)?;
+        let _calls = stmt.start_functions(&self.db);
         let memory = self
             .settings
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);

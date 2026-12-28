@@ -261,12 +261,12 @@ pub fn extract_row_id_point_lookup(
         } = conj
         {
             match (left.as_ref(), right.as_ref()) {
-                (MirExpr::Col(c), rhs) if *c == rid_cid && !rhs.has_cols() => {
+                (MirExpr::Col(c), rhs) if *c == rid_cid && !rhs.has_cols() && !rhs.has_udf() => {
                     found_idx = Some(i);
                     found_expr = Some(rhs.clone());
                     break;
                 }
-                (lhs, MirExpr::Col(c)) if *c == rid_cid && !lhs.has_cols() => {
+                (lhs, MirExpr::Col(c)) if *c == rid_cid && !lhs.has_cols() && !lhs.has_udf() => {
                     found_idx = Some(i);
                     found_expr = Some(lhs.clone());
                     break;
@@ -289,8 +289,10 @@ fn extract_row_id_bound(conj: &MirExpr, rid_cid: ColId, bounds: &mut MirRowIdBou
         return;
     };
     let (effective_op, val_expr) = match (left.as_ref(), right.as_ref()) {
-        (MirExpr::Col(c), rhs) if *c == rid_cid && !rhs.has_cols() => (*op, rhs.clone()),
-        (lhs, MirExpr::Col(c)) if *c == rid_cid && !lhs.has_cols() => {
+        (MirExpr::Col(c), rhs) if *c == rid_cid && !rhs.has_cols() && !rhs.has_udf() => {
+            (*op, rhs.clone())
+        }
+        (lhs, MirExpr::Col(c)) if *c == rid_cid && !lhs.has_cols() && !lhs.has_udf() => {
             let flipped = match op {
                 BinaryOp::Eq => BinaryOp::Eq,
                 BinaryOp::Lt => BinaryOp::Gt,
@@ -358,10 +360,14 @@ fn index_candidates(
         match conj {
             MirExpr::Binary { left, op, right } => {
                 let (user_idx, eff_op, val_expr) = match (left.as_ref(), right.as_ref()) {
-                    (MirExpr::Col(c), rhs) if !rhs.has_cols() && col_to_user.contains_key(c) => {
+                    (MirExpr::Col(c), rhs)
+                        if !rhs.has_cols() && !rhs.has_udf() && col_to_user.contains_key(c) =>
+                    {
                         (col_to_user[c], *op, rhs)
                     }
-                    (lhs, MirExpr::Col(c)) if !lhs.has_cols() && col_to_user.contains_key(c) => {
+                    (lhs, MirExpr::Col(c))
+                        if !lhs.has_cols() && !lhs.has_udf() && col_to_user.contains_key(c) =>
+                    {
                         let flipped = match op {
                             BinaryOp::Eq => BinaryOp::Eq,
                             BinaryOp::Lt => BinaryOp::Gt,
@@ -414,7 +420,9 @@ fn index_candidates(
                 if let MirExpr::Col(c) = expr.as_ref()
                     && let Some(&user_idx) = col_to_user.get(c)
                     && !low.has_cols()
+                    && !low.has_udf()
                     && !high.has_cols()
+                    && !high.has_udf()
                 {
                     let col_type = col_types[user_idx];
                     if mir_expr_compatible_with_index_col(low, col_type, col_infos) {
@@ -579,6 +587,7 @@ pub fn extract_seed_index_plans(
 
 fn is_const_index_expr(expr: &MirExpr, col_type: DataType, col_infos: &[ColInfo]) -> bool {
     !expr.has_cols()
+        && !expr.has_udf()
         && !expr.has_params()
         && mir_expr_compatible_with_index_col(expr, col_type, col_infos)
 }

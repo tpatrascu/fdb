@@ -413,6 +413,10 @@ pub enum HirExpr {
         func: ScalarFunc,
         args: Vec<HirExpr>,
     },
+    Udf {
+        func: crate::exec::udf::UdfCall,
+        args: Vec<HirExpr>,
+    },
     ScalarSubquery(Box<BoundQuery>),
     Exists {
         subquery: Box<BoundQuery>,
@@ -504,6 +508,7 @@ impl HirExpr {
                     .map(|e| e.inferred_type()),
             ),
             HirExpr::Cast { target, .. } => Some(*target),
+            HirExpr::Udf { func, .. } => Some(func.result_type()),
             HirExpr::ScalarFunc { func, args } => {
                 func.inferred_type(args.iter().map(|e| e.inferred_type()))
             }
@@ -602,6 +607,7 @@ impl HirExpr {
                 }
             }
             HirExpr::Cast { target, .. } => Some(ExprType::Value(*target)),
+            HirExpr::Udf { func, .. } => Some(ExprType::Value(func.result_type())),
             HirExpr::ScalarFunc { func, args } => match func {
                 ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least => {
                     let has_unknown_non_null = args
@@ -668,7 +674,9 @@ impl HirExpr {
                         .as_deref()
                         .is_some_and(HirExpr::has_local_col_refs)
             }
-            HirExpr::ScalarFunc { args, .. } => args.iter().any(HirExpr::has_local_col_refs),
+            HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
+                args.iter().any(HirExpr::has_local_col_refs)
+            }
             HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
                 q.references_outer_depth(1)
             }
@@ -735,7 +743,7 @@ impl HirExpr {
                         .as_deref()
                         .is_some_and(|e| e.references_outer_depth(target_depth))
             }
-            HirExpr::ScalarFunc { args, .. } => {
+            HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
                 args.iter().any(|a| a.references_outer_depth(target_depth))
             }
             HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
@@ -808,7 +816,7 @@ impl HirExpr {
                         .as_deref()
                         .is_some_and(|e| e.references_outer_ge(min_depth))
             }
-            HirExpr::ScalarFunc { args, .. } => {
+            HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
                 args.iter().any(|a| a.references_outer_ge(min_depth))
             }
             HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
@@ -875,7 +883,9 @@ impl HirExpr {
                         .any(|(w, t)| w.contains_subquery() || t.contains_subquery())
                     || else_expr.as_deref().is_some_and(HirExpr::contains_subquery)
             }
-            HirExpr::ScalarFunc { args, .. } => args.iter().any(HirExpr::contains_subquery),
+            HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
+                args.iter().any(HirExpr::contains_subquery)
+            }
             HirExpr::Window(w) => {
                 w.args.iter().any(HirExpr::contains_subquery)
                     || w.partition_by.iter().any(HirExpr::contains_subquery)
@@ -928,7 +938,9 @@ impl HirExpr {
                         .any(|(w, t)| w.contains_window() || t.contains_window())
                     || else_expr.as_deref().is_some_and(HirExpr::contains_window)
             }
-            HirExpr::ScalarFunc { args, .. } => args.iter().any(HirExpr::contains_window),
+            HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
+                args.iter().any(HirExpr::contains_window)
+            }
         }
     }
 
@@ -1044,6 +1056,16 @@ impl HirExpr {
                 expr: Box::new(expr.to_bound_expr()?),
                 target: *target,
             },
+            HirExpr::Udf { func, args } => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(a.to_bound_expr()?);
+                }
+                BoundExpr::Udf {
+                    func: func.clone(),
+                    args: out,
+                }
+            }
             HirExpr::ScalarFunc { func, args } => {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
@@ -1470,6 +1492,8 @@ impl WindowFrameBoundSpec {
 #[derive(Debug, Clone, Default, PartialEq)]
 #[doc(hidden)]
 pub struct QueryBindings {
+    /// Direct dependencies, recorded before simplification and column pruning.
+    pub functions: BTreeMap<String, crate::exec::udf::UdfCall>,
     pub tables: BTreeMap<TableId, ViewTableBinding>,
     pub views: BTreeMap<String, ViewId>,
     pub materialized: bool,

@@ -496,6 +496,11 @@ impl LayoutEncoder<'_> {
                 self.ty(*target);
                 self.expr(expr);
             }
+            MirExpr::Udf { func, args } => {
+                self.u8(14);
+                self.u64(func.0.id.0);
+                self.exprs(args);
+            }
             MirExpr::ScalarFunc { func, args } => {
                 self.u8(12);
                 match func {

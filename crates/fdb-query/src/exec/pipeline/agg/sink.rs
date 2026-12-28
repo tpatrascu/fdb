@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::udf::map_row;
 
 pub struct HashAggLocal {
     pub(super) table: HashAggTable,
@@ -441,7 +442,11 @@ impl HashAggregateSink {
                 .group_by
                 .iter()
                 .zip(&self.group_types)
-                .map(|(expr, &ty)| expr.eval(&input, ctx.params)?.into_array(rows, ty))
+                .map(|(expr, &ty)| {
+                    expr.eval(&input, ctx.params)
+                        .map_err(|e| map_row(e, |i| start + i))?
+                        .into_array(rows, ty)
+                })
                 .collect::<Result<Vec<_>>>()?;
             let groups = if group_columns.is_empty() {
                 zero_col_record_batch(Arc::clone(&self.group_schema), rows)?
@@ -454,7 +459,9 @@ impl HashAggregateSink {
                 .map(|spec| -> Result<AggBatchEval> {
                     let (active_rows, eval_batch) = match &spec.filter {
                         Some(flt) => {
-                            let mask = flt.eval_bool_mask(&input, ctx.params)?;
+                            let mask = flt
+                                .eval_bool_mask(&input, ctx.params)
+                                .map_err(|e| map_row(e, |i| start + i))?;
                             let true_cnt = mask.true_count();
                             if true_cnt == 0 {
                                 return Ok(AggBatchEval {
@@ -476,9 +483,16 @@ impl HashAggregateSink {
                     };
                     let target_batch = eval_batch.as_ref().unwrap_or(&input);
                     let active_n = target_batch.num_rows();
+                    let eval = |expr: &VecExpr| {
+                        expr.eval(target_batch, ctx.params).map_err(|e| {
+                            map_row(e, |i| {
+                                start + active_rows.as_ref().map_or(i, |indices| indices[i])
+                            })
+                        })
+                    };
                     let mut args = Vec::with_capacity(spec.args.len());
                     for (arg_idx, expr) in spec.args.iter().enumerate() {
-                        let arg = expr.eval(target_batch, ctx.params)?;
+                        let arg = eval(expr)?;
                         let arg = if (spec.distinct
                             && matches!(
                                 spec.kind,
@@ -503,7 +517,7 @@ impl HashAggregateSink {
                     let order_vals = spec
                         .order_by
                         .iter()
-                        .map(|o| o.expr.eval(target_batch, ctx.params))
+                        .map(|o| eval(&o.expr))
                         .collect::<Result<Vec<_>>>()?;
                     Ok(AggBatchEval {
                         args,
@@ -527,7 +541,16 @@ impl HashAggregateSink {
                 update(local)
             };
             if let Err(error) = updated {
-                if !matches!(error, Error::MemoryLimitExceeded { .. }) {
+                // Retrying the chunk would evaluate the expressions again,
+                // duplicating native calls even if the second attempt succeeds.
+                if !matches!(error, Error::MemoryLimitExceeded { .. })
+                    || self.group_by.iter().any(VecExpr::has_udf)
+                    || self.aggs.iter().any(|a| {
+                        a.filter.as_ref().is_some_and(VecExpr::has_udf)
+                            || a.args.iter().any(VecExpr::has_udf)
+                            || a.order_by.iter().any(|o| o.expr.has_udf())
+                    })
+                {
                     return Err(error);
                 }
                 if local.table.num_groups != 0 {
@@ -890,6 +913,7 @@ impl HashAggregateSink {
         };
 
         for (spec, acc) in self.aggs.iter().zip(local.table.accs.iter_mut()) {
+            let mut selection = None;
             let (filtered_batch, active_gids) = match &spec.filter {
                 Some(flt) => {
                     let mask = flt.eval_bool_mask(&batch.batch, ctx.params)?;
@@ -911,6 +935,7 @@ impl HashAggregateSink {
                                     .collect::<Vec<usize>>(),
                             )
                         };
+                        selection = Some(mask);
                         (Some(fb), ag)
                     }
                 }
@@ -918,15 +943,20 @@ impl HashAggregateSink {
             };
             let target_batch = filtered_batch.as_ref().unwrap_or(&batch.batch);
             let active_n = target_batch.num_rows();
-            let arg_vals = spec
-                .args
-                .iter()
-                .map(|expr| expr.eval(target_batch, ctx.params))
-                .collect::<Result<Vec<_>>>()?;
+            let eval = |expr: &VecExpr| {
+                expr.eval(target_batch, ctx.params).map_err(|e| {
+                    map_row(e, |i| {
+                        selection
+                            .as_ref()
+                            .map_or(i, |mask| mask.values().set_indices().nth(i).unwrap())
+                    })
+                })
+            };
+            let arg_vals = spec.args.iter().map(eval).collect::<Result<Vec<_>>>()?;
             let order_vals = spec
                 .order_by
                 .iter()
-                .map(|o| o.expr.eval(target_batch, ctx.params))
+                .map(|o| eval(&o.expr))
                 .collect::<Result<Vec<_>>>()?;
             if !self.group_by.is_empty() || !acc.update_ungrouped(&arg_vals, active_n)? {
                 let zeros;
@@ -1034,7 +1064,8 @@ impl PipelineSink for HashAggregateSink {
             if rows == n {
                 self.consume_ordinary_chunk(&batch, local, ctx)?;
             } else {
-                self.consume_ordinary_chunk(&batch.slice(offset, rows), local, ctx)?;
+                self.consume_ordinary_chunk(&batch.slice(offset, rows), local, ctx)
+                    .map_err(|e| map_row(e, |i| offset + i))?;
             }
             offset += rows;
         }

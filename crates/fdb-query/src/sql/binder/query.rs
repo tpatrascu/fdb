@@ -1234,7 +1234,7 @@ fn expr_refs_recursive_group(
                     .as_deref()
                     .is_some_and(|e| expr_refs_recursive_group(e, group_ids))
         }
-        HirExpr::ScalarFunc { args, .. } => {
+        HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
             args.iter().any(|a| expr_refs_recursive_group(a, group_ids))
         }
         HirExpr::ScalarSubquery(q) | HirExpr::Exists { subquery: q, .. } => {
@@ -2643,7 +2643,7 @@ fn hir_expr_side_refs(expr: &HirExpr, left_width: usize) -> (bool, bool, bool) {
                     stack.push(el);
                 }
             }
-            HirExpr::ScalarFunc { args, .. } => {
+            HirExpr::ScalarFunc { args, .. } | HirExpr::Udf { args, .. } => {
                 for a in args {
                     stack.push(a);
                 }

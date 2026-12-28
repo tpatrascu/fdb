@@ -1572,20 +1572,22 @@ impl VectorizedOp for ProjectOp {
             })
             .sum();
         let byte_budget = ctx.op_context().chunk_budget_bytes(4);
-        let mut per_row_est = if has_varlen_computed && n > 1 {
-            let probe_batch = batch.batch.slice(0, 1);
-            let mut probe_new_bytes = 0usize;
-            for (expr, &ty) in self.exprs.iter().zip(self.output_types.iter()) {
-                if !matches!(expr, VecExpr::Column { .. }) {
-                    let arr = expr.eval_array(&probe_batch, ctx.params, ty)?;
-                    probe_new_bytes =
-                        probe_new_bytes.saturating_add(logical_array_bytes(arr.as_ref()));
+        let mut per_row_est =
+            if has_varlen_computed && n > 1 && !self.exprs.iter().any(VecExpr::has_udf) {
+                // Never execute native code as a size probe. Actual bytes adjust later chunks.
+                let probe_batch = batch.batch.slice(0, 1);
+                let mut probe_new_bytes = 0usize;
+                for (expr, &ty) in self.exprs.iter().zip(self.output_types.iter()) {
+                    if !matches!(expr, VecExpr::Column { .. }) {
+                        let arr = expr.eval_array(&probe_batch, ctx.params, ty)?;
+                        probe_new_bytes =
+                            probe_new_bytes.saturating_add(logical_array_bytes(arr.as_ref()));
+                    }
                 }
-            }
-            probe_new_bytes.max(fixed_new_per_row).max(1)
-        } else {
-            fixed_new_per_row.max(1)
-        };
+                probe_new_bytes.max(fixed_new_per_row).max(1)
+            } else {
+                fixed_new_per_row.max(1)
+            };
         let mut chunk_rows = (byte_budget / per_row_est)
             .clamp(1, n)
             .min(ctx.target_batch_size().max(1));
@@ -1646,7 +1648,10 @@ impl VectorizedOp for ProjectOp {
             };
             let mut cols = Vec::with_capacity(self.exprs.len());
             for (expr, &ty) in self.exprs.iter().zip(self.output_types.iter()) {
-                cols.push(expr.eval_array(&sub.batch, ctx.params, ty)?);
+                cols.push(
+                    expr.eval_array(&sub.batch, ctx.params, ty)
+                        .map_err(|e| crate::exec::udf::map_row(e, |i| offset + i))?,
+                );
             }
             let projected = RecordBatch::try_new(Arc::clone(&self.output_schema), cols)?;
             let actual_uncovered = sub.uncovered_output_bytes(&projected, sub.weights.as_ref());

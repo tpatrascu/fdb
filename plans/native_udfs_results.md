@@ -2,8 +2,8 @@
 
 The [plan](native_udfs_plan.md) starts at `2cdef81`. N1 is based on
 `01b7d7d`, which adds the plan. N2 builds on `70f2900`. N3 builds on
-`55497a8` (after `8ff592a` added NU-28). N4 builds on `d774b61`. N5–N9
-and milestones M2–M5 remain open.
+`55497a8` (after `8ff592a` added NU-28). N4 builds on `d774b61`. N5 builds
+on `47d5436`. N6–N9 and milestones M3–M5 remain open.
 
 ## N1 — V1 contracts and author tooling
 
@@ -356,3 +356,95 @@ random seeds):
   `sql_tests` (27 tests), `layer_tests`, `docs_tests`, and release
   `concurrency_tests` (36 tests). Non-Linux / non-x86-64 execution was not run
   on this machine.
+
+## N5 — Host SQL expressions and M2
+
+Enabled host sessions can use native scalar functions in queries and writes.
+The binder resolves built-ins first, checks the signature and records permanent
+IDs before optimization. A prepared statement and its streams recheck the IDs
+even if optimization discarded a call. A disabled host gets `UdfUnavailable`.
+User sessions see an unknown name. Saved definitions, ordinary and materialized
+views, local views, grants, triggers, defaults and CDC predicates remain closed.
+N5 changes neither persistent data nor the V1 worker protocol.
+
+- A separate call node carries the implementation and its authorization context
+  through binding, planning and execution. Cloned expressions retain call-site
+  identity. Distinct volatile sites cannot compare equal. Correlated evaluation
+  uses a row number when sharing equal outer values would merge volatile calls.
+- All calls are fallible. Planning, storage filters, index bounds and projection
+  size probes exclude native execution. A cheap total predicate can narrow the
+  input before an immutable call. Statement execution wakes idle workers for
+  surviving calls and gives a last-use hint for a provably single call on a
+  single row. Streaming operators keep the usual bounded wait if another batch
+  might follow.
+- The scalar evaluator sends one row. Branches and filters narrow vector
+  arguments before evaluation. The pool charges the row map and intersects
+  argument validity before acquiring a lease. Errors follow the inverse row
+  map through selections, slices and aggregate filters. Direct calls propagate
+  the first failure. Selection and DISTINCT aggregation return a memory error
+  if retrying the operation could repeat a native call.
+
+### Checks for M2
+
+The differential test compares a recording provider, compiled Rust and C
+identity functions and a built-in `CASE` on sliced Arrow columns. It checks
+the actual arguments, original row numbers, NULLs, signed zero, noncanonical
+NaN input and canonical worker output (NU-12). The selection generator uses
+seed `0x5eed_cafe`, multiplier 1664525 and increment 1013904223 modulo 2³².
+The regular suite cycles through the five patterns at every length for BIGINT
+and runs all five on all types at 0, 1, 2, 511, 512, 513, 2048, 2049 and
+4096 rows. The exhaustive test runs the Cartesian product in release mode.
+
+The SQL cases cover optimized and unoptimized three-valued logic, nested
+calls with four sessions sharing one worker, stream abandonment, guarded
+errors, point reads, writes, stale statements and drop/recreate during a
+stream. A writer updates a scanned row while the reader waits in a confined
+worker, then the reader is cancelled. The channel test sweeps 18 cancellation
+checks across eight parts. A delayed response can add wait checks, so check
+numbers do not uniquely identify transfer stages. The pool tests cover
+startup, throttle, queue and in-flight cancellation.
+
+On Linux x86-64 with Rust 1.100.1, the matched worker and databases on local
+ext4 under `/var/tmp`, the exhaustive test passed all 184,365 cases, including
+length zero. Reproduce with
+`cargo test --locked --release --test udf_catalog_tests native_all_lengths_types_and_selections -- --ignored`.
+For this check and the 36 passing release concurrency tests, the build used
+`CARGO_PROFILE_RELEASE_LTO=off` and `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`.
+
+The ARM64 Linux library passed `cargo check --offline -Zbuild-std --target
+aarch64-unknown-linux-gnu --lib` using the locally installed Rust sources,
+`RUSTC_BOOTSTRAP=1`, Clang and llvm-ar. This build produced unused-code and
+unreachable-code warnings on the unsupported worker path. It was not run
+on ARM64 hardware.
+
+The locked build, formatting check, both Clippy modes with warnings denied,
+the full workspace `cargo test --locked --all-targets` suite (all 4 crates),
+and all 36 release concurrency tests passed on local ext4. A layout tag
+collision in `crates/fdb-query/src/dbsp/circuit/checkpoint.rs` (`MirExpr::Udf`
+sharing tag 13 with `MirExpr::Duration`) was fixed to dedicated tag 14 prior
+to committing N5.
+
+#### Release measurements (idle machine)
+
+Each timed sample comprised 500 calls to `SqlSession::execute`, including
+planning, using the following query over 4,096 rows:
+
+```sql
+SELECT sum(value + 1) FROM generate_series(1,4096) AS t(value)
+```
+
+The native variant replaced the sum argument with `identity_fn(value + 1)`,
+using the C fixture's `bits` export declared immutable on BIGINT. Both
+harnesses used release optimization level 3, thin LTO and one codegen unit.
+The runner varied the order across three rounds and discarded the first of
+six samples in each process, leaving 15 samples per variant on an idle machine.
+
+| Variant | Median per 500 executions | Observed range |
+| --- | ---: | ---: |
+| Plan baseline at `2cdef81` | 45.09 ms | 41.09–47.31 ms |
+| N5 with native functions disabled | 47.23 ms | 41.29–55.74 ms |
+| N5 with the native identity call | 84.60 ms | 67.38–131.61 ms |
+
+These integrated evaluator measurements are provisional; formal M5 acceptance
+(and the 10 µs polling bound) remains open until N9. ARM64 execution remains
+unverified on this Linux x86-64 host.

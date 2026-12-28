@@ -1508,6 +1508,22 @@ impl Lowerer<'_> {
                 )?),
                 target: *target,
             }),
+            HirExpr::Udf { func, args } => {
+                let mut margs = Vec::with_capacity(args.len());
+                for a in args {
+                    margs.push(self.lower_select_expr_with_windows(
+                        a,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                        windows,
+                    )?);
+                }
+                Ok(MirExpr::Udf {
+                    func: func.clone(),
+                    args: margs,
+                })
+            }
             HirExpr::ScalarFunc { func, args } => {
                 let mut margs = Vec::with_capacity(args.len());
                 for a in args {
@@ -1714,6 +1730,21 @@ impl Lowerer<'_> {
                 )?),
                 target: *target,
             }),
+            HirExpr::Udf { func, args } => {
+                let mut margs = Vec::with_capacity(args.len());
+                for a in args {
+                    margs.push(self.lower_expr_with_subqueries(
+                        a,
+                        cur_node,
+                        cur_cols,
+                        outer_scopes,
+                    )?);
+                }
+                Ok(MirExpr::Udf {
+                    func: func.clone(),
+                    args: margs,
+                })
+            }
             HirExpr::ScalarFunc { func, args } => {
                 let mut margs = Vec::with_capacity(args.len());
                 for a in args {
@@ -1733,6 +1764,17 @@ impl Lowerer<'_> {
                 let mut child_outers = outer_scopes.to_vec();
                 child_outers.push(cur_cols.as_slice());
                 let (inner_node, inner_cols) = self.lower_query_inner(sub, &child_outers)?;
+                // Keep a scalar SELECT of a native expression under its
+                // enclosing CASE / AND / OR / COALESCE guard. Lifting it to an
+                // Apply would eagerly run the call even on excluded rows.
+                if let RelNode::Project { input, exprs } = self.graph.node(inner_node)
+                    && let [(_, expr)] = exprs.as_slice()
+                    && expr.has_udf()
+                    && matches!(self.graph.node(*input), RelNode::Values { cols, rows } if cols.is_empty() && rows.len() == 1)
+                    && (expr.has_cols() || !expr.is_non_deterministic())
+                {
+                    return Ok(expr.clone());
+                }
                 let sub_col = inner_cols[0];
                 let sub_info = self.graph.col_info(sub_col).clone();
                 let out_col = self.graph.mint_col(
@@ -1950,6 +1992,13 @@ impl Lowerer<'_> {
             HirExpr::Cast { expr, target } => Ok(MirExpr::Cast {
                 expr: Box::new(self.lower_pure_expr(expr, cur_cols, outer_scopes)?),
                 target: *target,
+            }),
+            HirExpr::Udf { func, args } => Ok(MirExpr::Udf {
+                func: func.clone(),
+                args: args
+                    .iter()
+                    .map(|a| self.lower_pure_expr(a, cur_cols, outer_scopes))
+                    .collect::<Result<Vec<_>>>()?,
             }),
             HirExpr::ScalarFunc { func, args } => Ok(MirExpr::ScalarFunc {
                 func: *func,
@@ -2193,6 +2242,10 @@ pub(crate) fn try_extract_join_eq_key(
     left_set: &BTreeSet<ColId>,
     right_set: &BTreeSet<ColId>,
 ) -> Option<JoinEqKey> {
+    // A native call must see matching pairs, never an entire build or probe input.
+    if pred.has_udf() {
+        return None;
+    }
     let MirExpr::Binary { left, op, right } = pred else {
         return None;
     };
@@ -2323,7 +2376,7 @@ fn visit_subqueries<'a>(expr: &'a HirExpr, mut visit: impl FnMut(&'a BoundQuery)
                 }
                 stack.extend(else_expr.as_deref());
             }
-            ScalarFunc { args, .. } => stack.extend(args),
+            ScalarFunc { args, .. } | Udf { args, .. } => stack.extend(args),
             Window(w) => {
                 stack.extend(&w.args);
                 stack.extend(&w.partition_by);
@@ -2453,6 +2506,13 @@ fn shift_hir_node(expr: &HirExpr, left_len: usize, cur_depth: usize) -> HirExpr 
         HirExpr::Cast { expr, target } => HirExpr::Cast {
             expr: Box::new(shift_on_hir_for_left_apply(expr, left_len, cur_depth)),
             target: *target,
+        },
+        HirExpr::Udf { func, args } => HirExpr::Udf {
+            func: func.clone(),
+            args: args
+                .iter()
+                .map(|a| shift_on_hir_for_left_apply(a, left_len, cur_depth))
+                .collect(),
         },
         HirExpr::ScalarFunc { func, args } => HirExpr::ScalarFunc {
             func: *func,

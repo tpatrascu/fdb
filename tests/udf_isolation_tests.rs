@@ -2007,3 +2007,53 @@ fn n3_lifecycle_limits_throttling_retirement_and_accounting() {
         assert_eq!(db.memory_manager().used_bytes(), 0);
     }
 }
+
+#[test]
+fn native_scan_releases_page_before_waiting_for_worker() {
+    let dir = TestDir::new("scan_cancel");
+    let mut cfg = DbConfig::default();
+    cfg.udf.enabled = true;
+    cfg.udf.workers = 1;
+    cfg.udf.timeout = Duration::from_secs(8);
+    cfg.udf.launcher = Some(real_launcher());
+    let db = Arc::new(Database::open(dir.path(), cfg).unwrap());
+    db.create_function(
+        &fdb::udf::FunctionSpec::new("hang", vec![DataType::Int64], DataType::Int64),
+        &fixtures().hostile,
+    )
+    .unwrap();
+    let mut sql = SqlSession::new(db.clone());
+    sql.execute("CREATE TABLE t(x BIGINT)").unwrap();
+    sql.execute("INSERT INTO t VALUES (1)").unwrap();
+    let token = fdb::CancelToken::new();
+    let cancel = token.clone();
+    let reader_db = db.clone();
+    let reader = std::thread::spawn(move || {
+        let mut reader = SqlSession::new(reader_db);
+        reader.set_cancel_token(Some(token.clone()));
+        reader.execute("SELECT x FROM t WHERE hang(x) > 0")
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while db.udf_runtime().stats().calls == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let started = db.udf_runtime().stats().calls == 1;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer_db = db.clone();
+    let writer = std::thread::spawn(move || {
+        let mut writer = SqlSession::new(writer_db);
+        let _ = tx.send(writer.execute("UPDATE t SET x=x+1 WHERE _row_id=1"));
+    });
+    let written = rx.recv_timeout(Duration::from_secs(3));
+    cancel.cancel();
+    let read = reader.join().unwrap();
+    writer.join().unwrap();
+    assert!(started);
+    written
+        .expect("writer blocked while the worker was running")
+        .unwrap();
+    assert!(matches!(read, Err(Error::Cancelled)), "{read:?}");
+    assert!(
+        matches!(sql.execute("SELECT x FROM t").unwrap(),fdb::SqlResult::Query{rows,..} if rows==[vec![Value::Int64(2)]])
+    );
+}

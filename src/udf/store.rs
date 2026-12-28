@@ -510,7 +510,6 @@ impl Database {
     }
 
     /// Snapshot of all live committed native function definitions.
-    #[allow(dead_code)]
     pub(crate) fn function_snapshot(&self) -> Arc<FunctionCatalogSnapshot> {
         self.functions().snapshot()
     }
@@ -874,7 +873,7 @@ mod tests {
             let out =
                 std::env::temp_dir().join(format!("fdb_udf_store_unit_fix_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&out);
-            std::fs::create_dir_all(&out).unwrap();
+            crate::private_fs::create_dir_all(&out).unwrap();
             assert!(
                 Command::new("sh")
                     .arg(root.join("crates/fdb-udf/fixtures/build.sh"))
@@ -898,7 +897,7 @@ mod tests {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::private_fs::create_dir_all(&dir).unwrap();
         dir
     }
 

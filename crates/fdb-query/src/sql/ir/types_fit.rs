@@ -89,6 +89,7 @@ fn check_operator(expr: &MirExpr, cols: &[ColInfo]) -> Result<()> {
         | MirExpr::Literal(_)
         | MirExpr::Duration(_)
         | MirExpr::IsNull(_)
+        | MirExpr::Udf { .. }
         | MirExpr::IsNotNull(_) => Ok(()),
         MirExpr::Unary { op, expr } => {
             try_values([&**expr], cols, |[expr]| BoundExpr::Unary { op: *op, expr })

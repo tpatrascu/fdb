@@ -13,7 +13,7 @@ use arrow_buffer::{BooleanBuffer, NullBuffer, NullBufferBuilder, ScalarBuffer};
 
 use crate::error::{Error, InvalidFunctionReason, Result, UdfFailure, UdfUnavailableReason};
 use crate::exec::spill::{MemoryManager, MemoryReservation, ReservationKind};
-use crate::exec::udf::{ActiveRows, UdfBatch};
+use crate::exec::udf::{EffectiveRows, UdfBatch};
 use crate::exec::{ColumnarValue, stop};
 use crate::types::{ScalarType, Value};
 use fdb_udf_worker::{Input, Kind, MAX_BYTES, Output};
@@ -95,114 +95,6 @@ pub(crate) fn map_worker_error(
         },
         fdb_udf_worker::Error::Cancelled => Error::Cancelled,
     }
-}
-
-/// Active lane selection after intersecting `batch.active` with argument validity (NU-7).
-pub(crate) enum EffectiveRows<'a> {
-    All(usize),
-    Borrowed(&'a [u32]),
-    Filtered(Vec<u32>),
-}
-
-impl<'a> EffectiveRows<'a> {
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::All(n) => *n,
-            Self::Borrowed(s) => s.len(),
-            Self::Filtered(v) => v.len(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    #[inline]
-    pub(crate) fn indices(&self) -> Option<&[u32]> {
-        match self {
-            Self::All(_) => None,
-            Self::Borrowed(s) => Some(s),
-            Self::Filtered(v) => Some(v.as_slice()),
-        }
-    }
-}
-
-/// Intersect `batch.active` with argument validity so no row behind a NULL ever reaches the
-/// worker (NU-7). Fast path returns `All` or `Borrowed` without allocation when no argument has
-/// NULLs.
-pub(crate) fn resolve_active_rows<'a>(
-    batch: &'a UdfBatch<'a>,
-    reservation: &mut MemoryReservation,
-) -> Result<EffectiveRows<'a>> {
-    if batch.rows == 0 || matches!(batch.active, ActiveRows::Selected([])) {
-        return Ok(EffectiveRows::Borrowed(&[]));
-    }
-    let mut has_array_nulls = false;
-    for arg in batch.arguments {
-        match arg {
-            ColumnarValue::Scalar(Value::Null) => return Ok(EffectiveRows::Borrowed(&[])),
-            ColumnarValue::Scalar(_) => {}
-            ColumnarValue::Array(arr) => {
-                if arr.null_count() > 0 {
-                    has_array_nulls = true;
-                }
-            }
-            ColumnarValue::Dynamic(vals) => {
-                if vals.iter().any(|v| matches!(v, Value::Null)) {
-                    has_array_nulls = true;
-                }
-            }
-        }
-    }
-    if !has_array_nulls {
-        return Ok(match batch.active {
-            ActiveRows::All => EffectiveRows::All(batch.rows),
-            ActiveRows::Selected(indices) => EffectiveRows::Borrowed(indices),
-        });
-    }
-
-    let cap = match batch.active {
-        ActiveRows::All => batch.rows,
-        ActiveRows::Selected(indices) => indices.len(),
-    };
-    let bytes = cap.saturating_mul(std::mem::size_of::<u32>());
-    reservation.try_grow(bytes)?;
-    let mut filtered = Vec::with_capacity(cap);
-    let is_valid = |row: usize| -> bool {
-        batch.arguments.iter().all(|arg| match arg {
-            ColumnarValue::Scalar(Value::Null) => false,
-            ColumnarValue::Scalar(_) => true,
-            ColumnarValue::Array(arr) => arr.is_valid(row),
-            ColumnarValue::Dynamic(vals) => {
-                vals.get(row).is_some_and(|v| !matches!(v, Value::Null))
-            }
-        })
-    };
-    match batch.active {
-        ActiveRows::All => {
-            for row in 0..batch.rows {
-                if row % 4096 == 0 {
-                    stop::check()?;
-                }
-                if is_valid(row) {
-                    filtered.push(row as u32);
-                }
-            }
-        }
-        ActiveRows::Selected(indices) => {
-            for (k, &row) in indices.iter().enumerate() {
-                if k % 4096 == 0 {
-                    stop::check()?;
-                }
-                if is_valid(row as usize) {
-                    filtered.push(row);
-                }
-            }
-        }
-    }
-    Ok(EffectiveRows::Filtered(filtered))
 }
 
 /// Borrowed or host-staged dense column ready to pass to `Worker::call_until`.
@@ -829,6 +721,7 @@ pub(crate) fn output_to_arrow(
     output: Output,
     memory: &Arc<MemoryManager>,
 ) -> Result<ArrayRef> {
+    stop::check()?;
     let mut res = memory.reserve_with_kind("udf_output_scatter", ReservationKind::Olap, None);
     let dense_rows = output.nulls.len();
     if dense_rows == 0 {
@@ -928,6 +821,9 @@ fn scatter_bool(
             let mut raw = vec![false; total_rows];
             let mut valid = vec![false; total_rows];
             for (k, &row) in idx.iter().enumerate() {
+                if k % 4096 == 0 {
+                    stop::check()?;
+                }
                 if output.nulls[k] == 0 {
                     raw[row as usize] = output.values[k] != 0;
                     valid[row as usize] = true;
@@ -963,7 +859,10 @@ where
     match indices {
         None => {
             let mut vals = Vec::with_capacity(total_rows);
-            for chunk in output.values.chunks_exact(width) {
+            for (i, chunk) in output.values.chunks_exact(width).enumerate() {
+                if i % 4096 == 0 {
+                    stop::check()?;
+                }
                 vals.push(decode(chunk));
             }
             let nulls = dense_nulls(&output.nulls);
@@ -977,6 +876,9 @@ where
                 .zip(output.values.chunks_exact(width))
                 .enumerate()
             {
+                if k % 4096 == 0 {
+                    stop::check()?;
+                }
                 if output.nulls[k] == 0 {
                     vals[row as usize] = decode(chunk);
                     valid[row as usize] = true;
@@ -1003,6 +905,9 @@ fn scatter_var_str(
     match indices {
         None => {
             for i in 0..total_rows {
+                if i % 4096 == 0 {
+                    stop::check()?;
+                }
                 if output.nulls[i] != 0 {
                     builder.append_null();
                 } else {
@@ -1020,6 +925,9 @@ fn scatter_var_str(
         Some(idx) => {
             let mut next_active = 0usize;
             for row in 0..total_rows {
+                if row % 4096 == 0 {
+                    stop::check()?;
+                }
                 if next_active < idx.len() && idx[next_active] as usize == row {
                     if output.nulls[next_active] != 0 {
                         builder.append_null();
@@ -1057,6 +965,9 @@ fn scatter_var_bin(
     match indices {
         None => {
             for i in 0..total_rows {
+                if i % 4096 == 0 {
+                    stop::check()?;
+                }
                 if output.nulls[i] != 0 {
                     builder.append_null();
                 } else {
@@ -1068,6 +979,9 @@ fn scatter_var_bin(
         Some(idx) => {
             let mut next_active = 0usize;
             for row in 0..total_rows {
+                if row % 4096 == 0 {
+                    stop::check()?;
+                }
                 if next_active < idx.len() && idx[next_active] as usize == row {
                     if output.nulls[next_active] != 0 {
                         builder.append_null();
@@ -1084,4 +998,60 @@ fn scatter_var_bin(
         }
     }
     Ok(Arc::new(builder.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec::udf::{
+        ActiveRows, FunctionId, ResolvedUdf, Signature, recording::Recorder, resolve_active_rows,
+    };
+    use crate::types::DataType;
+
+    #[test]
+    fn cancellation_stops_selection_packing_and_scattering() {
+        let memory = Arc::new(MemoryManager::new(1 << 20, 0.8));
+        let function = ResolvedUdf {
+            id: FunctionId(1),
+            name: "identity".into(),
+            signature: Signature::new(&[DataType::Int64], DataType::Int64).unwrap(),
+            immutable: true,
+            implementation: Arc::new(Recorder::default()),
+        };
+        let args = [ColumnarValue::Array(Arc::new(Int64Array::from(vec![
+            None,
+            Some(3),
+        ])))];
+        let batch = UdfBatch {
+            function: &function,
+            rows: 2,
+            arguments: &args,
+            active: ActiveRows::All,
+        };
+        let active = resolve_active_rows(&batch, |_| Ok(())).unwrap();
+        let token = Arc::new(stop::Cancellation::default());
+        token.cancel();
+        stop::cancellable(Some(&token), || {
+            assert!(matches!(
+                resolve_active_rows(&batch, |_| Ok(())),
+                Err(Error::Cancelled)
+            ));
+            let mut reservation = memory.reserve_with_kind("pack", ReservationKind::Olap, None);
+            assert!(matches!(
+                pack_arguments(&batch, &active, &mut reservation),
+                Err(Error::Cancelled)
+            ));
+            let output = Output {
+                kind: Kind::Int64,
+                values: 3_i64.to_le_bytes().to_vec(),
+                offsets: Vec::new(),
+                nulls: vec![0],
+            };
+            assert!(matches!(
+                output_to_arrow(2, ScalarType::Int64, active.indices(), output, &memory),
+                Err(Error::Cancelled)
+            ));
+        });
+        assert_eq!(memory.used_bytes(), 0);
+    }
 }

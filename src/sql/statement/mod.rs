@@ -14,10 +14,10 @@ use super::binder::{
     QueryBindings, ReadAccess, RelationCatalog, RelationTable, RelationView, RestrictedRelation,
     Scope, ScopeColumn, ViewExpansion, ViewFailure, bind_classified_definition, bind_expr_no_scope,
     bind_from_clauses, bind_hir_expr, bind_query, bind_query_after, bind_relation,
-    bind_scalar_expr, bind_table_factor_query, check_ast_expr_budget, check_expr_size,
-    check_token_budget, default_expr_name, definition_tokens, derived_relation, dml_table_factor,
-    expand_definition, expr_contains_aggregate, expr_contains_window, has_limit_all,
-    is_plain_select, is_unquoted_kw, parse_pg_ident, parse_single_statement,
+    bind_scalar_expr, bind_statement_expr, bind_table_factor_query, check_ast_expr_budget,
+    check_expr_size, check_token_budget, default_expr_name, definition_tokens, derived_relation,
+    dml_table_factor, expand_definition, expr_contains_aggregate, expr_contains_window,
+    has_limit_all, is_plain_select, is_unquoted_kw, parse_pg_ident, parse_single_statement,
     set_expr_untyped_nulls,
 };
 use super::temp_store::SessionCatalog;
@@ -154,6 +154,7 @@ fn bind_statement_with_ctas(
             }
             let name = normalize_object_name(&cv.name)?;
             let mut query = bind_query(db, &cv.query, keys)?;
+            ordinary::reject_view_functions(&query)?;
             if cv.columns.len() > query.output_columns.len() {
                 return Err(Error::SqlPlan(
                     "too many materialized view column aliases".into(),

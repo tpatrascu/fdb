@@ -154,6 +154,13 @@ impl Tables {
 }
 
 impl RelationCatalog for Tables {
+    fn lookup_udf(
+        &self,
+        _name: &str,
+    ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+        Ok(None)
+    }
+
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         Ok(self.named(name).map(|table| RelationTable {
             table_id: table.table_id,

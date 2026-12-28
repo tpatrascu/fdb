@@ -202,13 +202,11 @@ pub(super) fn eval_bool_chain<'a>(
                 active.push(i as u32);
             }
         }
-        let indices = UInt32Array::from(active);
-        let sub = term.active_operands(batch, &indices)?;
         let rhs = term
-            .eval_non_empty(&sub, params)?
-            .into_bool_3vl(indices.len())?;
+            .eval_selected(batch, params, &active)?
+            .into_bool_3vl(active.len())?;
         let mut merged: Vec<_> = acc.iter().collect();
-        for (&orig, r) in indices.values().iter().zip(rhs.iter()) {
+        for (&orig, r) in active.iter().zip(rhs.iter()) {
             let l = &mut merged[orig as usize];
             if r == Some(stop_value) || l.is_some() {
                 *l = r;

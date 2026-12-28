@@ -168,6 +168,10 @@ pub enum MirExpr {
         func: ScalarFunc,
         args: Vec<MirExpr>,
     },
+    Udf {
+        func: crate::exec::udf::UdfCall,
+        args: Vec<MirExpr>,
+    },
 }
 
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
@@ -243,11 +247,19 @@ impl MirExpr {
     }
 
     pub fn is_non_deterministic(&self) -> bool {
-        self.any(|e| matches!(e, Self::ScalarFunc { func, .. } if func.is_non_deterministic()))
+        self.any(|e| match e {
+            Self::ScalarFunc { func, .. } => func.is_non_deterministic(),
+            Self::Udf { func, .. } => !func.0.immutable,
+            _ => false,
+        })
+    }
+
+    pub fn has_udf(&self) -> bool {
+        self.any(|e| matches!(e, Self::Udf { .. }))
     }
 
     /// Whether `test` is true for this expression or one inside of it. It stops at the first.
-    fn any(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
+    pub(crate) fn any(&self, mut test: impl FnMut(&Self) -> bool) -> bool {
         let mut stack = vec![self];
         while let Some(e) = stack.pop() {
             if test(e) {
@@ -279,7 +291,7 @@ impl MirExpr {
                     }
                     stack.extend(else_expr.as_deref());
                 }
-                Self::ScalarFunc { args, .. } => stack.extend(args),
+                Self::ScalarFunc { args, .. } | Self::Udf { args, .. } => stack.extend(args),
             }
         }
         false
@@ -316,6 +328,7 @@ impl MirExpr {
                     .map(|e| e.inferred_type(cols)),
             ),
             MirExpr::Cast { target, .. } => Some(*target),
+            MirExpr::Udf { func, .. } => Some(func.result_type()),
             MirExpr::ScalarFunc { func, args } => {
                 func.inferred_type(args.iter().map(|e| e.inferred_type(cols)))
             }
@@ -461,6 +474,10 @@ impl MirExpr {
                 expr: Box::new(expr.remap_cols(map)),
                 target: *target,
             },
+            MirExpr::Udf { func, args } => MirExpr::Udf {
+                func: func.clone(),
+                args: args.iter().map(|a| a.remap_cols(map)).collect(),
+            },
             MirExpr::ScalarFunc { func, args } => MirExpr::ScalarFunc {
                 func: *func,
                 args: args.iter().map(|a| a.remap_cols(map)).collect(),
@@ -546,6 +563,10 @@ impl MirExpr {
             MirExpr::Cast { expr, target } => MirExpr::Cast {
                 expr: Box::new(expr.substitute(map)),
                 target: *target,
+            },
+            MirExpr::Udf { func, args } => MirExpr::Udf {
+                func: func.clone(),
+                args: args.iter().map(|a| a.substitute(map)).collect(),
             },
             MirExpr::ScalarFunc { func, args } => MirExpr::ScalarFunc {
                 func: *func,
@@ -677,6 +698,16 @@ impl MirExpr {
                 expr: Box::new(expr.to_bound_expr(col_slots, cols)?),
                 target: *target,
             },
+            MirExpr::Udf { func, args } => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(a.to_bound_expr(col_slots, cols)?);
+                }
+                BoundExpr::Udf {
+                    func: func.clone(),
+                    args: out,
+                }
+            }
             MirExpr::ScalarFunc { func, args } => {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
@@ -809,6 +840,16 @@ impl MirExpr {
                 expr: Box::new(Self::from_bound(expr, cols)?),
                 target: *target,
             },
+            BoundExpr::Udf { func, args } => {
+                let mut out = Vec::with_capacity(args.len());
+                for a in args {
+                    out.push(Self::from_bound(a, cols)?);
+                }
+                MirExpr::Udf {
+                    func: func.clone(),
+                    args: out,
+                }
+            }
             BoundExpr::ScalarFunc { func, args } => {
                 let mut out = Vec::with_capacity(args.len());
                 for a in args {
@@ -946,6 +987,10 @@ impl MirExpr {
             MirExpr::Case { .. } => "CASE ... END".to_string(),
             MirExpr::Cast { expr, target } => {
                 format!("CAST({} AS {})", expr.fmt_with_cols(cols), target.name())
+            }
+            MirExpr::Udf { func, args } => {
+                let items: Vec<String> = args.iter().map(|a| a.fmt_with_cols(cols)).collect();
+                format!("{func:?}({})", items.join(", "))
             }
             MirExpr::ScalarFunc { func, args } => {
                 let items: Vec<String> = args.iter().map(|a| a.fmt_with_cols(cols)).collect();

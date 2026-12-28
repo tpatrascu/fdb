@@ -404,6 +404,10 @@ pub enum VecExpr {
         func: ScalarFunc,
         args: Vec<VecExpr>,
     },
+    Udf {
+        func: crate::exec::udf::UdfCall,
+        args: Vec<VecExpr>,
+    },
     /// Opaque compiled form of a composite expression. The other variants can still be
     /// assembled directly. Use [`VecExpr::compile`] to prepare them for repeated evaluation.
     Compiled(Arc<CompiledVecExpr>),
@@ -502,6 +506,7 @@ struct ExprProperties {
     inferred_type: Option<DataType>,
     runtime_type: RuntimeType,
     fallible: bool,
+    has_udf: bool,
     // CASE/COALESCE (and a few other operations) may change their output representation
     // when an input row outside the selection is present. Keep that row out of evaluation
     // when its presence could change the types or values assembled for the selected rows.
@@ -513,6 +518,7 @@ impl ExprProperties {
         inferred_type: None,
         runtime_type: RuntimeType::Unknown,
         fallible: true,
+        has_udf: false,
         batch_dependent: true,
     };
 
@@ -520,6 +526,7 @@ impl ExprProperties {
         inferred_type: None,
         runtime_type: RuntimeType::Null,
         fallible: false,
+        has_udf: false,
         batch_dependent: false,
     };
 
@@ -665,6 +672,13 @@ macro_rules! lower_vec_expr {
                 expr: Box::new(lower(expr)?),
                 target: *target,
             },
+            $source::Udf { func, args } => Self::Udf {
+                func: func.clone(),
+                args: args
+                    .iter()
+                    .map(&lower)
+                    .collect::<std::result::Result<_, _>>()?,
+            },
             $source::ScalarFunc { func, args } => Self::ScalarFunc {
                 func: *func,
                 args: args
@@ -768,7 +782,10 @@ impl VecExpr {
                 left.compile_in_place();
                 right.compile_in_place();
             }
-            Self::AndChain(terms) | Self::OrChain(terms) | Self::ScalarFunc { args: terms, .. } => {
+            Self::AndChain(terms)
+            | Self::OrChain(terms)
+            | Self::ScalarFunc { args: terms, .. }
+            | Self::Udf { args: terms, .. } => {
                 for term in terms {
                     term.compile_in_place();
                 }
@@ -949,6 +966,10 @@ impl VecExpr {
         used.contains(&true)
     }
 
+    pub(crate) fn has_udf(&self) -> bool {
+        self.properties().has_udf
+    }
+
     fn known_properties(&self) -> Option<ExprProperties> {
         let dt = match self {
             Self::Compiled(compiled) => return Some(compiled.properties),
@@ -992,7 +1013,10 @@ impl VecExpr {
                 left.mark_operands(used);
                 right.mark_operands(used);
             }
-            Self::AndChain(args) | Self::OrChain(args) | Self::ScalarFunc { args, .. } => {
+            Self::AndChain(args)
+            | Self::OrChain(args)
+            | Self::ScalarFunc { args, .. }
+            | Self::Udf { args, .. } => {
                 for a in args {
                     a.mark_operands(used);
                 }
@@ -1081,10 +1105,12 @@ impl VecExpr {
     fn analyze_node(&self) -> ExprProperties {
         use RuntimeType::{Fixed, Null, Unknown};
 
+        let mut has_udf = matches!(self, Self::Udf { .. });
         let mut child_fallible = false;
         let mut child_batch_dependent = false;
         let mut child = |expr: &VecExpr| {
             let properties = expr.properties();
+            has_udf |= properties.has_udf;
             child_fallible |= properties.fallible;
             child_batch_dependent |= properties.batch_dependent;
             properties
@@ -1092,6 +1118,13 @@ impl VecExpr {
         let fixed = |dt, fallible| (Some(dt), Fixed(dt), fallible);
         let mut batch_dependent = false;
         let (inferred_type, runtime_type, fallible) = match self {
+            Self::Udf { func, args } => {
+                for arg in args {
+                    child(arg);
+                }
+                batch_dependent = !func.0.immutable;
+                fixed(func.result_type(), true)
+            }
             Self::Column { .. } | Self::Param { .. } | Self::Literal(_) | Self::Compiled(_) => {
                 unreachable!("only composite expressions require analysis")
             }
@@ -1490,6 +1523,7 @@ impl VecExpr {
         ExprProperties {
             inferred_type,
             runtime_type,
+            has_udf,
             fallible: child_fallible || fallible,
             batch_dependent: child_batch_dependent || batch_dependent || runtime_type == Unknown,
         }
@@ -1525,9 +1559,16 @@ impl VecExpr {
             return Ok(new_empty_array(&target_type.to_arrow_type()));
         }
         if let Some(parts) = self.stoppable_parts(batch) {
+            let mut start = 0;
             let parts = parts
                 .iter()
-                .map(|part| self.eval_array(part, params, target_type))
+                .map(|part| {
+                    let result = self
+                        .eval_array(part, params, target_type)
+                        .map_err(|e| super::udf::map_row(e, |i| start + i))?;
+                    start += part.num_rows();
+                    Ok(result)
+                })
                 .collect::<Result<Vec<_>>>()?;
             return stop::concat(&parts);
         }
@@ -1542,9 +1583,16 @@ impl VecExpr {
             return Ok(BooleanArray::from(Vec::<bool>::new()));
         }
         if let Some(parts) = self.stoppable_parts(batch) {
+            let mut start = 0;
             let parts = parts
                 .iter()
-                .map(|part| Ok(Arc::new(self.eval_bool_mask(part, params)?) as ArrayRef))
+                .map(|part| {
+                    let result = self
+                        .eval_bool_mask(part, params)
+                        .map_err(|e| super::udf::map_row(e, |i| start + i))?;
+                    start += part.num_rows();
+                    Ok(Arc::new(result) as ArrayRef)
+                })
                 .collect::<Result<Vec<_>>>()?;
             return Ok(stop::concat(&parts)?.as_boolean().clone());
         }
@@ -1559,6 +1607,41 @@ impl VecExpr {
             return Ok(BooleanArray::from(Vec::<Option<bool>>::new()));
         }
         self.eval_non_empty(batch, params)?.into_bool_3vl(len)
+    }
+
+    /// Return a compact branch result. For a strict call over plain operands,
+    /// pack the selected lanes from the original buffers without a gather per
+    /// argument. Composite operands can themselves fail, so narrow those first.
+    pub(crate) fn eval_selected(
+        &self,
+        batch: &RecordBatch,
+        params: &[Value],
+        indices: &[u32],
+    ) -> Result<ColumnarValue> {
+        let expr = match self {
+            Self::Compiled(c) => &c.expr,
+            other => other,
+        };
+        if let Self::Udf { func, args } = expr
+            && args.iter().all(|a| {
+                matches!(
+                    a,
+                    Self::Column { .. } | Self::Literal(_) | Self::Param { .. }
+                )
+            })
+        {
+            let result = eval_udf(
+                func,
+                args,
+                batch,
+                params,
+                super::udf::ActiveRows::Selected(indices),
+            )?;
+            return take_columnar_value(&result, indices);
+        }
+        let sub = take_sub_batch(self, batch, indices)?;
+        self.eval_non_empty(&sub, params)
+            .map_err(|e| super::udf::map_row(e, |i| indices[i] as usize))
     }
 
     pub(crate) fn eval_non_empty(
@@ -1578,8 +1661,12 @@ impl VecExpr {
         params: &[Value],
         branch_types: BranchTypes,
     ) -> Result<ColumnarValue> {
+        let mut start = 0;
         concat_columnar(parts.into_iter().map(|part| {
-            let value = self.eval_with_branch_types(&part, params, branch_types)?;
+            let value = self
+                .eval_with_branch_types(&part, params, branch_types)
+                .map_err(|e| super::udf::map_row(e, |i| start + i))?;
+            start += part.num_rows();
             Ok((value, part.num_rows()))
         }))
     }
@@ -1775,11 +1862,42 @@ impl VecExpr {
                 let val = expr.eval_non_empty(batch, params)?;
                 eval_cast(val, *target)
             }
+            VecExpr::Udf { func, args } => {
+                eval_udf(func, args, batch, params, super::udf::ActiveRows::All)
+            }
             VecExpr::ScalarFunc { func, args } => {
                 eval_scalar_func(*func, args, batch, params, branch_types)
             }
         }
     }
+}
+
+fn eval_udf(
+    func: &super::udf::UdfCall,
+    args: &[VecExpr],
+    batch: &RecordBatch,
+    params: &[Value],
+    active: super::udf::ActiveRows<'_>,
+) -> Result<ColumnarValue> {
+    let rows = batch.num_rows();
+    func.check_arity(args.len())?;
+    let arguments = args
+        .iter()
+        .zip(func.0.signature.parameters())
+        .map(|(arg, ty)| {
+            let value = arg.eval_non_empty(batch, params)?;
+            // CASE and COALESCE preserve exact per-row types internally.
+            let target = ty.to_data_type();
+            if value.data_type() == Some(target) {
+                Ok(value)
+            } else {
+                eval_cast(value, target)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    func.0
+        .call(rows, &arguments, active)
+        .map(ColumnarValue::Array)
 }
 
 impl fmt::Display for VecExpr {
@@ -1846,6 +1964,10 @@ impl fmt::Display for VecExpr {
             }
             VecExpr::Case { .. } => write!(f, "CASE ... END"),
             VecExpr::Cast { expr, target } => write!(f, "CAST({expr} AS {})", target.name()),
+            VecExpr::Udf { func, args } => {
+                let items: Vec<String> = args.iter().map(ToString::to_string).collect();
+                write!(f, "{func:?}({})", items.join(", "))
+            }
             VecExpr::ScalarFunc { func, args } => {
                 let items: Vec<String> = args.iter().map(ToString::to_string).collect();
                 write!(f, "{func:?}({})", items.join(", "))

@@ -419,24 +419,30 @@ pub fn sql_scan_filter_project(
     projection: Option<(&[usize], &SchemaRef)>,
     ctx: &super::ExecContext<'_>,
 ) -> Result<ExecBatch> {
-    super::pipeline::pressure::admit_with_relief(
-        ctx,
-        "selection",
-        input.num_rows().div_ceil(8),
-        || {
-            let ops = ctx.op_context();
-            filter_view(
-                input,
-                pushed,
-                predicates,
-                ctx.params,
-                &ops,
-                ReservationKind::Olap,
-                FreshOutput::Uncharged,
-            )?
-            .dense(projection)
-        },
-    )
+    let evaluate = || {
+        let ops = ctx.op_context();
+        filter_view(
+            input,
+            pushed,
+            predicates,
+            ctx.params,
+            &ops,
+            ReservationKind::Olap,
+            FreshOutput::Uncharged,
+        )?
+        .dense(projection)
+    };
+    // Pressure relief can retry the entire closure after a late allocation failure.
+    if predicates.iter().any(VecExpr::has_udf) {
+        evaluate()
+    } else {
+        super::pipeline::pressure::admit_with_relief(
+            ctx,
+            "selection",
+            input.num_rows().div_ceil(8),
+            evaluate,
+        )
+    }
 }
 
 pub(crate) fn filter_project(
@@ -491,7 +497,8 @@ pub(crate) fn filter_view<'a>(
             let mask = if len == n {
                 pred.eval_bool_mask(&input.batch, params)?
             } else {
-                pred.eval_bool_mask(&input.batch.slice(start, len), params)?
+                pred.eval_bool_mask(&input.batch.slice(start, len), params)
+                    .map_err(|e| super::udf::map_row(e, |i| i + start))?
             };
             view.restrict(mask)?;
         } else if pred.requires_active_rows() {
@@ -509,8 +516,14 @@ pub(crate) fn filter_view<'a>(
                 }
                 _ => unreachable!(),
             };
-            let sub = pred.active_operands(&input.batch, &indices)?;
-            view.restrict(pred.eval_bool_mask(&sub, params)?)?;
+            let mask = if pred.has_udf() {
+                pred.eval_selected(&input.batch, params, indices.values())?
+                    .into_bool_mask(logical)?
+            } else {
+                let sub = pred.active_operands(&input.batch, &indices)?;
+                pred.eval_bool_mask(&sub, params)?
+            };
+            view.restrict(mask)?;
         } else {
             view.intersect(pred.eval_bool_mask(&input.batch, params)?)?;
         }

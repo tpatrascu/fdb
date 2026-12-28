@@ -7,6 +7,26 @@ use crate::types::UserId;
 
 /// For the host.
 impl RelationCatalog for Database {
+    fn lookup_udf(
+        &self,
+        name: &str,
+    ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+        use crate::udf::{UdfCallable, WorkerKey};
+        let snapshot = self.function_snapshot();
+        let Some(def) = snapshot.get_by_name(name) else {
+            return Ok(None);
+        };
+        if !self.udf_runtime().is_enabled() {
+            return Err(Error::UdfUnavailable {
+                reason: crate::error::UdfUnavailableReason::Disabled,
+            });
+        }
+        let key = WorkerKey::host(self, def.id);
+        Ok(Some(
+            UdfCallable::new(self.udf_runtime().clone(), key, def.clone()).into_resolved(),
+        ))
+    }
+
     fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
         Some(self)
     }
@@ -26,6 +46,16 @@ impl RelationCatalog for Database {
 }
 
 impl RelationCatalog for SessionCatalog<'_> {
+    fn lookup_udf(
+        &self,
+        name: &str,
+    ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+        if self.caller.is_some() {
+            return Ok(None);
+        }
+        self.db.lookup_udf(name)
+    }
+
     fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
         Some(self.db)
     }
@@ -101,6 +131,13 @@ impl<'a> SavedCatalog<'a> {
 }
 
 impl RelationCatalog for SavedCatalog<'_> {
+    fn lookup_udf(
+        &self,
+        _name: &str,
+    ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
+        Ok(None)
+    }
+
     fn registered_view(&self, id: ViewId) -> Option<u64> {
         self.db.registered_view(id)
     }

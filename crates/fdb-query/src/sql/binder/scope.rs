@@ -28,7 +28,7 @@ pub(super) enum DeclaredParams<'db> {
 
 #[doc(hidden)]
 pub struct BinderCtx<'db> {
-    db: &'db dyn RelationCatalog,
+    pub(super) db: &'db dyn RelationCatalog,
     pub(super) exts: &'db CteExtensions,
     /// Declared parameters for `$1`, `$2`, ... `None` in ordinary `fdb` statements, which learn
     /// parameter types from values at execution time.
@@ -1042,7 +1042,8 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(super) fn empty() -> Self {
+    #[doc(hidden)]
+    pub fn empty() -> Self {
         Self::new(Vec::new())
     }
 

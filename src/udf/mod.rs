@@ -317,6 +317,18 @@ pub struct UdfCallable {
     def: Arc<UdfDefinition>,
 }
 
+impl WorkerKey {
+    pub(crate) fn host(db: &crate::Database, function_id: FunctionId) -> Self {
+        Self {
+            instance_id: db.instance_id(),
+            function_id,
+            effective: Principal::Host,
+            invoker: Principal::Host,
+            rights_generation: 0,
+        }
+    }
+}
+
 impl UdfCallable {
     pub fn new(runtime: Arc<UdfRuntime>, key: WorkerKey, def: Arc<UdfDefinition>) -> Self {
         Self { runtime, key, def }
@@ -343,6 +355,11 @@ impl UdfCallable {
 }
 
 impl Udf for UdfCallable {
+    fn call_nullable(&self, batch: UdfBatch<'_>) -> Result<ArrayRef> {
+        // The pool charges the row map before allocating it.
+        self.call(batch)
+    }
+
     fn call(&self, batch: UdfBatch<'_>) -> Result<ArrayRef> {
         self.runtime
             .call(self.key, &self.def, batch, current_call_options())
