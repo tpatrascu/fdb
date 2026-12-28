@@ -549,6 +549,26 @@ impl IndexRangeCursor {
         matches!(self.next, Some(IndexScanPosition::After(_)))
     }
 
+    /// `false` if [`Self::next_keys`] has no more keys below `upper`. Reads one key at most, and
+    /// leaves the cursor where it is. After some empty leaves it gives up and returns `true`.
+    pub(crate) fn may_have_more(
+        &self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        upper: Option<&[u8]>,
+    ) -> Result<bool> {
+        const LEAVES: usize = 4;
+        let mut ahead = self.clone();
+        for _ in 0..LEAVES {
+            match ahead.next_keys(bp, index, upper, 1)? {
+                None => return Ok(false),
+                Some(keys) if !keys.is_empty() => return Ok(true),
+                Some(_) => {}
+            }
+        }
+        Ok(ahead.next.is_some())
+    }
+
     /// Copy at most one leaf's worth of keys, capped at 256 entries, per SMO acquisition.
     /// An empty chunk can advance past a pruned leaf; `None` means the range is exhausted.
     pub(crate) fn next_keys(

@@ -123,3 +123,9 @@ An earlier run with the same code for this gave p99 12.94 without and 12.67 with
 **Compatibility:** the first open after this update computes stored views with such joins again.
 
 **An older bug found by the random joins,** fixed in its own commit: the optimizer took `0.0` and `-0.0` for the same literal. `f >= -0.0 AND f >= 0.0` lost its second condition, and a view of `f IN (0.0, -0.0)` was filled without the rows that have `-0.0`.
+
+## P4: Know whether more batches follow (FI-44)
+
+`SqlBatchStream::look_ahead` computes the next batch if necessary, keeps it, and says whether there is one. Cancellation and rights are checked again when the kept batch is handed out. An index scan now also reports its end together with a full last batch.
+
+**Time of index scans:** a query for 10 rows took 372 and 383 µs at the median in two rounds, and 385 and 369 without the change, so nothing that can be measured. `pax-bench`, which the plan names, has no index scans, so this used `fdb-sql`. The planner reads larger ranges with a scan of the table there. An index scan with more rows reads one key more for each full batch.

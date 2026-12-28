@@ -2028,6 +2028,19 @@ impl OwnedTransaction {
         Ok(Some(rows))
     }
 
+    /// `false` if the scan has no more entries below `upper`. If that cannot be found out, the next
+    /// call of [`Self::next_owned_index_rows`] says why.
+    pub(crate) fn index_scan_may_have_more(
+        &self,
+        scan: &OwnedIndexScan,
+        upper: Option<&[u8]>,
+    ) -> bool {
+        let (_, db) = self.rows(scan.table.table_id.is_temp());
+        (scan.cursor)
+            .may_have_more(db.bp, &scan.index, upper)
+            .unwrap_or(true)
+    }
+
     /// Finish a read-only transaction without writing a WAL record.
     /// Falls back to normal abort if any writes were performed.
     pub fn finish_readonly(mut self) -> Result<()> {

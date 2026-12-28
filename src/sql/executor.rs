@@ -245,6 +245,8 @@ pub struct SqlBatchStream<'a> {
     /// `Buffer`s read under the snapshot, and they must be released before `txn` removes the
     /// transaction from the active set.
     inner: StreamInner,
+    /// The next batch, if [`SqlBatchStream::look_ahead`] has already read it.
+    kept: Option<ExecBatch>,
     txn: StreamTxn<'a>,
     db: Arc<Database>,
     /// Effective per-statement execution config (reflects session `worker_threads` / memory cap).
@@ -289,6 +291,39 @@ impl<'a> SqlBatchStream<'a> {
         })
     }
 
+    /// Whether another batch follows.
+    ///
+    /// Computes that batch if necessary, and keeps it for the next call of [`Self::next_batch`] or
+    /// [`Self::next_batch_with_eof`]. Unlike [`Self::is_exhausted`], this is never a guess. As soon as
+    /// it is known that no more batches have to be computed, the stream releases its snapshot.
+    ///
+    /// An error is the one that `next_batch` would return, and it ends the stream. The rights of a
+    /// user and cancellation are checked again when the kept batch is handed out.
+    pub fn look_ahead(&mut self) -> Result<bool> {
+        if self.kept.is_some() {
+            return Ok(true);
+        }
+        if let Some(user) = &self.user {
+            user.clear();
+        }
+        let either = Arc::clone(&self.cancelled.either);
+        let next = stop::cancellable(Some(&either), || self.next_batch_inner());
+        let result = next.transpose().and_then(|batch| {
+            if batch.is_some()
+                && self.is_exhausted()
+                && let Some(Err(e)) = self.finish(None)
+            {
+                return Err(e);
+            }
+            self.kept = batch;
+            Ok(self.kept.is_some())
+        });
+        match &self.user {
+            Some(user) => user.convert(&self.db, result),
+            None => result,
+        }
+    }
+
     /// Returns `true` when this stream is known to have no more batches to produce.
     ///
     /// Conservative: returns `false` while more batches may remain or exhaustion cannot be
@@ -297,6 +332,9 @@ impl<'a> SqlBatchStream<'a> {
     /// `SHOW`, `EXPLAIN`, `DESCRIBE`, `VALUES`, `Sort`, `HashAggregate`, `TopK`, `Distinct`)
     /// or single-batch scan queries.
     pub fn is_exhausted(&self) -> bool {
+        if self.kept.is_some() {
+            return false;
+        }
         match &self.inner {
             StreamInner::Done => true,
             StreamInner::Static(iter) => iter.len() == 0,
@@ -341,17 +379,22 @@ impl<'a> SqlBatchStream<'a> {
     }
 
     fn next_batch_inner(&mut self) -> Option<Result<ExecBatch>> {
-        if self.cancelled.is_cancelled_by_session() && !matches!(self.inner, StreamInner::Done) {
+        // A stream with a kept batch can be `Done`, but its caller does not know yet.
+        let kept = self.kept.take();
+        let ended = matches!(self.inner, StreamInner::Done) && kept.is_none();
+        if self.cancelled.is_cancelled_by_session() && !ended {
             return self.finish(Some(Error::Cancelled));
         }
         if self.cancelled.own.is_cancelled() {
             return self.finish(None);
         }
         // Also for batches that already exist: no row reaches a user after its right is gone.
-        if !matches!(self.inner, StreamInner::Done)
-            && let Err(e) = self.stamps.validate_rights(&self.db)
-        {
+        if !ended && let Err(e) = self.stamps.validate_rights(&self.db) {
             return self.finish(Some(e));
+        }
+        // Like the batches of `StreamInner::Static` below, it needs nothing from the catalog.
+        if let Some(batch) = kept {
+            return Some(Ok(batch));
         }
         // Re-check the catalog stamps before producing another pipeline batch: this stream can
         // outlive an `ALTER TABLE ADD COLUMN` or a view drop, neither of which is
@@ -2142,6 +2185,7 @@ pub(crate) fn execute_session_stream<'a>(
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
                 user: None,
+                kept: None,
                 inner,
             })
         }
@@ -2187,6 +2231,7 @@ pub(crate) fn execute_session_stream<'a>(
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
                 user: None,
+                kept: None,
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -2215,6 +2260,7 @@ pub(crate) fn execute_session_stream<'a>(
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
                 user: None,
+                kept: None,
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }
@@ -2269,6 +2315,7 @@ pub(crate) fn execute_session_stream<'a>(
                 cancelled: cancel,
                 view_uses: ViewUses::default(),
                 user: None,
+                kept: None,
                 inner: StreamInner::Static(batches.into_iter()),
             })
         }

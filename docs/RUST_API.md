@@ -1264,6 +1264,12 @@ or ordered aggregates, has to free what it collected, which takes up to 30 ms wi
 - `next_batch_with_eof(&mut self) -> Option<Result<(ExecBatch, bool)>>`: pulls the next batch and
   returns `true` alongside it when the stream is already known to be exhausted, immediately
   releasing any owned autocommit MVCC read snapshot without requiring a follow-up poll
+- `look_ahead(&mut self) -> Result<bool>`: whether another batch follows. If that is not known yet, it
+  computes the next batch and keeps it for the next call of `next_batch`. The answer is always right,
+  also for filtered scans, where `eof` can be `false` although no later row matches. As soon as no
+  more batches have to be computed, the snapshot is released. An error ends the stream, as with
+  `next_batch`. Cancellation and the rights of the user are checked again before the kept batch is
+  returned
 - `is_exhausted(&self) -> bool`: conservative check returning `true` when no further batches can
   be produced (`StreamInner::Done`, empty materialized streams, or drained streaming pipelines)
 - `columns(&self) -> &[ColumnMeta]` and `schema(&self) -> SchemaRef` (every emitted `ExecBatch` is
@@ -1307,7 +1313,8 @@ wrapping an `OwnedTransaction`. `ReadOnlyGuard` is also re-exported for direct R
 RAII `finish_readonly()` cleanup (`ReadOnlyGuard::new(txn)`, `txn()`, `finish(self)`). While an
 autocommit stream is open, its snapshot pins `oldest_active_read_ts()`, so `vacuum()` cannot
 reclaim newer dead versions and deferred `DROP TABLE` / `DROP INDEX` page reclamation waits until
-the stream is drained (or receives `eof == true` from `next_batch_with_eof()`), cancelled, or
+the stream is drained (or receives `eof == true` from `next_batch_with_eof()`, or looks ahead at the
+last batch), cancelled, or
 dropped. Note that `PointGet` and metadata streams (`EXPLAIN`/`SHOW`/`DESCRIBE`) materialize
 eagerly and do not keep a snapshot pinned while iterating.
 

@@ -643,7 +643,11 @@ impl IndexScanSource {
             if ctx.is_cancelled() {
                 return Ok(None);
             }
-            if source_exhausted || *remaining == Some(0) {
+            // A full batch can end with the last entry. Say so with it, and not one call later.
+            if source_exhausted
+                || *remaining == Some(0)
+                || !txn.index_scan_may_have_more(scan, upper.as_deref())
+            {
                 local.state = IndexScanState::Finished;
             }
             return Ok(Some(batch));
