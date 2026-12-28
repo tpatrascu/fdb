@@ -1237,8 +1237,12 @@ impl TxnState {
                 |_, _| RetiredViewResources::default(),
             )?
         } else if sync.serialize {
-            db.views
-                .commit_deltas_with_publish(&view_deltas, &mut steps, stats, |apply_views| {
+            db.views.commit_deltas_with_publish(
+                db,
+                &view_deltas,
+                &mut steps,
+                stats,
+                |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         sync,
@@ -1247,7 +1251,8 @@ impl TxnState {
                         &mut self.finished,
                         apply_views,
                     )
-                })?
+                },
+            )?
         } else if let Some(prepared) = db
             .views
             .prepare_for_group_commit(&view_deltas, &mut steps)?
@@ -1262,8 +1267,12 @@ impl TxnState {
             )?
         } else {
             // Exact validation and topological preparation, serialized per view before TxnCommit.
-            db.views
-                .commit_deltas_with_publish(&view_deltas, &mut steps, stats, |apply_views| {
+            db.views.commit_deltas_with_publish(
+                db,
+                &view_deltas,
+                &mut steps,
+                stats,
+                |apply_views| {
                     db.execute_commit_stages(
                         txn_id,
                         sync,
@@ -1272,7 +1281,8 @@ impl TxnState {
                         &mut self.finished,
                         apply_views,
                     )
-                })?
+                },
+            )?
         };
 
         // It is committed, and nothing below belongs to the statement alone.

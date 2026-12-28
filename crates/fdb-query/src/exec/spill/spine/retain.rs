@@ -118,9 +118,13 @@ impl ColumnarSpine {
             };
             Ok(Some((kept, retained)))
         })?;
+        self.prepare_replacement(runs)
+    }
+
+    pub(crate) fn prepare_replacement(&self, runs: Vec<SpineRun>) -> Result<PreparedSpineUpdate> {
         // Use the ordinary compaction and run-list admission path against
         // empty levels. An empty replacement still invalidates checkpoint reuse.
-        let empty = Self::new(
+        let mut empty = Self::new(
             self.schema.clone(),
             self.key_spec.clone(),
             self.mem_budget_bytes,
@@ -129,6 +133,8 @@ impl ColumnarSpine {
             self.target_batch_size,
             None,
         )?;
+        empty.set_enable_bloom(self.enable_bloom);
+        empty.set_cancellation(self.cancel.clone());
         let mut update = empty.prepare_from_staged_runs(runs)?;
         if update.is_noop {
             update.next_levels = empty.levels;

@@ -115,6 +115,11 @@ pub struct ViewLookupInfo {
 
 /// Catalog interface required by [`validate_dbsp_plan`] and [`lower_plan_graph_to_circuit`].
 pub trait CircuitCatalog {
+    /// Only storage-backed circuits can reconstruct discarded inputs.
+    #[doc(hidden)]
+    fn topk_spare_rows(&self) -> Option<usize> {
+        None
+    }
     fn lookup_table_schema(&self, table_id: TableId) -> Result<TableSchema>;
     fn lookup_view_info(&self, view_name: &str) -> Option<ViewLookupInfo>;
 }
@@ -381,6 +386,7 @@ pub struct RetiredCircuitResources {
 
 /// Composable topological DBSP circuit maintaining a SQL materialized view incrementally.
 pub struct DbspCircuit {
+    prefixes: HashMap<StreamId, Arc<PrefixInput>>,
     bootstrapped: bool,
     ops: Vec<CircuitOp>,
     logical_op_map: HashMap<NodeId, LogicalOpLocation>,
@@ -400,6 +406,20 @@ pub struct DbspCircuit {
 }
 
 impl DbspCircuit {
+    /// Empty circuit with the original cancellation token for a recovery reseed.
+    #[doc(hidden)]
+    pub fn fresh(
+        &self,
+        graph: &PlanGraph,
+        meta: &PlanMeta,
+        catalog: &impl CircuitCatalog,
+        mode: ViewRefreshMode,
+    ) -> Result<Self> {
+        let mut c = lower_plan_graph_to_circuit(graph, meta, catalog, mode, self.factory.clone())?;
+        c.retain_dependencies(self.source_table_ids.iter().copied());
+        Ok(c)
+    }
+
     #[inline]
     pub fn output_columns(&self) -> &[ColumnMeta] {
         &self.output_columns
@@ -511,6 +531,26 @@ impl DbspCircuit {
     /// cancellation token ([`Self::cancellation`]) and returns [`Error::Cancelled`] once it is
     /// set. Preparation mutates no live spine, so a cancelled step leaves the circuit exactly as
     /// it was.
+    #[doc(hidden)]
+    pub fn prepare_with_rows(
+        &self,
+        tables: &HashMap<TableId, ExecBatch>,
+        views: &HashMap<ViewId, SpineSnapshot>,
+        rows: &dyn FirstRows,
+        cache: &FirstRowsCache,
+    ) -> Result<PreparedCircuitStep> {
+        let batches = |id: &TableId| tables.get(id).map_or(&[][..], std::slice::from_ref);
+        crate::stack::charging(Some(self.factory.memory.clone()), || {
+            self.prepare_inputs(
+                &batches,
+                views,
+                self.factory.cancelled(),
+                None,
+                Some((rows, cache)),
+            )
+        })
+    }
+
     pub fn prepare_step(
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
@@ -532,7 +572,13 @@ impl DbspCircuit {
             ));
         }
         crate::stack::charging(Some(Arc::clone(&self.factory.memory)), || {
-            self.prepare_inputs(table_deltas, view_deltas, self.factory.cancelled(), None)
+            self.prepare_inputs(
+                table_deltas,
+                view_deltas,
+                self.factory.cancelled(),
+                None,
+                None,
+            )
         })
     }
 
@@ -548,6 +594,7 @@ impl DbspCircuit {
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
         cancelled: &AtomicBool,
         mut bootstrap: Option<HashMap<usize, SpineSnapshot>>,
+        source: Option<(&dyn FirstRows, &FirstRowsCache)>,
     ) -> Result<PreparedCircuitStep> {
         let mut remaining_refs = vec![0u32; self.ops.len()];
         for op in &self.ops {
@@ -732,7 +779,20 @@ impl DbspCircuit {
                 }
                 CircuitOp::TopK { input, op } => {
                     let step = self.factory.run_op_step("top_k", || {
-                        op.prepare_step(&stream_deltas[input.0], &self.factory)
+                        if let Some(prefix) = self.prefixes.get(&sid) {
+                            let seed = bootstrap.is_some();
+                            op.prepare_prefix(
+                                &stream_deltas[input.0],
+                                &self.factory,
+                                seed,
+                                |count| {
+                                    let (source, cache) = source.ok_or(Error::TopKNeedsRows)?;
+                                    cache.get(sid, || prefix.collect(source, count, &self.factory))
+                                },
+                            )
+                        } else {
+                            op.prepare_step(&stream_deltas[input.0], &self.factory)
+                        }
                     })?;
                     let out = step.out_delta().clone();
                     op_steps.push(PreparedOpStep::TopK(sid, step));
@@ -887,7 +947,7 @@ impl DbspCircuit {
         scan: impl FnMut(TableId, &[usize], &mut dyn FnMut(RecordBatch) -> Result<()>) -> Result<()>,
         views: &HashMap<ViewId, SpineSnapshot>,
     ) -> Result<()> {
-        self.bootstrap_from_snapshot_indexed(|_, _, _, _| Ok(false), scan, views)
+        self.bootstrap_from_snapshot_indexed(|_, _, _, _| Ok(false), scan, views, None)
     }
 
     /// Like [`Self::bootstrap_from_snapshot`], allowing each `CircuitOp::Scan` to be seeded
@@ -908,6 +968,7 @@ impl DbspCircuit {
             &mut dyn FnMut(RecordBatch) -> Result<()>,
         ) -> Result<()>,
         views: &HashMap<ViewId, SpineSnapshot>,
+        source: Option<&dyn FirstRows>,
     ) -> Result<()> {
         // Seeding observes the same token as later steps, so dropping the database or the
         // view under construction stops a long snapshot scan at the next batch.
@@ -916,6 +977,14 @@ impl DbspCircuit {
             return Err(Error::InvalidSchema(
                 "DBSP circuit already bootstrapped".into(),
             ));
+        }
+        // Walk from the output, stopping at nodes that read their own input.
+        let mut needed = vec![false; self.ops.len()];
+        needed[self.root.0] = true;
+        for (i, op) in self.ops.iter().enumerate().rev() {
+            if needed[i] && !self.prefixes.contains_key(&StreamId(i)) {
+                for_each_op_input_stream(op, |s| needed[s.0] = true);
+            }
         }
         let mut inputs = HashMap::new();
         for &id in &self.source_table_ids {
@@ -937,6 +1006,10 @@ impl DbspCircuit {
                     continue;
                 }
 
+                if !needed[idx] {
+                    inputs.insert(idx, self.factory.empty_snapshot(output_schema.clone()));
+                    continue;
+                }
                 // Attempt per-scan index-backed seeding first.
                 let mut scan_proj = BTreeSet::new();
                 for col in cols {
@@ -1043,8 +1116,15 @@ impl DbspCircuit {
                 inputs.insert(idx, cons.finish()?);
             }
         }
+        let cache = FirstRowsCache::default();
         let step = crate::stack::charging(Some(Arc::clone(&self.factory.memory)), || {
-            self.prepare_inputs(&|_| &[], views, &cancelled, Some(inputs))
+            self.prepare_inputs(
+                &|_| &[],
+                views,
+                &cancelled,
+                Some(inputs),
+                source.map(|s| (s, &cache)),
+            )
         })?;
         self.apply_prepared(step);
         self.finish_bootstrap();
@@ -1240,10 +1320,15 @@ impl DbspCircuit {
                 }
                 CircuitOp::TopK { input, op } => {
                     format!(
-                        "TopK(limit={}, offset={}) [in=s{}] -> ColumnarSpine(1 spine, key=OrderKey)",
+                        "TopK(limit={}, offset={}) [in=s{}] -> ColumnarSpine(1 spine, key=OrderKey){}",
                         op.limit(),
                         op.offset(),
-                        input.0
+                        input.0,
+                        if op.bounded() {
+                            " keeps the first rows"
+                        } else {
+                            ""
+                        }
                     )
                 }
                 CircuitOp::RecursiveOutput { group, member, .. } => {
@@ -1295,3 +1380,178 @@ use scan_keys::keys_of_scan;
 pub use scan_keys::{KeyRef, KeyValue, ScanKey, for_each_key};
 #[cfg(test)]
 mod tests;
+
+/// Snapshot supplied by storage. The projection is in base-table column order.
+#[doc(hidden)]
+pub trait FirstRows {
+    fn scan(
+        &self,
+        node: NodeId,
+        table: TableId,
+        projection: &[usize],
+        emit: &mut dyn FnMut(Option<RecordBatch>) -> Result<()>,
+    ) -> Result<()>;
+}
+
+use crate::dbsp::ops::topk::{FirstRowsCollector, Prefix};
+
+/// Shared only by attempts made under the same view's fallback lock.
+#[derive(Default)]
+#[doc(hidden)]
+pub struct FirstRowsCache(std::cell::RefCell<HashMap<StreamId, Prefix>>);
+impl FirstRowsCache {
+    fn get(&self, id: StreamId, read: impl FnOnce() -> Result<Prefix>) -> Result<Prefix> {
+        if let Some(p) = self.0.borrow().get(&id) {
+            return Ok(p.clone());
+        }
+        let p = read()?;
+        self.0.borrow_mut().insert(id, p.clone());
+        Ok(p)
+    }
+}
+
+struct PrefixInput {
+    node: NodeId,
+    table: TableId,
+    projection: Vec<usize>,
+    cols: Vec<ScanColSource>,
+    scan_schema: SchemaRef,
+    steps: Vec<LinearOpSpec>,
+    schema: SchemaRef,
+    order: Vec<SortKeySpec>,
+}
+
+impl PrefixInput {
+    fn new(
+        ops: &[CircuitOp],
+        mut input: StreamId,
+        node: NodeId,
+        schema: SchemaRef,
+        order: Vec<SortKeySpec>,
+    ) -> Option<Self> {
+        let mut steps = Vec::new();
+        loop {
+            match &ops[input.0] {
+                CircuitOp::Scan {
+                    table_id,
+                    cols,
+                    output_schema,
+                    pushed_filter,
+                    ..
+                } => {
+                    if let Some(predicate) = pushed_filter {
+                        if predicate.has_udf() {
+                            return None;
+                        }
+                        steps.push(LinearOpSpec::Filter {
+                            input,
+                            predicate: predicate.clone(),
+                        });
+                    }
+                    steps.reverse();
+                    let mut cols = cols.clone();
+                    let mut projection = Vec::new();
+                    for c in &cols {
+                        if let ScanColSource::User { col_idx, .. } = c {
+                            projection.push(*col_idx)
+                        }
+                    }
+                    projection.sort_unstable();
+                    projection.dedup();
+                    for c in &mut cols {
+                        if let ScanColSource::User { col_idx, .. } = c {
+                            *col_idx = projection.binary_search(col_idx).ok()?
+                        }
+                    }
+                    return Some(Self {
+                        node,
+                        table: *table_id,
+                        projection,
+                        cols,
+                        scan_schema: output_schema.clone(),
+                        steps,
+                        schema,
+                        order,
+                    });
+                }
+                CircuitOp::Filter {
+                    input: i,
+                    predicate,
+                    ..
+                } if !predicate.has_udf() => {
+                    input = *i;
+                    steps.push(LinearOpSpec::Filter {
+                        input,
+                        predicate: predicate.clone(),
+                    });
+                }
+                CircuitOp::Project {
+                    input: i,
+                    exprs,
+                    output_types,
+                    output_schema,
+                } if !exprs.iter().any(VecExpr::has_udf) => {
+                    input = *i;
+                    steps.push(LinearOpSpec::Project {
+                        input,
+                        exprs: exprs.clone(),
+                        output_types: output_types.clone(),
+                        output_schema: output_schema.clone(),
+                    });
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn collect(
+        &self,
+        source: &dyn FirstRows,
+        count: usize,
+        factory: &SpineFactory,
+    ) -> Result<Prefix> {
+        let mut collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
+        let ctx = factory.op_context(factory.cancelled());
+        source.scan(self.node, self.table, &self.projection, &mut |batch| {
+            ctx.check_cancelled()?;
+            let Some(batch) = batch else {
+                collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
+                return Ok(());
+            };
+            let scan =
+                linear::eval_scan_batch(&ExecBatch::new(batch), &self.cols, &self.scan_schema)?;
+            let mut chunks = vec![scan];
+            for op in &self.steps {
+                let step = match op {
+                    LinearOpSpec::Filter { predicate, .. } => {
+                        linear::StatelessStep::Filter(predicate, None)
+                    }
+                    LinearOpSpec::Project {
+                        exprs,
+                        output_types,
+                        output_schema,
+                        ..
+                    } => linear::StatelessStep::Project {
+                        exprs,
+                        output_types,
+                        output_schema,
+                    },
+                    _ => unreachable!(),
+                };
+                let mut next = Vec::new();
+                for chunk in chunks {
+                    linear::eval_stateless_batch(step, chunk, &ctx, &mut |out| {
+                        next.push(out);
+                        Ok(())
+                    })?;
+                }
+                chunks = next;
+            }
+            for batch in chunks {
+                collector.push(&batch)?;
+            }
+            Ok(())
+        })?;
+        collector.finish(factory)
+    }
+}

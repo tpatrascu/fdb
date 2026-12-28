@@ -429,6 +429,9 @@ struct RepairPlan {
     lease: Arc<RwLock<()>>,
 }
 impl CircuitCatalog for RepairPlan {
+    fn topk_spare_rows(&self) -> Option<usize> {
+        Some(1000)
+    }
     fn lookup_table_schema(&self, id: TableId) -> Result<TableSchema> {
         self.tables
             .get(&id)
@@ -515,7 +518,9 @@ impl RepairPlan {
             Err(
                 ReplayError::PermanentlyOversized { .. }
                 | ReplayError::Other(
-                    Error::CdcSlotExpired { .. } | Error::ViewCheckpointCorrupt { .. },
+                    Error::TopKNeedsRows
+                    | Error::CdcSlotExpired { .. }
+                    | Error::ViewCheckpointCorrupt { .. },
                 ),
             ) => epoch.expire(through),
             // MemoryLimitExceeded can include other users' reservations. Retry those
@@ -575,7 +580,7 @@ impl RepairPlan {
                 &self.directory,
             )?;
             circuit
-                .restore_slots(runs)
+                .restore_prefixes(runs, &manifest.partial)
                 .map_err(|err| restore_error(v.name(), err))?;
             start = start.min(manifest.checkpoint_ts);
             circuits.push(ReplayView {

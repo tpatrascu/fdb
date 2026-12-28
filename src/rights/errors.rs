@@ -321,6 +321,7 @@ impl ErrorScope<'_> {
             | Error::BufferPoolFull
             | Error::ScanCursorFailed
             | Error::PagePinned(_)
+            | Error::TopKNeedsRows
             | Error::RecoveryRequired(_) => Error::Withheld,
         }
     }
@@ -617,6 +618,7 @@ mod tests {
                 count: NUMBER,
                 limit: 1,
             };
+        Error::TopKNeedsRows => Withheld, Error::TopKNeedsRows;
         Error::ViewNotIncremental(_) => Kept, Error::ViewNotIncremental("a kind".into());
         Error::ViewBlocked { .. } => Withheld,
             Error::ViewBlocked { view: secret(), reason: secret() };

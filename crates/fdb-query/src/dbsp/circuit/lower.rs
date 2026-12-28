@@ -194,6 +194,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     let mut source_views: BTreeSet<ViewId> = BTreeSet::new();
     let mut scan_keys: BTreeMap<TableId, Vec<Vec<ScanKey>>> = BTreeMap::new();
 
+    let mut prefixes = HashMap::new();
     let mut is_pure_linear = true;
     let mut linear_ops: Vec<LinearOpSpec> = Vec::new();
 
@@ -856,7 +857,22 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    let op = SpineTopKOp::new(schema, sort_keys, lim_val, off_val, &spine_factory);
+                    let mut op = SpineTopKOp::new(
+                        schema.clone(),
+                        sort_keys.clone(),
+                        lim_val,
+                        off_val,
+                        &spine_factory,
+                    );
+                    if refresh_mode == ViewRefreshMode::Sync
+                        && lim_val > 0
+                        && let Some(spare) = catalog.topk_spare_rows()
+                        && let Some(prefix) =
+                            PrefixInput::new(&ops, inp_sid, node_id, schema, sort_keys)
+                    {
+                        prefixes.insert(sid, Arc::new(prefix));
+                        op.bound(spare);
+                    }
                     ops.push(CircuitOp::TopK { input: inp_sid, op });
                     stream_cols.push(in_cols);
                 } else {
@@ -1242,6 +1258,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
     };
 
     let circuit = DbspCircuit {
+        prefixes,
         bootstrapped: false,
         ops,
         logical_op_map,

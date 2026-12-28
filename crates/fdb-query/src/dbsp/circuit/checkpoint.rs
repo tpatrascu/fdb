@@ -127,7 +127,11 @@ impl DbspCircuit {
         Ok(self
             .slots()
             .into_iter()
-            .map(|(id, spine)| (id, spine.capture()))
+            .map(|(id, spine)| {
+                let mut c=spine.capture();
+                c.partial=matches!(self.ops.get(id.op as usize),Some(CircuitOp::TopK{op,..}) if op.partial());
+                (id,c)
+            })
             .collect())
     }
 
@@ -136,7 +140,16 @@ impl DbspCircuit {
     /// `runs` holds at most one run per slot; a slot without one was empty. Every run is checked
     /// against its slot before any is installed, so an error leaves the circuit unseeded.
     #[doc(hidden)]
-    pub fn restore_slots(&mut self, mut runs: HashMap<SlotId, Arc<RunFileReader>>) -> Result<()> {
+    pub fn restore_slots(&mut self, runs: HashMap<SlotId, Arc<RunFileReader>>) -> Result<()> {
+        self.restore_prefixes(runs, &Default::default())
+    }
+
+    #[doc(hidden)]
+    pub fn restore_prefixes(
+        &mut self,
+        mut runs: HashMap<SlotId, Arc<RunFileReader>>,
+        partial: &std::collections::HashSet<SlotId>,
+    ) -> Result<()> {
         if self.bootstrapped {
             return Err(Error::InvalidSchema(
                 "DBSP circuit already bootstrapped".into(),
@@ -173,6 +186,18 @@ impl DbspCircuit {
             && let Some(run) = runs.remove(&output)
         {
             spine.install_restored_run(run)?;
+        }
+        for (i, node) in self.ops.iter_mut().enumerate() {
+            if let CircuitOp::TopK { op, .. } = node {
+                op.restore_boundary(
+                    partial.contains(&SlotId {
+                        op: i as u32,
+                        role: SlotRole::TopK,
+                        agg: None,
+                    }),
+                    &self.factory,
+                )?;
+            }
         }
         self.finish_bootstrap();
         Ok(())
@@ -834,6 +859,7 @@ impl LayoutEncoder<'_> {
                 self.order(order_by);
                 self.opt_expr(limit.as_ref());
                 self.opt_expr(offset.as_ref());
+                self.out.push(u8::from(matches!(loc,LogicalOpLocation::Outer(s) if matches!(ops.get(s.0),Some(CircuitOp::TopK{op,..}) if op.bounded()))));
             }
             RelNode::RecursiveGroup { members } => {
                 let LogicalOpLocation::Outer(sid) = loc else {

@@ -215,6 +215,7 @@ fn limit_views_equal_their_queries_after_every_commit() {
         .execute("CREATE TABLE t (n BIGINT NOT NULL, s VARCHAR NOT NULL)")
         .unwrap();
     let table = db.table_id("t").unwrap();
+    db.set_test_topk_spare(seed as usize % 4);
     let mut views = tails(&db, true);
     let mut rows: Vec<(RowId, Row)> = Vec::new();
     let mut size = 50;
@@ -230,6 +231,7 @@ fn limit_views_equal_their_queries_after_every_commit() {
             drop(views);
             assert!(Arc::into_inner(db).is_some(), "still shared");
             db = open(&dir);
+            db.set_test_topk_spare((seed as usize + reopened as usize) % 4);
             views = tails(&db, false);
             check(&db, &mut views, &rows, &format!("reopened {context}"));
         }
@@ -283,5 +285,62 @@ fn compare_with_queries(db: &Arc<Database>, context: &str) {
         let query = read(&format!("SELECT n, s FROM t {}", VIEWS[view].sql));
         assert_eq!(read(&format!("SELECT * FROM m{view}")), query, "{context}");
         assert_eq!(read(&format!("SELECT * FROM d{view}")), query, "{context}");
+    }
+}
+
+#[test]
+fn nullable_float_keys_and_mixed_directions_survive_refills() {
+    let dir = TestDir(std::env::temp_dir().join(format!("fdb_top_float_{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let db = open(&dir);
+    db.set_test_topk_spare(1);
+    let mut session = SqlSession::new(db.clone());
+    session
+        .execute("CREATE TABLE t(id BIGINT NOT NULL,n DOUBLE)")
+        .unwrap();
+    let t = db.table_id("t").unwrap();
+    let mut txn = db.begin_txn();
+    let ids = (0..60)
+        .map(|id| {
+            let n = match id % 5 {
+                0 => Value::Null,
+                1 => Value::Float64(f64::NAN),
+                2 => Value::Float64(-0.0),
+                3 => Value::Float64(0.0),
+                _ => Value::Float64(-2.0),
+            };
+            txn.insert(t, vec![Value::Int64(id), n]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    txn.commit().unwrap();
+    let q = "SELECT id,n FROM t ORDER BY n DESC NULLS FIRST,id ASC LIMIT 5 OFFSET 2";
+    for (name, storage) in [("m", "IN MEMORY"), ("d", "")] {
+        session
+            .execute(&format!(
+                "CREATE MATERIALIZED VIEW {name} REFRESH SYNC {storage} AS {q}"
+            ))
+            .unwrap();
+    }
+    for id in ids {
+        let mut read = |sql: &str| {
+            let SqlResult::Query { rows, .. } = session.execute(sql).unwrap() else {
+                panic!()
+            };
+            let mut ids = rows
+                .iter()
+                .map(|r| match r[0] {
+                    Value::Int64(id) => id,
+                    _ => panic!(),
+                })
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        };
+        let expected = read(q);
+        assert_eq!(read("SELECT * FROM m"), expected);
+        assert_eq!(read("SELECT * FROM d"), expected);
+        let mut txn = db.begin_txn();
+        txn.delete(t, id).unwrap();
+        txn.commit().unwrap();
     }
 }

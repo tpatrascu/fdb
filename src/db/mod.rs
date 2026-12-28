@@ -176,6 +176,9 @@ impl Default for DbConfig {
 /// admitted frames and metadata consumed, including work on discarded seeds.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ViewSeedStats {
+    pub commit_refills: u64,
+    pub post_commit_refills: u64,
+    pub replay_refills: u64,
     pub gate_time: Duration,
     /// Longest single hold of the write gate, and so the longest stall a writer can see.
     pub max_gate_time: Duration,
@@ -483,6 +486,7 @@ pub struct Database {
     commit_ddl_gate: Arc<RwLock<()>>,
     seed_admission: Mutex<SeedAdmission>,
     seed_changed: Condvar,
+    topk_spare: std::sync::atomic::AtomicUsize,
     view_seeds: Mutex<ViewSeedStats>,
     /// Stage 1 lock: assigns monotonic `commit_ts` and appends `WalRecord::TxnCommit` in order.
     commit_assign_lock: Mutex<()>,
@@ -1102,6 +1106,7 @@ impl Database {
             commit_ddl_gate,
             seed_admission: Mutex::new(SeedAdmission::default()),
             seed_changed: Condvar::new(),
+            topk_spare: std::sync::atomic::AtomicUsize::new(1000),
             view_seeds: Mutex::default(),
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),
@@ -1695,6 +1700,7 @@ pub use event_time::ViewEventTime;
 use view_drop::{CatalogChange, CatalogWriter, ViewDropper};
 use view_ttl::ViewTtlSweeper;
 pub use view_ttl::{ViewTtl, ViewTtlStats};
+pub(crate) use views::ViewRows;
 mod txn;
 pub(crate) use txn::TxnOps;
 use txn::TxnState;

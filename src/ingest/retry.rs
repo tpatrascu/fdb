@@ -119,7 +119,7 @@ pub(super) fn is_temporary(error: &Error, of_source: bool) -> bool {
         | Error::StatementInvalidated(_)
         | Error::DuplicateRecursiveKey { .. }
         | Error::RecursionLimitExceeded { .. }
-        | Error::ViewNotIncremental(_)
+        | Error::TopKNeedsRows | Error::ViewNotIncremental(_)
         | Error::Cancelled
         | Error::CommitOutcomeUnknown { .. }
         | Error::CommittedWithDegradedCdc { .. }

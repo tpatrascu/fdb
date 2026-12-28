@@ -684,3 +684,72 @@ fn publication_after_a_restore_allocates_nothing() {
     assert_eq!(stage3_alloc_probe(&db), (0, 10));
     a4_cleanup(dir, db);
 }
+
+#[test]
+fn limit_checkpoint_reseeds_exhausted_prefix_and_child() {
+    for step in [
+        CheckpointStep::WriteRun,
+        CheckpointStep::WriteManifest,
+        CheckpointStep::Publish,
+        CheckpointStep::SyncDir,
+    ] {
+        let (dir, db, a) = setup("limit_steps");
+        db.set_test_topk_spare(0);
+        let mut txn = db.begin_txn();
+        let ids = (0..3000)
+            .map(|i| {
+                txn.insert(a, vec![Value::Int64(0), Value::Int64(-1 - i)])
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        txn.commit().unwrap();
+        db.create_materialized_view(
+            "p",
+            "SELECT k,v FROM a ORDER BY v LIMIT 2",
+            ViewRefreshMode::Sync,
+        )
+        .unwrap();
+        db.create_materialized_view("c", "SELECT k,v FROM p", ViewRefreshMode::Sync)
+            .unwrap();
+        let mut txn = db.begin_txn();
+        for id in ids {
+            assert!(txn.delete(a, id).unwrap());
+        }
+        txn.commit().unwrap();
+        assert_eq!(total(&db, "c"), 3);
+        assert_eq!(db.stats().view_seeds.commit_refills, 1);
+        at_checkpoint_step(step, || Err(injected()));
+        assert!(db.checkpoint_view("p").is_err());
+        let db = reopen(&dir, db);
+        assert_eq!(db.stats().view_seeds.replay_refills, 1, "{step:?}");
+        assert_eq!(total(&db, "p"), 3);
+        assert_eq!(total(&db, "c"), 3);
+        insert(&db, a, -10);
+        assert_eq!(total(&db, "c"), -9);
+        a4_cleanup(dir, db);
+    }
+}
+
+#[test]
+fn failed_commit_discards_prepared_limit_refill() {
+    let (dir, db, a) = setup("limit_abort");
+    db.set_test_topk_spare(0);
+    db.create_materialized_view(
+        "p",
+        "SELECT k,v FROM a ORDER BY v LIMIT 1",
+        ViewRefreshMode::Sync,
+    )
+    .unwrap();
+    let mut txn = db.begin_txn();
+    txn.delete(a, RowId(1)).unwrap();
+    let fault = super::failed_log_writes::fail_write(&db.wal, 0);
+    assert!(txn.commit().is_err());
+    assert!(fault.came());
+    assert_eq!(db.stats().view_seeds.commit_refills, 1);
+    assert_eq!(total(&db, "p"), 1);
+    let mut txn = db.begin_txn();
+    assert!(txn.delete(a, RowId(1)).unwrap());
+    txn.commit().unwrap();
+    assert_eq!(total(&db, "p"), 2);
+    a4_cleanup(dir, db);
+}

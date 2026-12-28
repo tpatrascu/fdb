@@ -52,6 +52,7 @@ enum Reseed {
     OtherLayout,
     MissingHistory,
     UnprojectedWal,
+    TooFewRows,
     Upstream,
 }
 
@@ -193,9 +194,19 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
     stats: &mut ViewRecoveryStats,
     stopped: impl Fn() -> bool,
 ) -> std::result::Result<(), ReplayError> {
-    replay_through_with_isolation(reader, memory, through, views, stats, stopped, None)
+    replay_through_with_isolation(
+        reader,
+        memory,
+        through,
+        views,
+        stats,
+        stopped,
+        None,
+        &mut HashSet::new(),
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_through_with_isolation<E: std::ops::Deref<Target = Epoch>>(
     reader: &mut CdcReader,
     memory: &Arc<MemoryManager>,
@@ -204,6 +215,7 @@ fn replay_through_with_isolation<E: std::ops::Deref<Target = Epoch>>(
     stats: &mut ViewRecoveryStats,
     stopped: impl Fn() -> bool,
     mut isolated_udf_failures: Option<&mut BTreeMap<ViewId, String>>,
+    too_few: &mut HashSet<ViewId>,
 ) -> std::result::Result<(), ReplayError> {
     let mut failed_ids: HashSet<ViewId> = HashSet::new();
     while !stopped() {
@@ -300,6 +312,11 @@ fn replay_through_with_isolation<E: std::ops::Deref<Target = Epoch>>(
             };
             let delta = match delta {
                 Ok(delta) => delta,
+                Err(Error::TopKNeedsRows) if isolated_udf_failures.is_some() => {
+                    too_few.insert(view.view_id());
+                    failed_ids.insert(view.view_id());
+                    continue;
+                }
                 Err(err) if isolated_udf_failures.is_some() && is_udf_recovery_error(&err) => {
                     failed_ids.insert(view.view_id());
                     if let Some(map) = isolated_udf_failures.as_deref_mut() {
@@ -737,7 +754,7 @@ impl Database {
         for v in views.iter().filter(|v| v.reseed.is_none()) {
             self.restore_view(v)?;
         }
-        let replay_failures = self.replay_sync_views(&views, head)?;
+        let replay_failures = self.replay_sync_views(&mut views, head)?;
         if !replay_failures.is_empty() {
             self.exclude_failed_recovering_views(
                 &mut views,
@@ -1031,7 +1048,7 @@ impl Database {
             .map(|(&id, run)| (id, Arc::downgrade(run)))
             .collect();
         v.view
-            .with_private_circuit(|c| c.restore_slots(runs))
+            .with_private_circuit(|c| c.restore_prefixes(runs, &manifest.partial))
             .map_err(|err| restore_error(v.view.name(), err))?;
         v.store.adopt(manifest, Some(&readers));
         let tables = self.views.transitive_source_table_ids(v.view.view_id());
@@ -1046,7 +1063,7 @@ impl Database {
     /// finish recovery exactly once; non-UDF errors fail opening as before (N8c.2).
     fn replay_sync_views(
         &self,
-        views: &[RecoveringView],
+        views: &mut [RecoveringView],
         head: u64,
     ) -> Result<BTreeMap<ViewId, String>> {
         let mut behind: Vec<_> = views
@@ -1085,6 +1102,7 @@ impl Database {
         )?;
         let mut stats = *self.view_recovery.lock().unwrap();
         let mut isolated_failures = BTreeMap::new();
+        let mut too_few = HashSet::new();
         replay_through_with_isolation(
             &mut reader,
             &self.memory_mgr,
@@ -1093,7 +1111,38 @@ impl Database {
             &mut stats,
             || false,
             Some(&mut isolated_failures),
+            &mut too_few,
         )?;
+        drop(behind);
+        if !too_few.is_empty() {
+            self.view_seeds.lock().unwrap().replay_refills += too_few.len() as u64;
+            for v in views.iter_mut().filter(|v| v.reseed.is_none()) {
+                if too_few.contains(&v.view.view_id()) {
+                    v.reseed = Some(Reseed::TooFewRows);
+                } else if v
+                    .view
+                    .source_view_ids()
+                    .iter()
+                    .any(|id| too_few.contains(id))
+                {
+                    too_few.insert(v.view.view_id());
+                    v.reseed = Some(Reseed::Upstream);
+                } else {
+                    continue;
+                }
+                if let Some(epoch) = v.view.epoch() {
+                    epoch.expire(head)?;
+                    v.view.set_epoch(None);
+                }
+                let graph = v.view.optimized_graph();
+                let mode = v.view.refresh_mode();
+                let meta = check_view_graph(graph, &CatalogStats(self), self, mode)?;
+                v.view.with_private_circuit(|c| {
+                    *c = c.fresh(graph, &meta, self, mode)?;
+                    Ok(())
+                })?;
+            }
+        }
         self.view_checkpoints.note_replayed(stats.replayed_bytes);
         *self.view_recovery.lock().unwrap() = stats;
         Ok(isolated_failures)
@@ -1104,6 +1153,7 @@ impl Database {
         {
             let mut stats = self.view_recovery.lock().unwrap();
             match v.reseed.expect("chosen for reseeding") {
+                Reseed::TooFewRows => {}
                 Reseed::NoCheckpoint => stats.reseeded_no_checkpoint += 1,
                 Reseed::OtherLayout => stats.reseeded_other_layout += 1,
                 Reseed::MissingHistory => stats.reseeded_missing_history += 1,

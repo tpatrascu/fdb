@@ -6,6 +6,8 @@ use super::*;
 /// reference to the live spine, so it can be exported while the spine keeps changing.
 #[doc(hidden)]
 pub struct SpineCapture {
+    #[doc(hidden)]
+    pub partial: bool,
     snapshot: SpineSnapshot,
     key_spec: SpineKeySpec,
     enable_bloom: bool,
@@ -72,6 +74,7 @@ impl SpineCapture {
 impl ColumnarSpine {
     pub(crate) fn capture(&self) -> SpineCapture {
         SpineCapture {
+            partial: false,
             snapshot: self.snapshot(),
             key_spec: self.key_spec.clone(),
             enable_bloom: self.enable_bloom,

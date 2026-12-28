@@ -315,7 +315,7 @@ fn concat_charged(
 
 /// Project a base-table delta into the scan's output columns. Columns alias the delta; only
 /// defaults for columns added after the write are new.
-fn eval_scan_batch(
+pub(super) fn eval_scan_batch(
     table_delta: &ExecBatch,
     cols: &[ScanColSource],
     output_schema: &SchemaRef,
@@ -382,7 +382,7 @@ fn fixed_width_row_bytes(dt: DataType) -> Option<usize> {
 /// after) it is built; fixed-width computed columns (including fixed-width UDFs) are sized directly
 /// from types and validity buffers without probing row 0 (NU-21). A refusal propagates as
 /// `MemoryLimitExceeded`, never as an uncharged fallthrough.
-fn eval_stateless_batch(
+pub(super) fn eval_stateless_batch(
     step: StatelessStep<'_>,
     batch: ExecBatch,
     op_ctx: &OpContext<'_>,

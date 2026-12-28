@@ -244,6 +244,7 @@ fn evicts(err: &Error) -> bool {
         | Error::AccessDenied { .. }
         | Error::StatementNotAllowed(_)
         | Error::RightsChanged(_)
+        | Error::TopKNeedsRows
         | Error::Withheld => false,
     }
 }
@@ -2657,6 +2658,7 @@ impl MaterializedView {
 
     // --- Tier-2 Exact Preparation (for all stateful, cascading, or fallback views) ---
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_exact<'a>(
         &'a self,
         table_deltas: &HashMap<TableId, ExecBatch>,
@@ -2665,6 +2667,7 @@ impl MaterializedView {
         last_use: bool,
         allow_retry: bool,
         retried: Option<Arc<AtomicBool>>,
+        rows: &(crate::db::ViewRows, crate::dbsp::circuit::FirstRowsCache),
     ) -> Result<PreparedExactViewDelta<'a>> {
         // Drain any in-flight Tier-1 optimistic commits (and any other exact step) before
         // inspecting exact state, then admit this step by setting `exact_in_progress` and
@@ -2685,7 +2688,10 @@ impl MaterializedView {
                 retried,
             );
             timer.run(self.control.exact(), || {
-                contained(|| st.reserved().prepare_step(table_deltas, view_deltas))
+                contained(|| {
+                    st.reserved()
+                        .prepare_with_rows(table_deltas, view_deltas, &rows.0, &rows.1)
+                })
             })?
         };
         Ok(PreparedExactViewDelta {
@@ -2709,6 +2715,7 @@ impl MaterializedView {
         timer: &mut StepTimer,
         last_use: bool,
         allow_retry: &mut bool,
+        rows: &(crate::db::ViewRows, crate::dbsp::circuit::FirstRowsCache),
     ) -> Result<InMemoryPrepare<'a>> {
         let run_exact = |timer: &mut StepTimer, allow_retry: &mut bool| {
             let retried = Arc::new(AtomicBool::new(false));
@@ -2719,6 +2726,7 @@ impl MaterializedView {
                 last_use,
                 *allow_retry,
                 Some(Arc::clone(&retried)),
+                rows,
             );
             if retried.load(Ordering::Acquire) {
                 *allow_retry = false;
@@ -4600,6 +4608,7 @@ impl ViewRegistry {
     /// this commit.
     pub(crate) fn commit_deltas_with_publish<T>(
         &self,
+        db: &crate::Database,
         deltas: &HashMap<TableId, ExecBatch>,
         steps: &mut CommitSteps,
         stats: Option<&AtomicExecutionStats>,
@@ -4679,6 +4688,15 @@ impl ViewRegistry {
                 .any(|other| !other.is_gone() && view.shares_live_function(other));
             let last_use = view.single_call_hint(deltas, last_user_in_commit);
             // An in-memory view uses its own memory, which async workers do not have.
+            let rows = (
+                crate::db::ViewRows {
+                    db,
+                    graph: view.optimized_graph(),
+                    snapshot: None,
+                    recovering: false,
+                },
+                Default::default(),
+            );
             let mut attempt = if view.is_in_memory() {
                 if let Some(err) = steps.take_optimistic_eviction(view.view_id()) {
                     let info = Arc::new(EvictionInfo::new(view.name(), EvictionReason::of(&err)));
@@ -4694,6 +4712,7 @@ impl ViewRegistry {
                             &mut timer,
                             last_use,
                             &mut allow_retry,
+                            &rows,
                         );
                         if !allow_retry {
                             steps.mark_udf_retried(view.view_id());
@@ -4740,6 +4759,7 @@ impl ViewRegistry {
                         last_use,
                         allow_retry,
                         Some(Arc::clone(&retried)),
+                        &rows,
                     )
                     .map(PreparedView::Step);
                 if retried.load(Ordering::Acquire) {
@@ -4765,6 +4785,7 @@ impl ViewRegistry {
                         last_use,
                         allow_retry,
                         Some(Arc::clone(&retried)),
+                        &rows,
                     )
                     .map(PreparedView::Step);
                 if retried.load(Ordering::Acquire) {

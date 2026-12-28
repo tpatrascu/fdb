@@ -35,7 +35,7 @@ const MANIFEST_CURRENT: &str = "manifest.current";
 /// Bytes up to and including the checkpoint cut.
 const HEADER_LEN: usize = 36;
 /// Operator, role, aggregate flag and ordinal, run count.
-const SLOT_LEN: usize = 4 + 1 + 1 + 4 + 4;
+const SLOT_LEN: usize = 4 + 1 + 1 + 4 + 4 + 1;
 const RUN_LEN: usize = 8 + 8 + 8;
 /// A manifest holds one catalog entry, one plan description and a record per spine. Anything
 /// larger is damage, and is refused before it is read into memory.
@@ -51,6 +51,7 @@ pub(crate) struct RunRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ViewManifest {
+    pub partial: HashSet<SlotId>,
     pub view_id: ViewId,
     /// The catalog entry's creation cut.
     pub created_at: u64,
@@ -84,6 +85,7 @@ impl ViewManifest {
             out.push(u8::from(id.agg.is_some()));
             out.extend_from_slice(&id.agg.unwrap_or(0).to_le_bytes());
             out.extend_from_slice(&u32::from(run.is_some()).to_le_bytes());
+            out.push(u8::from(self.partial.contains(id)));
             if let Some(run) = run {
                 for v in [run.run_id, run.file_len, run.row_count] {
                     out.extend_from_slice(&v.to_le_bytes());
@@ -157,6 +159,7 @@ impl ViewManifest {
             )));
         }
         let mut slots: Vec<(SlotId, Option<RunRecord>)> = Vec::with_capacity(count);
+        let mut partial = HashSet::new();
         let mut run_ids = HashSet::new();
         for _ in 0..count {
             let op = read_u32(input)?;
@@ -175,6 +178,13 @@ impl ViewManifest {
                 return Err(bad(format!("slot {id} is duplicated or out of order")));
             }
             let runs = read_u32(input)?;
+            match read_u8(input)? {
+                0 => {}
+                1 if role == SlotRole::TopK && runs == 1 => {
+                    partial.insert(id);
+                }
+                _ => return Err(bad("invalid partial LIMIT slot".into())),
+            }
             let run = match runs {
                 0 => None,
                 1 if input.len() >= RUN_LEN => {
@@ -207,6 +217,7 @@ impl ViewManifest {
             checkpoint_ts,
             definition,
             layout,
+            partial,
             slots,
         })
     }
@@ -621,7 +632,11 @@ impl ViewStore {
         ensure_dir(&self.dir)?;
         let mut staged = StagedRuns::default();
         let mut slots = Vec::with_capacity(capture.slots.len());
+        let mut partial = HashSet::new();
         for (id, spine) in capture.slots {
+            if spine.partial {
+                partial.insert(id);
+            }
             crate::exec::stop::check()?;
             let version = spine.version();
             let kept = st
@@ -660,6 +675,7 @@ impl ViewStore {
             slots.push((id, version, run));
         }
         let manifest = ViewManifest {
+            partial,
             view_id: self.view_id,
             created_at: self.created_at,
             checkpoint_ts: capture.checkpoint_ts,
@@ -933,6 +949,7 @@ mod tests {
             })
         };
         ViewManifest {
+            partial: HashSet::new(),
             view_id: ViewId(7),
             created_at: 5,
             checkpoint_ts: 9,
@@ -967,10 +984,10 @@ mod tests {
             3, 0, 0, 0, 0, 0, 0, 0, b'd', b'e', b'f',
             5, 0, 0, 0, 0, 0, 0, 0, b'p', b'l', b'a', b'n', b'!',
             3, 0, 0, 0,
-            1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
             2, 0, 0, 0, 0, 0, 0, 0, 44, 1, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
-            1, 0, 0, 0, 6, 1, 1, 0, 0, 0, 0, 0, 0, 0,
-            2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            1, 0, 0, 0, 6, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+            2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
             3, 0, 0, 0, 0, 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         expected = reseal(expected);
@@ -1005,6 +1022,7 @@ mod tests {
             ("unknown role", first + 4, &[10]),
             ("aggregate without flag", first + 6, &[1]),
             ("flag out of range", second + 5, &[2]),
+            ("partial non-LIMIT slot", first + 14, &[1]),
             ("two runs", first + 10, &[2]),
             ("slots out of order", second, &[0]),
             ("no rows", first + SLOT_LEN + 16, &[0]),

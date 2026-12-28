@@ -905,6 +905,10 @@ impl Database {
                                 applied_bytes = logged_bytes;
                                 previous_pressure = None;
                             }
+                            Err(Error::TopKNeedsRows) => {
+                                self.view_seeds.lock().unwrap().replay_refills += 1;
+                                complete = false;
+                            }
                             Err(Error::CdcSlotExpired { .. }) => complete = false,
                             Err(
                                 err @ Error::MemoryLimitExceeded {
@@ -1045,6 +1049,10 @@ impl Database {
                             drop(registration);
                             work = timer(false);
                             continue;
+                        }
+                        Err(Error::TopKNeedsRows) => {
+                            self.view_seeds.lock().unwrap().replay_refills += 1;
+                            complete = false;
                         }
                         Err(Error::CdcSlotExpired { .. }) => complete = false,
                         Err(Error::MemoryLimitExceeded {
@@ -1554,6 +1562,12 @@ impl Database {
                 )
             },
             upstream,
+            Some(&ViewRows {
+                db: self,
+                graph,
+                snapshot: Some(snap),
+                recovering,
+            }),
         )?;
         // Everything the view has read is part of its state now. The rest has to fit.
         circuit.seal_ram_only();
@@ -1998,7 +2012,115 @@ fn table_has_name(name: &str) -> Error {
     ))
 }
 
+impl Database {
+    #[doc(hidden)]
+    pub fn set_test_topk_spare(&self, n: usize) {
+        self.topk_spare.store(n, AtomicOrdering::Relaxed);
+    }
+}
+
+pub(crate) struct ViewRows<'a> {
+    pub db: &'a Database,
+    pub graph: &'a PlanGraph,
+    pub snapshot: Option<&'a Snapshot>,
+    pub recovering: bool,
+}
+
+impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
+    fn scan(
+        &self,
+        node: crate::sql::ir::NodeId,
+        table: TableId,
+        projection: &[usize],
+        emit: &mut dyn FnMut(Option<RecordBatch>) -> Result<()>,
+    ) -> Result<()> {
+        let db = self.db;
+        // The fallback lock excludes commits to this view. begin() atomically pins
+        // latest_commit_ts for vacuum, even when the view frontier still lags.
+        let guard;
+        let snap = if let Some(s) = self.snapshot {
+            s
+        } else {
+            db.view_seeds.lock().unwrap().commit_refills += 1;
+            guard = PrefixSnapshot::new(db);
+            &guard.snap
+        };
+        let mut scan = node;
+        loop {
+            use crate::sql::ir::RelNode;
+            match self.graph.node(scan) {
+                RelNode::TopK { input, .. }
+                | RelNode::Project { input, .. }
+                | RelNode::Filter { input, .. } => scan = *input,
+                _ => break,
+            }
+        }
+        let plans = extract_seed_index_plans(self.graph, db);
+        if let Some(plan) = plans.get(&scan) {
+            if db.seed_scan_via_index(
+                plan,
+                table,
+                projection,
+                snap,
+                self.recovering,
+                &AtomicBool::new(false),
+                &mut |batch| emit(Some(batch)),
+            )? {
+                return Ok(());
+            }
+            // Index probing may have emitted a partial result before hitting its cap.
+            emit(None)?;
+        }
+        let handle = db.get_table_handle(table)?;
+        db.view_seeds.lock().unwrap().full_seeded_scans += 1;
+        if self.recovering {
+            db.view_recovery.lock().unwrap().base_scans += 1;
+        }
+        scan_arrow_batches_streaming_with_sweeper(
+            &db.bp,
+            &db.txn_mgr,
+            &handle,
+            RowId(0)..RowId(u64::MAX),
+            Some(projection),
+            false,
+            snap,
+            None,
+            db.config.exec.pax_scan_config(),
+            None,
+            |pax| {
+                let batch = pax.filter_visible()?;
+                if self.recovering {
+                    db.view_recovery.lock().unwrap().base_rows += batch.num_rows() as u64;
+                }
+                emit(Some(batch))?;
+                Ok(true)
+            },
+        )
+    }
+}
+
+struct PrefixSnapshot<'a> {
+    db: &'a Database,
+    snap: Snapshot,
+}
+impl<'a> PrefixSnapshot<'a> {
+    fn new(db: &'a Database) -> Self {
+        Self {
+            db,
+            snap: db.txn_mgr.begin(),
+        }
+    }
+}
+impl Drop for PrefixSnapshot<'_> {
+    fn drop(&mut self) {
+        self.db.txn_mgr.finish_readonly(self.snap.own_txn_id)
+    }
+}
+
 impl CircuitCatalog for Database {
+    fn topk_spare_rows(&self) -> Option<usize> {
+        Some(self.topk_spare.load(AtomicOrdering::Relaxed))
+    }
     fn lookup_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.table_schema(table_id)
     }

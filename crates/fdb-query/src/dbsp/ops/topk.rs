@@ -5,21 +5,313 @@
 //! post-update snapshots with opposite signs into a bounded [`DeltaConsolidator`]. A step whose
 //! changes all sort after the last row of a full window skips both scans.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+
+use arrow_array::{Int64Array, UInt32Array};
 
 use arrow_schema::SchemaRef;
 
 use crate::dbsp::ops::{SlotRole, SpineFactory, StateSlots};
 use crate::error::{Error, Result};
-use crate::exec::batch::ExecBatch;
+use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::block::EncodedKeys;
 use crate::exec::pipeline::sort::{SortKeySpec, encode_view_keys};
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, OwnedEncodedKeys, PreparedSpineUpdate, ReservationKind,
-    RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineRun, SpineSnapshot, SpineStats,
+    BloomKeyExtractor, ColumnarSpine, MemoryReservation, OwnedEncodedKeys, PreparedSpineUpdate,
+    ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineRun, SpineSnapshot,
+    SpineStats, exec_batch_memory_bytes,
 };
+use crate::types::{Value, row_bytes};
+
+#[derive(Clone, Default)]
+struct Boundary {
+    // All copies of every key through end are present. None means the input is complete.
+    end: Option<OwnedEncodedKeys>,
+    rows: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Prefix {
+    batch: ExecBatch,
+    boundary: Boundary,
+}
+
+/// Keep owned values only for keys that survive selection. In particular a single
+/// surviving row never pins a whole scan page. Never split copies at the cutoff.
+pub(crate) struct FirstRowsCollector<'a> {
+    schema: &'a SchemaRef,
+    order: &'a [SortKeySpec],
+    entries: BTreeMap<Vec<u8>, (Vec<Value>, i64)>,
+    target: u64,
+    rows: u64,
+    discarded: bool,
+    memory: MemoryReservation,
+}
+
+impl<'a> FirstRowsCollector<'a> {
+    pub(crate) fn new(
+        count: usize,
+        schema: &'a SchemaRef,
+        order: &'a [SortKeySpec],
+        factory: &SpineFactory,
+    ) -> Self {
+        Self {
+            schema,
+            order,
+            entries: BTreeMap::new(),
+            target: count as u64,
+            rows: 0,
+            discarded: false,
+            memory: factory
+                .memory
+                .reserve_with_kind("topk_prefix", ReservationKind::Spine, None),
+        }
+    }
+    pub(crate) fn push(&mut self, batch: &ExecBatch) -> Result<()> {
+        let keys = encode_view_keys(&batch.batch, &[], self.order)?;
+        for i in 0..batch.num_rows() {
+            let key = keys.key_at(i);
+            let weight = batch.weights_slice().map_or(1, |w| w[i]);
+            if weight <= 0 {
+                return Err(Error::InvalidSchema("nonpositive LIMIT input".into()));
+            }
+            if self.rows >= self.target
+                && self
+                    .entries
+                    .last_key_value()
+                    .is_some_and(|(k, _)| key > k.as_slice())
+            {
+                self.discarded = true;
+                continue;
+            }
+            if let Some((_, copies)) = self.entries.get_mut(key) {
+                *copies = copies
+                    .checked_add(weight)
+                    .ok_or_else(|| Error::InvalidSchema("LIMIT weight overflow".into()))?;
+            } else {
+                let row = batch
+                    .batch
+                    .columns()
+                    .iter()
+                    .map(|a| extract_value_at(a.as_ref(), i))
+                    .collect::<Result<Vec<_>>>()?;
+                self.memory.try_grow(128 + key.len() + row_bytes(&row))?;
+                self.entries.insert(key.to_vec(), (row, weight));
+            }
+            self.rows += weight as u64;
+            while let Some((_, (_, copies))) = self.entries.last_key_value() {
+                if self.rows - (*copies as u64) < self.target {
+                    break;
+                }
+                let (k, (row, n)) = self.entries.pop_last().unwrap();
+                self.memory.shrink(128 + k.len() + row_bytes(&row));
+                self.rows -= n as u64;
+                self.discarded = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, factory: &SpineFactory) -> Result<Prefix> {
+        let end = if self.discarded {
+            let key = self.entries.last_key_value().ok_or(Error::TopKNeedsRows)?.0;
+            Some(own_key(key, factory)?)
+        } else {
+            None
+        };
+        let (values, weights): (Vec<_>, Vec<_>) = self.entries.into_values().unzip();
+        let batch = ExecBatch::with_weights(
+            rows_to_record_batch(self.schema, &values)?,
+            Int64Array::from(weights),
+        )?;
+        let mut charge =
+            factory
+                .memory
+                .reserve_with_kind("topk_collected", ReservationKind::Spine, None);
+        charge.try_grow(exec_batch_memory_bytes(&batch))?;
+        Ok(Prefix {
+            batch: batch.attach_reservation(charge),
+            boundary: Boundary {
+                end,
+                rows: self.rows,
+            },
+        })
+    }
+}
+
+fn own_key(key: &[u8], factory: &SpineFactory) -> Result<OwnedEncodedKeys> {
+    let mut keys = EncodedKeys::new();
+    keys.push_key(key)?;
+    let mut charge =
+        factory
+            .memory
+            .reserve_with_kind("topk_boundary", ReservationKind::Spine, None);
+    charge.try_grow(keys.memory_bytes())?;
+    Ok(OwnedEncodedKeys::with_reservation(keys, charge))
+}
+
+impl SpineTopKOp {
+    pub(crate) fn bound(&mut self, spare: usize) {
+        self.spare = spare;
+        self.boundary = Some(Boundary::default());
+    }
+    pub(crate) fn bounded(&self) -> bool {
+        self.boundary.is_some()
+    }
+    pub(crate) fn partial(&self) -> bool {
+        self.boundary.as_ref().is_some_and(|b| b.end.is_some())
+    }
+    fn needed(&self) -> usize {
+        self.offset.saturating_add(self.limit)
+    }
+    fn target(&self) -> usize {
+        self.needed().saturating_add(self.spare)
+    }
+
+    pub(crate) fn restore_boundary(&mut self, partial: bool, factory: &SpineFactory) -> Result<()> {
+        if !self.bounded() {
+            return Ok(());
+        }
+        let mut state = Boundary::default();
+        let snap = self.spine.snapshot();
+        let mut scan = snap.scan_all(factory.cancelled())?;
+        while let Some((eb, keys)) = scan.next_batch()? {
+            for i in 0..eb.num_rows() {
+                let n = eb.weights_slice().map_or(1, |w| w[i]);
+                state.rows = state
+                    .rows
+                    .checked_add_signed(n)
+                    .filter(|_| n > 0)
+                    .ok_or_else(|| Error::InvalidSchema("invalid LIMIT state".into()))?;
+            }
+            if partial && !eb.is_empty() {
+                state.end = Some(own_key(keys.key_at(eb.num_rows() - 1), factory)?)
+            }
+        }
+        if partial && state.rows < self.needed() as u64 {
+            return Err(Error::InvalidSchema("short LIMIT checkpoint".into()));
+        }
+        self.boundary = Some(state);
+        Ok(())
+    }
+
+    /// Count all deletions, even those outside the old boundary. They might
+    /// be inside the larger prefix read on the second pass.
+    fn stage_prefix(
+        &self,
+        delta: &SpineSnapshot,
+        state: &mut Boundary,
+    ) -> Result<(Vec<SpineRun>, usize)> {
+        let mut deletes = 0usize;
+        let (runs, _) = self.spine.stage_snapshot_with_keys(delta, |eb| {
+            let keys = encode_view_keys(&eb.batch, &[], &self.order_by)?;
+            let mut selected = Vec::new();
+            for i in 0..eb.num_rows() {
+                let weight = eb.weights_slice().map_or(1, |w| w[i]);
+                if weight < 0 {
+                    deletes = deletes.saturating_add(weight.unsigned_abs() as usize)
+                }
+                if state
+                    .end
+                    .as_ref()
+                    .is_none_or(|end| keys.key_at(i) <= end.key_at(0))
+                {
+                    state.rows = state
+                        .rows
+                        .checked_add_signed(weight)
+                        .ok_or_else(|| Error::InvalidSchema("invalid LIMIT row count".into()))?;
+                    selected.push(i as u32);
+                }
+            }
+            if selected.len() == eb.num_rows() {
+                return Ok(Some((eb.clone(), keys)));
+            }
+            if selected.is_empty() {
+                return Ok(None);
+            }
+            let mut kept = EncodedKeys::new();
+            for &i in &selected {
+                kept.push_key(keys.key_at(i as usize))?
+            }
+            Ok(Some((
+                eb.take_detached(&UInt32Array::from(selected))?,
+                kept,
+            )))
+        })?;
+        Ok((runs, deletes))
+    }
+
+    fn replacement(
+        &self,
+        prefix: Prefix,
+        delta: &SpineSnapshot,
+    ) -> Result<(PreparedSpineUpdate, Boundary)> {
+        let Prefix {
+            batch,
+            mut boundary,
+        } = prefix;
+        let (mut runs, _) = self.stage_prefix(delta, &mut boundary)?;
+        if let Some((batch, keys)) = self.encode_topk_keys(&batch)? {
+            let mut stager = self.spine.run_stager();
+            stager.push(&batch, &keys)?;
+            runs.extend(stager.finish()?);
+        }
+        Ok((self.spine.prepare_replacement(runs)?, boundary))
+    }
+
+    pub(crate) fn prepare_prefix(
+        &self,
+        delta: &SpineSnapshot,
+        factory: &SpineFactory,
+        seed: bool,
+        read: impl FnOnce(usize) -> Result<Prefix>,
+    ) -> Result<PreparedTopKStep> {
+        let mut boundary = self.boundary.clone().unwrap();
+        let (runs, deletes) = if seed {
+            (Vec::new(), 0)
+        } else {
+            self.stage_prefix(delta, &mut boundary)?
+        };
+        let refill = seed || (boundary.end.is_some() && boundary.rows < self.needed() as u64);
+        let unaffected = !refill && self.is_after_window(&runs);
+        let (mut update, mut boundary) = if refill {
+            drop(runs);
+            let prefix = read(self.target().saturating_add(deletes))?;
+            // A shared scan can have other consumers during bootstrap.
+            let empty = factory.empty_snapshot(self.schema.clone());
+            self.replacement(prefix, if seed { &empty } else { delta })?
+        } else {
+            (
+                self.spine.prepare_from_staged_runs_inner(runs, true)?,
+                boundary,
+            )
+        };
+        if boundary.rows > self.target().saturating_mul(2) as u64 {
+            let mut collector =
+                FirstRowsCollector::new(self.target(), &self.schema, &self.order_by, factory);
+            let snap = update.snapshot();
+            let mut scan = snap.scan_all(factory.cancelled())?;
+            while let Some(batch) = scan.next_payload_batch()? {
+                collector.push(&batch)?;
+                if collector.rows >= collector.target {
+                    break;
+                }
+            }
+            collector.discarded = true;
+            (update, boundary) = self.replacement(
+                collector.finish(factory)?,
+                &factory.empty_snapshot(self.schema.clone()),
+            )?;
+        }
+        let mut step = self.output(update, unaffected, factory)?;
+        step.boundary = Some(boundary);
+        Ok(step)
+    }
+}
 
 pub struct PreparedTopKStep {
+    boundary: Option<Boundary>,
     spine_update: PreparedSpineUpdate,
     out_delta: SpineSnapshot,
     window_end: NextWindowEnd,
@@ -44,6 +336,8 @@ impl PreparedTopKStep {
 }
 
 pub struct SpineTopKOp {
+    boundary: Option<Boundary>,
+    spare: usize,
     schema: SchemaRef,
     order_by: Vec<SortKeySpec>,
     limit: usize,
@@ -99,6 +393,8 @@ impl SpineTopKOp {
             offset,
             spine,
             window_end: None,
+            boundary: None,
+            spare: 0,
         }
     }
 
@@ -164,6 +460,7 @@ impl SpineTopKOp {
     ) -> Result<PreparedTopKStep> {
         if self.limit == 0 || delta.is_physically_empty() {
             return Ok(PreparedTopKStep {
+                boundary: None,
                 spine_update: self
                     .spine
                     .prepare_delta(&ExecBatch::empty(Arc::clone(&self.schema)))?,
@@ -176,12 +473,22 @@ impl SpineTopKOp {
             .spine
             .stage_snapshot_with_keys(delta, |eb| self.encode_topk_keys(eb))?;
         let unaffected = self.is_after_window(&staged_runs);
-        let old_snap = self.spine.snapshot();
+
         let spine_update = self
             .spine
             .prepare_from_staged_runs_inner(staged_runs, true)?;
+        self.output(spine_update, unaffected, factory)
+    }
+    fn output(
+        &self,
+        spine_update: PreparedSpineUpdate,
+        unaffected: bool,
+        factory: &SpineFactory,
+    ) -> Result<PreparedTopKStep> {
+        let old_snap = self.spine.snapshot();
         if unaffected {
             return Ok(PreparedTopKStep {
+                boundary: None,
                 spine_update,
                 out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
                 window_end: NextWindowEnd::Keep,
@@ -223,6 +530,7 @@ impl SpineTopKOp {
 
         let out_delta = consolidator.finish()?;
         Ok(PreparedTopKStep {
+            boundary: None,
             spine_update,
             out_delta,
             window_end: NextWindowEnd::Set(window_end),
@@ -233,6 +541,9 @@ impl SpineTopKOp {
         &mut self,
         step: PreparedTopKStep,
     ) -> (SpineSnapshot, RetiredSpineResources) {
+        if let Some(state) = step.boundary {
+            self.boundary = Some(state)
+        }
         if let NextWindowEnd::Set(end) = step.window_end {
             self.window_end = end;
         }

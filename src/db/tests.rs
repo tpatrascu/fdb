@@ -3876,6 +3876,39 @@ fn a4_cleanup(dir: PathBuf, db: Arc<Database>) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn exhausted_limit_seed_restarts_from_the_new_snapshot() {
+    let (dir, db, a, _) = a4_db("limit_reseed");
+    let mut txn = db.begin_txn();
+    let ids = (0..3000)
+        .map(|i| {
+            txn.insert(a, vec![Value::Int64(0), Value::Int64(-1 - i)])
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    txn.commit().unwrap();
+    let writer = db.clone();
+    *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+        let mut txn = writer.begin_txn();
+        for id in ids {
+            assert!(txn.delete(a, id).unwrap())
+        }
+        txn.commit().unwrap();
+    }));
+    let view = db
+        .create_materialized_view(
+            "v",
+            "SELECT v FROM a ORDER BY v LIMIT 20",
+            ViewRefreshMode::Sync,
+        )
+        .unwrap();
+    assert_eq!(snapshot_weight_total(&view.snapshot_output().unwrap()), 20);
+    assert_eq!(db.stats().view_seeds.replay_refills, 1);
+    assert_eq!(db.stats().view_seeds.fresh_snapshots, 1);
+    drop(view);
+    a4_cleanup(dir, db);
+}
+
 fn assert_commit_lands_while_view_seeds(mode: ViewRefreshMode) {
     let (dir, db, a, _) = a4_db(&format!("seed_unlocked_{mode:?}"));
     let landed = Arc::new(Mutex::new(None::<u64>));

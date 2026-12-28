@@ -381,6 +381,8 @@ pub enum Error {
         limit: u64,
     },
     ViewNotIncremental(String),
+    /// A replay exhausted the saved prefix and must restart from a table snapshot.
+    TopKNeedsRows,
     Cancelled,
     /// WAL could not confirm either transaction outcome. Reopen to resolve from the log.
     CommitOutcomeUnknown {
@@ -769,6 +771,7 @@ impl fmt::Display for Error {
                     RecursionLimitKind::Rows => "max_recursion_rows",
                 }
             ),
+            Error::TopKNeedsRows => write!(f, "LIMIT view requires a fresh snapshot"),
             Error::ViewNotIncremental(msg) => {
                 write!(f, "materialized view query is not incrementalizable: {msg}")
             }
