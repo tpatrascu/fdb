@@ -1593,3 +1593,27 @@ fn distinct_values_of_different_types_count_once() {
         &[view],
     );
 }
+
+/// Comparisons tell them apart, so a filter with one is no repetition of the same with the other.
+#[test]
+fn filters_with_zero_and_minus_zero_are_different() {
+    let db = TestDb::new("minus_zero");
+    db.sql(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, f DOUBLE); CREATE INDEX tf ON t (f);
+         INSERT INTO t VALUES (1, -0.0), (2, 0.0), (3, 1.0), (4, -1.0);",
+    );
+    for (filter, rows) in [
+        ("f >= -0.0 AND f >= 0.0", &["2", "3"][..]),
+        ("f <= 0.0 AND f <= -0.0", &["1", "4"]),
+        ("f = 0.0 AND f = -0.0", &[]),
+        ("f IN (0.0, -0.0)", &["1", "2"]),
+        ("f = 0.0 OR f = -0.0", &["1", "2"]),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {filter}");
+        expect(&db, &sql, rows);
+        // An index finds the rows for it.
+        db.sql(&format!("CREATE MATERIALIZED VIEW v IN MEMORY AS {sql}"));
+        expect(&db, "SELECT id FROM v", rows);
+        db.sql("DROP MATERIALIZED VIEW v");
+    }
+}

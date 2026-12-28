@@ -1219,7 +1219,7 @@ impl OrdValue {
         }
     }
 
-    fn cmp_value(lhs: &Value, rhs: &Value) -> Ordering {
+    pub(crate) fn cmp_value(lhs: &Value, rhs: &Value) -> Ordering {
         match (lhs, rhs) {
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),

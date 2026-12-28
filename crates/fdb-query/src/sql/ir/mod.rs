@@ -20,7 +20,7 @@ use crate::sql::opt::access_path::AccessCost;
 use crate::sql::types::{
     format_value, infer_binary_type, infer_unary_type, unify_branch_types, value_data_type,
 };
-use crate::types::{DataType, IndexId, TableId, Value};
+use crate::types::{DataType, IndexId, OrdValue, TableId, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
@@ -114,7 +114,7 @@ impl fmt::Display for TableColRef {
 }
 
 /// Logical IR expression referencing globally unique `ColId`s (no positional slot indices).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum MirExpr {
     Col(ColId),
     Param {
@@ -172,6 +172,116 @@ pub enum MirExpr {
         func: crate::exec::udf::UdfCall,
         args: Vec<MirExpr>,
     },
+}
+
+/// Whether two expressions are the same, with literals compared like the comparisons of SQL do it.
+/// Unlike for `Value`, `0.0` is another one than `-0.0`, and NaN is equal to itself. Otherwise the
+/// second filter of `f >= -0.0 AND f >= 0.0` would look like a repetition of the first one.
+impl PartialEq for MirExpr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Col(a), Self::Col(b)) => a == b,
+            (
+                Self::Param { index, data_type },
+                Self::Param {
+                    index: other_index,
+                    data_type: other_type,
+                },
+            ) => index == other_index && data_type == other_type,
+            (Self::Literal(a), Self::Literal(b)) => {
+                OrdValue::cmp_value(a, b) == std::cmp::Ordering::Equal
+            }
+            (Self::Duration(a), Self::Duration(b)) => a == b,
+            (Self::Unary { op, expr }, Self::Unary { op: o, expr: e }) => op == o && expr == e,
+            (
+                Self::Binary { left, op, right },
+                Self::Binary {
+                    left: l,
+                    op: o,
+                    right: r,
+                },
+            ) => op == o && left == l && right == r,
+            (Self::IsNull(a), Self::IsNull(b)) | (Self::IsNotNull(a), Self::IsNotNull(b)) => a == b,
+            (
+                Self::Between {
+                    expr,
+                    low,
+                    high,
+                    negated,
+                },
+                Self::Between {
+                    expr: e,
+                    low: l,
+                    high: h,
+                    negated: n,
+                },
+            ) => negated == n && expr == e && low == l && high == h,
+            (
+                Self::InList {
+                    expr,
+                    list,
+                    negated,
+                },
+                Self::InList {
+                    expr: e,
+                    list: l,
+                    negated: n,
+                },
+            ) => negated == n && expr == e && list == l,
+            (
+                Self::Like {
+                    expr,
+                    pattern,
+                    negated,
+                    case_insensitive,
+                },
+                Self::Like {
+                    expr: e,
+                    pattern: p,
+                    negated: n,
+                    case_insensitive: c,
+                },
+            ) => negated == n && case_insensitive == c && expr == e && pattern == p,
+            (
+                Self::Case {
+                    operand,
+                    when_then,
+                    else_expr,
+                },
+                Self::Case {
+                    operand: o,
+                    when_then: w,
+                    else_expr: e,
+                },
+            ) => operand == o && when_then == w && else_expr == e,
+            (Self::Cast { expr, target }, Self::Cast { expr: e, target: t }) => {
+                target == t && expr == e
+            }
+            (Self::ScalarFunc { func, args }, Self::ScalarFunc { func: f, args: a }) => {
+                func == f && args == a
+            }
+            (Self::Udf { func, args }, Self::Udf { func: f, args: a }) => func == f && args == a,
+            // Without a wildcard, so that a new variant has to be added here.
+            (
+                Self::Col(_)
+                | Self::Param { .. }
+                | Self::Literal(_)
+                | Self::Duration(_)
+                | Self::Unary { .. }
+                | Self::Binary { .. }
+                | Self::IsNull(_)
+                | Self::IsNotNull(_)
+                | Self::Between { .. }
+                | Self::InList { .. }
+                | Self::Like { .. }
+                | Self::Case { .. }
+                | Self::Cast { .. }
+                | Self::ScalarFunc { .. }
+                | Self::Udf { .. },
+                _,
+            ) => false,
+        }
+    }
 }
 
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
@@ -2580,4 +2690,27 @@ impl Default for PlanGraph {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn udf_expression_equality_respects_call_sites_and_signed_zero() {
+    use crate::exec::udf::{FunctionId, ResolvedUdf, Signature, UdfCall, recording::Recorder};
+    use std::sync::Arc;
+
+    let implementation = Arc::new(Recorder::default());
+    let call = |immutable, value| MirExpr::Udf {
+        func: UdfCall(Arc::new(ResolvedUdf {
+            id: FunctionId(1),
+            name: "identity".into(),
+            signature: Signature::new(&[DataType::Float64], DataType::Float64).unwrap(),
+            immutable,
+            implementation: implementation.clone(),
+        })),
+        args: vec![MirExpr::Literal(Value::Float64(value))],
+    };
+    let volatile = call(false, 0.0);
+    assert_eq!(volatile, volatile.clone());
+    assert_ne!(volatile, call(false, 0.0));
+    assert_eq!(call(true, 0.0), call(true, 0.0));
+    assert_ne!(call(true, 0.0), call(true, -0.0));
 }
