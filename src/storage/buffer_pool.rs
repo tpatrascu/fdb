@@ -12,8 +12,12 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{
+    Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+};
+use std::thread::JoinHandle;
 
 use arrow_buffer::Buffer;
 
@@ -105,6 +109,54 @@ pub(crate) struct ResidentSample {
     pub(crate) busy: bool,
 }
 
+/// How much of what evictions write may wait in the cache of the operating system before the disk
+/// begins with it. A sync has at most this much and what the disk is working on to wait for.
+const WRITEBACK_BYTES: usize = 1 << 20;
+
+/// A thread that tells the disk to begin with the pages that evictions have written. Doing that can
+/// take longer than writing them, and evictions should not have to wait.
+struct WritebackThread {
+    /// Only `None` while it is dropped. One request can wait, and stands for all that follow.
+    requests: Option<SyncSender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WritebackThread {
+    fn start(disk: Arc<DiskManager>) -> std::io::Result<Self> {
+        let (requests, received) = sync_channel(1);
+        let work = move || {
+            while received.recv().is_ok() {
+                // One call for the whole file is cheaper than one for each page. It only finds the
+                // pages that were written, and sends them in the order of the file. After an error,
+                // `disk` refuses to write and sync, so whoever comes next reports it.
+                let _ = disk.initiate_writeback(PageId(0), u32::MAX);
+            }
+        };
+        let thread = (std::thread::Builder::new().name("fdb-writeback".into())).spawn(work)?;
+        Ok(Self {
+            requests: Some(requests),
+            thread: Some(thread),
+        })
+    }
+
+    fn request(&self) {
+        if let Some(requests) = &self.requests {
+            // If one waits already, it includes these pages.
+            let _ = requests.try_send(());
+        }
+    }
+}
+
+impl Drop for WritebackThread {
+    /// Waits for it, so that nothing uses `data.pax` any more when the database is closed.
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BufferPoolStats {
     pub capacity_pages: usize,
@@ -141,6 +193,10 @@ pub struct BufferPool {
     misses: AtomicU64,
     evictions: AtomicU64,
     written_evictions: AtomicU64,
+    /// Pages written since [`BufferPool::start_writeback`] last asked for writeback.
+    unstarted_pages: AtomicUsize,
+    /// Begins with the first request. `None` if the system could not start it.
+    writeback: OnceLock<Option<WritebackThread>>,
     arrow_snapshots: AtomicU64,
     inplace_mutations: AtomicU64,
     cow_clones: AtomicU64,
@@ -194,6 +250,8 @@ impl BufferPool {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             written_evictions: AtomicU64::new(0),
+            unstarted_pages: AtomicUsize::new(0),
+            writeback: OnceLock::new(),
             arrow_snapshots: AtomicU64::new(0),
             inplace_mutations: AtomicU64::new(0),
             cow_clones: AtomicU64::new(0),
@@ -485,9 +543,27 @@ impl BufferPool {
                 self.disk.write_page(page_id, &mut page)?;
                 frame.dirty.store(false, Ordering::Release);
                 self.written_evictions.fetch_add(1, Ordering::Relaxed);
+                self.start_writeback();
             }
         }
         Ok(())
+    }
+
+    /// Count a page that was written to make room, and let the disk begin with all such pages once
+    /// they are [`WRITEBACK_BYTES`]. Otherwise they collect in the cache of the operating system, and
+    /// the next sync of any file, also that of a commit, waits for all of them. Temporary pages need
+    /// not reach the disk at all.
+    fn start_writeback(&self) {
+        let batch = (WRITEBACK_BYTES / self.page_size()).max(1);
+        if self.wal.is_none() || self.unstarted_pages.fetch_add(1, Ordering::Relaxed) + 1 < batch {
+            return;
+        }
+        self.unstarted_pages.store(0, Ordering::Relaxed);
+        let start = || WritebackThread::start(Arc::clone(&self.disk)).ok();
+        // Without the thread, the operating system writes them when it wants to.
+        if let Some(thread) = self.writeback.get_or_init(start) {
+            thread.request();
+        }
     }
 
     /// Whether nothing prevents the page of this frame from being written, if it has to be. After a
@@ -850,6 +926,7 @@ impl BufferPool {
                     // This page is not resident. Write through without holding PoolState.
                     self.sync_wal_up_to(lsn)?;
                     self.disk.write_page_prechecksummed(page_id, &new_buf)?;
+                    self.start_writeback();
                     return Ok(());
                 }
                 ReplaceAction::Evict { fid, old_pid } => {
@@ -2057,6 +2134,47 @@ mod tests {
         drop(pool);
         drop(wal);
         drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Except for those of temporary tables, which need not reach the disk.
+    #[test]
+    fn evicted_pages_start_their_way_to_the_disk() {
+        use crate::storage::disk::IoEvent;
+
+        let dir = std::env::temp_dir().join(format!("fdb_evict_writeback_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for logged in [true, false] {
+            let path = dir.join(format!("data{logged}.pax"));
+            let (disk, _) = DiskManager::open_or_create(path, 8192).unwrap();
+            let disk = Arc::new(disk);
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let observer = Arc::clone(&events);
+            *disk.test_observer.lock().unwrap() =
+                Some(Arc::new(move |event| observer.lock().unwrap().push(event)));
+            let wal = WalManager::open_or_create(dir.join("wal.log"), false).unwrap();
+            let wal = logged.then(|| Arc::new(wal));
+            let pool = BufferPool::with_storage(16, Arc::clone(&disk), wal, None);
+            for i in 0..400 {
+                pool.new_page(PageId(i + 2)).unwrap();
+            }
+            let written = pool.stats().written_evictions as usize;
+            assert!(written >= 384, "{written}");
+            // Waits for its thread.
+            drop(pool);
+            let events = std::mem::take(&mut *events.lock().unwrap());
+            let count = |event| events.iter().filter(|&&e| e == event).count();
+            assert_eq!(count(IoEvent::DataWritten), written);
+            // At most one for each MiB, and fewer if the disk is slower than the evictions.
+            let started = if cfg!(target_os = "linux") && logged {
+                1..=written / 128
+            } else {
+                0..=0
+            };
+            let writebacks = count(IoEvent::DataWriteback);
+            assert!(started.contains(&writebacks), "{writebacks}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

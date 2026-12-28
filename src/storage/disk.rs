@@ -53,6 +53,8 @@ pub(crate) type IoObserver = std::sync::Arc<dyn Fn(IoEvent) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IoEvent {
     DataWritten,
+    /// The operating system was asked to begin writing pages to the disk.
+    DataWriteback,
     DataSynced,
     LogWritten,
     LogSynced,
@@ -430,6 +432,8 @@ impl DiskManager {
         {
             let _ =
                 self.sync_file_range_checked(start_page, page_count, libc::SYNC_FILE_RANGE_WRITE)?;
+            #[cfg(test)]
+            observe(&self.test_observer, IoEvent::DataWriteback);
         }
         #[cfg(not(target_os = "linux"))]
         {

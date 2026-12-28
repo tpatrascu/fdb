@@ -2,7 +2,7 @@
 
 What came out of the [plan](frt_improvements_7_plan.md) for the [spec](../specs/frt_improvements_7.md).
 
-All numbers are from one computer with 16 threads, 44 GiB of memory and an ext4 file system on NVMe. They were measured with a release build without link-time optimization, before and after each change alike. A sync of the disk alone takes 3.1 to 3.4 ms there, and 10 to 12.5 ms for the slowest percent.
+All numbers are from one computer with 16 threads, 44 GiB of memory and an ext4 file system on a virtual disk (`vda` in QEMU). They were measured with a release build without link-time optimization, before and after each change alike. A sync of the disk alone takes 3.1 to 3.4 ms there, and 10 to 12.5 ms for the slowest percent.
 
 ## P0: Before any change
 
@@ -37,3 +37,49 @@ Each build evicted 1,188 MiB of changed pages, and wrote 1,282 MiB to `data.pax`
 | --- | --- | --- | --- | --- |
 | Does nothing | 0 | 2,113 | 3.46 | 12.51 |
 | Opens views | 37 | 934 | 9.98 | 32.12 |
+
+## P1: Writeback of evicted pages (FI-41)
+
+Once evictions have written 1 MiB to `data.pax`, a thread of the buffer pool tells the disk to begin with it. `write_before_checkpoint` syncs `data.pax` before the checkpoint blocks commits.
+
+**The checkpoint after building an index** is what this improves. The baseline was measured again next to it, because the speed of the disk changes over the day:
+
+| | Took ms | Longest commit ms |
+| --- | --- | --- |
+| Before | 715, 734, 627 | 602, 617, 512 |
+| After | 125, 137, 146 | 9, 10, 18 |
+
+**The build itself** takes the same time, but it does not reach the target of no commit above 100 ms in three runs:
+
+| | Took ms | Longest commit ms | Commits above 100 ms |
+| --- | --- | --- | --- |
+| Before | 69,131, 73,313, 72,497 | 500, 281, 510 | 4, 23, 24 |
+| After | 75,332, 72,898, 69,257 | 490, 300, 54 | 19, 23, 0 |
+
+These commits come in one burst of 2 to 6 s per build. A trace of the disk shows that fdb is not what they wait for: at most 2 MiB were dirty, the disk wrote 10 MiB/s instead of 60, each of its writes took 75 to 180 ms, and a sync of 4 KiB in a file that has nothing to do with fdb took just as long. The rest of the build has no commit above 100 ms, except for single ones. Why the disk does this is not known. Discarding freed blocks was a guess, but deleting a file of 2 GiB does not cause it.
+
+**`ingest-bench apply pages=256`**, ms for 10,000 rows, three runs alternating with the baseline:
+
+| Index | Operation | Before | After | Change of the mean |
+| --- | --- | --- | --- | --- |
+| Primary key | Update | 459, 471, 461 | 482, 499, 489 | +6 % |
+| Primary key | Delete | 311, 307, 305 | 365, 372, 375 | **+20 %** |
+| Primary key | Insert | 450, 478, 471 | 480, 458, 470 | +1 % |
+| Not unique | Update | 611, 621, 587 | 666, 668, 669 | +10 % |
+| Not unique | Delete | 604, 594, 580 | 589, 598, 565 | −1 % |
+| Not unique | Insert | 200, 209, 205 | 216, 223, 209 | +6 % |
+| None | Update | 536, 548, 514 | 621, 583, 592 | **+12 %** |
+| None | Delete | 298, 294, 310 | 298, 319, 317 | +4 % |
+| None | Insert | 61, 68, 61 | 61, 64, 60 | −3 % |
+
+Two of nine are over the limit of 10 %. The pool holds 8 MiB there, for a table of a million rows, so the same pages are evicted again and again, and a page that is on its way to the disk can only be changed after that. What was tried:
+
+| Way | Slower than before |
+| --- | --- |
+| One call per page, as planned | 20 to 29 % for updates and deletes |
+| One call per MiB, on the thread that evicts | 12 to 19 % |
+| The same on a thread of its own | 6 to 20 %, the table above |
+| 4 to 32 MiB at once | More than with 1 MiB |
+| Less than 1 MiB at once | No clear difference |
+
+**Different from the plan:** no sorted runs of pages. One call for the whole file only finds the pages that were written, and the kernel sorts them. Since a thread does it, its error reaches the next one who writes or syncs, as `PriorSyncFailure`.

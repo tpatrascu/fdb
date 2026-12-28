@@ -241,6 +241,10 @@ impl<S: Sync> Recorder<S> {
         let observer: crate::storage::disk::IoObserver = {
             let (moments, commits) = (Arc::clone(&moments), Arc::clone(&commits));
             Arc::new(move |event| {
+                // Changes neither what was written nor what is certain to be on disk.
+                if event == IoEvent::DataWriteback {
+                    return;
+                }
                 let now = files
                     .each_ref()
                     .map(|f| Arc::new(std::fs::read(f).unwrap()));
@@ -248,7 +252,7 @@ impl<S: Sync> Recorder<S> {
                 match event {
                     IoEvent::DataSynced => synced[0] = Arc::clone(&now[0]),
                     IoEvent::LogSynced | IoEvent::LogReplaced => synced[1] = Arc::clone(&now[1]),
-                    IoEvent::DataWritten | IoEvent::LogWritten => {}
+                    IoEvent::DataWritten | IoEvent::DataWriteback | IoEvent::LogWritten => {}
                 }
                 let commits = commits.load(AtomicOrdering::SeqCst) as usize;
                 let mut moments = moments.lock().unwrap();
@@ -746,13 +750,14 @@ fn commits_go_on_while_a_checkpoint_writes_the_changed_pages() {
     assert!(dirty > 64, "{dirty}");
     fx.db.checkpoint().unwrap();
     *fx.db.disk.test_observer.lock().unwrap() = None;
-    assert_eq!(*events.lock().unwrap(), [false, true, false]);
+    // The first write, and the syncs before, under and after the gate.
+    assert_eq!(*events.lock().unwrap(), [false, false, true, false]);
 
     let copy = fx.dir.with_extension("copy");
     let _ = std::fs::remove_dir_all(&copy);
     crash_copy(&fx.dir, &copy);
     let crashed = Database::open(&copy, config(false)).unwrap();
-    assert_eq!(read(&crashed, a).len(), 5002);
+    assert_eq!(read(&crashed, a).len(), 5003);
     assert_eq!(check_pages(&crashed).1, 0);
     drop(crashed);
     std::fs::remove_dir_all(&copy).unwrap();

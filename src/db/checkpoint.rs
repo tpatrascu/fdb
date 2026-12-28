@@ -536,9 +536,10 @@ impl Database {
     }
 
     /// Do most of the work of a checkpoint while commits go on: write the log, the CDC log and
-    /// dirty pages in sorted, paced chunks before taking `checkpoint_gate.write()`. Nothing relies
-    /// on this for durability; the checkpoint runs `flush_all()` under the gate for any remaining
-    /// dirty delta and the final authoritative `disk.sync()`.
+    /// dirty pages in sorted, paced chunks before taking `checkpoint_gate.write()`, and sync them
+    /// together with the pages that were evicted since the last checkpoint. Nothing relies on this
+    /// for durability; the checkpoint runs `flush_all()` under the gate for any remaining dirty
+    /// delta and the final authoritative `disk.sync()`, which then has little left to wait for.
     fn write_before_checkpoint(&self) -> Result<()> {
         self.wal.sync_without_blocking()?;
         self.cdc.sync_without_blocking()?;
@@ -550,6 +551,6 @@ impl Database {
                 .flush_dirty_paced(CHECKPOINT_WRITEBACK_CHUNK_BYTES)?;
             self.wal.sync_without_blocking()?;
         }
-        Ok(())
+        self.disk.sync()
     }
 }

@@ -12,7 +12,7 @@
 mod support;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_int, c_uint, c_void};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -43,6 +43,8 @@ struct Disk {
     /// The start of the name of the file whose sync fails, or `.` for the directory, and how many
     /// syncs of it succeed before.
     fail: Option<(&'static str, usize)>,
+    /// Whether the next call that lets the disk begin with a range of `data.pax` fails.
+    fail_writeback: bool,
     /// Whether pages that need not have been written are, now and then.
     rng: Option<Rng>,
     files: HashMap<u64, File4k>,
@@ -207,6 +209,33 @@ pub unsafe extern "C" fn fsync(fd: c_int) -> c_int {
     sync(fd, libc::SYS_fsync)
 }
 
+/// Only begins to write, so nothing may rely on what it has done. If it fails, the pages count as
+/// clean afterwards, as after a failed sync.
+///
+/// # Safety
+/// As for `sync_file_range` of the C library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_uint) -> c_int {
+    let Some((disk, path, ino)) = watched(fd) else {
+        // SAFETY: takes no pointers.
+        return unsafe { libc::syscall(libc::SYS_sync_file_range, fd, at, len, flags) as c_int };
+    };
+    let mut disk = disk.lock().unwrap();
+    if !std::mem::take(&mut disk.fail_writeback) {
+        return 0;
+    }
+    let file = disk.file(&path, ino);
+    let range = at as u64..(at + len) as u64;
+    let lost: Vec<_> = file.dirty.range(range).copied().collect();
+    for at in lost {
+        file.dirty.remove(&at);
+        file.lost.insert(at);
+    }
+    // SAFETY: always points to the `errno` of this thread.
+    unsafe { *libc::__errno_location() = libc::EIO };
+    -1
+}
+
 /// Do `write`, which writes `len` bytes at `at`, and remember which pages have to be synced.
 fn track(fd: c_int, at: i64, len: usize, write: impl FnOnce() -> isize) -> isize {
     let Some((disk, path, ino)) = watched(fd).filter(|(_, path, _)| path.is_file()) else {
@@ -279,6 +308,7 @@ impl Test {
         let disk = Arc::new(Mutex::new(Disk {
             dir: dir.clone(),
             fail: None,
+            fail_writeback: false,
             rng,
             files: HashMap::new(),
             log: (0, 0),
@@ -534,8 +564,13 @@ fn update_all(session: &mut SqlSession) -> Rows {
 
 /// After a failed sync of `name` in a checkpoint, nothing is lost by going on, neither before nor
 /// after opening again.
-fn checkpoint_that_fails(test: &Test, mut session: SqlSession, name: &'static str, saved: &Rows) {
-    test.fail(name, 0);
+fn checkpoint_that_fails(
+    test: &Test,
+    mut session: SqlSession,
+    (name, skip): (&'static str, usize),
+    saved: &Rows,
+) {
+    test.fail(name, skip);
     let failed = session.execute("CHECKPOINT").map(drop);
     assert!(test.has_failed(), "{name} was not synced");
     assert!(session.db().needs_recovery());
@@ -569,15 +604,16 @@ fn a_failed_checkpoint_loses_no_new_rows() {
         insert(&mut session, id, 1000).unwrap();
         saved.insert(id, 1);
     }
-    checkpoint_that_fails(&test, session, "data.pax", &saved);
+    checkpoint_that_fails(&test, session, ("data.pax", 0), &saved);
 }
 
 #[test]
 fn a_failed_checkpoint_loses_no_updated_rows() {
-    for name in ["data.pax", "."] {
-        let (test, mut session) = Test::start(&format!("updated_{}", name.len()));
+    // `data.pax` is synced twice, first while others may write.
+    for (name, skip) in [("data.pax", 0), ("data.pax", 1), (".", 0)] {
+        let (test, mut session) = Test::start(&format!("updated_{}_{skip}", name.len()));
         let saved = update_all(&mut session);
-        checkpoint_that_fails(&test, session, name, &saved);
+        checkpoint_that_fails(&test, session, (name, skip), &saved);
     }
 }
 
@@ -701,6 +737,53 @@ fn the_change_log_loses_nothing() {
         drop(session);
         assert_eq!(changes(&test.copy(true)), expected);
     }
+}
+
+/// Changed pages that make room for others go to the disk early. An error of that is as final as one
+/// of a sync.
+#[test]
+fn a_failed_writeback_of_an_evicted_page_is_the_last_write() {
+    let (mut test, session) = Test::start("writeback");
+    drop(session);
+    test.config.buffer_pool_pages = 24;
+    let mut session = test.open().unwrap();
+    // Short enough to be in the leaves, of which there are more than the pool can hold.
+    let pad = "p".repeat(700);
+    let mut saved = Rows::new();
+    for start in (0..3000).step_by(100) {
+        let rows = start..start + 100;
+        let values = rows.clone().map(|id| format!("({id}, 1, '{pad}')"));
+        let values = values.collect::<Vec<_>>().join(", ");
+        session
+            .execute(&format!("INSERT INTO t VALUES {values}"))
+            .unwrap();
+        saved.extend(rows.map(|id| (id, 1)));
+    }
+    assert!(session.db().stats().buffer_pool.written_evictions > 0);
+    test.disk.lock().unwrap().fail_writeback = true;
+    // Changes many pages, but no row gets another value.
+    let failed = (0..3000).step_by(10).find_map(|id| {
+        let sql = format!("UPDATE t SET n = 1 WHERE id = {id}");
+        session.execute(&sql).err()
+    });
+    // The writeback runs in the background, so any later step can be the first one to notice, also
+    // that of a commit whose record is already written.
+    let cause = match &failed {
+        Some(Error::RecoveryRequired(cause)) => cause,
+        Some(Error::CommitOutcomeUnknown { commit_error, .. }) => match &**commit_error {
+            Error::RecoveryRequired(cause) => cause,
+            other => panic!("{other:?}"),
+        },
+        other => panic!("{other:?}"),
+    };
+    assert!(cause.is_sync_failure(), "{cause:?}");
+    assert!(session.db().needs_recovery());
+    is_read_only(&mut session, &saved);
+    test.check(&saved);
+    drop(session);
+    let mut session = test.open().unwrap();
+    session.execute("CHECKPOINT").unwrap();
+    test.check(&saved);
 }
 
 /// Rows that are not in memory can be read although changed pages cannot be written anymore.
