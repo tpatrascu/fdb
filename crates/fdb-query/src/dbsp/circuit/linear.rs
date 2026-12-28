@@ -364,10 +364,23 @@ pub(super) enum StatelessStep<'a> {
     Align(&'a SchemaRef),
 }
 
+/// Conservative per-row output byte estimate (value + validity bitmap slack) for fixed-width types.
+/// Returns `None` for variable-width types that require bounded output admission probing.
+fn fixed_width_row_bytes(dt: DataType) -> Option<usize> {
+    match dt {
+        DataType::Bool => Some(2),
+        DataType::Int32 | DataType::Float32 => Some(5),
+        DataType::Int64 | DataType::UInt64 | DataType::Float64 | DataType::Timestamp => Some(9),
+        DataType::VarChar | DataType::VarBytes | DataType::List { .. } => None,
+    }
+}
+
 /// Evaluate one stateless step over `batch`, emitting bounded, charged outputs.
 ///
-/// Every new buffer is admitted before (or, for computed projections, sized from a one-row
-/// probe and corrected right after) it is built; a refusal propagates as
+/// Every new buffer is admitted before (or, for variable-width computed projections with multiple
+/// rows, sized from a one-row probe of only the variable-width computed columns and corrected right
+/// after) it is built; fixed-width computed columns (including fixed-width UDFs) are sized directly
+/// from types and validity buffers without probing row 0 (NU-21). A refusal propagates as
 /// `MemoryLimitExceeded`, never as an uncharged fallthrough.
 fn eval_stateless_batch(
     step: StatelessStep<'_>,
@@ -431,17 +444,62 @@ fn eval_stateless_batch(
                 let rb = eval(&batch.batch)?;
                 return emit(batch.into_projected(rb));
             }
-            // Computed columns: size bounded chunks from a one-row probe.
-            let mut probe_mem = op_ctx.reserve_spine("dbsp_project_probe");
-            probe_mem.try_grow(
-                spill_gather_row_bytes(&batch.batch, 0)
-                    .saturating_mul(2)
-                    .saturating_add(output_schema.fields().len().saturating_mul(128)),
-            )?;
-            let probe = eval(&batch.batch.slice(0, 1))?;
-            let per_row = logical_record_batch_bytes(&probe).max(8);
-            drop(probe);
-            drop(probe_mem);
+            // Size fixed-width computed columns directly from their types + validity buffers so
+            // fixed-width UDFs are never evaluated twice via a one-row probe (NU-21).
+            let mut fixed_per_row = 0usize;
+            let mut varlen_computed: Vec<usize> = Vec::new();
+            for (i, (expr, &dt)) in exprs.iter().zip(output_types).enumerate() {
+                if matches!(expr, VecExpr::Column { .. }) {
+                    continue;
+                }
+                match fixed_width_row_bytes(dt) {
+                    Some(bytes) => fixed_per_row = fixed_per_row.saturating_add(bytes),
+                    None => varlen_computed.push(i),
+                }
+            }
+            let fixed_overhead = output_schema.fields().len().saturating_mul(128);
+            if n == 1 {
+                // Single-row batch: evaluate once directly with bounded pre-admission.
+                let mut res = op_ctx.reserve_spine("dbsp_project");
+                let pre_est = fixed_per_row
+                    .saturating_add(if varlen_computed.is_empty() {
+                        0
+                    } else {
+                        spill_gather_row_bytes(&batch.batch, 0).saturating_mul(2)
+                    })
+                    .saturating_add(fixed_overhead);
+                res.try_grow(pre_est)?;
+                let rb = eval(&batch.batch)?;
+                res.resize(batch.uncovered_output_bytes(&rb, batch.weights.as_ref()))?;
+                return emit(batch.into_projected_with_reservation(rb, Some(res)));
+            }
+            let var_per_row = if varlen_computed.is_empty() {
+                0
+            } else {
+                // Mixed or variable-width projection: probe ONLY variable-width computed columns.
+                let mut probe_mem = op_ctx.reserve_spine("dbsp_project_probe");
+                probe_mem.try_grow(
+                    spill_gather_row_bytes(&batch.batch, 0)
+                        .saturating_mul(2)
+                        .saturating_add(varlen_computed.len().saturating_mul(128)),
+                )?;
+                let row0 = batch.batch.slice(0, 1);
+                let mut probe_fields = Vec::with_capacity(varlen_computed.len());
+                let mut probe_cols = Vec::with_capacity(varlen_computed.len());
+                for &i in &varlen_computed {
+                    probe_fields.push(output_schema.field(i).clone());
+                    probe_cols.push(exprs[i].eval(&row0, &[])?.into_array(1, output_types[i])?);
+                }
+                let probe = RecordBatch::try_new(
+                    Arc::new(arrow_schema::Schema::new(probe_fields)),
+                    probe_cols,
+                )?;
+                let bytes = logical_record_batch_bytes(&probe);
+                drop(probe);
+                drop(probe_mem);
+                bytes
+            };
+            let per_row = fixed_per_row.saturating_add(var_per_row).max(8);
             let chunk_rows = (op_ctx.chunk_budget_bytes(4) / per_row).clamp(1, n);
             let mut start = 0usize;
             while start < n {
@@ -449,7 +507,15 @@ fn eval_stateless_batch(
                 let mut len = chunk_rows.min(n - start);
                 let mut res = op_ctx.reserve_spine("dbsp_project");
                 loop {
-                    match res.try_grow(per_row.saturating_mul(len)) {
+                    let est =
+                        per_row
+                            .saturating_mul(len)
+                            .saturating_add(if varlen_computed.is_empty() {
+                                fixed_overhead
+                            } else {
+                                0
+                            });
+                    match res.try_grow(est) {
                         Ok(_) => break,
                         Err(Error::MemoryLimitExceeded { .. }) if len > 1 => len /= 2,
                         Err(err) => return Err(err),

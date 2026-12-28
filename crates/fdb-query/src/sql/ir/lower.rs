@@ -710,7 +710,12 @@ impl Lowerer<'_> {
                 if j.kind == JoinKind::Asof && matches!(pred, MirExpr::Literal(Value::Bool(true))) {
                     continue;
                 }
-                if let Some(key) = try_extract_join_eq_key(&pred, &left_set, &right_set) {
+                let extracted = if j.kind == JoinKind::Asof {
+                    try_extract_join_eq_key_with_udf(&pred, &left_set, &right_set)
+                } else {
+                    try_extract_join_eq_key(&pred, &left_set, &right_set)
+                };
+                if let Some(key) = extracted {
                     eq_keys.push(key);
                 } else {
                     kept_residual.push(pred);
@@ -2246,6 +2251,17 @@ pub(crate) fn try_extract_join_eq_key(
     if pred.has_udf() {
         return None;
     }
+    try_extract_join_eq_key_with_udf(pred, left_set, right_set)
+}
+
+/// Like [`try_extract_join_eq_key`], but also accepts equality keys containing native UDFs (used
+/// by `ASOF JOIN`, which forbids residual `ON` predicates, and by DBSP view plans where UDFs are
+/// validated `IMMUTABLE`).
+pub(crate) fn try_extract_join_eq_key_with_udf(
+    pred: &MirExpr,
+    left_set: &BTreeSet<ColId>,
+    right_set: &BTreeSet<ColId>,
+) -> Option<JoinEqKey> {
     let MirExpr::Binary { left, op, right } = pred else {
         return None;
     };

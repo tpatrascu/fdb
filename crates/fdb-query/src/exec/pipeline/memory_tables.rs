@@ -27,6 +27,7 @@ use crate::types::{ColumnDef, TableId, TableSchema, Value, ViewId};
 pub struct MemoryTables {
     tables: Vec<MemoryTable>,
     views: Vec<MemoryView>,
+    udfs: Option<Arc<dyn crate::exec::udf::UdfProvider>>,
     /// Whether a scan also applies the projection that follows it.
     #[doc(hidden)]
     pub projects: bool,
@@ -46,6 +47,11 @@ struct MemoryView {
 }
 
 impl MemoryTables {
+    #[doc(hidden)]
+    pub fn set_udfs(&mut self, udfs: Option<Arc<dyn crate::exec::udf::UdfProvider>>) {
+        self.udfs = udfs;
+    }
+
     #[doc(hidden)]
     pub fn add_table(&mut self, name: &str, columns: Vec<ColumnDef>, rows: &[Vec<Value>]) {
         let types: Vec<_> = (columns.iter())
@@ -106,9 +112,12 @@ impl MemoryTables {
 impl RelationCatalog for MemoryTables {
     fn lookup_udf(
         &self,
-        _name: &str,
+        name: &str,
     ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
-        Ok(None)
+        match &self.udfs {
+            Some(provider) => provider.lookup(name),
+            None => Ok(None),
+        }
     }
 
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {

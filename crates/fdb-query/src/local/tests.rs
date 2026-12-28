@@ -19,6 +19,7 @@ use crate::types::DataType;
 
 mod parameters;
 mod types;
+mod udf;
 
 type Row = Vec<Value>;
 type Change = Vec<(&'static str, ExecBatch)>;
@@ -116,7 +117,7 @@ fn text(value: impl Into<String>) -> Value {
 }
 
 fn query(sql: &str) -> LocalQuery {
-    LocalQuery::new(&[t(), u()], &[], sql).unwrap_or_else(|e| panic!("{sql}: {e}"))
+    LocalQuery::new(&[t(), u()], &[], sql, None).unwrap_or_else(|e| panic!("{sql}: {e}"))
 }
 
 fn sorted(rows: &LocalChanges) -> Vec<String> {
@@ -704,7 +705,7 @@ fn the_changes_of_a_view_are_the_input_of_another() {
     let columns = (first.columns().iter())
         .map(|c| ColumnDef::new(&c.name, c.data_type, c.nullable))
         .collect();
-    let query = LocalQuery::new(&[LocalTable::new("sums", columns)], &[], over).unwrap();
+    let query = LocalQuery::new(&[LocalTable::new("sums", columns)], &[], over, None).unwrap();
     let mut second =
         LocalView::create(&query, &[], LocalLimits::memory(MIB), |_, _| Ok(())).unwrap();
     let mut pass_on = |changes: LocalChanges| {
@@ -748,7 +749,7 @@ fn a_view_ignores_tables_that_it_does_not_read() {
     let wrong = weighted(&t(), &[(tables.new_t(), 1)]);
     assert!(view.apply(&[("u", wrong)]).is_err());
     // The optimizer removes the table.
-    let none = LocalQuery::new(&[t(), u()], &[], "SELECT id FROM t LIMIT 0").unwrap();
+    let none = LocalQuery::new(&[t(), u()], &[], "SELECT id FROM t LIMIT 0", None).unwrap();
     assert_eq!(none.inputs().count(), 0);
     let mut view = LocalView::create(&none, &[], LocalLimits::memory(MIB), |name, _| {
         panic!("nobody needs {name}")
@@ -799,7 +800,7 @@ fn wrong_queries_tables_and_limits_are_errors() {
         "SELECT 1; SELECT 2",
         "",
     ] {
-        assert!(LocalQuery::new(&[t()], &[], sql).is_err(), "{sql}");
+        assert!(LocalQuery::new(&[t()], &[], sql, None).is_err(), "{sql}");
     }
     let column = |name: &str| ColumnDef::new(name, DataType::Int64, false);
     let table = |columns| LocalTable::new("x", columns);
@@ -811,7 +812,7 @@ fn wrong_queries_tables_and_limits_are_errors() {
         vec![LocalTable::new("", vec![column("a")])],
     ] {
         assert!(
-            LocalQuery::new(&tables, &[], "SELECT 1").is_err(),
+            LocalQuery::new(&tables, &[], "SELECT 1", None).is_err(),
             "{tables:?}"
         );
     }

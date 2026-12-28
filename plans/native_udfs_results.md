@@ -531,3 +531,68 @@ on `OrdinaryViewEntry` and `ViewCatalogEntry`, creator rights hashing (`ViewSour
   `cargo test --locked --all-targets`, `cargo build --locked --release --bin fdb-udf-worker`,
   and `cargo test --locked --release --test concurrency_tests` on Linux x86-64
   with local ext4 under `/var/tmp`.
+
+## N7 — Incremental operators, checkpoint identity and local views
+
+N7 implemented DBSP circuit support for native UDFs inside `fdb-query` (while
+keeping the database materialized-view gate closed until N8 completes):
+
+- **Validation, routing, event time & checkpoint identity (`view_plan.rs`,
+  `validate.rs`, `checkpoint.rs`, `event_time.rs`, `scan_keys.rs`):**
+  Rejected non-immutable native UDFs with `ViewNotIncremental` in `view_graph`
+  before optimization (covering nested calls, dead branches, `WHERE FALSE`, and
+  unused CTEs) as well as in `validate_dbsp_plan`. Kept event time restricted
+  to base table columns (`event_sources`) and kept UDF predicates excluded from
+  view routing `scan_keys`. Verified checkpoint layout identity with dedicated
+  expression tag 14 + `FunctionId`: fresh handles with the same `FunctionId`
+  yield byte-identical `describe_layout()` and restore spilled `.spine` runs
+  cleanly, while a changed `FunctionId` changes layout bytes.
+- **Projection sizing without fixed-width probing (NU-21, `linear.rs`):**
+  Sized fixed-width computed projection columns directly from types and
+  validity-bitmap overhead without running a row-0 probe, evaluated single-row
+  batches once even for variable-width outputs, and probed only variable-width
+  computed columns on mixed multi-row projections while retaining bounded
+  admission. Verified across optimistic linear evaluation (`LinearCircuitEval`),
+  exact steps, seeding, replay, and simultaneous `-1`/`+1` update batches.
+- **Operator-level state carrying & DBSP join key promotion (NU-20,
+  `lower.rs`, `view_plan.rs`):**
+  Carried computed UDF keys and arguments through pre/post `Project` wrappers
+  around `SpineTopKOp` and `SpineWindowOp` so window-end checks and partition
+  replays never re-evaluate UDFs on unchanged rows. Added DBSP-only promotion
+  of leading immutable UDF equality keys in `view_plan::promote_dbsp_udf_join_keys`
+  (without weakening batch SQL's N5 guard in `try_extract_join_eq_key`) so
+  UDF-keyed joins and temporal/ASOF joins index both sides and only evaluate
+  keys on changed rows and residuals on matching candidate pairs.
+- **Optional `UdfProvider` on `LocalQuery::new` (NU-23, `local.rs`):**
+  Added `udfs: Option<Arc<dyn UdfProvider>>` to `LocalQuery::new` and updated
+  all workspace call sites, examples, sandbox tests, and `docs/RUST_API.md`.
+  Resolved functions are retained across typed parameter re-planning and
+  `LocalView::apply`; with `None`, functions are unknown and `LocalView` never
+  starts processes.
+
+### N7 verification
+
+- Added [`crates/fdb-query/src/local/tests/udf.rs`](../crates/fdb-query/src/local/tests/udf.rs)
+  and checkpoint/routing/event-time/spill tests in
+  [`crates/fdb-query/src/dbsp/circuit/checkpoint.rs`](../crates/fdb-query/src/dbsp/circuit/checkpoint.rs):
+  - Recording-provider assertions for Filter & Project (no row-0 probe on
+    fixed-width or mixed projections, single call on 1-row varlen, bundled
+    `-1`/`+1` updates), Join & temporal Band/ASOF join (changed keys and
+    candidate pairs including removals), Grouping/Aggregates/Aggregate `FILTER`
+    (zero re-evaluation of unchanged group members), `DISTINCT`, `TopK` (zero
+    stored-row/window-end calls), `Window` (zero partition-replay calls on
+    unchanged rows), and `WITH RECURSIVE` (only new frontier inputs including
+    retractions).
+  - Differential `LocalView` tests comparing seeded views and weighted deltas
+    (positive, negative, duplicate weights `+2`, simultaneous updates) against
+    fresh `MemoryTables` SQL recomputation across all NU-20 operators (seeds
+    `0x7777_0001 + idx * 97` for 10 queries × 12 steps), plus parameterized
+    views, narrow memory budgets, cancellation, provider failures leaving prior
+    state intact, and unchanged `local_view_sandbox_tests` with `None`.
+- Passed `cargo fmt --all -- --check`, `cargo build --locked`,
+  `cargo clippy --locked -- -D warnings`,
+  `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked -p fdb-query --all-targets`,
+  `cargo test --locked --test layer_tests --test docs_tests --test local_view_sandbox_tests --test local_view_tests --test dbsp_circuit_tests --test udf_catalog_tests --test udf_rights_tests`,
+  and `cargo test --locked --release --test concurrency_tests` on Linux x86-64
+  with local ext4 under `/var/tmp`.

@@ -1540,7 +1540,7 @@ a materialized view.
 | Type | Purpose |
 | --- | --- |
 | `LocalTable` | Name and columns of a table. `batch` makes a `RecordBatch` of rows |
-| `LocalQuery::new(tables, types, sql)` | Checks SQL without rows. Wrong columns and types are found here. `types` are those of `$1`, `$2` and so on. `columns` has the columns of the result, `inputs` the tables that it reads |
+| `LocalQuery::new(tables, types, sql, udfs)` | Checks SQL without rows. Wrong columns and types are found here. `types` are those of `$1`, `$2` and so on, and `udfs` supplies an optional [`UdfProvider`]. `columns` has the columns of the result, `inputs` the tables that it reads |
 | `LocalLimits` | `memory_bytes`, from 1 MiB to 4 GiB, and a flag to cancel |
 | `LocalView::create(query, values, limits, rows)` | Reads the present rows. A new value of a parameter needs a new view |
 | `LocalView::apply(changes)` | Applies rows with weights, `1` for added and `-1` for removed, and returns the changes of the result |
@@ -1551,6 +1551,7 @@ let query = LocalQuery::new(
     std::slice::from_ref(&tasks),
     &[DataType::VarChar],
     "SELECT id, title FROM tasks WHERE title ILIKE '%' || $1 || '%'",
+    None,
 )?;
 let limits = LocalLimits::memory(16 << 20);
 let search = [Value::VarChar("fdb".into())];

@@ -344,7 +344,7 @@ impl Follower {
     /// Create the view from the present rows of `db`.
     pub fn create(db: &Arc<Database>, query: &Query, limits: LocalLimits) -> Result<Self> {
         let tables = tables_of(db);
-        let checked = LocalQuery::new(&tables, &query.types(), &query.sql)?;
+        let checked = LocalQuery::new(&tables, &query.types(), &query.sql, None)?;
         let mut session = SqlSession::new(Arc::clone(db));
         let view = LocalView::create(&checked, &query.values(), limits, |name, add| {
             let table = tables.iter().find(|table| table.name() == name).unwrap();

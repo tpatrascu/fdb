@@ -170,7 +170,7 @@ fn a_parameter_acts_like_its_value_at_every_place() {
         ("SELECT id FROM t", vec![Int64], vec![vec![Value::Null]]),
     ];
     for (seed, (sql, types, values)) in (1..).zip(cases) {
-        let query = LocalQuery::new(&[t(), u()], types, sql);
+        let query = LocalQuery::new(&[t(), u()], types, sql, None);
         // One query is enough for all values.
         let query = query.unwrap_or_else(|e| panic!("{sql}: {e}"));
         for values in values {
@@ -193,7 +193,7 @@ fn a_parameter_is_never_the_position_of_a_column() {
     let types = [DataType::Int64];
     let tables = Tables2::new(9, 40);
     let rows = |params: &[DataType], values: &[Value], sql: &str| {
-        let query = LocalQuery::new(&[t(), u()], params, sql).unwrap();
+        let query = LocalQuery::new(&[t(), u()], params, sql, None).unwrap();
         sorted(&tables.load_query(&query, values, LIMITS).unwrap().rows())
     };
     // The second column goes down when the first goes up, so the position decides which rows come.
@@ -212,7 +212,7 @@ fn a_parameter_is_never_the_position_of_a_column() {
     let sql = "SELECT DISTINCT ON ($1) id FROM t ORDER BY $1, id";
     assert_eq!(rows(&types, &[int(1)], sql), ["1 [Int64(1)]"]);
     let sql = "SELECT g, COUNT(*) AS c FROM t GROUP BY $1";
-    let error = LocalQuery::new(&[t()], &types, sql).unwrap_err();
+    let error = LocalQuery::new(&[t()], &types, sql, None).unwrap_err();
     assert!(error.to_string().contains("GROUP BY"), "{error}");
 }
 
@@ -311,7 +311,7 @@ fn a_query_with_wrong_parameters_is_an_error_without_rows() {
         ),
     ];
     for (types, sql, expected) in cases {
-        let error = LocalQuery::new(&[t(), u()], types, sql).err();
+        let error = LocalQuery::new(&[t(), u()], types, sql, None).err();
         let error = error.unwrap_or_else(|| panic!("{sql}")).to_string();
         let found = error.to_lowercase().contains(&expected.to_lowercase());
         assert!(found, "{sql}: {error}");
@@ -323,7 +323,7 @@ fn wrong_values_are_errors_and_do_not_harm_the_query() {
     let tables = Tables2::new(4, 20);
     let sql = "SELECT id, 10 / $2 AS q FROM t WHERE s = ANY($3) ORDER BY id LIMIT $1";
     let types = [DataType::Int64, DataType::Int64, texts()];
-    let query = LocalQuery::new(&[t(), u()], &types, sql).unwrap();
+    let query = LocalQuery::new(&[t(), u()], &types, sql, None).unwrap();
     let names = || list(ScalarType::VarChar, vec![text("abc"), text("B")]);
     let good = [int(3), int(5), names()];
     let expected = tables.run(&written(sql, &types, &good));
@@ -349,14 +349,14 @@ fn wrong_values_are_errors_and_do_not_harm_the_query() {
         assert_eq!(sorted(&view.rows()), expected, "after {values:?}");
     }
     // A query without parameters takes no values.
-    let none = LocalQuery::new(&[t()], &[], "SELECT id FROM t").unwrap();
+    let none = LocalQuery::new(&[t()], &[], "SELECT id FROM t", None).unwrap();
     assert!(tables.load_query(&none, &[int(1)], LIMITS).is_err());
 }
 
 #[test]
 fn a_value_can_make_a_table_unnecessary() {
     let sql = "SELECT id FROM t UNION ALL SELECT g FROM u WHERE $1";
-    let query = LocalQuery::new(&[t(), u()], &[DataType::Bool], sql).unwrap();
+    let query = LocalQuery::new(&[t(), u()], &[DataType::Bool], sql, None).unwrap();
     assert_eq!(query.inputs().collect::<Vec<_>>(), ["t", "u"]);
     let mut asked = Vec::new();
     let mut tables = Tables2::new(2, 0);
@@ -382,7 +382,7 @@ fn a_nested_query_with_parameters_needs_little_stack() {
         sql = format!("SELECT id FROM t WHERE id + $1 IN ({sql})");
     }
     let work = move || {
-        let query = LocalQuery::new(&[t()], &[DataType::Int64], &sql).unwrap();
+        let query = LocalQuery::new(&[t()], &[DataType::Int64], &sql, None).unwrap();
         let tables = Tables2::new(6, 5);
         let view = tables.load_query(&query, &[int(0)], LIMITS).unwrap();
         assert_eq!(view.rows().to_vec().unwrap().len(), 5);
@@ -722,7 +722,7 @@ fn compare_random(
             aliases: 0,
         }
         .query(2);
-        let query = match LocalQuery::new(&[t(), u()], &Random::TYPES, &sql) {
+        let query = match LocalQuery::new(&[t(), u()], &Random::TYPES, &sql, None) {
             Ok(query) => query,
             Err(error) => {
                 refused.push(format!("{error}: {sql}"));

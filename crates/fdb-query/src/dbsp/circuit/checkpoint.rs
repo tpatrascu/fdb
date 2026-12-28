@@ -1088,4 +1088,253 @@ mod tests {
         };
         assert_eq!(node_tag(&apply), None);
     }
+
+    #[test]
+    fn udf_checkpoint_layout_tracks_function_id_event_time_scan_keys_and_spill_restore() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use arrow_array::{ArrayRef, Int64Array, TimestampMicrosecondArray};
+
+        use super::*;
+        use crate::dbsp::ops::SpineFactory;
+        use crate::dbsp::view_plan::{check_view_graph, view_circuit, view_graph};
+        use crate::exec::batch::rows_to_record_batch;
+        use crate::exec::pipeline::memory_tables::MemoryTables;
+        use crate::exec::spill::{MemoryManager, SpillManager};
+        use crate::exec::udf::{FunctionId, ResolvedUdf, Signature, Udf, UdfBatch, UdfProvider};
+        use crate::sql::binder::bind_view_definition;
+        use crate::types::{ColumnDef, DataType, Value, ViewRefreshMode};
+
+        struct DoubleUdf(Arc<AtomicUsize>);
+        impl Udf for DoubleUdf {
+            fn call(&self, batch: UdfBatch<'_>) -> Result<ArrayRef> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let mut vals = Vec::with_capacity(batch.rows);
+                for r in 0..batch.rows {
+                    let v = match batch.arguments[0].value_at(r)? {
+                        Value::Int64(x) => x.wrapping_mul(2),
+                        _ => 0,
+                    };
+                    vals.push(v);
+                }
+                Ok(Arc::new(Int64Array::from(vals)))
+            }
+        }
+
+        struct ShiftTsUdf;
+        impl Udf for ShiftTsUdf {
+            fn call(&self, batch: UdfBatch<'_>) -> Result<ArrayRef> {
+                let mut vals = Vec::with_capacity(batch.rows);
+                for r in 0..batch.rows {
+                    let v = match batch.arguments[0].value_at(r)? {
+                        Value::Timestamp(x) => x.wrapping_add(1),
+                        _ => 0,
+                    };
+                    vals.push(v);
+                }
+                Ok(Arc::new(TimestampMicrosecondArray::from(vals)))
+            }
+        }
+
+        struct SingleProvider {
+            id: FunctionId,
+            calls: Arc<AtomicUsize>,
+        }
+        impl UdfProvider for SingleProvider {
+            fn lookup(&self, name: &str) -> Result<Option<ResolvedUdf>> {
+                match name {
+                    "dbl" => Ok(Some(ResolvedUdf {
+                        id: self.id,
+                        name: Arc::from("dbl"),
+                        signature: Signature::new(&[DataType::Int64], DataType::Int64).unwrap(),
+                        immutable: true,
+                        implementation: Arc::new(DoubleUdf(Arc::clone(&self.calls))),
+                    })),
+                    "shift_ts" => Ok(Some(ResolvedUdf {
+                        id: FunctionId(self.id.0 + 100),
+                        name: Arc::from("shift_ts"),
+                        signature: Signature::new(&[DataType::Timestamp], DataType::Timestamp)
+                            .unwrap(),
+                        immutable: true,
+                        implementation: Arc::new(ShiftTsUdf),
+                    })),
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        struct Catalog(MemoryTables);
+        impl CircuitCatalog for Catalog {
+            fn lookup_table_schema(&self, id: TableId) -> Result<TableSchema> {
+                crate::sql::planner::PlanCatalog::table_schema(&self.0, id)
+            }
+            fn lookup_view_info(&self, _: &str) -> Option<ViewLookupInfo> {
+                None
+            }
+        }
+
+        let make_circuit = |id: FunctionId, sql: &str, spill: Arc<SpillManager>, budget: usize| {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut mem = MemoryTables::default();
+            mem.set_udfs(Some(Arc::new(SingleProvider {
+                id,
+                calls: Arc::clone(&calls),
+            })));
+            mem.add_table(
+                "t",
+                vec![
+                    ColumnDef::new("id", DataType::Int64, false),
+                    ColumnDef::new("v", DataType::Int64, false),
+                    ColumnDef::new("ts", DataType::Timestamp, false),
+                ],
+                &[],
+            );
+            let query = bind_view_definition(&mem, sql).unwrap();
+            let graph = view_graph(&query, None, &mem, |_| Ok(())).unwrap();
+            let catalog = Catalog(mem);
+            let meta =
+                check_view_graph(&graph, &catalog.0, &catalog, ViewRefreshMode::Sync).unwrap();
+            let factory = SpineFactory::ephemeral(
+                Arc::new(MemoryManager::from_config(&Default::default())),
+                spill,
+                budget,
+                64,
+                None,
+            );
+            let circuit = view_circuit(
+                &graph,
+                &meta,
+                &catalog,
+                ViewRefreshMode::Sync,
+                std::iter::once(TableId(1)),
+                factory,
+            )
+            .unwrap();
+            (circuit, graph, calls)
+        };
+
+        // 1. Fresh handle with same FunctionId -> byte-identical layout + checkpoint restore;
+        //    different FunctionId -> distinct layout bytes!
+        let spill_dir =
+            std::env::temp_dir().join(format!("fdb_n7_ckpt_udf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+        std::fs::create_dir_all(&spill_dir).unwrap();
+        let spill = Arc::new(SpillManager::open(spill_dir.clone(), true).unwrap());
+
+        let sql_win = "SELECT id, SUM(dbl(v)) OVER (PARTITION BY dbl(v) % 3 ORDER BY dbl(v), id) AS w \
+                       FROM t";
+        // Tiny spine RAM budget forces spilling runs to disk during checkpoint + replay!
+        let (mut c1, g1, _) = make_circuit(FunctionId(42), sql_win, Arc::clone(&spill), 4096);
+        let (mut c2, g2, _) = make_circuit(FunctionId(42), sql_win, Arc::clone(&spill), 4096);
+        let (c3, g3, _) = make_circuit(FunctionId(99), sql_win, Arc::clone(&spill), 4096);
+
+        let l1 = c1.describe_layout(&g1).unwrap();
+        let l2 = c2.describe_layout(&g2).unwrap();
+        let l3 = c3.describe_layout(&g3).unwrap();
+        assert_eq!(
+            l1, l2,
+            "fresh handle with same FunctionId must yield identical layout"
+        );
+        assert_ne!(l1, l3, "changed FunctionId must change layout bytes");
+
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("v", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new(
+                "ts",
+                arrow_schema::DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None),
+                false,
+            ),
+        ]));
+        let seed_rows: Vec<Vec<Value>> = (1..=40)
+            .map(|i| vec![Value::Int64(i), Value::Int64(i), Value::Timestamp(i * 1000)])
+            .collect();
+        let seed_rb = rows_to_record_batch(&schema, &seed_rows).unwrap();
+        let empty_views = HashMap::new();
+        c1.bootstrap_from_snapshot(|_tid, _proj, add| add(seed_rb.clone()), &empty_views)
+            .unwrap();
+
+        let ckpt_dir = spill_dir.join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        let captured = c1.capture_slots().unwrap();
+        let mut restored_runs = HashMap::new();
+        for (i, (slot_id, cap)) in captured.into_iter().enumerate() {
+            if let Some(run) = cap.export(&spill, &ckpt_dir, i as u64 + 1).unwrap() {
+                restored_runs.insert(slot_id, run);
+            }
+        }
+        c2.restore_slots(restored_runs).unwrap();
+        let mut step_delta = HashMap::new();
+        let add_rb = rows_to_record_batch(
+            &schema,
+            &[vec![
+                Value::Int64(41),
+                Value::Int64(41),
+                Value::Timestamp(41_000),
+            ]],
+        )
+        .unwrap();
+        step_delta.insert(TableId(1), ExecBatch::new(add_rb));
+        let p1 = c1.prepare_step(&step_delta, &empty_views).unwrap();
+        let p2 = c2.prepare_step(&step_delta, &empty_views).unwrap();
+        let cancel = AtomicBool::new(false);
+        let collect_snap = |snap: &SpineSnapshot| -> Vec<String> {
+            let mut rows = Vec::new();
+            let mut it = snap.scan_all(&cancel).unwrap();
+            while let Some(eb) = it.next_payload_batch().unwrap() {
+                let mut vals = Vec::new();
+                eb.append_rows(&mut vals).unwrap();
+                let ws = eb.weights_slice();
+                for (i, r) in vals.into_iter().enumerate() {
+                    rows.push(format!("{} {r:?}", ws.map_or(1, |s| s[i])));
+                }
+            }
+            rows.sort();
+            rows
+        };
+        assert_eq!(collect_snap(p1.out_delta()), collect_snap(p2.out_delta()));
+        let _ = c1.apply_prepared(p1);
+        let _ = c2.apply_prepared(p2);
+        assert_eq!(
+            collect_snap(&c1.snapshot_output()),
+            collect_snap(&c2.snapshot_output())
+        );
+
+        // 2. Event time MUST be a base column: UDF timestamp expression fails event_sources.
+        let sql_et = "SELECT id, COUNT(*) OVER (ORDER BY shift_ts(ts) RANGE BETWEEN INTERVAL '1' SECOND PRECEDING AND CURRENT ROW) AS c FROM t";
+        let (c_et, _, _) = make_circuit(FunctionId(42), sql_et, Arc::clone(&spill), 64 * 1024);
+        assert!(c_et.event_sources(0).is_err());
+
+        // 3. UDF predicate cannot establish a ScanKey for view routing.
+        let (c_key, _, _) = make_circuit(
+            FunctionId(42),
+            "SELECT id FROM t WHERE dbl(v) = 10",
+            Arc::clone(&spill),
+            64 * 1024,
+        );
+        assert!(c_key.scan_keys(TableId(1)).is_none());
+
+        // 4. Optimistic LinearCircuitEval also avoids row-0 probe on fixed-width UDF projection.
+        let (c_lin, _, lin_calls) = make_circuit(
+            FunctionId(42),
+            "SELECT id, dbl(v) AS d FROM t",
+            Arc::clone(&spill),
+            64 * 1024,
+        );
+        let lin = c_lin
+            .linear_eval()
+            .expect("pure projection should support optimistic linear eval");
+        let batch5 = rows_to_record_batch(&schema, &seed_rows[..5]).unwrap();
+        let mut d5 = HashMap::new();
+        d5.insert(TableId(1), ExecBatch::new(batch5));
+        lin_calls.store(0, Ordering::Relaxed);
+        let mem_mgr = Arc::new(MemoryManager::from_config(&Default::default()));
+        let cancel = AtomicBool::new(false);
+        let outcome = lin.eval_table_deltas(&d5, &mem_mgr, &cancel).unwrap();
+        assert!(matches!(outcome, LinearEvalOutcome::Output(ref eb) if eb.num_rows() == 5));
+        assert_eq!(lin_calls.load(Ordering::Relaxed), 1);
+
+        drop((c1, c2, c3, c_et, c_key, c_lin, spill));
+        let _ = std::fs::remove_dir_all(&spill_dir);
+    }
 }

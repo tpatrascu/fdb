@@ -121,7 +121,7 @@ mod linux {
 
     fn run(kind: &Query, shown: &mut String) -> Result<()> {
         let tables = tables();
-        let query = LocalQuery::new(&tables, &kind.types(), &kind.sql)?;
+        let query = LocalQuery::new(&tables, &kind.types(), &kind.sql, None)?;
         let mut rows = Rows::new();
         for _ in 0..200 {
             rows.change(1);

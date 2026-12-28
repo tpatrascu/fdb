@@ -142,10 +142,10 @@ fn measure(case: &Case, rows: usize) -> Result<()> {
     let mut new = Vec::new();
     for _ in 0..200 {
         let at = Instant::now();
-        black_box(LocalQuery::new(&tables, &types, case.sql)?);
+        black_box(LocalQuery::new(&tables, &types, case.sql, None)?);
         new.push(at.elapsed());
     }
-    let query = LocalQuery::new(&tables, &types, case.sql)?;
+    let query = LocalQuery::new(&tables, &types, case.sql, None)?;
     let create = || {
         LocalView::create(
             &query,

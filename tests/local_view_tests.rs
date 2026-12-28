@@ -54,7 +54,7 @@ fn ask_view(session: &mut SqlSession, query: &str) -> Shown {
 }
 
 fn ask_local(table: &LocalTable, rows: &[Vec<Value>], sql: &str, ty: DataType, v: &Value) -> Shown {
-    let query = LocalQuery::new(std::slice::from_ref(table), &[ty], sql)
+    let query = LocalQuery::new(std::slice::from_ref(table), &[ty], sql, None)
         .unwrap_or_else(|e| panic!("{sql}: {e}"));
     let limits = LocalLimits::memory(8 << 20);
     let view = LocalView::create(&query, std::slice::from_ref(v), limits, |_, add| {
@@ -298,7 +298,7 @@ fn a_parameter_without_a_type_acts_differently_in_fdb() {
     assert_eq!(columns, [("y".into(), DataType::VarChar)]);
     let text = |s: &str| vec![Value::VarChar(s.into())];
     assert_eq!(rows, sorted([text("1"), text("a")]));
-    let error = LocalQuery::new(std::slice::from_ref(&table), &[DataType::Int64], sql);
+    let error = LocalQuery::new(std::slice::from_ref(&table), &[DataType::Int64], sql, None);
     let error = error.unwrap_err().to_string();
     assert!(error.contains("INT64 and VARCHAR"), "{error}");
 
@@ -316,5 +316,5 @@ fn a_parameter_without_a_type_acts_differently_in_fdb() {
         ColumnDef::new("name", DataType::VarChar, true),
     ];
     let named = LocalTable::new("n", columns);
-    assert!(LocalQuery::new(&[named], &[DataType::Int64], sql).is_err());
+    assert!(LocalQuery::new(&[named], &[DataType::Int64], sql, None).is_err());
 }

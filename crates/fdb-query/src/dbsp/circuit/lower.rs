@@ -207,6 +207,8 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
             .copied()
             .unwrap_or(1);
         let sid = StreamId(ops.len());
+        let mut out_sid = sid;
+        let mut loc_sid = sid;
 
         match graph.node(node_id) {
             RelNode::Scan {
@@ -638,48 +640,187 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let in_cols = stream_cols[inp_sid.0].clone();
                 let input_schema = schema_for_cols(graph, &in_cols);
                 let slots = cols_to_slot_map(&in_cols);
+                let has_udf = partition_by.iter().any(MirExpr::has_udf)
+                    || order_by.iter().any(|o| o.expr.has_udf())
+                    || funcs
+                        .iter()
+                        .any(|(_, f)| f.args.iter().any(MirExpr::has_udf));
 
-                let vec_part = partition_by
-                    .iter()
-                    .map(|p| VecExpr::from_mir(p, &slots, &graph.cols))
-                    .collect::<Result<Vec<_>>>()?;
-                let vec_ord = order_by
-                    .iter()
-                    .map(|o| {
-                        Ok::<_, Error>(SortKeySpec {
-                            expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
+                if !has_udf {
+                    let vec_part = partition_by
+                        .iter()
+                        .map(|p| VecExpr::from_mir(p, &slots, &graph.cols))
+                        .collect::<Result<Vec<_>>>()?;
+                    let vec_ord = order_by
+                        .iter()
+                        .map(|o| {
+                            Ok::<_, Error>(SortKeySpec {
+                                expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
+                                asc: o.asc,
+                                nulls_first: o.nulls_first,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut out_cids = in_cols;
+                    let mut vec_funcs = Vec::with_capacity(funcs.len());
+                    for (cid, f) in funcs {
+                        let args = f
+                            .args
+                            .iter()
+                            .map(|a| VecExpr::from_mir(a, &slots, &graph.cols))
+                            .collect::<Result<Vec<_>>>()?;
+                        vec_funcs.push(VecWindowFunc {
+                            func: f.func,
+                            args,
+                            frame: f.frame,
+                            output_type: f.output_type,
+                        });
+                        out_cids.push(*cid);
+                    }
+                    let output_schema = schema_for_cols(graph, &out_cids);
+                    let op = SpineWindowOp::new(
+                        input_schema,
+                        output_schema,
+                        vec_part,
+                        vec_ord,
+                        vec_funcs,
+                        &spine_factory,
+                    )?;
+                    ops.push(CircuitOp::Window { input: inp_sid, op });
+                    stream_cols.push(out_cids);
+                } else {
+                    // Carry computed UDF columns through the Window spine so partition replays
+                    // never re-evaluate UDFs on unchanged rows (NU-20).
+                    let in_count = in_cols.len();
+                    let mut pre_exprs: Vec<VecExpr> = in_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let ci = graph.col_info(c);
+                            VecExpr::Column {
+                                index: i,
+                                name: ci.name.clone(),
+                                data_type: ci.data_type,
+                            }
+                        })
+                        .collect();
+                    let mut pre_types = types_for_cols(graph, &in_cols);
+                    let mut pre_fields: Vec<arrow_schema::Field> = input_schema
+                        .fields()
+                        .iter()
+                        .map(|f| f.as_ref().clone())
+                        .collect();
+                    let mut stage_expr = |mir: &MirExpr| -> Result<VecExpr> {
+                        let compiled = VecExpr::from_mir(mir, &slots, &graph.cols)?;
+                        if !mir.has_udf() {
+                            return Ok(compiled);
+                        }
+                        let dt = mir
+                            .inferred_type(&graph.cols)
+                            .or_else(|| compiled.runtime_type())
+                            .unwrap_or(DataType::Int64);
+                        let index = pre_exprs.len();
+                        let name = format!("__udf_win_{index}");
+                        pre_exprs.push(compiled);
+                        pre_types.push(dt);
+                        pre_fields.push(arrow_schema::Field::new(&name, dt.to_arrow_type(), true));
+                        Ok(VecExpr::Column {
+                            index,
+                            name,
+                            data_type: dt,
+                        })
+                    };
+                    let vec_part = partition_by
+                        .iter()
+                        .map(&mut stage_expr)
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut vec_ord = Vec::with_capacity(order_by.len());
+                    for o in order_by {
+                        vec_ord.push(SortKeySpec {
+                            expr: stage_expr(&o.expr)?,
                             asc: o.asc,
                             nulls_first: o.nulls_first,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let mut out_cids = in_cols;
-                let mut vec_funcs = Vec::with_capacity(funcs.len());
-                for (cid, f) in funcs {
-                    let args = f
-                        .args
-                        .iter()
-                        .map(|a| VecExpr::from_mir(a, &slots, &graph.cols))
-                        .collect::<Result<Vec<_>>>()?;
-                    vec_funcs.push(VecWindowFunc {
-                        func: f.func,
-                        args,
-                        frame: f.frame,
-                        output_type: f.output_type,
+                        });
+                    }
+                    let mut out_cids = in_cols;
+                    let mut vec_funcs = Vec::with_capacity(funcs.len());
+                    let mut func_fields = Vec::with_capacity(funcs.len());
+                    for (cid, f) in funcs {
+                        let args = f
+                            .args
+                            .iter()
+                            .map(&mut stage_expr)
+                            .collect::<Result<Vec<_>>>()?;
+                        vec_funcs.push(VecWindowFunc {
+                            func: f.func,
+                            args,
+                            frame: f.frame,
+                            output_type: f.output_type,
+                        });
+                        let ci = graph.col_info(*cid);
+                        func_fields.push(arrow_schema::Field::new(
+                            &ci.name,
+                            ci.data_type.to_arrow_type(),
+                            ci.nullable,
+                        ));
+                        out_cids.push(*cid);
+                    }
+                    let pre_count = pre_fields.len();
+                    let pre_schema = Arc::new(arrow_schema::Schema::new(pre_fields.clone()));
+                    let pre_sid = StreamId(ops.len());
+                    ops.push(CircuitOp::Project {
+                        input: inp_sid,
+                        exprs: pre_exprs,
+                        output_types: pre_types,
+                        output_schema: Arc::clone(&pre_schema),
                     });
-                    out_cids.push(*cid);
+                    stream_cols.push(Vec::new());
+                    ref_counts.push(1);
+
+                    let mut win_out_fields = pre_fields;
+                    win_out_fields.extend(func_fields);
+                    let win_out_schema = Arc::new(arrow_schema::Schema::new(win_out_fields));
+                    let win_sid = StreamId(ops.len());
+                    let op = SpineWindowOp::new(
+                        pre_schema,
+                        win_out_schema,
+                        vec_part,
+                        vec_ord,
+                        vec_funcs,
+                        &spine_factory,
+                    )?;
+                    ops.push(CircuitOp::Window { input: pre_sid, op });
+                    stream_cols.push(Vec::new());
+                    ref_counts.push(1);
+                    loc_sid = win_sid;
+
+                    // Pure passthrough Project dropping hidden staged columns.
+                    let mut post_exprs = Vec::with_capacity(out_cids.len());
+                    for (i, &c) in out_cids.iter().enumerate() {
+                        let ci = graph.col_info(c);
+                        let src_idx = if i < in_count {
+                            i
+                        } else {
+                            pre_count + (i - in_count)
+                        };
+                        post_exprs.push(VecExpr::Column {
+                            index: src_idx,
+                            name: ci.name.clone(),
+                            data_type: ci.data_type,
+                        });
+                    }
+                    let post_types = types_for_cols(graph, &out_cids);
+                    let post_schema = schema_for_cols(graph, &out_cids);
+                    let post_sid = StreamId(ops.len());
+                    ops.push(CircuitOp::Project {
+                        input: win_sid,
+                        exprs: post_exprs,
+                        output_types: post_types,
+                        output_schema: post_schema,
+                    });
+                    stream_cols.push(out_cids);
+                    out_sid = post_sid;
                 }
-                let output_schema = schema_for_cols(graph, &out_cids);
-                let op = SpineWindowOp::new(
-                    input_schema,
-                    output_schema,
-                    vec_part,
-                    vec_ord,
-                    vec_funcs,
-                    &spine_factory,
-                )?;
-                ops.push(CircuitOp::Window { input: inp_sid, op });
-                stream_cols.push(out_cids);
             }
             RelNode::TopK {
                 input,
@@ -692,16 +833,6 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 let in_cols = stream_cols[inp_sid.0].clone();
                 let schema = schema_for_cols(graph, &in_cols);
                 let slots = cols_to_slot_map(&in_cols);
-                let sort_keys = order_by
-                    .iter()
-                    .map(|o| {
-                        Ok::<_, Error>(SortKeySpec {
-                            expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
-                            asc: o.asc,
-                            nulls_first: o.nulls_first,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
                 let lim_val = eval_const_nonneg_usize(
                     limit
                         .as_ref()
@@ -713,9 +844,114 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                     Some(o) => eval_const_nonneg_usize(o, &graph.cols, "OFFSET")?,
                     None => 0,
                 };
-                let op = SpineTopKOp::new(schema, sort_keys, lim_val, off_val, &spine_factory);
-                ops.push(CircuitOp::TopK { input: inp_sid, op });
-                stream_cols.push(in_cols);
+                let has_udf = order_by.iter().any(|o| o.expr.has_udf());
+                if !has_udf {
+                    let sort_keys = order_by
+                        .iter()
+                        .map(|o| {
+                            Ok::<_, Error>(SortKeySpec {
+                                expr: VecExpr::from_mir(&o.expr, &slots, &graph.cols)?,
+                                asc: o.asc,
+                                nulls_first: o.nulls_first,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let op = SpineTopKOp::new(schema, sort_keys, lim_val, off_val, &spine_factory);
+                    ops.push(CircuitOp::TopK { input: inp_sid, op });
+                    stream_cols.push(in_cols);
+                } else {
+                    // Carry computed UDF sort keys through the TopK spine so window-end checks
+                    // never re-evaluate UDFs on unchanged stored rows (NU-20).
+                    let mut pre_exprs: Vec<VecExpr> = in_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let ci = graph.col_info(c);
+                            VecExpr::Column {
+                                index: i,
+                                name: ci.name.clone(),
+                                data_type: ci.data_type,
+                            }
+                        })
+                        .collect();
+                    let mut pre_types = types_for_cols(graph, &in_cols);
+                    let mut pre_fields: Vec<arrow_schema::Field> =
+                        schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+                    let mut sort_keys = Vec::with_capacity(order_by.len());
+                    for o in order_by {
+                        let compiled = VecExpr::from_mir(&o.expr, &slots, &graph.cols)?;
+                        let key_expr = if !o.expr.has_udf() {
+                            compiled
+                        } else {
+                            let dt = o
+                                .expr
+                                .inferred_type(&graph.cols)
+                                .or_else(|| compiled.runtime_type())
+                                .unwrap_or(DataType::Int64);
+                            let index = pre_exprs.len();
+                            let name = format!("__udf_topk_{index}");
+                            pre_exprs.push(compiled);
+                            pre_types.push(dt);
+                            pre_fields.push(arrow_schema::Field::new(
+                                &name,
+                                dt.to_arrow_type(),
+                                true,
+                            ));
+                            VecExpr::Column {
+                                index,
+                                name,
+                                data_type: dt,
+                            }
+                        };
+                        sort_keys.push(SortKeySpec {
+                            expr: key_expr,
+                            asc: o.asc,
+                            nulls_first: o.nulls_first,
+                        });
+                    }
+                    let pre_schema = Arc::new(arrow_schema::Schema::new(pre_fields));
+                    let pre_sid = StreamId(ops.len());
+                    ops.push(CircuitOp::Project {
+                        input: inp_sid,
+                        exprs: pre_exprs,
+                        output_types: pre_types,
+                        output_schema: Arc::clone(&pre_schema),
+                    });
+                    stream_cols.push(Vec::new());
+                    ref_counts.push(1);
+
+                    let topk_sid = StreamId(ops.len());
+                    let op =
+                        SpineTopKOp::new(pre_schema, sort_keys, lim_val, off_val, &spine_factory);
+                    ops.push(CircuitOp::TopK { input: pre_sid, op });
+                    stream_cols.push(Vec::new());
+                    ref_counts.push(1);
+                    loc_sid = topk_sid;
+
+                    // Pure passthrough Project dropping hidden staged sort keys.
+                    let post_exprs: Vec<VecExpr> = in_cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| {
+                            let ci = graph.col_info(c);
+                            VecExpr::Column {
+                                index: i,
+                                name: ci.name.clone(),
+                                data_type: ci.data_type,
+                            }
+                        })
+                        .collect();
+                    let post_types = types_for_cols(graph, &in_cols);
+                    let post_sid = StreamId(ops.len());
+                    ops.push(CircuitOp::Project {
+                        input: topk_sid,
+                        exprs: post_exprs,
+                        output_types: post_types,
+                        output_schema: schema,
+                    });
+                    stream_cols.push(in_cols);
+                    out_sid = post_sid;
+                }
             }
             RelNode::RecursiveGroup { members } => {
                 is_pure_linear = false;
@@ -937,8 +1173,8 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
             }
         }
 
-        node_to_stream.insert(node_id, sid);
-        logical_op_map.insert(node_id, LogicalOpLocation::Outer(sid));
+        node_to_stream.insert(node_id, out_sid);
+        logical_op_map.insert(node_id, LogicalOpLocation::Outer(loc_sid));
         ref_counts.push(rc);
     }
 

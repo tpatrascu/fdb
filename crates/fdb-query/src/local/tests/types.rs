@@ -243,7 +243,7 @@ fn compare(
     let table = [LocalTable::new("x", defs)];
     let (mut fit, mut wrong, mut mistakes) = (0, 0, Vec::new());
     for sql in queries {
-        let checked = LocalQuery::new(&table, &[], &sql);
+        let checked = LocalQuery::new(&table, &[], &sql, None);
         let works = tables.iter().any(|tables| run_over(tables, &sql).is_ok());
         match checked {
             Ok(query) => {

@@ -23,7 +23,12 @@ fn main() -> Result<()> {
     };
 
     let sql = "SELECT id, title FROM tasks WHERE title ILIKE '%' || $1 || '%'";
-    let query = LocalQuery::new(std::slice::from_ref(&tasks), &[DataType::VarChar], sql)?;
+    let query = LocalQuery::new(
+        std::slice::from_ref(&tasks),
+        &[DataType::VarChar],
+        sql,
+        None,
+    )?;
 
     let first = rows(&[(1, "split fdb"), (2, "lunch")])?;
     let mut found = LocalView::create(

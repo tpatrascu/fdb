@@ -56,6 +56,7 @@ use crate::exec::batch::{ExecBatch, rows_to_record_batch};
 use crate::exec::spill::{
     CommitMergeBudget, MemoryManager, SpillManager, SpineScanIter, SpineSnapshot,
 };
+pub use crate::exec::udf::UdfProvider;
 use crate::exec::{DEFAULT_TARGET_BATCH_SIZE, IN_MEMORY_VIEW_LIMIT_RANGE, stop};
 use crate::sql::binder::{
     BoundQuery, ReadAccess, RelationCatalog, RelationTable, RelationView,
@@ -113,12 +114,24 @@ impl LocalTable {
     }
 }
 
-/// The declared tables. The ID of a table is its position.
-#[derive(Debug)]
-struct Tables(Vec<TableSchema>);
+/// The declared tables and optional host-supplied scalar function provider.
+/// The ID of a table is its position.
+struct Tables {
+    schemas: Vec<TableSchema>,
+    udfs: Option<Arc<dyn UdfProvider>>,
+}
+
+impl std::fmt::Debug for Tables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tables")
+            .field("schemas", &self.schemas)
+            .field("has_udfs", &self.udfs.is_some())
+            .finish()
+    }
+}
 
 impl Tables {
-    fn declare(tables: &[LocalTable]) -> Result<Self> {
+    fn declare(tables: &[LocalTable], udfs: Option<Arc<dyn UdfProvider>>) -> Result<Self> {
         let mut names = BTreeSet::new();
         for table in tables {
             if !names.insert(&table.name) {
@@ -128,37 +141,44 @@ impl Tables {
                 )));
             }
         }
-        let schemas = tables.iter().zip(0..).map(|(table, id)| {
-            let schema = table.schema(TableId(id));
-            schema.validate()?;
-            for column in &schema.columns {
-                if RESERVED_COLUMN_NAMES.contains(&column.name.as_str()) {
-                    return Err(Error::InvalidSchema(format!(
-                        "column name '{}' of table '{}' is reserved",
-                        column.name, table.name
-                    )));
+        let schemas: Vec<_> = tables
+            .iter()
+            .zip(0..)
+            .map(|(table, id)| {
+                let schema = table.schema(TableId(id));
+                schema.validate()?;
+                for column in &schema.columns {
+                    if RESERVED_COLUMN_NAMES.contains(&column.name.as_str()) {
+                        return Err(Error::InvalidSchema(format!(
+                            "column name '{}' of table '{}' is reserved",
+                            column.name, table.name
+                        )));
+                    }
                 }
-            }
-            Ok(schema)
-        });
-        schemas.collect::<Result<_>>().map(Self)
+                Ok(schema)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self { schemas, udfs })
     }
 
     fn get(&self, id: TableId) -> Option<&TableSchema> {
-        self.0.get(id.0 as usize)
+        self.schemas.get(id.0 as usize)
     }
 
     fn named(&self, name: &str) -> Option<&TableSchema> {
-        self.0.iter().find(|table| table.name == name)
+        self.schemas.iter().find(|table| table.name == name)
     }
 }
 
 impl RelationCatalog for Tables {
     fn lookup_udf(
         &self,
-        _name: &str,
+        name: &str,
     ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
-        Ok(None)
+        match &self.udfs {
+            Some(provider) => provider.lookup(name),
+            None => Ok(None),
+        }
     }
 
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
@@ -273,10 +293,16 @@ impl Plan {
 }
 
 impl LocalQuery {
-    /// Check a query over `tables`, where `params` are the types of `$1`, `$2` and so on. It fails
-    /// for whatever a materialized view of `fdb` does not support, too.
-    pub fn new(tables: &[LocalTable], params: &[DataType], sql: &str) -> Result<Self> {
-        let tables = Arc::new(Tables::declare(tables)?);
+    /// Check a query over `tables`, where `params` are the types of `$1`, `$2` and so on, and
+    /// `udfs` supplies optional host-provided scalar functions (NU-23). It fails for whatever a
+    /// materialized view of `fdb` does not support, too.
+    pub fn new(
+        tables: &[LocalTable],
+        params: &[DataType],
+        sql: &str,
+        udfs: Option<Arc<dyn UdfProvider>>,
+    ) -> Result<Self> {
+        let tables = Arc::new(Tables::declare(tables, udfs)?);
         stack::try_guarded(|| {
             let query = bind_parameterized_definition(&*tables, sql, params)?;
             let graph = view_graph(&query, None, &*tables, |_| Ok(()))?;
