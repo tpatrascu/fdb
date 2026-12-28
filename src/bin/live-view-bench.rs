@@ -518,6 +518,11 @@ fn large_limit(dir: &Path, rows: usize, pages: Option<u32>) -> Result<()> {
         .print("delete first");
     writer.join().unwrap()?.print("other app");
     println!("Evictions {}", db.stats().in_memory_views.evictions);
+    let stats = db.stats().view_seeds;
+    println!(
+        "Refills in commit {} after commit {}",
+        stats.commit_refills, stats.post_commit_refills
+    );
     let batch = &tasks.rows[n..rows.min(n + 5000)];
     println!(
         "Delete {} in {:.2} ms, evictions {}",

@@ -1700,7 +1700,7 @@ pub use event_time::ViewEventTime;
 use view_drop::{CatalogChange, CatalogWriter, ViewDropper};
 use view_ttl::ViewTtlSweeper;
 pub use view_ttl::{ViewTtl, ViewTtlStats};
-pub(crate) use views::ViewRows;
+pub(crate) use views::{PrefixSnapshot, ViewRows};
 mod txn;
 pub(crate) use txn::TxnOps;
 use txn::TxnState;

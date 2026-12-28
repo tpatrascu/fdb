@@ -1285,6 +1285,7 @@ impl TxnState {
             )?
         };
 
+        let statement = stop::statement();
         // It is committed, and nothing below belongs to the statement alone.
         let _shield = stop::shield();
         if self.finished {
@@ -1298,6 +1299,14 @@ impl TxnState {
         drop(_ddl_gate);
         drop(_checkpoint);
         db.stop_feeding_evicted_views();
+        for view in steps.refills {
+            let refreshed = stop::cancellable(statement.as_ref(), || {
+                crate::panics::contained(|| view.refill_after_commit(db))
+            });
+            if matches!(refreshed, Ok(true)) {
+                db.view_seeds.lock().unwrap().post_commit_refills += 1;
+            }
+        }
         if let Err(payload) = view_outcome {
             resume_unwind(payload);
         }

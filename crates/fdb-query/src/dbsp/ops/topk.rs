@@ -260,6 +260,54 @@ impl SpineTopKOp {
         Ok((self.spine.prepare_replacement(runs)?, boundary))
     }
 
+    pub(crate) fn reading(&self) -> bool {
+        self.reading
+    }
+    fn low(&self, b: &Boundary) -> bool {
+        b.end.is_some() && b.rows < self.needed().saturating_add(self.spare.div_ceil(2)) as u64
+    }
+
+    pub(crate) fn start_read(&mut self, factory: &SpineFactory) -> Option<usize> {
+        if self.reading || !self.low(self.boundary.as_ref()?) {
+            return None;
+        }
+        self.reading = true;
+        self.tracking = Some(Tracking {
+            changes: Vec::new(),
+            bytes: 0,
+            _charge: factory
+                .memory
+                .reserve_with_kind("topk_tail", ReservationKind::Spine, None),
+        });
+        Some(self.target())
+    }
+
+    pub(crate) fn finish_read(
+        &mut self,
+        prefix: Option<Prefix>,
+        factory: &SpineFactory,
+    ) -> Result<bool> {
+        self.reading = false;
+        let (Some(tail), Some(prefix)) = (self.tracking.take(), prefix) else {
+            return Ok(false);
+        };
+        let mut cons = factory.create_temp_consolidator(self.schema.clone());
+        for changes in tail.changes {
+            let mut scan = changes.scan_all(factory.cancelled())?;
+            while let Some(batch) = scan.next_payload_batch()? {
+                cons.push_batch(&batch)?;
+            }
+        }
+        let (update, boundary) = self.replacement(prefix, &cons.finish()?)?;
+        // Never install a stale result that could truncate the visible window.
+        if boundary.end.is_some() && boundary.rows < self.needed() as u64 {
+            return Ok(false);
+        }
+        self.spine.apply_prepared(update);
+        self.boundary = Some(boundary);
+        Ok(true)
+    }
+
     pub(crate) fn prepare_prefix(
         &self,
         delta: &SpineSnapshot,
@@ -305,12 +353,47 @@ impl SpineTopKOp {
             )?;
         }
         let mut step = self.output(update, unaffected, factory)?;
+        step.refill_early = !self.reading && self.low(&boundary);
+        if !refill && let Some(previous) = &self.tracking {
+            let bytes = previous
+                .bytes
+                .saturating_add(delta.total_bytes_estimate())
+                .saturating_add(size_of::<SpineSnapshot>());
+            let mut charge =
+                factory
+                    .memory
+                    .reserve_with_kind("topk_tail", ReservationKind::Spine, None);
+            if bytes <= 1 << 20
+                && charge
+                    .try_grow((previous.changes.len() + 1) * size_of::<SpineSnapshot>())
+                    .is_ok()
+            {
+                let mut changes = Vec::with_capacity(previous.changes.len() + 1);
+                changes.extend_from_slice(&previous.changes);
+                changes.push(delta.clone());
+                step.tracking = Some(Tracking {
+                    changes,
+                    bytes,
+                    _charge: charge,
+                });
+            }
+        }
         step.boundary = Some(boundary);
         Ok(step)
     }
 }
 
+/// The snapshots already own charged runs. Only their handles are copied.
+/// None inside an active read means to discard its result at completion.
+struct Tracking {
+    changes: Vec<SpineSnapshot>,
+    bytes: usize,
+    _charge: MemoryReservation,
+}
+
 pub struct PreparedTopKStep {
+    tracking: Option<Tracking>,
+    pub(crate) refill_early: bool,
     boundary: Option<Boundary>,
     spine_update: PreparedSpineUpdate,
     out_delta: SpineSnapshot,
@@ -336,6 +419,8 @@ impl PreparedTopKStep {
 }
 
 pub struct SpineTopKOp {
+    reading: bool,
+    tracking: Option<Tracking>,
     boundary: Option<Boundary>,
     spare: usize,
     schema: SchemaRef,
@@ -392,6 +477,8 @@ impl SpineTopKOp {
             limit,
             offset,
             spine,
+            reading: false,
+            tracking: None,
             window_end: None,
             boundary: None,
             spare: 0,
@@ -460,6 +547,8 @@ impl SpineTopKOp {
     ) -> Result<PreparedTopKStep> {
         if self.limit == 0 || delta.is_physically_empty() {
             return Ok(PreparedTopKStep {
+                tracking: None,
+                refill_early: false,
                 boundary: None,
                 spine_update: self
                     .spine
@@ -488,6 +577,8 @@ impl SpineTopKOp {
         let old_snap = self.spine.snapshot();
         if unaffected {
             return Ok(PreparedTopKStep {
+                tracking: None,
+                refill_early: false,
                 boundary: None,
                 spine_update,
                 out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
@@ -530,6 +621,8 @@ impl SpineTopKOp {
 
         let out_delta = consolidator.finish()?;
         Ok(PreparedTopKStep {
+            tracking: None,
+            refill_early: false,
             boundary: None,
             spine_update,
             out_delta,
@@ -541,6 +634,7 @@ impl SpineTopKOp {
         &mut self,
         step: PreparedTopKStep,
     ) -> (SpineSnapshot, RetiredSpineResources) {
+        self.tracking = step.tracking;
         if let Some(state) = step.boundary {
             self.boundary = Some(state)
         }

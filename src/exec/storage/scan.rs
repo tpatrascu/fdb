@@ -246,9 +246,16 @@ impl PaxMorselSource {
                 if leaf_only || selective_limit_hint || max_workers <= 1 {
                     vec![r]
                 } else {
-                    let db = super::transaction(ctx)?.catalog();
                     let target_morsels = max_workers.saturating_mul(4).max(1);
-                    db.split_table_morsels(table_id, r, target_morsels)?.morsels
+                    if let Some(s) = super::snapshot(ctx)? {
+                        crate::btree::split_table_morsels(&s.bp, &s.table, r, target_morsels)?
+                            .morsels
+                    } else {
+                        super::transaction(ctx)?
+                            .catalog()
+                            .split_table_morsels(table_id, r, target_morsels)?
+                            .morsels
+                    }
                 }
             }
         };
@@ -295,7 +302,7 @@ impl PipelineSource for PaxMorselSource {
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        let txn = super::transaction(ctx)?;
+        let snapshot = super::snapshot(ctx)?;
         loop {
             if ctx.is_cancelled() {
                 return Ok(None);
@@ -316,23 +323,36 @@ impl PipelineSource for PaxMorselSource {
                     .target_batch_bytes
                     .min(ctx.op_context().chunk_budget_bytes(4))
                     .max(1);
-                let cur = txn.open_owned_pax_cursor(
-                    self.table_id,
-                    range,
-                    Some(self.projection.as_slice()),
-                    self.include_row_id,
-                    scan_cfg,
-                )?;
+                let projection = Some(self.projection.as_slice());
+                let cur = if let Some(s) = snapshot {
+                    OwnedPaxCursor::new(
+                        s.table.clone(),
+                        s.table.schema_snapshot(),
+                        range,
+                        projection,
+                        self.include_row_id,
+                        scan_cfg,
+                    )
+                } else {
+                    super::transaction(ctx)?.open_owned_pax_cursor(
+                        self.table_id,
+                        range,
+                        projection,
+                        self.include_row_id,
+                        scan_cfg,
+                    )?
+                };
                 local.cursor = Some(cur);
             }
 
             let cur = local.cursor.as_mut().unwrap();
-            let Some(rb) = txn.next_owned_pax_batch(
-                cur,
-                self.leaf_only,
-                self.leaf_filter.as_ref().map(|f| (f, ctx)),
-            )?
-            else {
+            let filter = self.leaf_filter.as_ref().map(|f| (f, ctx));
+            let batch = if let Some(s) = snapshot {
+                cur.poll_batch(&s.bp, &s.manager, &s.snapshot, None, self.leaf_only, filter)?
+            } else {
+                super::transaction(ctx)?.next_owned_pax_batch(cur, self.leaf_only, filter)?
+            };
+            let Some(rb) = batch else {
                 local.cursor = None;
                 continue;
             };

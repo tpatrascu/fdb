@@ -21,3 +21,15 @@ Output repair also expires an exhausted epoch. V1 manifests add a partial flag p
 
 The 1,500-change model, the manifest tests, failed commit, 3,000 deletions during creation
 and reopen after each injected checkpoint failure with a child view passed.
+
+## P2. Query execution and early refills
+
+P1 is `2d89378`. A snapshot-backed table source shares the PAX morsel scan with queries.
+The current planner picks the access path. A plan choosing an index uses the indexed seed
+reader, which handles a concurrent index drop. Missing order, incompatible types and a tie
+across the last pair also use the seed reader. The detached read remembers up to 1 MiB
+of changes and drops its result when a synchronous refill overtakes it.
+
+The model and nullable float test passed. A concurrent insert and checkpoint during the
+detached scan, an aborted commit, creation replay and recovery replay passed. The native
+function test selected by the broad filter passed after building fdb-udf-worker.

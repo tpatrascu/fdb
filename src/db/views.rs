@@ -1563,6 +1563,7 @@ impl Database {
             },
             upstream,
             Some(&ViewRows {
+                pin: Default::default(),
                 db: self,
                 graph,
                 snapshot: Some(snap),
@@ -2017,6 +2018,13 @@ impl Database {
     pub fn set_test_topk_spare(&self, n: usize) {
         self.topk_spare.store(n, AtomicOrdering::Relaxed);
     }
+    #[cfg(test)]
+    pub(crate) fn test_refill(&self) {
+        let hook = self.test_view_seed_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 pub(crate) struct ViewRows<'a> {
@@ -2024,9 +2032,61 @@ pub(crate) struct ViewRows<'a> {
     pub graph: &'a PlanGraph,
     pub snapshot: Option<&'a Snapshot>,
     pub recovering: bool,
+    pub pin: std::cell::OnceCell<PrefixSnapshot<'a>>,
+}
+
+impl ViewRows<'_> {
+    fn snapshot(&self) -> &Snapshot {
+        self.snapshot.unwrap_or_else(|| {
+            &self
+                .pin
+                .get_or_init(|| {
+                    self.db.view_seeds.lock().unwrap().commit_refills += 1;
+                    PrefixSnapshot::new(self.db)
+                })
+                .snap
+        })
+    }
 }
 
 impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
+    fn query(
+        &self,
+        node: crate::sql::ir::NodeId,
+        table: TableId,
+        count: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Vec<ExecBatch>>> {
+        let db = self.db;
+        let catalog = crate::sql::temp_store::SessionCatalog::permanent(db);
+        let Some(plan) = crate::sql::planner::prefix_plan(self.graph, node, count, &catalog)?
+        else {
+            return Ok(None);
+        };
+        let snapshot = self.snapshot();
+        let tables = crate::exec::storage::SnapshotTable {
+            table: db.get_table_handle(table)?,
+            bp: db.bp.clone(),
+            manager: db.txn_mgr.clone(),
+            snapshot: snapshot.clone(),
+        };
+        let stats = crate::exec::AtomicExecutionStats::default();
+        let ctx =
+            crate::exec::ExecContext::new(db, &tables, &[], &db.config.exec, &stats, cancelled);
+        let mut stream = crate::exec::pipeline::plan::open_pipeline_plan_stream(&plan, &ctx)?;
+        let mut batches = Vec::new();
+        while let Some(b) = stream.next_batch(&ctx)? {
+            batches.push(b);
+        }
+        db.view_seeds.lock().unwrap().full_seeded_scans += 1;
+        if self.recovering {
+            let mut stats_guard = db.view_recovery.lock().unwrap();
+            stats_guard.base_scans += 1;
+            stats_guard.base_rows += stats.snapshot().rows_scanned;
+        }
+        Ok(Some(batches))
+    }
+
     fn scan(
         &self,
         node: crate::sql::ir::NodeId,
@@ -2037,14 +2097,7 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
         let db = self.db;
         // The fallback lock excludes commits to this view. begin() atomically pins
         // latest_commit_ts for vacuum, even when the view frontier still lags.
-        let guard;
-        let snap = if let Some(s) = self.snapshot {
-            s
-        } else {
-            db.view_seeds.lock().unwrap().commit_refills += 1;
-            guard = PrefixSnapshot::new(db);
-            &guard.snap
-        };
+        let snap = self.snapshot();
         let mut scan = node;
         loop {
             use crate::sql::ir::RelNode;
@@ -2099,12 +2152,12 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
     }
 }
 
-struct PrefixSnapshot<'a> {
+pub(crate) struct PrefixSnapshot<'a> {
     db: &'a Database,
-    snap: Snapshot,
+    pub snap: Snapshot,
 }
 impl<'a> PrefixSnapshot<'a> {
-    fn new(db: &'a Database) -> Self {
+    pub fn new(db: &'a Database) -> Self {
         Self {
             db,
             snap: db.txn_mgr.begin(),

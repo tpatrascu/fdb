@@ -753,3 +753,37 @@ fn failed_commit_discards_prepared_limit_refill() {
     assert_eq!(total(&db, "p"), 2);
     a4_cleanup(dir, db);
 }
+
+#[test]
+fn early_limit_read_catches_up_without_blocking_writers_or_checkpoint() {
+    let (dir, db, a) = setup("early_limit");
+    for i in 4..=12 {
+        insert(&db, a, i);
+    }
+    db.set_test_topk_spare(3);
+    db.create_materialized_view(
+        "p",
+        "SELECT k,v FROM a ORDER BY v LIMIT 2",
+        ViewRefreshMode::Sync,
+    )
+    .unwrap();
+    let writer = db.clone();
+    *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || {
+        insert(&writer, a, -1);
+        writer.checkpoint().unwrap();
+    }));
+    let mut txn = db.begin_txn();
+    txn.delete(a, RowId(1)).unwrap();
+    txn.delete(a, RowId(2)).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(db.stats().view_seeds.post_commit_refills, 1);
+    assert_eq!(total(&db, "p"), 2);
+    let mut txn = db.begin_txn();
+    assert!(txn.delete(a, RowId(3)).unwrap());
+    txn.commit().unwrap();
+    assert_eq!(total(&db, "p"), 3);
+    assert_eq!(db.stats().view_seeds.commit_refills, 0);
+    let db = reopen(&dir, db);
+    assert_eq!(total(&db, "p"), 3);
+    a4_cleanup(dir, db);
+}

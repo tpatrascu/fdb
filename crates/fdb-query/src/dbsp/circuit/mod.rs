@@ -311,6 +311,12 @@ pub struct PreparedCircuitStep {
 }
 
 impl PreparedCircuitStep {
+    #[doc(hidden)]
+    pub fn refill_early(&self) -> bool {
+        self.op_steps
+            .iter()
+            .any(|step| matches!(step,PreparedOpStep::TopK(_,s) if s.refill_early))
+    }
     #[inline]
     pub fn out_delta(&self) -> &SpineSnapshot {
         &self.out_delta
@@ -1384,6 +1390,13 @@ mod tests;
 /// Snapshot supplied by storage. The projection is in base-table column order.
 #[doc(hidden)]
 pub trait FirstRows {
+    fn query(
+        &self,
+        node: NodeId,
+        table: TableId,
+        count: usize,
+        cancelled: &AtomicBool,
+    ) -> Result<Option<Vec<ExecBatch>>>;
     fn scan(
         &self,
         node: NodeId,
@@ -1407,6 +1420,58 @@ impl FirstRowsCache {
         let p = read()?;
         self.0.borrow_mut().insert(id, p.clone());
         Ok(p)
+    }
+}
+
+/// A snapshot scan detached from the view's lock and step timer.
+#[doc(hidden)]
+pub struct PrefixRead {
+    input: Arc<PrefixInput>,
+    count: usize,
+    factory: SpineFactory,
+    id: StreamId,
+    result: Option<Prefix>,
+}
+
+impl PrefixRead {
+    pub fn run(&mut self, rows: &dyn FirstRows) -> Result<()> {
+        self.result = Some(self.input.collect(rows, self.count, &self.factory)?);
+        Ok(())
+    }
+}
+
+impl DbspCircuit {
+    #[doc(hidden)]
+    pub fn start_prefix_read(&mut self, dropped: Arc<AtomicBool>) -> Option<PrefixRead> {
+        if self
+            .ops
+            .iter()
+            .any(|node| matches!(node,CircuitOp::TopK{op,..} if op.reading()))
+        {
+            return None;
+        }
+        for (&id, input) in &self.prefixes {
+            if let CircuitOp::TopK { op, .. } = &mut self.ops[id.0]
+                && let Some(count) = op.start_read(&self.factory)
+            {
+                return Some(PrefixRead {
+                    input: input.clone(),
+                    id,
+                    count,
+                    factory: self.factory.clone().with_cancellation(dropped),
+                    result: None,
+                });
+            }
+        }
+        None
+    }
+
+    #[doc(hidden)]
+    pub fn finish_prefix_read(&mut self, read: PrefixRead) -> Result<bool> {
+        let CircuitOp::TopK { op, .. } = &mut self.ops[read.id.0] else {
+            return Ok(false);
+        };
+        op.finish_read(read.result, &self.factory)
     }
 }
 
@@ -1511,6 +1576,46 @@ impl PrefixInput {
         factory: &SpineFactory,
     ) -> Result<Prefix> {
         let mut collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
+        // The extra row must have a different ORDER BY key. Otherwise
+        // the engine may have omitted smaller full-row tie breakers.
+        if !self.order.is_empty()
+            && let Some(n) = count.checked_add(1)
+            && let Some(batches) = source.query(self.node, self.table, n, factory.cancelled())?
+            && batches.iter().all(|b| {
+                b.batch.schema().fields().len() == self.schema.fields().len()
+                    && b.batch
+                        .columns()
+                        .iter()
+                        .zip(self.schema.fields())
+                        .all(|(c, f)| {
+                            c.data_type() == f.data_type()
+                                && (f.is_nullable() || c.null_count() == 0)
+                        })
+            })
+        {
+            let mut rows = 0;
+            let mut previous = None;
+            let mut tied = false;
+            for batch in batches {
+                let b = RecordBatch::try_new(self.schema.clone(), batch.batch.columns().to_vec())?;
+                if rows + b.num_rows() >= count {
+                    let keys =
+                        crate::exec::pipeline::sort::encode_order_keys(&b, &self.order, &[], None)?;
+                    if rows < count {
+                        previous = Some(keys.key_at(count - rows - 1).to_vec());
+                    }
+                    if rows + b.num_rows() > count {
+                        tied = previous.as_deref() == Some(keys.key_at(count - rows));
+                    }
+                }
+                rows += b.num_rows();
+                collector.push(&ExecBatch::new(b))?;
+            }
+            if !tied {
+                return collector.finish(factory);
+            }
+            collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
+        }
         let ctx = factory.op_context(factory.cancelled());
         source.scan(self.node, self.table, &self.projection, &mut |batch| {
             ctx.check_cancelled()?;

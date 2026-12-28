@@ -5,7 +5,7 @@
 //! stopped for its time or its statement leaves nothing behind, and a dropped view stays stopped.
 //!
 //! # Threads
-//! The committing thread does all the work of a step, so its CPU time is the time of the step. A
+//! The step charges the committing thread’s CPU time. A refill can also use query workers. A
 //! view that waits, or a computer that is busy or was suspended, uses none. A thread cannot look at
 //! its own clock everywhere, so a [`StepWatcher`] does.
 //!
@@ -472,6 +472,7 @@ pub(crate) struct StepLimitOverride {
 /// not fit. So a commit can need twice this limit, but only once for the same views.
 #[derive(Default)]
 pub(crate) struct CommitSteps {
+    pub(crate) refills: Vec<Arc<super::view::MaterializedView>>,
     /// `Some` if the transaction replaces the limits of its views.
     override_limits: Option<StepLimitOverride>,
     used: Vec<(ViewId, Duration)>,

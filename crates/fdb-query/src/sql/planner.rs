@@ -226,6 +226,40 @@ pub fn optimize_query(
     })
 }
 
+/// Replan the input in the original binding, retaining even columns hidden by
+/// projections above the TopK. A selected index goes through the indexed seed
+/// reader instead, which can abandon a probe after concurrent index DDL.
+#[doc(hidden)]
+pub fn prefix_plan(
+    graph: &PlanGraph,
+    node: NodeId,
+    count: usize,
+    catalog: &dyn PlanCatalog,
+) -> Result<Option<PipelinePlan>> {
+    let mut graph = graph.clone();
+    graph.root = node;
+    let RelNode::TopK {
+        limit,
+        offset,
+        order_by,
+        ..
+    } = graph.node_mut(node)
+    else {
+        return Ok(None);
+    };
+    if order_by.is_empty() {
+        return Ok(None);
+    }
+    let Ok(count) = i64::try_from(count) else {
+        return Ok(None);
+    };
+    *limit = Some(MirExpr::Literal(Value::Int64(count)));
+    *offset = None;
+    graph.output_cols = graph.compute_output_schemas()?[node.0 as usize].clone();
+    let (plan, indexes) = lower_graph_to_pipeline_plan(catalog, &graph, true)?;
+    Ok(indexes.is_empty().then_some(plan))
+}
+
 impl OptimizedQuery {
     pub fn plan(mut self, catalog: &dyn PlanCatalog) -> Result<QueryPlan> {
         let (plan, indexes) =

@@ -2195,6 +2195,47 @@ impl MaterializedView {
         contained(|| f(st.reserved_mut()))
     }
 
+    /// Only the snapshot cut and replacement need to serialize with exact steps.
+    pub(crate) fn refill_after_commit(&self, db: &crate::Database) -> Result<bool> {
+        let lock = || self.fallback_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut read, pin) = {
+            let _guard = lock();
+            let mut st = self.circuit.lock().unwrap();
+            let Some(circuit) = st.circuit.as_mut() else {
+                return Ok(false);
+            };
+            if self.is_gone() {
+                return Ok(false);
+            }
+            let Some(read) = circuit.start_prefix_read(self.control.dropped().clone()) else {
+                return Ok(false);
+            };
+            (read, crate::db::PrefixSnapshot::new(db))
+        };
+        let rows = crate::db::ViewRows {
+            pin: Default::default(),
+            db,
+            graph: self.optimized_graph(),
+            snapshot: Some(&pin.snap),
+            recovering: false,
+        };
+        // Even a failed or cancelled read must disarm recording.
+        let _ = contained(|| {
+            #[cfg(test)]
+            db.test_refill();
+            stop::check_statement()?;
+            read.run(&rows)
+        });
+        drop(rows);
+        drop(pin);
+        let _guard = lock();
+        let mut st = self.circuit.lock().unwrap();
+        let Some(circuit) = st.circuit.as_mut() else {
+            return Ok(false);
+        };
+        contained(|| circuit.finish_prefix_read(read))
+    }
+
     /// Copy the view's state together with the cut it reflects. A `Sync` view is copied at
     /// `sync_cut`, the latest commit, which the caller holds still with `commit_ddl_gate`. An
     /// `Async` view is copied at whatever its worker has applied.
@@ -4690,6 +4731,7 @@ impl ViewRegistry {
             // An in-memory view uses its own memory, which async workers do not have.
             let rows = (
                 crate::db::ViewRows {
+                    pin: Default::default(),
                     db,
                     graph: view.optimized_graph(),
                     snapshot: None,
@@ -4802,6 +4844,9 @@ impl ViewRegistry {
             };
             match &prep {
                 PreparedView::Step(step) => {
+                    if step.step.refill_early() {
+                        steps.refills.push(view.clone());
+                    }
                     if !step.out_delta().is_physically_empty() {
                         touched_view_ids.insert(view.view_id());
                         propagated_view_deltas.insert(view.view_id(), step.out_delta().clone());
