@@ -1014,9 +1014,16 @@ pub(super) fn validate_ceil_floor_field(
     }
 }
 
-pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result<ScalarFunc> {
-    let name = normalize_object_name(&f.name)?;
-    match name.as_str() {
+/// Look up a built-in scalar function by normalized lowercase name.
+///
+/// Returns `None` if `name` is not a built-in scalar function. Returns `Some(Err(..))` if `name`
+/// IS a built-in whose arity check failed here (e.g. `log` with 0 or 3 arguments), so malformed
+/// built-in calls always retain their built-in error rather than falling through to UDFs.
+pub(super) fn lookup_builtin_scalar_func(
+    name: &str,
+    arg_count: usize,
+) -> Option<Result<ScalarFunc>> {
+    let res = match name {
         "lower" => Ok(ScalarFunc::Lower),
         "upper" => Ok(ScalarFunc::Upper),
         "length" | "char_length" | "character_length" => Ok(ScalarFunc::Length),
@@ -1064,8 +1071,27 @@ pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result
         "hash64" => Ok(ScalarFunc::Hash64),
         "random" => Ok(ScalarFunc::Random),
         "setseed" => Ok(ScalarFunc::SetSeed),
-        other => Err(Error::SqlPlan(format!("unknown SQL function '{other}'"))),
-    }
+        _ => return None,
+    };
+    Some(res)
+}
+
+/// Whether `name` (normalized lowercase) is reserved by any built-in SQL scalar, aggregate,
+/// window, table, or syntactic constructor function or alias.
+///
+/// Used both to reject collisions in `CREATE FUNCTION` (NU-15) and to ensure built-ins always
+/// take precedence over UDFs during expression binding (N5.1).
+pub fn is_builtin_function_name(name: &str) -> bool {
+    lookup_builtin_scalar_func(name, 1).is_some()
+        || aggregate::is_aggregate_func_name(name)
+        || window::is_window_func_name(name)
+        || matches!(name, "generate_series" | "unnest" | "array" | "row")
+}
+
+pub(super) fn resolve_scalar_func(f: &ast::Function, arg_count: usize) -> Result<ScalarFunc> {
+    let name = normalize_object_name(&f.name)?;
+    lookup_builtin_scalar_func(&name, arg_count)
+        .unwrap_or_else(|| Err(Error::SqlPlan(format!("unknown SQL function '{name}'"))))
 }
 
 pub(super) fn extract_function_args(args: &ast::FunctionArguments) -> Result<Vec<AstExpr>> {

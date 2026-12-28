@@ -378,6 +378,15 @@ pub enum PhysicalPlan {
         relation: Option<String>,
         user: Option<String>,
     },
+    CreateFunction {
+        spec: crate::udf::FunctionSpec,
+        file: crate::udf::OpaqueBytes,
+    },
+    DropFunction {
+        name: String,
+        if_exists: bool,
+    },
+    ShowFunctions,
     DropTable {
         name: String,
         if_exists: bool,
@@ -670,6 +679,13 @@ fn plan_stmt_inner(
         BoundStatement::ShowGrants { relation, user } => {
             Ok(PhysicalPlan::ShowGrants { relation, user })
         }
+        BoundStatement::CreateFunction { spec, file } => {
+            Ok(PhysicalPlan::CreateFunction { spec, file })
+        }
+        BoundStatement::DropFunction { name, if_exists } => {
+            Ok(PhysicalPlan::DropFunction { name, if_exists })
+        }
+        BoundStatement::ShowFunctions => Ok(PhysicalPlan::ShowFunctions),
         BoundStatement::DropTable { name, if_exists } => {
             Ok(PhysicalPlan::DropTable { name, if_exists })
         }
@@ -1957,6 +1973,28 @@ impl PhysicalPlan {
             }
             PhysicalPlan::ShowGrants { .. } => {
                 let _ = write!(out, "{pad}ShowGrants");
+            }
+            PhysicalPlan::CreateFunction { spec, file } => {
+                let params: Vec<&str> = spec.parameters.iter().map(|t| t.name()).collect();
+                let _ = write!(
+                    out,
+                    "{pad}CreateFunction [name={}, signature=({}) -> {}, export={}, immutable={}, bytes={}]",
+                    spec.name,
+                    params.join(", "),
+                    spec.return_type.name(),
+                    spec.export.as_deref().unwrap_or(&spec.name),
+                    spec.immutable,
+                    file.0.len()
+                );
+            }
+            PhysicalPlan::DropFunction { name, if_exists } => {
+                let _ = write!(
+                    out,
+                    "{pad}DropFunction [name={name}, if_exists={if_exists}]"
+                );
+            }
+            PhysicalPlan::ShowFunctions => {
+                let _ = write!(out, "{pad}ShowFunctions");
             }
             PhysicalPlan::DropTable { name, .. } => {
                 let _ = write!(out, "{pad}DropTable [table={name}]");

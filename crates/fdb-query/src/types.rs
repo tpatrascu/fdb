@@ -59,14 +59,17 @@ impl TableId {
     /// The table of durable positions, see `ingest/positions.rs`.
     #[doc(hidden)]
     pub const POSITIONS: TableId = TableId(TEMP_ID_BIT - 1);
-    /// The table of users and rights, see `rights/store.rs`. The lowest ID of a system table.
+    /// The table of users and rights, see `rights/store.rs`.
     #[doc(hidden)]
     pub const RIGHTS: TableId = TableId(TEMP_ID_BIT - 2);
+    /// The table of native scalar functions, see `udf/store.rs`. The lowest ID of a system table.
+    #[doc(hidden)]
+    pub const FUNCTIONS: TableId = TableId(TEMP_ID_BIT - 3);
 
     /// Whether this is a table of the engine itself. Such a table has a fixed ID and is stored in
     /// the catalog like any other, but names, public methods and CDC do not reach it.
     pub fn is_system(self) -> bool {
-        self == Self::POSITIONS || self == Self::RIGHTS
+        self == Self::POSITIONS || self == Self::RIGHTS || self == Self::FUNCTIONS
     }
 
     pub fn is_temp(self) -> bool {

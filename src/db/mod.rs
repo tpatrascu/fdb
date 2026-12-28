@@ -93,7 +93,7 @@ use crate::types::{
     ColumnDef, DataType, DatabaseId, IndexDef, IndexId, Lsn, PageId, Row, RowId, SubscriptionId,
     TableId, TableSchema, TxnId, Value, ViewId, Weight,
 };
-use crate::udf::{UdfConfig, UdfRuntime, UdfStats};
+use crate::udf::{FunctionStore, UdfConfig, UdfRuntime, UdfStats};
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
 use crate::wal::recovery::{RecoveredCdcFrame, RecoveryResult, checkpoint_meta, recover};
@@ -407,6 +407,7 @@ pub struct Database {
     view_recovery: Mutex<ViewRecoveryStats>,
     positions: Positions,
     rights: RightsStore,
+    functions: FunctionStore,
     attachments: Attachments,
     spine_compactions: Arc<AtomicU64>,
     /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
@@ -464,6 +465,9 @@ pub struct Database {
     /// Runs at every step of a change of rights, with its name.
     #[cfg(test)]
     test_rights_hook: Mutex<Option<RightsHook>>,
+    /// Runs at named points in `create_function` (`"staged"`, `"validated"`, `"before_sync"`, `"after_sync"`).
+    #[cfg(test)]
+    test_function_ddl_hook: Mutex<Option<FunctionDdlHook>>,
     /// One-shot test hook fired in Stage 3 right before `cdc.append_committed`.
     ///
     /// * `Ok(false)` skips the CDC append without degrading the log (simulating a crash between
@@ -534,6 +538,9 @@ type BeforeDdlCdcAppendHook = Box<dyn FnOnce(u64, u64) + Send>;
 
 #[cfg(test)]
 type RightsHook = Box<dyn FnMut(&'static str) + Send>;
+
+#[cfg(test)]
+type FunctionDdlHook = Box<dyn FnMut(&'static str) -> Result<()> + Send>;
 
 /// A DDL event whose `commit_ts` is reserved and visible in MVCC but whose CDC frame is not yet
 /// appended. `published_frontier` moves past `ddl_ts` only when this drops: after the WAL write
@@ -1008,6 +1015,7 @@ impl Database {
             view_recovery: Mutex::default(),
             positions: Positions::default(),
             rights: RightsStore::default(),
+            functions: FunctionStore::default(),
             attachments: Attachments::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
             column_stats_cache: Mutex::default(),
@@ -1041,6 +1049,8 @@ impl Database {
             #[cfg(test)]
             test_rights_hook: Mutex::new(None),
             #[cfg(test)]
+            test_function_ddl_hook: Mutex::new(None),
+            #[cfg(test)]
             test_before_cdc_append_hook: Mutex::new(None),
             #[cfg(test)]
             test_before_publish_hook: Mutex::new(None),
@@ -1055,6 +1065,9 @@ impl Database {
         // Zero transactions are active at open, so reclaim any deferred drops left behind before
         // shutdown or crash.
         db.reclaim_pending_drops()?;
+        // Build immutable function catalog snapshot before rights, ordinary views, or views load
+        // (N4.3). Reading metadata starts no UDF workers or discovery (NU-28).
+        db.load_functions()?;
         db.load_rights()?;
         if db.knows_all_users() {
             // Left behind by a crash after `DROP USER`.
@@ -1119,6 +1132,32 @@ impl Database {
     #[doc(hidden)]
     pub fn udf_runtime(&self) -> &Arc<UdfRuntime> {
         &self.udf
+    }
+
+    pub(crate) fn functions(&self) -> &FunctionStore {
+        &self.functions
+    }
+
+    pub(crate) fn with_ddl_write_gate<T>(&self, f: impl FnOnce() -> T) -> T {
+        let _ddl = self.commit_ddl_gate.write().unwrap();
+        f()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_function_ddl_hook(
+        &self,
+        hook: Option<Box<dyn FnMut(&'static str) -> Result<()> + Send>>,
+    ) {
+        *self.test_function_ddl_hook.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_test_function_ddl_hook(&self, step: &'static str) -> Result<()> {
+        let mut guard = self.test_function_ddl_hook.lock().unwrap();
+        if let Some(hook) = guard.as_mut() {
+            hook(step)?;
+        }
+        Ok(())
     }
 
     pub fn run_fd_pool(&self) -> &Arc<RunFdPool> {

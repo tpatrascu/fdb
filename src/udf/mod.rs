@@ -6,6 +6,7 @@
 
 mod convert;
 mod pool;
+mod store;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -24,6 +25,10 @@ pub use fdb_udf_worker::{
     MAX_ROWS as MAX_UDF_ROWS, WorkerHandles, WorkerLauncher, WorkerProcess, worker_path,
 };
 pub use pool::{Principal, UdfRuntime, UdfRuntimeActivity, WorkerKey};
+pub(crate) use store::FunctionStore;
+pub use store::{
+    FUNCTIONS_TABLE_NAME, FunctionCatalogSnapshot, MAX_FUNCTION_ID, describe_function_row,
+};
 
 /// Default per-function worker memory reservation (16 MiB, §8).
 pub const DEFAULT_UDF_MEMORY_BYTES: usize = 16 << 20;
@@ -194,6 +199,32 @@ pub struct UdfStats {
     pub starts: u64,
     pub crashes: u64,
     pub wait_time: Duration,
+}
+
+/// Metadata-only description of a registered native scalar function.
+/// Never carries the compiled ELF bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionInfo {
+    pub id: FunctionId,
+    pub name: String,
+    pub parameters: Vec<DataType>,
+    pub return_type: DataType,
+    pub export: String,
+    pub immutable: bool,
+    pub memory: Option<usize>,
+    pub timeout: Option<Duration>,
+    pub code_bytes: usize,
+}
+
+/// Wrapper around opaque ELF bytes whose `Debug` impl omits file contents so bytes never appear
+/// in diagnostics or `EXPLAIN` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OpaqueBytes(pub Arc<[u8]>);
+
+impl fmt::Debug for OpaqueBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0.len())
+    }
 }
 
 /// Live immutable definition of one native scalar function.

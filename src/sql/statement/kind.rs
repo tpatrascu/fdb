@@ -59,6 +59,7 @@ pub(super) fn ast_kind(stmt: &AstStmt) -> Option<StatementKind> {
             StatementKind::Transaction
         }
         AstStmt::ShowTables { .. }
+        | AstStmt::ShowFunctions { .. }
         | AstStmt::ShowVariable { .. }
         | AstStmt::ExplainTable { .. } => StatementKind::Show,
         AstStmt::CreateTable(_)
@@ -66,7 +67,11 @@ pub(super) fn ast_kind(stmt: &AstStmt) -> Option<StatementKind> {
         | AstStmt::CreateIndex(_)
         | AstStmt::AlterTable(_)
         | AstStmt::Drop { .. } => StatementKind::Schema,
-        AstStmt::Set(_) | AstStmt::Reset(_) | AstStmt::Vacuum(_) => StatementKind::Admin,
+        AstStmt::CreateFunction(_)
+        | AstStmt::DropFunction(_)
+        | AstStmt::Set(_)
+        | AstStmt::Reset(_)
+        | AstStmt::Vacuum(_) => StatementKind::Admin,
         AstStmt::Explain { statement, .. } => return ast_kind(statement),
         _ => return None,
     })
@@ -104,6 +109,7 @@ impl BoundStatement {
             | Self::ShowTriggers { .. }
             | Self::ShowUsers
             | Self::ShowGrants { .. }
+            | Self::ShowFunctions
             | Self::ShowCdcConfig
             | Self::ShowCdcObjects
             | Self::ShowIngestStreams
@@ -131,6 +137,8 @@ impl BoundStatement {
             | Self::AlterViewSetTtl { .. }
             | Self::AlterViewSetCdcRetention { .. }
             | Self::ChangeRights(_)
+            | Self::CreateFunction { .. }
+            | Self::DropFunction { .. }
             | Self::SetSetting { .. }
             | Self::ResetSetting { .. }
             | Self::Vacuum { .. }

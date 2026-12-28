@@ -152,6 +152,11 @@ fn cmd_summary(db_dir: &Path) -> fdb::Result<()> {
         if entry.schema.table_id.is_system() && entry.schema.name == fdb::rights::TABLE_NAME {
             println!("Users and rights at the last checkpoint:");
             print_rights(&disk, &entry.schema, entry.root_page_id)?;
+        } else if entry.schema.table_id.is_system()
+            && entry.schema.name == fdb::udf::FUNCTIONS_TABLE_NAME
+        {
+            println!("Native functions at the last checkpoint:");
+            print_functions(&disk, &entry.schema, entry.root_page_id)?;
         }
     }
     for entry in &catalog.subscriptions {
@@ -312,6 +317,31 @@ fn print_rights(disk: &DiskManager, schema: &TableSchema, page_id: PageId) -> fd
             let text = row.map_or_else(
                 |err| format!("damaged row: {err}"),
                 |row| fdb::rights::describe_row(&row),
+            );
+            println!("  {text}");
+        }
+    }
+    Ok(())
+}
+
+fn print_functions(disk: &DiskManager, schema: &TableSchema, page_id: PageId) -> fdb::Result<()> {
+    let buf = disk.read_page(page_id)?;
+    if PageHeader::read_from(&buf, Some(page_id))?.page_type == PageType::BTreeInternal {
+        let internal = BTreeInternalRef::new(&buf)?;
+        print_functions(disk, schema, internal.leftmost_child())?;
+        for entry in internal.entries() {
+            print_functions(disk, schema, PageId(entry.child))?;
+        }
+        return Ok(());
+    }
+    let leaf = PaxLeafRef::new(&buf)?;
+    leaf.validate_for_schema(schema)?;
+    for slot in (0..leaf.slot_capacity()).filter(|&slot| leaf.is_occupied(slot)) {
+        if leaf.xmaxs()[slot] == 0 {
+            let row = leaf.read_row(schema, slot, None, &OverflowPages(disk));
+            let text = row.map_or_else(
+                |err| format!("damaged row: {err}"),
+                |row| fdb::udf::describe_function_row(&row),
             );
             println!("  {text}");
         }

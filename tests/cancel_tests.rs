@@ -17,6 +17,49 @@ use std::time::{Duration, Instant};
 use fdb::sql::planner::PhysicalPlan;
 use fdb::{CancelToken, Database, DbConfig, Error, GroupCommitConfig, SqlResult, SqlSession};
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct AlwaysReadyLauncher;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct AlwaysReadyProc;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl fdb::WorkerProcess for AlwaysReadyProc {
+    fn exited(&mut self) -> bool {
+        false
+    }
+    fn terminate(&mut self) {}
+    fn reap(&mut self) {}
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl fdb::WorkerLauncher for AlwaysReadyLauncher {
+    fn launch(
+        &self,
+        handles: fdb::WorkerHandles,
+    ) -> fdb_udf_worker::Result<Box<dyn fdb::WorkerProcess>> {
+        use fdb_udf_worker::wire::{READY, Ring, wake};
+        use std::os::fd::AsRawFd;
+        // SAFETY: valid sealed ring fd from the host; unmapped immediately after setting READY.
+        unsafe {
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                size_of::<Ring>(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                handles.results.as_raw_fd(),
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            let ring = &*p.cast::<Ring>();
+            ring.state.store(READY, Ordering::Release);
+            wake(&ring.state);
+            libc::munmap(p, size_of::<Ring>());
+        }
+        Ok(Box::new(AlwaysReadyProc))
+    }
+}
+
 // ============================================================================
 // Every kind of statement
 // ============================================================================
@@ -40,10 +83,11 @@ kinds! {
     JoinDelete ViewWrite CreateTrigger DropTrigger ShowTriggers Merge CreateTable CreateTableAs
     Truncate RenameTable AlterTableAddColumn AlterDatabaseSetCdc AlterTableSetCdc
     AlterTableSetCdcRetention AlterViewSetTtl AlterViewSetCdcRetention ShowCdcConfig ShowCdcObjects
-    ShowIngestStreams ShowSubscriptions ChangeRights ShowUsers ShowGrants DropTable CreateIndex
-    DropIndex ShowIndexes CreateView DropView CreateMaterializedView DropMaterializedView BeginTxn
-    CommitTxn RollbackTxn ShowTables DescribeTable Vacuum Checkpoint SetSetting ResetSetting
-    ShowSetting Explain ExplainAnalyze ExplainText
+    ShowIngestStreams ShowSubscriptions ChangeRights ShowUsers ShowGrants CreateFunction
+    DropFunction ShowFunctions DropTable CreateIndex DropIndex ShowIndexes CreateView DropView
+    CreateMaterializedView DropMaterializedView BeginTxn CommitTxn RollbackTxn ShowTables
+    DescribeTable Vacuum Checkpoint SetSetting ResetSetting ShowSetting Explain ExplainAnalyze
+    ExplainText
 }
 
 struct Case {
@@ -101,6 +145,7 @@ fn cases(rows: usize) -> Vec<Case> {
         "SHOW SUBSCRIPTIONS",
         "SHOW USERS",
         "SHOW GRANTS",
+        "SHOW FUNCTIONS",
         "SHOW INDEXES",
         "SHOW TABLES",
         "DESCRIBE t",
@@ -134,6 +179,8 @@ fn cases(rows: usize) -> Vec<Case> {
         "ALTER MATERIALIZED VIEW totals SET (ttl_secs = 100000)",
         "ALTER MATERIALIZED VIEW totals SET CDC RETENTION (min_retention_secs = 5)",
         "GRANT SELECT ON t TO ada",
+        "CREATE FUNCTION cancel_new(a BIGINT) RETURNS BIGINT LANGUAGE native IMMUTABLE AS '7f454c46'",
+        "DROP FUNCTION cancel_old",
         "DROP TABLE plain",
         "CREATE INDEX plain_s ON plain (s, n)",
         "DROP INDEX plain_n",
@@ -216,6 +263,11 @@ impl TestDb {
         };
         config.exec.in_memory_view_budget_bytes = 4 << 30;
         config.exec.in_memory_view_default_limit_bytes = 1 << 30;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            config.udf.enabled = true;
+            config.udf.launcher = Some(Arc::new(AlwaysReadyLauncher));
+        }
         let db = Arc::new(Database::open(&dir, config).unwrap());
         let s = SqlSession::new(Arc::clone(&db));
         Self { dir, db, s }
@@ -245,6 +297,7 @@ impl TestDb {
              CREATE MATERIALIZED VIEW later REFRESH ASYNC AS
                 SELECT t.id, u.n FROM t JOIN u ON t.id = u.id;
              CREATE USER ada;
+             CREATE FUNCTION cancel_old(a BIGINT) RETURNS BIGINT LANGUAGE native IMMUTABLE AS '7f454c46';
              CHECKPOINT",
         );
         let Self { dir, .. } = db;
@@ -317,6 +370,7 @@ impl TestDb {
             "CDC CONFIG",
             "USERS",
             "GRANTS",
+            "FUNCTIONS",
             "INGEST STREAMS",
             "ALL",
         ] {

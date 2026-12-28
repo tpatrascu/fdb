@@ -103,6 +103,16 @@ fn bind_statement_with_ctas(
         },
         AstStmt::Merge(merge) => bind_merge(db, merge, keys),
         AstStmt::CreateTable(ct) => bind_create_table(db, ct, ctas_aliases, keys),
+        AstStmt::CreateFunction(cf) => bind_create_function(db, cf),
+        AstStmt::DropFunction(df) => bind_drop_function(db, df),
+        AstStmt::ShowFunctions { filter } => {
+            if filter.is_some() {
+                return Err(Error::SqlPlan(
+                    "SHOW FUNCTIONS filters are not supported".into(),
+                ));
+            }
+            Ok(BoundStatement::ShowFunctions)
+        }
         AstStmt::Truncate(tr) => bind_truncate(db, tr),
         AstStmt::CreateIndex(ci) => bind_create_index(db, ci),
         AstStmt::AlterTable(at) => bind_alter_table(db, at),

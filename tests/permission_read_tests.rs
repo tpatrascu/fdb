@@ -730,7 +730,7 @@ enum For {
 }
 
 /// One statement of every kind, and who may run it.
-const STATEMENTS: [(&str, &str, For); 49] = [
+const STATEMENTS: [(&str, &str, For); 52] = [
     ("Query", "SELECT 1", For::Users),
     ("CreateTable", "CREATE TABLE n (a BIGINT)", For::Users),
     (
@@ -796,6 +796,13 @@ const STATEMENTS: [(&str, &str, For); 49] = [
     ),
     ("DropTrigger", "DROP TRIGGER g ON v", For::Host),
     ("ShowTriggers", "SHOW TRIGGERS", For::Host),
+    (
+        "CreateFunction",
+        "CREATE FUNCTION f_perm(a BIGINT) RETURNS BIGINT LANGUAGE native IMMUTABLE AS '7f454c46'",
+        For::Host,
+    ),
+    ("DropFunction", "DROP FUNCTION f_perm", For::Host),
+    ("ShowFunctions", "SHOW FUNCTIONS", For::Host),
     ("Insert", "INSERT INTO t VALUES (1, 1)", For::Users),
     ("Update", "UPDATE t SET b = 1", For::Users),
     ("Delete", "DELETE FROM t", For::Users),
@@ -845,6 +852,9 @@ fn kind(statement: &BoundStatement) -> &'static str {
         S::ChangeRights(_) => "ChangeRights",
         S::ShowUsers => "ShowUsers",
         S::ShowGrants { .. } => "ShowGrants",
+        S::CreateFunction { .. } => "CreateFunction",
+        S::DropFunction { .. } => "DropFunction",
+        S::ShowFunctions => "ShowFunctions",
         S::DropTable { .. } => "DropTable",
         S::CreateIndex { .. } => "CreateIndex",
         S::DropIndex { .. } => "DropIndex",

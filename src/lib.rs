@@ -105,5 +105,7 @@ pub use types::{
     OrdValue, PageId, Row, RowId, RowTuple, ScalarType, SubscriptionId, TableId, TableSchema,
     TxnId, UserId, Value, ViewId, Weight, values_to_tuple,
 };
-pub use udf::{FunctionSpec, UdfConfig, UdfStats, WorkerHandles, WorkerLauncher, WorkerProcess};
+pub use udf::{
+    FunctionInfo, FunctionSpec, UdfConfig, UdfStats, WorkerHandles, WorkerLauncher, WorkerProcess,
+};
 pub use wal::manager::{GroupCommitConfig, WalStats};

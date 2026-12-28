@@ -129,6 +129,15 @@ pub enum BoundStatement {
         relation: Option<String>,
         user: Option<String>,
     },
+    CreateFunction {
+        spec: crate::udf::FunctionSpec,
+        file: crate::udf::OpaqueBytes,
+    },
+    DropFunction {
+        name: String,
+        if_exists: bool,
+    },
+    ShowFunctions,
     DropTable {
         name: String,
         if_exists: bool,

@@ -675,3 +675,210 @@ pub(super) fn bind_truncate(db: &SessionCatalog<'_>, tr: ast::Truncate) -> Resul
     }
     Ok(BoundStatement::Truncate { tables })
 }
+
+fn single_quoted_literal<'a>(expr: &'a AstExpr, what: &str) -> Result<&'a str> {
+    match expr {
+        AstExpr::Value(val) => match &val.value {
+            ast::Value::SingleQuotedString(s) => Ok(s.as_str()),
+            _ => Err(Error::SqlPlan(format!(
+                "{what} must be a single-quoted string literal"
+            ))),
+        },
+        _ => Err(Error::SqlPlan(format!(
+            "{what} must be a single-quoted string literal"
+        ))),
+    }
+}
+
+fn decode_function_hex(function: &str, hex: &str) -> Result<Vec<u8>> {
+    use crate::error::InvalidFunctionReason;
+    let invalid = || Error::InvalidFunction {
+        function: function.to_string(),
+        reason: InvalidFunctionReason::InvalidFile,
+    };
+    let bytes = hex.as_bytes();
+    if bytes.is_empty()
+        || !bytes.len().is_multiple_of(2)
+        || bytes.len() / 2 > crate::udf::MAX_UDF_FILE
+    {
+        return Err(invalid());
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for &[hi_b, lo_b] in bytes.as_chunks::<2>().0 {
+        let hi = hex_val(hi_b).ok_or_else(invalid)?;
+        let lo = hex_val(lo_b).ok_or_else(invalid)?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub(super) fn bind_create_function(
+    db: &SessionCatalog<'_>,
+    cf: ast::CreateFunction,
+) -> Result<BoundStatement> {
+    if db.caller.is_some() {
+        return Err(refused_statement("CREATE FUNCTION"));
+    }
+    if cf.or_alter || cf.or_replace {
+        return Err(Error::SqlPlan(
+            "CREATE OR REPLACE FUNCTION is not supported".into(),
+        ));
+    }
+    if cf.temporary {
+        return Err(Error::SqlPlan(
+            "CREATE TEMPORARY FUNCTION is not supported".into(),
+        ));
+    }
+    if cf.if_not_exists {
+        return Err(Error::SqlPlan(
+            "CREATE FUNCTION IF NOT EXISTS is not supported".into(),
+        ));
+    }
+    if cf.name.0.len() != 1 {
+        return Err(Error::SqlPlan(
+            "schema-qualified function names are not supported".into(),
+        ));
+    }
+    let name = normalize_object_name(&cf.name)?;
+    if name.is_empty() {
+        return Err(Error::SqlPlan("function name cannot be empty".into()));
+    }
+    if crate::sql::binder::is_builtin_function_name(&name) {
+        return Err(Error::SqlPlan(format!(
+            "function name '{name}' conflicts with a built-in function"
+        )));
+    }
+    if cf.called_on_null.is_some()
+        || cf.parallel.is_some()
+        || cf.security.is_some()
+        || !cf.set_params.is_empty()
+        || cf.using.is_some()
+        || cf.determinism_specifier.is_some()
+        || cf.options.is_some()
+        || cf.remote_connection.is_some()
+    {
+        return Err(Error::SqlPlan(
+            "unsupported option in CREATE FUNCTION".into(),
+        ));
+    }
+    let Some(lang) = cf.language else {
+        return Err(Error::SqlPlan(
+            "CREATE FUNCTION requires LANGUAGE native".into(),
+        ));
+    };
+    if lang.quote_style.is_some() || !lang.value.eq_ignore_ascii_case("native") {
+        return Err(Error::SqlPlan(format!(
+            "unsupported function language '{lang}'; only LANGUAGE native is supported"
+        )));
+    }
+    let immutable = match cf.behavior {
+        None => false,
+        Some(ast::FunctionBehavior::Immutable) => true,
+        Some(other) => {
+            return Err(Error::SqlPlan(format!(
+                "unsupported CREATE FUNCTION attribute '{other}'; only IMMUTABLE is supported"
+            )));
+        }
+    };
+    let raw_args = cf
+        .args
+        .ok_or_else(|| Error::SqlPlan("CREATE FUNCTION requires a parameter list".into()))?;
+    let mut parameters = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        if arg.mode.is_some() {
+            return Err(Error::SqlPlan(
+                "parameter modes (IN/OUT/INOUT) are not supported in CREATE FUNCTION".into(),
+            ));
+        }
+        if arg.default_expr.is_some() {
+            return Err(Error::SqlPlan(
+                "DEFAULT parameter values are not supported in CREATE FUNCTION".into(),
+            ));
+        }
+        parameters.push(sql_data_type_to_fdb(&arg.data_type)?);
+    }
+    let return_type = match cf.return_type {
+        Some(ast::FunctionReturnType::DataType(dt)) => sql_data_type_to_fdb(&dt)?,
+        Some(ast::FunctionReturnType::SetOf(_)) => {
+            return Err(Error::SqlPlan(
+                "set-returning functions are not supported".into(),
+            ));
+        }
+        None => {
+            return Err(Error::SqlPlan(
+                "CREATE FUNCTION requires a RETURNS type".into(),
+            ));
+        }
+    };
+    let (body_expr, link_symbol) = match cf.function_body {
+        Some(ast::CreateFunctionBody::AsBeforeOptions { body, link_symbol }) => (body, link_symbol),
+        _ => {
+            return Err(Error::SqlPlan(
+                "CREATE FUNCTION requires AS '<hex>' [, '<export>']".into(),
+            ));
+        }
+    };
+    let hex = single_quoted_literal(&body_expr, "CREATE FUNCTION AS payload")?;
+    let export = match link_symbol {
+        Some(sym) => Some(single_quoted_literal(&sym, "CREATE FUNCTION export name")?.to_string()),
+        None => None,
+    };
+    let spec = crate::udf::FunctionSpec {
+        name: name.clone(),
+        parameters,
+        return_type,
+        export,
+        immutable,
+        memory: None,
+        timeout: None,
+    };
+    spec.validate_signature()?;
+    let bytes = decode_function_hex(&name, hex)?;
+    Ok(BoundStatement::CreateFunction {
+        spec,
+        file: crate::udf::OpaqueBytes(std::sync::Arc::from(bytes)),
+    })
+}
+
+pub(super) fn bind_drop_function(
+    db: &SessionCatalog<'_>,
+    df: ast::DropFunction,
+) -> Result<BoundStatement> {
+    if db.caller.is_some() {
+        return Err(refused_statement("DROP FUNCTION"));
+    }
+    if df.drop_behavior.is_some() {
+        return Err(Error::SqlPlan(
+            "DROP FUNCTION CASCADE/RESTRICT is not supported".into(),
+        ));
+    }
+    if df.func_desc.len() != 1 {
+        return Err(Error::SqlPlan(
+            "DROP FUNCTION supports exactly one function name at a time".into(),
+        ));
+    }
+    let desc = &df.func_desc[0];
+    if desc.args.is_some() {
+        return Err(Error::SqlPlan(
+            "function overloading is not supported; omit parameter types in DROP FUNCTION".into(),
+        ));
+    }
+    if desc.name.0.len() != 1 {
+        return Err(Error::SqlPlan(
+            "schema-qualified function names are not supported".into(),
+        ));
+    }
+    let name = normalize_object_name(&desc.name)?;
+    Ok(BoundStatement::DropFunction {
+        name,
+        if_exists: df.if_exists,
+    })
+}

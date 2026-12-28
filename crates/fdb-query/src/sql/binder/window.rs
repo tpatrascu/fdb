@@ -111,6 +111,25 @@ fn bind_window_frame(
     Ok(frame)
 }
 
+pub(super) fn is_window_func_name(name: &str) -> bool {
+    matches!(
+        name,
+        "row_number"
+            | "rank"
+            | "dense_rank"
+            | "lag"
+            | "lead"
+            | "first_value"
+            | "last_value"
+            | "nth_value"
+            | "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+    )
+}
+
 fn resolve_window_kind_and_type(
     name: &str,
     has_wildcard: bool,

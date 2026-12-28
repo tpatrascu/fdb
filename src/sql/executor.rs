@@ -1675,6 +1675,71 @@ fn execute_plan_inner(
                 rows,
             })
         }
+        PhysicalPlan::CreateFunction { spec, file } => {
+            if caller.is_some() {
+                return Err(Error::AccessDenied {
+                    action: "CREATE FUNCTION".into(),
+                    relation: None,
+                });
+            }
+            ensure_no_open_txn(active_txn, "CREATE FUNCTION")?;
+            db.create_function(spec, &file.0)?;
+            Ok(SqlResult::CommandOk {
+                tag: "CREATE FUNCTION".into(),
+            })
+        }
+        PhysicalPlan::DropFunction { name, if_exists } => {
+            if caller.is_some() {
+                return Err(Error::AccessDenied {
+                    action: "DROP FUNCTION".into(),
+                    relation: None,
+                });
+            }
+            ensure_no_open_txn(active_txn, "DROP FUNCTION")?;
+            db.drop_function_if_exists(name, *if_exists)?;
+            Ok(SqlResult::CommandOk {
+                tag: "DROP FUNCTION".into(),
+            })
+        }
+        PhysicalPlan::ShowFunctions => {
+            if caller.is_some() {
+                return Err(Error::AccessDenied {
+                    action: "SHOW FUNCTIONS".into(),
+                    relation: None,
+                });
+            }
+            let rows = db
+                .list_functions()
+                .into_iter()
+                .map(|info| {
+                    let params: Vec<&str> = info.parameters.iter().map(|t| t.name()).collect();
+                    vec![
+                        Value::VarChar(info.name),
+                        Value::VarChar(params.join(", ")),
+                        Value::VarChar(info.return_type.name().to_owned()),
+                        Value::VarChar(info.export),
+                        Value::Bool(info.immutable),
+                        info.memory.map_or(Value::Null, |m| Value::Int64(m as i64)),
+                        info.timeout
+                            .map_or(Value::Null, |d| Value::Int64(d.as_millis() as i64)),
+                        Value::Int64(info.code_bytes as i64),
+                    ]
+                })
+                .collect();
+            Ok(SqlResult::Query {
+                columns: vec![
+                    ColumnMeta::new("function_name", DataType::VarChar, false),
+                    ColumnMeta::new("parameters", DataType::VarChar, false),
+                    ColumnMeta::new("return_type", DataType::VarChar, false),
+                    ColumnMeta::new("export", DataType::VarChar, false),
+                    ColumnMeta::new("immutable", DataType::Bool, false),
+                    ColumnMeta::new("memory_bytes", DataType::Int64, true),
+                    ColumnMeta::new("timeout_ms", DataType::Int64, true),
+                    ColumnMeta::new("code_bytes", DataType::Int64, false),
+                ],
+                rows,
+            })
+        }
         PhysicalPlan::DropTable { name, if_exists } => {
             if let Some(store) = temp
                 && let Some(id) = store.id(name)
@@ -2155,7 +2220,8 @@ pub(crate) fn execute_session_stream<'a>(
         | PhysicalPlan::ShowIngestStreams
         | PhysicalPlan::ShowSubscriptions
         | PhysicalPlan::ShowUsers
-        | PhysicalPlan::ShowGrants { .. } => {
+        | PhysicalPlan::ShowGrants { .. }
+        | PhysicalPlan::ShowFunctions => {
             let mut no_txn = None;
             let mut cloned_settings = settings.clone();
             let mut ignored_stats = ExecutionStats::default();

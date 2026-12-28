@@ -2,7 +2,8 @@
 
 The [plan](native_udfs_plan.md) starts at `2cdef81`. N1 is based on
 `01b7d7d`, which adds the plan. N2 builds on `70f2900`. N3 builds on
-`55497a8` (after `8ff592a` added NU-28). N4–N9 and milestones M2–M5 remain open.
+`55497a8` (after `8ff592a` added NU-28). N4 builds on `d774b61`. N5–N9
+and milestones M2–M5 remain open.
 
 ## N1 — V1 contracts and author tooling
 
@@ -276,3 +277,82 @@ under `/var/tmp`.
   `cargo test --locked --release --test concurrency_tests`.
   Non-Linux / non-x86-64 execution was not run on this machine (Linux x86-64
   host only).
+
+## N4 — Durable function catalog and host administration
+
+N4 added durable storage and host-only administration for native scalar
+functions without enabling SQL expression calls or materialized view bindings
+yet (still gated for N5–N8).
+
+- **Hidden system table (`TableId::FUNCTIONS = TableId(TEMP_ID_BIT - 3)`):**
+  Extended `TableId::is_system`, lowered the permanent ID ceiling in
+  `take_permanent_id` (and updated its boundary test in `src/db/tests.rs`),
+  and wired metadata-only inspection into `pax-inspect` (`describe_function_row`,
+  never emitting ELF bytes). Function table writes stay excluded from public
+  schema lookup, `SHOW TABLES`, and CDC frames.
+- **Durable catalog (`src/udf/store.rs`):** Created `fdb_functions` lazily on
+  first `CREATE FUNCTION` with a durable `NextId` row (`kind = 0`) and one row
+  per live definition (`kind = 1`) storing normalized name, export, typed
+  parameter tags, return type, immutability, optional memory/timeout limits,
+  and opaque ELF `VarBytes` (using PAX overflow pages transparently up to
+  4 MiB even on 8 KiB pages). `Database::load_functions()` runs in
+  `Database::open` before `load_rights`, `validate_ordinary_views`, and
+  `recover_views`, builds an immutable `FunctionCatalogSnapshot` without
+  inspecting ELF bytes or starting any UDF runtime machinery, never
+  reconstructs `next_id` from live rows alone, and fails closed on damaged
+  metadata or ambiguous identities.
+- **Two-phase creation and drop coordination:** Implemented
+  `Database::create_function(&FunctionSpec, &[u8])`, `Database::drop_function`,
+  and `Database::list_functions`, shared with SQL. Creation checks enablement,
+  platform, built-in name collisions (via a single shared
+  `is_builtin_function_name` registry in `crates/fdb-query`), signature,
+  limits, export, and file size first; stages the definition privately in an
+  uncommitted system transaction; runs a disposable validator on the creating
+  thread (counted against `udf.workers` without constructing pool threads) and
+  reaps it outside the publication lock; then serializes publication, rechecks
+  names/IDs, commits definition and monotonic `NextId` together under
+  `stop::shield`, syncs WAL, and publishes. `DROP FUNCTION` keeps `NextId`
+  intact, releases catalog locks before retiring workers by ID, and tears down
+  the worker pool and background threads before returning on last drop.
+- **SQL administration (`src/sql/statement/`):** Added strict binding for
+  `CREATE FUNCTION ... LANGUAGE native [IMMUTABLE] AS '<hex>' [, '<export>']`,
+  `DROP FUNCTION [IF EXISTS] name`, and metadata-only `SHOW FUNCTIONS` using
+  `sqlparser` 0.64. Rejects overloading, built-in names/aliases, replacement,
+  extra options, invalid signatures, and malformed/oversized hex. Enforces
+  host-only administration before lookup (`user.rs`), `StatementKind::Admin` /
+  `StatementKind::Show` allowlists, explicit transaction rejection, and
+  execution-time rechecks. Wrapped ELF payloads in `OpaqueBytes` so file bytes
+  never appear in diagnostics, `Debug`, or `EXPLAIN` output.
+
+### N4 verification
+
+Passed on Linux 7.0.0-56 x86-64, Rust 1.100.1, with build artifacts and test
+databases on local ext4 under `/var/tmp` (all N4 tests deterministic; no
+random seeds):
+
+- `cargo fmt --all -- --check`, `cargo build --locked`,
+  `cargo clippy --locked -- -D warnings`, and
+  `cargo clippy --locked --all-targets -- -D warnings`.
+- Whitebox unit tests (`udf::store::tests`): staging before validation,
+  injected failure between validation and publication (clean rollback, no ghost
+  rows), refusal at `MAX_FUNCTION_ID` before launch, interrupted sync
+  fail-closed behavior and recovery on reopen, and fail-closed open on missing
+  `NextId`, duplicate name, and corrupt metadata rows.
+- End-to-end catalog and SQL suite ([`tests/udf_catalog_tests.rs`](../tests/udf_catalog_tests.rs)):
+  Rust and SQL parity across all nine scalar types, 0-arg and 8-entry
+  signatures, exact 4 MiB overflow storage and `4 MiB + 1` rejection on 8 KiB
+  pages, rejection of overloading/built-ins/extra options/malformed hex,
+  allowlists, host-only enforcement, explicit transaction rejection, `EXPLAIN`
+  and `SHOW FUNCTIONS` byte exclusion, open without worker executable, disabled
+  metadata/drop/refusal behavior, concurrent same-name and distinct-name
+  creates, active-lease drop race, last-drop pool teardown, reopen with only
+  the `NextId` row, monotonic IDs across recreation, and `pax-inspect` verify
+  and summary checks.
+- Regression suites passed: `db::tests::permanent_table_and_index_ids_stop_below_the_reserved_ones`,
+  `sql::statement::user::tests`, all `fdb-query`/`fdb-udf`/`fdb-udf-worker`
+  crate tests, `udf_isolation_tests`, `cancel_tests` (covering `CreateFunction`,
+  `DropFunction`, and `ShowFunctions`), `permission_read_tests` (52 statement
+  forms), `permission_comparison_tests`, `recovery_tests` (43 tests),
+  `sql_tests` (27 tests), `layer_tests`, `docs_tests`, and release
+  `concurrency_tests` (36 tests). Non-Linux / non-x86-64 execution was not run
+  on this machine.

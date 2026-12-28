@@ -1518,7 +1518,7 @@ impl Database {
 /// below it belong to system tables, and a permanent ID must stay below those.
 pub(super) fn take_permanent_id(next: &mut u32, kind: &str) -> Result<u32> {
     let id = *next;
-    if id >= TableId::RIGHTS.0 {
+    if id >= TableId::FUNCTIONS.0 {
         return Err(Error::InvalidSchema(format!(
             "{kind} IDs have been exhausted"
         )));

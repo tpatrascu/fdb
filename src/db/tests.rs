@@ -5926,7 +5926,7 @@ fn async_view_waits_for_spill_held_by_others_and_fails_on_its_own_overflow() {
 /// one before belong to system tables, so no permanent allocation path may hand them out.
 #[test]
 fn permanent_table_and_index_ids_stop_below_the_reserved_ones() {
-    let limit = TableId::RIGHTS.0;
+    let limit = TableId::FUNCTIONS.0;
     let mut next = limit - 1;
     assert_eq!(
         super::catalog::take_permanent_id(&mut next, "table").unwrap(),
