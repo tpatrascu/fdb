@@ -28,6 +28,8 @@ pub(crate) struct BoundViewPlan {
     pub graph: PlanGraph,
     pub tables: BTreeMap<TableId, u32>,
     pub views: BTreeMap<ViewId, u64>,
+    /// Native scalar functions referenced directly by this view definition, ascending and unique.
+    pub functions: Vec<crate::exec::udf::FunctionId>,
     /// The user who creates the view, and the rights in `graph`. `None` for the host.
     pub creator: Option<ViewCreator>,
 }
@@ -97,10 +99,15 @@ impl BoundViewPlan {
             }
             Ok(())
         })?;
+        let functions = query
+            .bindings
+            .as_ref()
+            .map_or_else(Vec::new, |b| b.direct_function_ids());
         Ok(Self {
             graph,
             tables,
             views,
+            functions,
             creator: None,
         })
     }
@@ -146,7 +153,7 @@ pub(crate) fn create_dbsp_materialized_view_with_params(
 ) -> Result<()> {
     let mut plan = BoundViewPlan::bind_with_params(db, query, params, options)?;
     plan.creator = caller.map(|caller| {
-        let sources = ViewSources::of(plan.tables.keys(), plan.views.keys());
+        let sources = ViewSources::of(plan.tables.keys(), plan.views.keys(), &plan.functions);
         (caller.rights).view_creator(db, caller.user, &sources)
     });
     let _ = db.create_materialized_view_from_graph(

@@ -52,6 +52,8 @@ pub(super) struct ViewTarget {
     pub(super) policy: Option<Arc<WritePolicy>>,
     /// The creators of the views, whose rights are in `policy`.
     creators: Vec<RightsStamp>,
+    /// Native scalar functions referenced directly or transitively by views in the chain.
+    functions: Vec<crate::exec::udf::FunctionId>,
 }
 
 /// A unique index that identifies the stored row behind a row of the view.
@@ -116,6 +118,7 @@ impl ViewTarget {
             writable,
             bare,
             policy,
+            functions,
         }) = chain
         else {
             return Ok(None);
@@ -182,6 +185,7 @@ impl ViewTarget {
                 user: access.map(|access| access.stamp),
                 policy: policy.map(Arc::new),
                 creators,
+                functions,
             },
             columns: Arc::new(ArrowSchema::new(shown)),
             table,
@@ -194,6 +198,23 @@ impl ViewTarget {
     pub(super) fn check(&self, db: &Database) -> Result<()> {
         if !(db.rights()).are_unchanged(self.user.iter().chain(&self.creators)) {
             return Err(Error::IngestTargetInvalid("the rights changed".into()));
+        }
+        if !self.functions.is_empty() {
+            let catalog = db.function_snapshot();
+            if self
+                .functions
+                .iter()
+                .any(|&id| catalog.get_by_id(id).is_none())
+            {
+                return Err(Error::IngestTargetInvalid(
+                    "a native function referenced by the view was dropped".into(),
+                ));
+            }
+            if !db.udf_runtime().is_enabled() {
+                return Err(Error::UdfUnavailable {
+                    reason: crate::error::UdfUnavailableReason::Disabled,
+                });
+            }
         }
         for level in &self.levels {
             let Some(identity) = &level.identity else {

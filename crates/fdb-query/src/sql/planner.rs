@@ -56,8 +56,8 @@ pub trait PlanCatalog: TableStatsProvider {
 pub struct PlanStamps {
     /// All bound identities, even if an optimization removes the last use.
     pub functions: Vec<crate::exec::udf::FunctionId>,
-    /// One entry per live call site, including repeated uses of a function.
-    pub live_functions: Vec<crate::exec::udf::FunctionId>,
+    /// One entry per live call site, carrying its bound authorization context for pre-wake.
+    pub live_functions: Vec<crate::exec::udf::UdfCall>,
     /// Tables with the version of their schema.
     pub tables: Vec<(TableId, u32)>,
     /// Materialized views with the ID of their registration.
@@ -68,20 +68,23 @@ pub struct PlanStamps {
 
 impl PlanStamps {
     #[doc(hidden)]
-    pub fn add_function(&mut self, id: crate::exec::udf::FunctionId, live: bool) {
+    pub fn add_function(&mut self, id: crate::exec::udf::FunctionId) {
         if !self.functions.contains(&id) {
             self.functions.push(id);
         }
-        if live {
-            self.live_functions.push(id);
-        }
+    }
+
+    #[doc(hidden)]
+    pub fn add_live_function(&mut self, func: crate::exec::udf::UdfCall) {
+        self.add_function(func.0.id);
+        self.live_functions.push(func);
     }
 
     #[doc(hidden)]
     pub fn add_scalar(&mut self, expr: &crate::sql::expr::BoundExpr) {
         expr.visit_nodes(&mut |node| {
             if let crate::sql::expr::BoundExpr::Udf { func, .. } = node {
-                self.add_function(func.0.id, true);
+                self.add_live_function(func.clone());
             }
         });
     }
@@ -129,7 +132,7 @@ impl PlanStamps {
     #[doc(hidden)]
     pub fn add_all(&mut self, other: Self) {
         for id in other.functions {
-            self.add_function(id, false);
+            self.add_function(id);
         }
         self.live_functions.extend(other.live_functions);
         for (tid, ver) in other.tables {
@@ -198,16 +201,17 @@ pub fn optimize_query(
     };
     stamps.add_graph(&graph);
     if let Some(bindings) = &query.bindings {
-        for func in bindings.functions.values() {
-            stamps.add_function(func.0.id, false);
+        for id in bindings.all_function_ids() {
+            stamps.add_function(id);
         }
     }
-    if !stamps.functions.is_empty() {
+    if !stamps.functions.is_empty() || query.bindings.as_ref().is_some_and(|b| !b.views.is_empty())
+    {
         for id in graph.topological_order()? {
             opt::stats::node_any_expr(graph.node(id), |expr| {
                 expr.any(|e| {
                     if let MirExpr::Udf { func, .. } = e {
-                        stamps.add_function(func.0.id, true);
+                        stamps.add_live_function(func.clone());
                     }
                     false
                 })

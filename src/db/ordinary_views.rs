@@ -124,7 +124,7 @@ impl Database {
         let entries = self.catalog.read().unwrap().ordinary_views.clone();
         for entry in entries {
             let valid = crate::stack::preparing(self.memory_manager(), || {
-                crate::sql::binder::validate_ordinary_view(self, &entry)
+                crate::sql::binder::validate_ordinary_view_metadata(self, &entry)
             });
             if matches!(valid, Err(Error::RightsChanged(_))) {
                 // Every use fails until the creator has its rights back.
@@ -135,6 +135,36 @@ impl Database {
             })?;
         }
         Ok(())
+    }
+
+    /// Returns the name of any ordinary, durable (including blocked), or live in-memory view that
+    /// directly references `function_id`.
+    pub(crate) fn view_using_function(
+        &self,
+        function_id: crate::exec::udf::FunctionId,
+    ) -> Option<String> {
+        {
+            let cat = self.catalog.read().unwrap();
+            if let Some(v) = cat
+                .ordinary_views
+                .iter()
+                .find(|v| v.function_ids.contains(&function_id))
+            {
+                return Some(v.name.clone());
+            }
+            if let Some(v) = cat
+                .views_catalog
+                .iter()
+                .find(|v| v.function_ids.contains(&function_id))
+            {
+                return Some(v.name.clone());
+            }
+        }
+        self.views
+            .views_in_order()
+            .into_iter()
+            .find(|v| v.function_ids().contains(&function_id))
+            .map(|v| v.name().to_string())
     }
 
     pub(crate) fn create_ordinary_view(
@@ -160,7 +190,11 @@ impl Database {
         {
             return Err(rights_changed(name));
         }
-        let sources = ViewSources::new(&entry.table_bindings, &entry.source_view_ids);
+        let sources = ViewSources::new(
+            &entry.table_bindings,
+            &entry.source_view_ids,
+            &entry.function_ids,
+        );
         self.check_view_creator(&sources, name, None)?;
         // Recheck the stored text, including unused CTEs, under the same gates
         // as publication. Do not let a concurrent DROP/CREATE redirect it.
@@ -169,6 +203,16 @@ impl Database {
                 return Err(Error::SqlExec(format!(
                     "schema changed while creating view '{name}'"
                 )));
+            }
+        }
+        if !entry.function_ids.is_empty() {
+            let funcs = self.function_snapshot();
+            for &fid in &entry.function_ids {
+                if funcs.get_by_id(fid).is_none() || self.functions().is_being_dropped(fid) {
+                    return Err(Error::SqlExec(format!(
+                        "function changed while creating view '{name}'"
+                    )));
+                }
             }
         }
         crate::sql::binder::validate_ordinary_view(self, &entry).map_err(|e| match e {

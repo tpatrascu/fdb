@@ -820,6 +820,11 @@ pub fn bind_table_factor_query(
                         };
                         views.error(&view, failure)
                     })?;
+                    if let Some(expanded) = &query.expanded_view {
+                        ctx.bindings
+                            .expanded_functions
+                            .extend(expanded.functions.iter().copied());
+                    }
                     let qualifier = ident.map(normalize_ident).unwrap_or_else(|| tname.clone());
                     BoundRelation {
                         // A restricted relation is one as a whole.

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::*;
@@ -1494,6 +1494,8 @@ impl WindowFrameBoundSpec {
 pub struct QueryBindings {
     /// Direct dependencies, recorded before simplification and column pruning.
     pub functions: BTreeMap<String, crate::exec::udf::UdfCall>,
+    /// Native functions referenced inside expanded ordinary views (kept distinct from direct calls).
+    pub expanded_functions: BTreeSet<crate::exec::udf::FunctionId>,
     pub tables: BTreeMap<TableId, ViewTableBinding>,
     pub views: BTreeMap<String, ViewId>,
     pub materialized: bool,
@@ -1524,13 +1526,38 @@ impl QueryBindings {
         ids.sort_unstable();
         ids
     }
+
+    /// Sorted, unique IDs of native functions referenced directly by this query or view.
+    #[doc(hidden)]
+    pub fn direct_function_ids(&self) -> Vec<crate::exec::udf::FunctionId> {
+        let mut ids: Vec<_> = self.functions.values().map(|f| f.0.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    /// Sorted, unique IDs of all native functions referenced directly or through expanded views.
+    #[doc(hidden)]
+    pub fn all_function_ids(&self) -> Vec<crate::exec::udf::FunctionId> {
+        let mut ids: Vec<_> = self
+            .functions
+            .values()
+            .map(|f| f.0.id)
+            .chain(self.expanded_functions.iter().copied())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
 }
 
 /// What the binder has to know about a view reference that it expanded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ExpandedView {
     pub id: ViewId,
     /// See [`is_plain_select`].
     pub plain: bool,
+    /// All native functions referenced directly or transitively by this expanded view.
+    pub functions: Vec<crate::exec::udf::FunctionId>,
 }

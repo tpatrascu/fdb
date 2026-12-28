@@ -50,14 +50,35 @@ impl RelationCatalog for SessionCatalog<'_> {
         &self,
         name: &str,
     ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
-        if self.caller.is_some() {
+        use crate::udf::{UdfCallable, WorkerKey};
+        let snapshot = self.db.function_snapshot();
+        let Some(def) = snapshot.get_by_name(name) else {
             return Ok(None);
+        };
+        let key = match self.caller {
+            Some(caller) => {
+                // Check EXECUTE before enablement or argument validation so hidden and
+                // nonexistent functions produce the exact same error (NU-16, NU-28).
+                if !caller.can_execute(def.id) {
+                    return Ok(None);
+                }
+                let stamp = caller.stamp();
+                WorkerKey::for_call(self.db, def.id, Some(stamp), Some(stamp))
+            }
+            None => WorkerKey::host(self.db, def.id),
+        };
+        if !self.db.udf_runtime().is_enabled() {
+            return Err(Error::UdfUnavailable {
+                reason: crate::error::UdfUnavailableReason::Disabled,
+            });
         }
-        self.db.lookup_udf(name)
+        Ok(Some(
+            UdfCallable::new(self.db.udf_runtime().clone(), key, def.clone()).into_resolved(),
+        ))
     }
 
     fn ordinary_views(&self) -> Option<&dyn OrdinaryViews> {
-        Some(self.db)
+        Some(self)
     }
     fn registered_view(&self, id: ViewId) -> Option<u64> {
         self.db.registered_view(id)

@@ -88,7 +88,7 @@ impl Fixture {
 
 fn state(db: &Database) -> String {
     let mut lines = db.list_users().unwrap();
-    for g in db.list_grants(None, None).unwrap() {
+    for g in db.list_grants(None, None, None).unwrap() {
         lines.push(format!(
             "{} {} {} {:?} {:?}{}",
             g.user,
@@ -304,7 +304,7 @@ fn an_unsynced_change_is_not_put_into_effect() {
     assert_eq!(fx.db.rights().version(), version);
     assert_eq!(fx.db.rights().user_id("two"), Some(2));
     assert!(fx.db.change_rights(&["CREATE USER four"]).is_err());
-    assert!(fx.db.list_grants(None, None).is_err());
+    assert!(fx.db.list_grants(None, None, None).is_err());
     let fx = fx.reopen();
     assert_ne!(fx.state(), before);
     fx.change(&["CREATE USER four"]);
@@ -461,7 +461,7 @@ fn unreadable_pages_leave_no_rights_and_no_changes() {
         dir,
     };
     assert!(fx.db.list_users().is_err());
-    assert!(fx.db.list_grants(None, None).is_err());
+    assert!(fx.db.list_grants(None, None, None).is_err());
     assert!(fx.db.change_rights(&["CREATE USER one"]).is_err());
     // The rest works, also what removes rights.
     fx.sql("INSERT INTO t VALUES (1, 'x')");
@@ -1050,4 +1050,231 @@ fn a_revoked_reader_holds_no_changes() {
     }
     drop((one, two, view));
     fx.close();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn n6_udf_config() -> crate::DbConfig {
+    let mut cfg = crate::DbConfig {
+        page_size: 8192,
+        ..Default::default()
+    };
+    cfg.udf.enabled = true;
+    cfg.udf.workers = 1;
+    let exe = std::env::current_exe().unwrap();
+    let worker = exe
+        .ancestors()
+        .skip(1)
+        .map(|d| d.join("fdb-udf-worker"))
+        .find(|p| p.is_file())
+        .expect("missing fdb-udf-worker binary beside test executable");
+    cfg.udf.launcher = Some(Arc::new(crate::udf::Launcher {
+        executable: Some(worker),
+    }));
+    cfg
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn n6_c_fixture() -> &'static [u8] {
+    static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BYTES.get_or_init(|| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let out = std::env::temp_dir().join(format!("fdb_rights_udf_fix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        let status = std::process::Command::new("sh")
+            .arg(root.join("crates/fdb-udf/fixtures/build.sh"))
+            .arg(&out)
+            .arg("x86-64")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let bytes = std::fs::read(out.join("c.so")).unwrap();
+        let _ = std::fs::remove_dir_all(&out);
+        bytes
+    })
+}
+
+/// Crash/reopen at each publication step of GRANT/REVOKE EXECUTE ON FUNCTION leaves all or none.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn function_execute_grant_crash_at_every_publication_step() {
+    use crate::udf::FunctionSpec;
+    for (hook, durable) in [("prepare", false), ("publish", true)] {
+        let dir =
+            std::env::temp_dir().join(format!("fdb_rights_fn_crash_{hook}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, n6_udf_config()).unwrap());
+        let mut spec = FunctionSpec::new("positive", vec![DataType::Int64], DataType::Int64);
+        spec.immutable = true;
+        db.create_function(&spec, n6_c_fixture()).unwrap();
+        db.change_rights(&["CREATE USER one", "CREATE USER two"])
+            .unwrap();
+
+        let before = state(&db);
+        let copy = dir.with_extension("copy");
+        let _ = std::fs::remove_dir_all(&copy);
+        let version_before = db.rights().version();
+        let seen = Arc::new(Mutex::new(0u64));
+        let crash = {
+            let (from, to) = (dir.clone(), copy.clone());
+            let (db, seen) = (Arc::downgrade(&db), Arc::clone(&seen));
+            move || {
+                crash_copy(&from, &to);
+                *seen.lock().unwrap() = db.upgrade().unwrap().rights().version();
+            }
+        };
+        match hook {
+            "prepare" => {
+                *db.test_after_view_prepare_hook.lock().unwrap() = Some(Box::new(crash));
+            }
+            _ => {
+                *db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |_| crash()));
+            }
+        }
+        db.change_rights(&[
+            "GRANT EXECUTE ON FUNCTION positive TO one",
+            "GRANT EXECUTE ON FUNCTION positive TO two",
+        ])
+        .unwrap();
+        let after = state(&db);
+        assert_ne!(before, after);
+        assert!(after.contains("one EXECUTE positive None None"));
+        assert!(after.contains("two EXECUTE positive None None"));
+        assert_eq!(*seen.lock().unwrap(), version_before, "{hook}");
+
+        let crashed = Database::open(&copy, n6_udf_config()).unwrap();
+        let expected = if durable { &after } else { &before };
+        assert_eq!(state(&crashed), *expected, "{hook}");
+        drop(crashed);
+        let _ = std::fs::remove_dir_all(&copy);
+
+        // Also test REVOKE EXECUTE crash at the same hook.
+        let copy2 = dir.with_extension("copy2");
+        let _ = std::fs::remove_dir_all(&copy2);
+        let crash2 = {
+            let (from, to) = (dir.clone(), copy2.clone());
+            move || crash_copy(&from, &to)
+        };
+        match hook {
+            "prepare" => {
+                *db.test_after_view_prepare_hook.lock().unwrap() = Some(Box::new(crash2));
+            }
+            _ => {
+                *db.test_before_publish_hook.lock().unwrap() = Some(Box::new(move |_| crash2()));
+            }
+        }
+        db.change_rights(&["REVOKE EXECUTE ON FUNCTION positive FROM one"])
+            .unwrap();
+        let after_revoke = state(&db);
+        assert!(!after_revoke.contains("one EXECUTE positive"));
+        assert!(after_revoke.contains("two EXECUTE positive"));
+        let crashed2 = Database::open(&copy2, n6_udf_config()).unwrap();
+        let expected2 = if durable { &after_revoke } else { &after };
+        assert_eq!(state(&crashed2), *expected2, "revoke {hook}");
+        drop((crashed2, db));
+        let _ = std::fs::remove_dir_all(&copy2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Concurrent GRANT EXECUTE ON FUNCTION racing with DROP FUNCTION must leave zero dangling grants.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn a_function_grant_that_races_with_a_drop_leaves_no_right() {
+    use crate::udf::FunctionSpec;
+    let dir = std::env::temp_dir().join(format!("fdb_rights_fn_race_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, n6_udf_config()).unwrap());
+    db.change_rights(&["CREATE USER one"]).unwrap();
+    for round in 0..30 {
+        let mut spec = FunctionSpec::new("raced_fn", vec![DataType::Int64], DataType::Int64);
+        spec.export = Some("positive".into());
+        spec.immutable = true;
+        db.create_function(&spec, n6_c_fixture()).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let granted = scope.spawn(|| {
+                start.wait();
+                db.change_rights(&["GRANT EXECUTE ON FUNCTION raced_fn TO one"])
+            });
+            start.wait();
+            db.drop_function("raced_fn").unwrap();
+            if let Err(err) = granted.join().unwrap() {
+                assert!(matches!(err, Error::SqlPlan(_)), "round {round}: {err}");
+            }
+        });
+        assert!(
+            db.list_grants(None, None, None).unwrap().is_empty(),
+            "round {round}: leftover grant in memory"
+        );
+        assert_eq!(db.rights().len(), 0, "round {round}");
+    }
+    drop(db);
+    let reopened = Database::open(&dir, n6_udf_config()).unwrap();
+    assert!(reopened.list_grants(None, None, None).unwrap().is_empty());
+    drop(reopened);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Damaged function grant rows grant nothing and dropped function grants are cleaned up on open.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn damaged_and_leftover_function_grants_are_safe_on_open() {
+    use crate::udf::FunctionSpec;
+    let dir = std::env::temp_dir().join(format!("fdb_rights_fn_dmg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, n6_udf_config()).unwrap());
+    let mut spec = FunctionSpec::new("positive", vec![DataType::Int64], DataType::Int64);
+    spec.immutable = true;
+    db.create_function(&spec, n6_c_fixture()).unwrap();
+    db.change_rights(&[
+        "CREATE USER one",
+        "GRANT EXECUTE ON FUNCTION positive TO one",
+    ])
+    .unwrap();
+    // Corrupt the stored function grant row to carry a column list (invalid for functions).
+    let txn = db.begin_txn();
+    let row_ids = txn.system_row_ids(RIGHTS).unwrap();
+    let (row_id, mut row) = row_ids
+        .into_iter()
+        .find_map(|id| {
+            let r = txn.get_system(RIGHTS, id).unwrap()?;
+            (r.values[0] == int(2) && r.values[3] == int(2)).then_some((id, r.values))
+        })
+        .unwrap();
+    drop(txn);
+    row[6] = Value::VarBytes(vec![0, 0, 0, 0]);
+    let mut txn = db.begin_txn();
+    assert!(txn.delete_system(RIGHTS, row_id).unwrap());
+    txn.insert_system(RIGHTS, row).unwrap();
+    // Also insert a leftover grant for a nonexistent function ID 9999.
+    txn.insert_system(
+        RIGHTS,
+        vec![
+            int(2),
+            int(1),
+            Value::Null,
+            int(2),
+            int(9999),
+            int(6),
+            Value::Null,
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    txn.commit().unwrap();
+    drop(db);
+
+    let db = Arc::new(Database::open(&dir, n6_udf_config()).unwrap());
+    let mut one = SqlSession::new(Arc::clone(&db));
+    one.set_user(Some("one")).unwrap();
+    // Damaged grant grants nothing; function is hidden.
+    assert!(matches!(
+        one.execute("SELECT positive(1)"),
+        Err(Error::SqlPlan(_))
+    ));
+    // Leftover grant to function 9999 was removed on open.
+    assert!(!state(&db).contains("9999"));
+    assert!(state(&db).contains("!the stored right is damaged"));
+    drop((one, db));
+    let _ = std::fs::remove_dir_all(&dir);
 }

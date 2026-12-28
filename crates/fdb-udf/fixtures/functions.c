@@ -55,3 +55,27 @@ int64_t bad_offsets(const struct fdb_batch *b) {
     out[1] = (uint32_t)b->capacity + 1;
     return FDB_OK;
 }
+
+/* Stateful previous-value fixture for worker isolation tests (M3). */
+int64_t prev_value(const struct fdb_batch *b) {
+    static int64_t last = 0;
+    const int64_t *in = b->args[0];
+    int64_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) {
+        out[i] = last;
+        last = in[i];
+    }
+    return FDB_OK;
+}
+
+/* Fails if x == forbidden, otherwise returns x (used by M3/M4 tests). */
+int64_t reject_eq(const struct fdb_batch *b) {
+    const int64_t *x = b->args[0];
+    const int64_t *forbidden = b->args[1];
+    int64_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) {
+        if (x[i] == forbidden[i]) return (int64_t)i;
+        out[i] = x[i];
+    }
+    return FDB_OK;
+}

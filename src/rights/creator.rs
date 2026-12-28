@@ -9,10 +9,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{Access, Action, Caller, Right, Rights, RightsStamp, WriteAccess};
+use super::{Access, Action, Caller, Right, RightTarget, Rights, RightsStamp, WriteAccess};
 use crate::db::Database;
 use crate::dbsp::view::MaterializedView;
 use crate::error::{Error, Result};
+use crate::exec::udf::FunctionId;
 use crate::exec::xxh3::xxh3_64;
 use crate::ingest::RelationId;
 use crate::page::meta::{ViewCreator, ViewTableBinding};
@@ -85,6 +86,14 @@ impl Creator {
     pub(crate) fn write(&self, db: &Database, name: &str) -> Result<WriteAccess> {
         self.caller().write(db, name)
     }
+
+    pub(crate) fn can_execute(&self, function: FunctionId) -> bool {
+        self.rights.can_execute(self.user, function)
+    }
+
+    pub(crate) fn stamp(&self) -> RightsStamp {
+        self.caller().stamp()
+    }
 }
 
 /// The error of every use of a view whose creator lost a right that it needs.
@@ -96,31 +105,45 @@ pub(crate) fn rights_changed(view: &str) -> Error {
 /// could name what the creator must not know anymore.
 pub(crate) fn unbound(view: &str, error: Error) -> Error {
     match error {
-        // Not a statement about the definition.
-        Error::Io(_) | Error::MemoryLimitExceeded { .. } | Error::Cancelled => error,
+        // Not a statement about the definition or its creator's rights.
+        Error::Io(_)
+        | Error::MemoryLimitExceeded { .. }
+        | Error::Cancelled
+        | Error::UdfUnavailable { .. } => error,
         _ => rights_changed(view),
     }
 }
 
-/// The relations that a materialized view names.
-pub(crate) struct ViewSources(BTreeSet<RelationId>);
+/// The relations and native functions that a view names directly.
+pub(crate) struct ViewSources {
+    relations: BTreeSet<RelationId>,
+    functions: BTreeSet<FunctionId>,
+}
 
 impl ViewSources {
-    pub(crate) fn new(tables: &[ViewTableBinding], views: &[ViewId]) -> Self {
-        Self::of(tables.iter().map(|table| &table.table_id), views)
+    pub(crate) fn new(
+        tables: &[ViewTableBinding],
+        views: &[ViewId],
+        functions: &[FunctionId],
+    ) -> Self {
+        Self::of(tables.iter().map(|table| &table.table_id), views, functions)
     }
 
     pub(crate) fn of<'a>(
         tables: impl IntoIterator<Item = &'a TableId>,
         views: impl IntoIterator<Item = &'a ViewId>,
+        functions: impl IntoIterator<Item = &'a FunctionId>,
     ) -> Self {
         let tables = tables.into_iter().map(|id| RelationId::Table(*id));
         let views = views.into_iter().map(|id| RelationId::View(*id));
-        Self(tables.chain(views).collect())
+        Self {
+            relations: tables.chain(views).collect(),
+            functions: functions.into_iter().copied().collect(),
+        }
     }
 
     pub(crate) fn views(&self) -> impl Iterator<Item = RelationId> {
-        let views = self.0.iter().copied();
+        let views = self.relations.iter().copied();
         views.filter(|id| matches!(id, RelationId::View(_)))
     }
 }
@@ -128,10 +151,12 @@ impl ViewSources {
 impl Rights {
     /// The stored entry for a view over `sources` that `user` creates with these rights.
     ///
-    /// The hash covers the columns and the texts of the conditions that apply to each source. It does
-    /// not cover why the user has the right: a source that it created counts like one that it may
-    /// read without limits. So the views of two users with equal hashes have the same contents if
-    /// both read all sources, see [`Self::reads_like`].
+    /// The hash covers the columns and the texts of the conditions that apply to each source
+    /// relation, plus the effective `EXECUTE` grant for each native function that the view uses.
+    /// Unrelated relation or function grants are excluded. It does not cover why the user has the
+    /// right: a source that it created counts like one that it may read without limits. So the
+    /// views of two users with equal hashes have the same contents if both read all sources and
+    /// execute all functions, see [`Self::reads_like`].
     ///
     /// **If it is computed differently, the next open drops all materialized views of users.**
     pub(crate) fn view_creator(
@@ -141,7 +166,7 @@ impl Rights {
         sources: &ViewSources,
     ) -> ViewCreator {
         let mut bytes = Vec::new();
-        for &relation in &sources.0 {
+        for &relation in &sources.relations {
             let (kind, id) = match relation {
                 RelationId::Table(id) => (0, id.0),
                 RelationId::View(id) => (1, id.0),
@@ -173,14 +198,19 @@ impl Rights {
                 bytes.extend(text.as_bytes());
             }
         }
+        for &function_id in &sources.functions {
+            bytes.push(2);
+            bytes.extend(function_id.0.to_le_bytes());
+            bytes.push(u8::from(self.can_execute(user, function_id)));
+        }
         ViewCreator {
             user,
             rights_hash: xxh3_64(&bytes),
         }
     }
 
-    /// Whether `user` reads all `sources` of a view, and of each the same columns and rows as
-    /// `creator` did when it created the view.
+    /// Whether `user` reads all `sources` of a view (and can execute every function it calls),
+    /// with the same columns and rows as `creator` did when it created the view.
     pub(crate) fn reads_like(
         &self,
         db: &Database,
@@ -196,7 +226,8 @@ impl Rights {
             )
         };
         self.users.contains_key(&user)
-            && sources.0.iter().all(reads)
+            && sources.relations.iter().all(reads)
+            && sources.functions.iter().all(|&f| self.can_execute(user, f))
             && self.view_creator(db, user, sources).rights_hash == creator.rights_hash
     }
 
@@ -207,7 +238,7 @@ impl Rights {
 
     /// `action` is one of those for the database.
     pub(crate) fn creates(&self, user: UserId, action: Action) -> bool {
-        let right = self.rights.get(&(user, None, action));
+        let right = self.rights.get(&(user, RightTarget::Database, action));
         self.users.contains_key(&user) && right.is_some_and(|right| right.problem.is_none())
     }
 }
@@ -246,7 +277,11 @@ impl Caller<'_> {
         view: &MaterializedView,
     ) -> Result<SameReads> {
         let id = view.view_id();
-        let sources = ViewSources::new(view.table_bindings(), view.source_view_ids());
+        let sources = ViewSources::new(
+            view.table_bindings(),
+            view.source_view_ids(),
+            view.function_ids(),
+        );
         let creator = db.view_creator(id);
         if let Some(creator) = creator
             && (self.rights).reads_like(db, self.user, &sources, &creator)
@@ -398,6 +433,92 @@ mod tests {
             assert!(matches!(create("late"), Err(Error::RightsChanged(_))));
         }
         assert!(!db.table_exists("late"));
+        drop((host, db));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn view_creator_hash_covers_used_function_execute_grants_and_excludes_unrelated() {
+        let dir = std::env::temp_dir().join(format!("fdb_creator_fn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, crate::DbConfig::default()).unwrap());
+        let mut host = SqlSession::new(Arc::clone(&db));
+        host.execute_batch(
+            "CREATE TABLE t (a BIGINT PRIMARY KEY); \
+             CREATE USER alice; \
+             CREATE USER bob; \
+             GRANT SELECT ON t TO alice; \
+             GRANT SELECT ON t TO bob;",
+        )
+        .unwrap();
+        let t_id = db.table_id("t").unwrap();
+        let f_used = FunctionId(10);
+        let f_other = FunctionId(11);
+        let sources = ViewSources::of([&t_id], [], [&f_used]);
+
+        let mut rights = Rights::clone(&db.rights().current());
+        let alice = rights.user("alice").unwrap();
+        let bob = rights.user("bob").unwrap();
+
+        let no_exec = rights.view_creator(&db, alice, &sources);
+        assert!(!rights.reads_like(&db, alice, &sources, &no_exec));
+
+        // Granting EXECUTE on an unrelated function must not change the hash.
+        rights.rights.insert(
+            (alice, RightTarget::Function(f_other), Action::Execute),
+            Arc::new(Right {
+                columns: None,
+                condition: None,
+                problem: None,
+            }),
+        );
+        let with_other = rights.view_creator(&db, alice, &sources);
+        assert_eq!(with_other.rights_hash, no_exec.rights_hash);
+
+        // Granting EXECUTE on the used function changes the hash and enables reads_like.
+        rights.rights.insert(
+            (alice, RightTarget::Function(f_used), Action::Execute),
+            Arc::new(Right {
+                columns: None,
+                condition: None,
+                problem: None,
+            }),
+        );
+        let with_used = rights.view_creator(&db, alice, &sources);
+        assert_ne!(with_used.rights_hash, no_exec.rights_hash);
+        assert!(rights.reads_like(&db, alice, &sources, &with_used));
+        assert!(!rights.reads_like(&db, bob, &sources, &with_used));
+
+        // Bob with the same SELECT + EXECUTE on f_used reads like Alice, even without f_other.
+        rights.rights.insert(
+            (bob, RightTarget::Function(f_used), Action::Execute),
+            Arc::new(Right {
+                columns: None,
+                condition: None,
+                problem: None,
+            }),
+        );
+        assert!(rights.reads_like(&db, bob, &sources, &with_used));
+
+        // Revoking EXECUTE on f_other from Alice does not change Alice's hash.
+        rights
+            .rights
+            .remove(&(alice, RightTarget::Function(f_other), Action::Execute));
+        assert_eq!(
+            rights.view_creator(&db, alice, &sources).rights_hash,
+            with_used.rights_hash
+        );
+
+        // Revoking EXECUTE on f_used from Alice changes Alice's hash and fails reads_like.
+        rights
+            .rights
+            .remove(&(alice, RightTarget::Function(f_used), Action::Execute));
+        assert_ne!(
+            rights.view_creator(&db, alice, &sources).rights_hash,
+            with_used.rights_hash
+        );
+        assert!(!rights.reads_like(&db, alice, &sources, &with_used));
+
         drop((host, db));
         std::fs::remove_dir_all(dir).unwrap();
     }

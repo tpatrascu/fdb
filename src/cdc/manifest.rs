@@ -1391,6 +1391,7 @@ mod tests {
                 schema_version: 1,
                 visible_columns: 1,
             }],
+            function_ids: vec![],
         };
         let mut definition = Vec::new();
         entry.encode(&mut definition);

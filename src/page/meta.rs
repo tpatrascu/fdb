@@ -2,6 +2,7 @@
 
 use crate::cdc::{CdcCaptureMode, CdcConfig};
 use crate::error::{Error, Result};
+use crate::exec::udf::FunctionId;
 use crate::ingest::subscription::{MIN_ENCODED_SUBSCRIPTION_LEN, SubscriptionEntry};
 use crate::page::{
     PAGE_HEADER_SIZE, PageHeader, PageType, stamp_page_checksum, verify_page_checksum,
@@ -42,9 +43,9 @@ const MIN_ENCODED_INDEX_ENTRY_LEN: usize = 16 + 4;
 
 /// Smallest on-disk size of one encoded `ViewCatalogEntry`: `view_id` (u32) + empty `name` and
 /// `sql_definition` (their u32 length prefixes) + `refresh_mode` (u8) + `source_table_ids` u32
-/// count + `created_at_commit_ts` (u64) + the u32 counts of `output_names`, `source_view_ids`
-/// and `table_bindings`.
-const MIN_ENCODED_VIEW_ENTRY_LEN: usize = 4 + 4 + 4 + 1 + 4 + 8 + 4 + 4 + 4;
+/// count + `created_at_commit_ts` (u64) + the u32 counts of `output_names`, `source_view_ids`,
+/// `table_bindings` and `function_ids`.
+const MIN_ENCODED_VIEW_ENTRY_LEN: usize = 4 + 4 + 4 + 1 + 4 + 8 + 4 + 4 + 4 + 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaPageData {
@@ -334,6 +335,8 @@ pub struct ViewCatalogEntry {
     pub source_view_ids: Vec<ViewId>,
     /// Tables the query names directly, ascending by table and unique.
     pub table_bindings: Vec<ViewTableBinding>,
+    /// Native scalar functions the query names directly, ascending and unique.
+    pub function_ids: Vec<FunctionId>,
 }
 
 /// Read a `u32` count of items that each take at least `min_len` bytes, rejecting one the rest
@@ -358,7 +361,12 @@ pub(crate) fn check_ascending<T: Ord>(items: &[T], what: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_view_dependencies(out: &mut Vec<u8>, views: &[ViewId], tables: &[ViewTableBinding]) {
+fn encode_view_dependencies(
+    out: &mut Vec<u8>,
+    views: &[ViewId],
+    tables: &[ViewTableBinding],
+    functions: &[FunctionId],
+) {
     out.extend_from_slice(&(views.len() as u32).to_le_bytes());
     for vid in views {
         out.extend_from_slice(&vid.0.to_le_bytes());
@@ -369,9 +377,15 @@ fn encode_view_dependencies(out: &mut Vec<u8>, views: &[ViewId], tables: &[ViewT
         out.extend_from_slice(&b.schema_version.to_le_bytes());
         out.extend_from_slice(&b.visible_columns.to_le_bytes());
     }
+    out.extend_from_slice(&(functions.len() as u32).to_le_bytes());
+    for fid in functions {
+        out.extend_from_slice(&fid.0.to_le_bytes());
+    }
 }
 
-fn decode_view_dependencies(input: &mut &[u8]) -> Result<(Vec<ViewId>, Vec<ViewTableBinding>)> {
+fn decode_view_dependencies(
+    input: &mut &[u8],
+) -> Result<(Vec<ViewId>, Vec<ViewTableBinding>, Vec<FunctionId>)> {
     let count = read_bounded_count(input, 4, "view source_view_ids")?;
     let mut source_view_ids = Vec::with_capacity(count);
     for _ in 0..count {
@@ -395,7 +409,19 @@ fn decode_view_dependencies(input: &mut &[u8]) -> Result<(Vec<ViewId>, Vec<ViewT
             "view table_bindings are not ascending and unique".into(),
         ));
     }
-    Ok((source_view_ids, table_bindings))
+    let count = read_bounded_count(input, 8, "view function_ids")?;
+    let mut function_ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let raw = read_u64(input)?;
+        if raw == 0 || raw > crate::udf::MAX_FUNCTION_ID {
+            return Err(Error::InvalidSchema(format!(
+                "invalid view function ID {raw}"
+            )));
+        }
+        function_ids.push(FunctionId(raw));
+    }
+    check_ascending(&function_ids, "view function_ids")?;
+    Ok((source_view_ids, table_bindings, function_ids))
 }
 
 impl ViewCatalogEntry {
@@ -413,7 +439,12 @@ impl ViewCatalogEntry {
         for name in &self.output_names {
             encode_str(name, out);
         }
-        encode_view_dependencies(out, &self.source_view_ids, &self.table_bindings);
+        encode_view_dependencies(
+            out,
+            &self.source_view_ids,
+            &self.table_bindings,
+            &self.function_ids,
+        );
     }
 
     pub fn decode(input: &mut &[u8]) -> Result<Self> {
@@ -433,7 +464,7 @@ impl ViewCatalogEntry {
         for _ in 0..count {
             output_names.push(decode_str(input)?);
         }
-        let (source_view_ids, table_bindings) = decode_view_dependencies(input)?;
+        let (source_view_ids, table_bindings, function_ids) = decode_view_dependencies(input)?;
         Ok(Self {
             view_id,
             name,
@@ -444,6 +475,7 @@ impl ViewCatalogEntry {
             output_names,
             source_view_ids,
             table_bindings,
+            function_ids,
         })
     }
 }
@@ -586,6 +618,8 @@ pub struct OrdinaryViewEntry {
     pub columns: Vec<ColumnMeta>,
     pub source_view_ids: Vec<ViewId>,
     pub table_bindings: Vec<ViewTableBinding>,
+    /// Native scalar functions the query names directly, ascending and unique.
+    pub function_ids: Vec<FunctionId>,
     pub check_option: ViewCheckOption,
     /// At most one per event, with distinct names.
     pub triggers: Vec<ViewTrigger>,
@@ -604,7 +638,12 @@ impl OrdinaryViewEntry {
             col.data_type.encode(out);
             out.push(u8::from(col.nullable));
         }
-        encode_view_dependencies(out, &self.source_view_ids, &self.table_bindings);
+        encode_view_dependencies(
+            out,
+            &self.source_view_ids,
+            &self.table_bindings,
+            &self.function_ids,
+        );
         out.push(self.check_option as u8);
         out.extend_from_slice(&(self.triggers.len() as u32).to_le_bytes());
         for trigger in &self.triggers {
@@ -637,7 +676,7 @@ impl OrdinaryViewEntry {
             };
             columns.push(ColumnMeta::new(column, ty, nullable));
         }
-        let (source_view_ids, table_bindings) = decode_view_dependencies(input)?;
+        let (source_view_ids, table_bindings, function_ids) = decode_view_dependencies(input)?;
         let check_option = match read_u8(input)? {
             0 => ViewCheckOption::None,
             1 => ViewCheckOption::Local,
@@ -669,6 +708,7 @@ impl OrdinaryViewEntry {
             columns,
             source_view_ids,
             table_bindings,
+            function_ids,
             check_option,
             triggers,
             creator,
@@ -1123,9 +1163,9 @@ impl CatalogData {
             }
             view_creators.insert(id, ViewCreator { user, rights_hash });
         }
-        // ID, two string lengths, the column and dependency counts, the check option, the trigger
-        // count and the creator.
-        const MIN_ORDINARY_VIEW_BYTES: usize = 8 * 4 + 1;
+        // ID, two string lengths, the column and three dependency counts, the check option, the
+        // trigger count and the creator.
+        const MIN_ORDINARY_VIEW_BYTES: usize = 9 * 4 + 1;
         let count = read_u32(&mut slice)? as usize;
         if count > slice.len() / MIN_ORDINARY_VIEW_BYTES {
             return Err(too_many(
@@ -1444,6 +1484,7 @@ mod tests {
             columns: vec![ColumnMeta::new("n", DataType::Int32, false)],
             source_view_ids: vec![],
             table_bindings: vec![],
+            function_ids: vec![],
             check_option: ViewCheckOption::None,
             triggers: vec![],
             creator: None,
@@ -1506,6 +1547,7 @@ mod tests {
             columns: vec![ColumnMeta::new("n", DataType::Int32, true)],
             source_view_ids: sources,
             table_bindings: vec![],
+            function_ids: vec![],
             check_option: ViewCheckOption::None,
             triggers: vec![],
             creator: None,
@@ -1526,19 +1568,19 @@ mod tests {
         }
 
         // Damage one record's counts and its nullability tag. The record ends with the
-        // nullability byte, two empty dependency lists, the check option, no triggers
+        // nullability byte, three empty dependency lists, the check option, no triggers
         // and no creator.
         let mut record = Vec::new();
         cat.ordinary_views[0].encode(&mut record);
         let end = record.len();
-        let columns = end - 4 - 5 - 8 - 1 - 1 - (4 + 1) - 4;
+        let columns = end - 4 - 5 - 12 - 1 - 1 - (4 + 1) - 4;
         assert_eq!(record[columns..columns + 4], 1u32.to_le_bytes());
-        for at in [columns, end - 17, end - 13, end - 8] {
+        for at in [columns, end - 21, end - 17, end - 13, end - 8] {
             let mut bad = record.clone();
             bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
             assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
         }
-        for (at, tag) in [(end - 18, 2), (end - 9, 3)] {
+        for (at, tag) in [(end - 22, 2), (end - 9, 3)] {
             let mut bad = record.clone();
             bad[at] = tag;
             assert!(OrdinaryViewEntry::decode(&mut bad.as_slice()).is_err());
@@ -1574,6 +1616,7 @@ mod tests {
             columns: vec![ColumnMeta::new("n", DataType::Int32, true)],
             source_view_ids: vec![],
             table_bindings: vec![],
+            function_ids: vec![],
             check_option: ViewCheckOption::None,
             triggers: vec![
                 trigger("a", TriggerEvent::Insert, Some("NEW.n > 0")),
@@ -1729,6 +1772,7 @@ mod tests {
                 schema_version: 3,
                 visible_columns: 2,
             }],
+            function_ids: vec![FunctionId(1), FunctionId(7)],
         }
     }
 
@@ -1784,6 +1828,19 @@ mod tests {
         entry.encode(&mut bytes);
         let err = ViewCatalogEntry::decode(&mut bytes.as_slice()).unwrap_err();
         assert!(err.to_string().contains("source_table_ids"), "{err}");
+
+        for bad_funcs in [
+            vec![FunctionId(0)],
+            vec![FunctionId(crate::udf::MAX_FUNCTION_ID + 1)],
+            vec![FunctionId(3), FunctionId(3)],
+            vec![FunctionId(5), FunctionId(2)],
+        ] {
+            let mut entry = view_entry(3, ViewRefreshMode::Sync);
+            entry.function_ids = bad_funcs;
+            let mut bytes = Vec::new();
+            entry.encode(&mut bytes);
+            assert!(ViewCatalogEntry::decode(&mut bytes.as_slice()).is_err());
+        }
 
         // Every truncation of a valid entry is an error, never a panic or a short entry.
         let mut bytes = Vec::new();

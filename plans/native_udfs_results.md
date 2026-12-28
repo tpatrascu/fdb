@@ -448,3 +448,86 @@ six samples in each process, leaving 15 samples per variant on an idle machine.
 These integrated evaluator measurements are provisional; formal M5 acceptance
 (and the 10 µs polling bound) remains open until N9. ARM64 execution remains
 unverified on this Linux x86-64 host.
+
+## N6 — EXECUTE, ordinary views, worker isolation and M3
+
+N6 implemented `EXECUTE ON FUNCTION` rights, user function visibility and
+filtered `SHOW FUNCTIONS`, native functions in ordinary views (including nested
+views, view DML, and Z-set ingest), persisted sorted unique direct `function_ids`
+on `OrdinaryViewEntry` and `ViewCatalogEntry`, creator rights hashing (`ViewSources`
+/ `view_creator`), per-user pooled worker invalidation, and UP-11 error masking.
+
+- **Rights model & SQL (`src/rights/`, `src/sql/statement/rights.rs`):**
+  Introduced `Action::Execute` and `RightTarget { Database, Relation(RelationId), Function(FunctionId) }`
+  so function grants are keyed by stable `FunctionId` in their own namespace
+  without turning functions into ingest relations. Extended the `fdb_rights`
+  V1 codec (`relation_kind = 2`), `SHOW GRANTS` / `SHOW GRANTS ON FUNCTION <name>`,
+  `GRANT/REVOKE EXECUTE ON FUNCTION <name>`, user drop cleanup, function drop
+  cleanup (`remove_rights_to_dropped`), and parser rejections for column lists,
+  `WHERE` conditions, `ALL ON FUNCTION`, mixed actions, and unsupported object
+  kinds. Preserved UP-20 bind/durable-write/publish/revoke order.
+- **Session lookup, ordinary views & NU-24 (`src/sql/statement/catalog.rs`,
+  `src/sql/statement/ordinary.rs`, `src/sql/statement/view_dml.rs`, `src/ingest/view.rs`):**
+  Enabled `SHOW FUNCTIONS` for users (filtered by `EXECUTE`, both enabled and
+  disabled) and `SessionCatalog::lookup_udf` checking `EXECUTE` before enablement
+  or argument validation so hidden and nonexistent names remain indistinguishable.
+  Enabled `IMMUTABLE` native UDFs in ordinary views while enforcing NU-24 before
+  lowering/optimization (rejecting volatile functions including dead branches and
+  unused CTEs) and keeping database materialized views gated until N8. Bound
+  ordinary views with creator `EXECUTE` rights and `invoker` propagation across
+  nested views, view DML (`WITH CHECK OPTION`), and Z-set ingest; verified
+  `Database::open` with `udf.enabled = false` validates stored ordinary views via
+  `MetadataOnlyUdf` without launching workers or threads. Refused `DROP FUNCTION`
+  while referenced by any ordinary view, stored materialized view, or live
+  in-memory view.
+- **Creator rights hash & worker invalidation (`src/rights/creator.rs`,
+  `src/udf/pool.rs`, `src/rights/errors.rs`):** Extended `ViewSources` and
+  `Rights::view_creator` / `reads_like` with direct view function `EXECUTE`
+  grants while excluding unrelated grants. Partitioned pooled workers by
+  `WorkerKey { effective, invoker, rights_generation }` and added per-user
+  `UdfRuntime::invalidate_user_rights` so host workers stay untouched by user
+  rights changes while affected users, recreated users, revoked grants, and
+  distinct callers of one creator's ordinary view never share worker state.
+  Masked `UdfFailed` as `Error::Withheld` for users (preserving exact host
+  diagnostics in `last_original_error()` without worker text) while keeping
+  `UdfUnavailable { Disabled }` for authorized direct and ordinary-view calls.
+
+### Checks for M3
+
+- Added C fixtures `prev_value` (stateful previous-value) and `reject_eq`
+  (fails on a specific forbidden value) in
+  [`crates/fdb-udf/fixtures/functions.c`](../crates/fdb-udf/fixtures/functions.c).
+- Extended [`tests/permission_comparison_tests.rs`](../tests/permission_comparison_tests.rs)
+  with `reject_eq` failing only for hidden `SECRETS`, hidden `secret_fn` on the
+  copy database, and `SHOW FUNCTIONS`, comparing optimized and unoptimized
+  queries, views, writes, and Z-sets across joins, subqueries, nested views,
+  `HAVING`, DML, and long predicate chains:
+  - `a_user_cannot_tell_a_database_from_one_with_other_hidden_data`: seeds 1–12
+    (3,000 statements, 421 views, 750 followed changes, 184 hidden changes).
+  - `a_user_cannot_tell_them_apart_with_writes_either`: seeds 1–20 (2,000 write
+    pairs, 281 hidden changes).
+  - `a_user_cannot_tell_them_apart_with_deltas_either`: seeds 1–30 (3,000 delta
+    pairs, 405 hidden changes).
+  - `sql_and_the_same_delta_agree`: seeds 1–30 (3,000 deltas).
+  - `a_change_of_rights_ends_what_depends_on_them_and_nothing_else`: 400 rights
+    changes (1,310 ended, 4,244 continued).
+- Added [`tests/udf_rights_tests.rs`](../tests/udf_rights_tests.rs) covering
+  `GRANT/REVOKE/SHOW GRANTS` syntax and rejections, `SHOW FUNCTIONS` filtering,
+  hidden vs nonexistent equivalence (enabled and disabled), stateful `prev_value`
+  worker isolation with 4 workers and 1 worker (across users, host, recreated
+  users, revocations, and two callers of one creator's ordinary and nested
+  views), NU-24 view rejection, `DROP FUNCTION` refusal, UP-17 creator
+  revocation on prepared statements/open streams/reopen, disabled reopen with
+  triggers and `WITH CHECK OPTION`, view DML and Z-set ingest, NU-18 forbidden
+  contexts (`GRANT WHERE`, `DEFAULT`, triggers, CDC subscription predicates),
+  UP-11 masking, and concurrent `CREATE VIEW` vs `DROP FUNCTION` races.
+- Added unit tests in `src/rights/creator.rs` (creator hash inclusion/exclusion)
+  and `src/db/tests/rights.rs` (crash/reopen at `prepare` and `publish` hooks
+  for `GRANT`/`REVOKE EXECUTE`, concurrent `GRANT EXECUTE` vs `DROP FUNCTION`
+  race across 30 rounds, and damaged/leftover function grant rows on open).
+- Passed `cargo fmt --all -- --check`, `cargo build --locked`,
+  `cargo clippy --locked -- -D warnings`,
+  `cargo clippy --locked --all-targets -- -D warnings`, full workspace
+  `cargo test --locked --all-targets`, `cargo build --locked --release --bin fdb-udf-worker`,
+  and `cargo test --locked --release --test concurrency_tests` on Linux x86-64
+  with local ext4 under `/var/tmp`.

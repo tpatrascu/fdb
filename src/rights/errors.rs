@@ -157,6 +157,7 @@ impl ErrorScope<'_> {
                 count: *count,
                 limit: *limit,
             },
+            Error::UdfUnavailable { reason } if plain => Error::UdfUnavailable { reason: *reason },
             Error::TableNotFound(_)
             | Error::ViewWithoutContents(_)
             | Error::TableAlreadyExists(_)
@@ -620,7 +621,7 @@ mod tests {
             Error::UdfFailed { function: secret(), reason: crate::error::UdfFailure::Row(1) };
         Error::InvalidFunction { .. } => Withheld,
             Error::InvalidFunction { function: secret(), reason: crate::error::InvalidFunctionReason::InvalidFile };
-        Error::UdfUnavailable { .. } => Withheld,
+        Error::UdfUnavailable { .. } => KeptOutsideViews,
             Error::UdfUnavailable { reason: crate::error::UdfUnavailableReason::Launch };
         Error::Cancelled => Kept, Error::Cancelled;
         Error::CommitOutcomeUnknown { .. } => Cleaned,

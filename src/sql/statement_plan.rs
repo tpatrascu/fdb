@@ -41,7 +41,7 @@ use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
 pub struct PreparedStatement {
     pub plan: PhysicalPlan,
     pub(crate) function_stamps: Vec<crate::exec::udf::FunctionId>,
-    pub(crate) live_functions: Vec<crate::exec::udf::FunctionId>,
+    pub(crate) live_functions: Vec<crate::exec::udf::UdfCall>,
     /// `(table_id, schema_version)` pairs validated before execution.
     pub schema_stamps: Vec<(TableId, u32)>,
     /// Named view registrations referenced by the bound statement.
@@ -75,17 +75,17 @@ pub struct PreparedStatement {
 impl PreparedStatement {
     /// Only after rights and permanent IDs have been checked. The pool rechecks
     /// retirement under its own lock. Never retain a lease between operators.
-    pub(crate) fn start_functions(&self, db: &Database) -> Option<crate::udf::CallContextGuard> {
-        use crate::udf::{CallOptions, WorkerKey, with_call_context};
+    pub(crate) fn start_functions(&self, _db: &Database) -> Option<crate::udf::CallContextGuard> {
+        use crate::udf::{CallOptions, with_call_context};
         if self.live_functions.is_empty() || !self.plan.uses_views() {
             return None;
         }
-        let catalog = db.function_snapshot();
-        for (i, &id) in self.live_functions.iter().enumerate() {
-            if !self.live_functions[..i].contains(&id)
-                && let Some(def) = catalog.get_by_id(id)
+        for (i, func) in self.live_functions.iter().enumerate() {
+            if !self.live_functions[..i]
+                .iter()
+                .any(|prev| Arc::ptr_eq(&prev.0.implementation, &func.0.implementation))
             {
-                db.udf_runtime().pre_wake(WorkerKey::host(db, id), def);
+                func.0.implementation.pre_wake();
             }
         }
         Some(with_call_context(
@@ -427,6 +427,7 @@ pub enum PhysicalPlan {
     ShowUsers,
     ShowGrants {
         relation: Option<String>,
+        function: Option<String>,
         user: Option<String>,
     },
     CreateFunction {
@@ -549,8 +550,8 @@ pub(crate) fn plan_statement_with_mode(
     let trigger_stamps = stmt.trigger_stamps().to_vec();
     let mut stamps = PlanStamps::default();
     if let Some(bindings) = stmt.query_bindings() {
-        for func in bindings.functions.values() {
-            stamps.add_function(func.0.id, false);
+        for id in bindings.all_function_ids() {
+            stamps.add_function(id);
         }
     }
     let plan = plan_stmt_inner(db, stmt, optimize_enabled, &mut stamps)?;
@@ -754,9 +755,15 @@ fn plan_stmt_inner(
         BoundStatement::ShowSubscriptions => Ok(PhysicalPlan::ShowSubscriptions),
         BoundStatement::ChangeRights(statement) => Ok(PhysicalPlan::ChangeRights(statement)),
         BoundStatement::ShowUsers => Ok(PhysicalPlan::ShowUsers),
-        BoundStatement::ShowGrants { relation, user } => {
-            Ok(PhysicalPlan::ShowGrants { relation, user })
-        }
+        BoundStatement::ShowGrants {
+            relation,
+            function,
+            user,
+        } => Ok(PhysicalPlan::ShowGrants {
+            relation,
+            function,
+            user,
+        }),
         BoundStatement::CreateFunction { spec, file } => {
             Ok(PhysicalPlan::CreateFunction { spec, file })
         }
@@ -1160,6 +1167,9 @@ fn plan_view_write(
             mut checks,
             statement,
         } => {
+            for check in &checks {
+                stamps.add_scalar(&check.predicate);
+            }
             let plan = match *statement {
                 BoundStatement::Update(upd) => {
                     plan_update(db, upd, &mut checks, optimize_enabled, stamps)?

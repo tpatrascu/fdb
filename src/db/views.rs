@@ -56,13 +56,21 @@ impl Drop for DraftStore {
     }
 }
 
-/// The tables and views that a materialized view names.
+/// The tables, views, and native functions that a materialized view names directly.
 pub(super) fn view_sources(view: &MaterializedView) -> ViewSources {
-    ViewSources::new(view.table_bindings(), view.source_view_ids())
+    ViewSources::new(
+        view.table_bindings(),
+        view.source_view_ids(),
+        view.function_ids(),
+    )
 }
 
 fn entry_sources(entry: &ViewCatalogEntry) -> ViewSources {
-    ViewSources::new(&entry.table_bindings, &entry.source_view_ids)
+    ViewSources::new(
+        &entry.table_bindings,
+        &entry.source_view_ids,
+        &entry.function_ids,
+    )
 }
 
 /// Lets a cancelled `CREATE MATERIALIZED VIEW` stop the circuit that it seeds.
@@ -531,6 +539,7 @@ impl Database {
             graph,
             tables: table_stamps,
             views: view_stamps,
+            functions: function_ids,
             creator,
         } = plan;
         let refresh_mode = options.refresh_mode;
@@ -547,7 +556,7 @@ impl Database {
         if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
             return Ok(existing);
         }
-        self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
+        self.validate_view_plan_stamps(&table_stamps, &view_stamps, &function_ids)?;
         let effective_graph = if refresh_mode == ViewRefreshMode::Async {
             self.inline_async_view_scans(graph)?
         } else {
@@ -632,6 +641,7 @@ impl Database {
                 options,
                 direct_source_view_ids,
                 table_bindings,
+                function_ids,
                 effective_graph,
                 circuit,
                 pool,
@@ -653,6 +663,7 @@ impl Database {
                 &circuit,
                 table_bindings.clone(),
                 &view_stamps,
+                function_ids.clone(),
                 creator,
             )?;
             // Checking the stored form lowered another circuit.
@@ -693,6 +704,7 @@ impl Database {
                             options,
                             direct_source_view_ids,
                             table_bindings,
+                            function_ids,
                             effective_graph,
                             circuit,
                             pool,
@@ -866,7 +878,7 @@ impl Database {
                 if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
                     return Ok(existing);
                 }
-                self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
+                self.validate_view_plan_stamps(&table_stamps, &view_stamps, &function_ids)?;
 
                 if refresh_mode == ViewRefreshMode::Async {
                     let _shield = link.disconnect(&circuit)?;
@@ -877,6 +889,7 @@ impl Database {
                         options,
                         direct_source_view_ids,
                         table_bindings,
+                        function_ids,
                         effective_graph,
                         circuit,
                         pool,
@@ -988,7 +1001,7 @@ impl Database {
                         if let Some(existing) = self.check_new_view_name(name, if_not_exists)? {
                             return Ok(existing);
                         }
-                        self.validate_view_plan_stamps(&table_stamps, &view_stamps)?;
+                        self.validate_view_plan_stamps(&table_stamps, &view_stamps, &function_ids)?;
                         (circuit, link) = lower()?;
                         continue 'snapshot;
                     }
@@ -1013,6 +1026,7 @@ impl Database {
                     options,
                     direct_source_view_ids,
                     table_bindings,
+                    function_ids,
                     effective_graph,
                     circuit,
                     pool,
@@ -1037,6 +1051,7 @@ impl Database {
         circuit: &DbspCircuit,
         table_bindings: Vec<ViewTableBinding>,
         views: &BTreeMap<ViewId, u64>,
+        function_ids: Vec<crate::exec::udf::FunctionId>,
         creator: Option<ViewCreator>,
     ) -> Result<DurableDraft> {
         let mut entry = self.draft_view_entry(
@@ -1047,6 +1062,7 @@ impl Database {
             graph,
             table_bindings,
             views,
+            function_ids,
         )?;
         // Plan the stored form as a reopen would, and refuse a view it could not bring back.
         let layout = circuit.describe_layout(graph)?;
@@ -1255,6 +1271,7 @@ impl Database {
         &self,
         tables: &BTreeMap<TableId, u32>,
         views: &BTreeMap<ViewId, u64>,
+        functions: &[crate::exec::udf::FunctionId],
     ) -> Result<()> {
         for (&id, &version) in tables {
             if self.table_schema_version(id)? != version {
@@ -1270,6 +1287,14 @@ impl Database {
                 .is_none_or(|v| v.registration_id() != registration)
             {
                 return Err(Error::SqlPlan("stale upstream materialized view".into()));
+            }
+        }
+        if !functions.is_empty() {
+            let catalog = self.function_snapshot();
+            for &id in functions {
+                if catalog.get_by_id(id).is_none() || self.functions().is_being_dropped(id) {
+                    return Err(Error::SqlPlan("stale native function reference".into()));
+                }
             }
         }
         Ok(())
@@ -1831,6 +1856,7 @@ impl Database {
         options: ViewOptions,
         direct_source_view_ids: Vec<ViewId>,
         table_bindings: Vec<ViewTableBinding>,
+        function_ids: Vec<crate::exec::udf::FunctionId>,
         graph: PlanGraph,
         circuit: DbspCircuit,
         pool: Option<Arc<MemoryManager>>,
@@ -1845,6 +1871,7 @@ impl Database {
             options.refresh_mode,
             direct_source_view_ids,
             table_bindings,
+            function_ids,
             Arc::new(graph),
             circuit,
             Arc::clone(&self.memory_mgr),

@@ -802,7 +802,7 @@ const STATEMENTS: [(&str, &str, For); 52] = [
         For::Host,
     ),
     ("DropFunction", "DROP FUNCTION f_perm", For::Host),
-    ("ShowFunctions", "SHOW FUNCTIONS", For::Host),
+    ("ShowFunctions", "SHOW FUNCTIONS", For::Users),
     ("Insert", "INSERT INTO t VALUES (1, 1)", For::Users),
     ("Update", "UPDATE t SET b = 1", For::Users),
     ("Delete", "DELETE FROM t", For::Users),

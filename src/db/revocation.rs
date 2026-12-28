@@ -210,7 +210,11 @@ impl Database {
         let creator = (self.catalog.read().unwrap().view_creators)
             .get(&entry.view_id)
             .copied();
-        let sources = ViewSources::new(&entry.table_bindings, &entry.source_view_ids);
+        let sources = ViewSources::new(
+            &entry.table_bindings,
+            &entry.source_view_ids,
+            &entry.function_ids,
+        );
         creator.is_some_and(|c| self.differs(&self.rights().current(), &c, &sources))
     }
 

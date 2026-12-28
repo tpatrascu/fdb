@@ -143,7 +143,6 @@ impl FunctionStore {
         Arc::clone(&self.current.read().unwrap_or_else(|e| e.into_inner()))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_being_dropped(&self, id: FunctionId) -> bool {
         self.dropping
             .lock()
@@ -821,9 +820,11 @@ impl Database {
             (def.id, snap.is_empty())
         };
 
-        // Release all catalog locks BEFORE retiring workers, joining pool threads, or vacuuming.
+        // Release all catalog locks BEFORE retiring workers, cleaning up rights, joining pool
+        // threads, or vacuuming.
         let _cleanup_shield = crate::exec::stop::shield();
         self.udf_runtime().retire_function(dropped_id);
+        self.remove_rights_to_dropped();
         if was_last {
             self.udf_runtime().shutdown_pool();
         }
@@ -831,12 +832,19 @@ impl Database {
         Ok(())
     }
 
-    /// Dependency check before dropping a function (extended in N6/N8 when views store function IDs).
+    /// Dependency check before dropping a function (called under `commit_ddl_gate.write()`).
+    /// Covers ordinary views, durable cataloged materialized views (including blocked views),
+    /// and live registered (including in-memory) materialized views.
     pub(crate) fn check_no_views_use_function(
         &self,
-        _function_id: FunctionId,
-        _name: &str,
+        function_id: FunctionId,
+        name: &str,
     ) -> Result<()> {
+        if let Some(view) = self.view_using_function(function_id) {
+            return Err(Error::SqlExec(format!(
+                "cannot drop function '{name}' because view '{view}' depends on it"
+            )));
+        }
         Ok(())
     }
 }

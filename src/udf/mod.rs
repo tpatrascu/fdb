@@ -25,10 +25,10 @@ pub use fdb_udf_worker::{
     MAX_ROWS as MAX_UDF_ROWS, WorkerHandles, WorkerLauncher, WorkerProcess, worker_path,
 };
 pub use pool::{Principal, UdfRuntime, UdfRuntimeActivity, WorkerKey};
-pub(crate) use store::FunctionStore;
 pub use store::{
     FUNCTIONS_TABLE_NAME, FunctionCatalogSnapshot, MAX_FUNCTION_ID, describe_function_row,
 };
+pub(crate) use store::{FunctionStore, normalize_function_name};
 
 /// Default per-function worker memory reservation (16 MiB, §8).
 pub const DEFAULT_UDF_MEMORY_BYTES: usize = 16 << 20;
@@ -327,6 +327,53 @@ impl WorkerKey {
             rights_generation: 0,
         }
     }
+
+    pub(crate) fn for_call(
+        db: &crate::Database,
+        function_id: FunctionId,
+        effective: Option<crate::rights::RightsStamp>,
+        invoker: Option<crate::rights::RightsStamp>,
+    ) -> Self {
+        let (eff_principal, eff_gen) = match effective {
+            Some(stamp) => (Principal::User(stamp.user), stamp.version),
+            None => (Principal::Host, 0),
+        };
+        let (inv_principal, inv_gen) = match invoker {
+            Some(stamp) => (Principal::User(stamp.user), stamp.version),
+            None => (Principal::Host, 0),
+        };
+        Self {
+            instance_id: db.instance_id(),
+            function_id,
+            effective: eff_principal,
+            invoker: inv_principal,
+            rights_generation: eff_gen.max(inv_gen),
+        }
+    }
+}
+
+/// Metadata-only placeholder callable used when validating persisted view definitions while
+/// native functions are disabled (NU-28). Never invokes a worker.
+pub(crate) struct MetadataOnlyUdf;
+
+impl MetadataOnlyUdf {
+    pub(crate) fn resolved(def: &UdfDefinition) -> ResolvedUdf {
+        ResolvedUdf {
+            id: def.id,
+            name: Arc::clone(&def.name),
+            signature: def.signature.clone(),
+            immutable: def.immutable,
+            implementation: Arc::new(Self),
+        }
+    }
+}
+
+impl Udf for MetadataOnlyUdf {
+    fn call(&self, _batch: UdfBatch<'_>) -> Result<ArrayRef> {
+        Err(Error::UdfUnavailable {
+            reason: crate::error::UdfUnavailableReason::Disabled,
+        })
+    }
 }
 
 impl UdfCallable {
@@ -355,6 +402,10 @@ impl UdfCallable {
 }
 
 impl Udf for UdfCallable {
+    fn pre_wake(&self) {
+        UdfCallable::pre_wake(self);
+    }
+
     fn call_nullable(&self, batch: UdfBatch<'_>) -> Result<ArrayRef> {
         // The pool charges the row map before allocating it.
         self.call(batch)

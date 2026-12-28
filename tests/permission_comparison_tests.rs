@@ -31,6 +31,76 @@ use fdb::sql::types::format_value;
 use fdb::{CancelToken, SqlResult, SqlSession, StatementKind, Value, ViewRows};
 use support::*;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod udf_support {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::{Arc, OnceLock};
+
+    use fdb::udf::{FunctionSpec, Launcher, WorkerLauncher};
+    use fdb::{Database, DbConfig};
+
+    fn worker_binary() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let direct = exe.with_file_name("fdb-udf-worker");
+        if direct.is_file() {
+            return direct;
+        }
+        for dir in exe.ancestors().skip(1) {
+            let candidate = dir.join("fdb-udf-worker");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!(
+            "missing fdb-udf-worker binary beside or above {}",
+            exe.display()
+        );
+    }
+
+    pub fn launcher() -> Arc<dyn WorkerLauncher> {
+        Arc::new(Launcher {
+            executable: Some(worker_binary()),
+        })
+    }
+
+    pub fn c_fixture() -> &'static [u8] {
+        static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+        BYTES.get_or_init(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let out = std::env::temp_dir().join(format!("fdb_perm_cmp_udf_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            let status = Command::new("sh")
+                .arg(root.join("crates/fdb-udf/fixtures/build.sh"))
+                .arg(&out)
+                .arg("x86-64")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let bytes = std::fs::read(out.join("c.so")).unwrap();
+            let _ = std::fs::remove_dir_all(&out);
+            bytes
+        })
+    }
+
+    pub fn enable(config: &mut DbConfig) {
+        config.udf.enabled = true;
+        config.udf.workers = 1;
+        config.udf.launcher = Some(launcher());
+    }
+
+    pub fn register_reject_eq(db: &Database, name: &str) {
+        let mut spec = FunctionSpec::new(
+            name,
+            vec![fdb::types::DataType::Int64, fdb::types::DataType::Int64],
+            fdb::types::DataType::Int64,
+        );
+        spec.export = Some("reject_eq".into());
+        spec.immutable = true;
+        db.create_function(&spec, c_fixture()).unwrap();
+    }
+}
+
 const STATEMENTS_PER_WORLD: u64 = 250;
 const DELTAS_PER_WORLD: u64 = 100;
 const THREADS: u64 = 4;
@@ -377,6 +447,8 @@ struct World {
     invisible: Vec<i64>,
     /// Whether a text column that the user reads holds something that is not a number.
     bad_text: bool,
+    /// Whether native UDF fixtures are active on this platform.
+    udf_enabled: bool,
 }
 
 impl World {
@@ -447,8 +519,18 @@ impl World {
             let mut config = config();
             config.exec.in_memory_view_user_budget_bytes = 64 << 20;
             config.exec.in_memory_view_default_limit_step_ms = 60_000;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            udf_support::enable(&mut config);
             let db = TestDb::with_config(&format!("compare_{kind}_{seed}_{side}"), config);
             db.sql(&setup);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                udf_support::register_reject_eq(&db, "reject_eq");
+                db.sql(
+                    "GRANT EXECUTE ON FUNCTION reject_eq TO u; \
+                     GRANT EXECUTE ON FUNCTION reject_eq TO twin;",
+                );
+            }
             db
         });
         let mut world = Self {
@@ -456,6 +538,7 @@ impl World {
             dbs,
             invisible: Vec::new(),
             bad_text: false,
+            udf_enabled: cfg!(all(target_os = "linux", target_arch = "x86_64")),
         };
         let changes = world.change_what_is_hidden(rng);
         world.find_invisible();
@@ -603,12 +686,14 @@ impl World {
 
     fn change_what_is_hidden(&self, rng: &mut Rng) -> u64 {
         let kept = self.change_hidden_rows(rng, 60, 100, &[]);
-        // Relations and indexes that the user does not see.
+        // Relations, functions and indexes that the user does not see.
         let mut host = SqlSession::new(Arc::clone(&self.dbs[1]));
         host.execute_batch(
             "CREATE TABLE secret (x BIGINT); CREATE VIEW v_secret AS SELECT x FROM secret",
         )
         .unwrap();
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        udf_support::register_reject_eq(&self.dbs[1], "secret_fn");
         for relation in &self.relations {
             let hidden = match &relation.access {
                 Access::Read { columns, .. } if relation.definition.is_none() => {
@@ -725,6 +810,7 @@ impl Queries<'_> {
                 format!("({column} + 9223372036854775030)")
             }
             1 => format!("(10 % ({column} - {secret}))"),
+            2 if world.udf_enabled => format!("reject_eq({column}, {secret})"),
             _ => format!("(1000 / ({column} - {secret}))"),
         })
     }
@@ -840,11 +926,16 @@ impl Queries<'_> {
                 let name = *self
                     .rng
                     .pick(&[&relation.name, "secret", "v_secret", "nothing"]);
-                match self.rng.below(5) {
+                match self.rng.below(7) {
                     0 => "SHOW TABLES".into(),
                     1 => "SHOW INDEXES".into(),
                     2 => format!("SHOW INDEXES ON {name}"),
                     3 => format!("DESCRIBE {}", relation.name),
+                    4 => "SHOW FUNCTIONS".into(),
+                    5 => format!(
+                        "SELECT {}(1, 2)",
+                        *self.rng.pick(&["secret_fn", "nothing_fn"])
+                    ),
                     _ => format!("DESCRIBE {name}"),
                 }
             }

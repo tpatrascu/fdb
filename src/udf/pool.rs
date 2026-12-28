@@ -163,6 +163,7 @@ struct PoolInner {
     throttles: HashMap<WorkerKey, CrashThrottle>,
     retired_functions: HashSet<FunctionId>,
     min_rights_generation: u64,
+    min_user_generation: HashMap<UserId, u64>,
     threads: ThreadState,
     reaper_stop: bool,
     draining: bool,
@@ -183,6 +184,7 @@ impl PoolInner {
             throttles: HashMap::new(),
             retired_functions: HashSet::new(),
             min_rights_generation: 0,
+            min_user_generation: HashMap::new(),
             threads: ThreadState::Stopped,
             reaper_stop: false,
             draining: false,
@@ -203,10 +205,24 @@ impl PoolInner {
     }
 
     #[inline]
+    fn is_user_obsolete(&self, principal: Principal, rights_generation: u64) -> bool {
+        match principal {
+            Principal::Host => false,
+            Principal::User(uid) => self
+                .min_user_generation
+                .get(&uid)
+                .is_some_and(|&min_gen| rights_generation < min_gen),
+        }
+    }
+
+    #[inline]
     fn is_key_obsolete(&self, key: &WorkerKey) -> bool {
+        let non_host = key.effective != Principal::Host || key.invoker != Principal::Host;
         self.closed
             || self.retired_functions.contains(&key.function_id)
-            || key.rights_generation < self.min_rights_generation
+            || (non_host && key.rights_generation < self.min_rights_generation)
+            || self.is_user_obsolete(key.effective, key.rights_generation)
+            || self.is_user_obsolete(key.invoker, key.rights_generation)
     }
 }
 
@@ -1256,7 +1272,7 @@ impl UdfRuntime {
         drop(evicted);
     }
 
-    /// Retire all idle workers authorized before `new_generation` (N6 rights change / revocation).
+    /// Retire all idle non-host workers authorized before `new_generation` (N6 rights change).
     pub fn invalidate_rights_generation(&self, new_generation: u64) {
         let mut evicted = Vec::new();
         {
@@ -1265,12 +1281,62 @@ impl UdfRuntime {
                 inner.min_rights_generation = new_generation;
             }
             let min_gen = inner.min_rights_generation;
-            inner
-                .throttles
-                .retain(|k, _| k.rights_generation >= min_gen);
+            inner.throttles.retain(|k, _| {
+                (k.effective == Principal::Host && k.invoker == Principal::Host)
+                    || k.rights_generation >= min_gen
+            });
             let mut kept = VecDeque::with_capacity(inner.idle.len());
             while let Some(w) = inner.idle.pop_front() {
-                if w.key.rights_generation < min_gen {
+                if inner.is_key_obsolete(&w.key) {
+                    evicted.push(w);
+                } else {
+                    kept.push_back(w);
+                }
+            }
+            inner.idle = kept;
+            self.cv.notify_all();
+        }
+        drop(evicted);
+    }
+
+    /// Retire idle workers and prevent reuse for users whose rights changed or who were dropped
+    /// (`min_generation = u64::MAX` permanently retires a dropped user ID) (N6.5).
+    pub fn invalidate_user_rights(&self, changes: &[(UserId, u64)]) {
+        if !self.config.enabled || changes.is_empty() {
+            return;
+        }
+        let mut evicted = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for &(user, min_gen) in changes {
+                inner
+                    .min_user_generation
+                    .entry(user)
+                    .and_modify(|cur| *cur = (*cur).max(min_gen))
+                    .or_insert(min_gen);
+            }
+            let min_rights = inner.min_rights_generation;
+            let min_users = inner.min_user_generation.clone();
+            inner.throttles.retain(|k, _| {
+                let non_host = k.effective != Principal::Host || k.invoker != Principal::Host;
+                let global_ok = !non_host || k.rights_generation >= min_rights;
+                let eff_ok = match k.effective {
+                    Principal::Host => true,
+                    Principal::User(u) => {
+                        min_users.get(&u).is_none_or(|&m| k.rights_generation >= m)
+                    }
+                };
+                let inv_ok = match k.invoker {
+                    Principal::Host => true,
+                    Principal::User(u) => {
+                        min_users.get(&u).is_none_or(|&m| k.rights_generation >= m)
+                    }
+                };
+                global_ok && eff_ok && inv_ok
+            });
+            let mut kept = VecDeque::with_capacity(inner.idle.len());
+            while let Some(w) = inner.idle.pop_front() {
+                if inner.is_key_obsolete(&w.key) {
                     evicted.push(w);
                 } else {
                     kept.push_back(w);

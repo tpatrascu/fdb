@@ -9,7 +9,7 @@ use super::ColumnarValue;
 use crate::error::{Error, InvalidFunctionReason, Result, UdfFailure};
 use crate::types::{DataType, ScalarType, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FunctionId(pub u64);
 
 /// A validated V1 signature. TEXT and BYTES each consume two pointer entries.
@@ -130,6 +130,10 @@ pub trait Udf: Send + Sync {
     /// Return an owned column of `rows` values, NULL for inactive lanes.
     /// Report failures in original (zero-based) row coordinates.
     fn call(&self, batch: UdfBatch<'_>) -> Result<ArrayRef>;
+
+    /// Best-effort pre-wake of an idle worker matching this callable's security context (NU-5).
+    #[doc(hidden)]
+    fn pre_wake(&self) {}
 
     /// Intersect branch selection with validity before handing lanes to the provider.
     /// A host with memory accounting may do this inside its own staging reservation.

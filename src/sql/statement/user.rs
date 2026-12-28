@@ -26,7 +26,7 @@ pub(super) fn check_user_command(sig: &[&Token]) -> Result<()> {
     let allowed = match sig.first() {
         // An empty statement is a syntax error.
         None | Some(Token::LParen) => true,
-        Some(_) if word(0, &["show"]) => word(1, &["tables", "indexes"]),
+        Some(_) if word(0, &["show"]) => word(1, &["tables", "indexes", "functions"]),
         Some(_) if word(0, &["create", "drop"]) => {
             word(1, &["view", "table", "index"])
                 || word(1, &["materialized"]) && word(2, &["view"])
@@ -64,6 +64,7 @@ pub(super) fn check_user_statement(stmt: &AstStmt) -> Result<()> {
         | AstStmt::Commit { .. }
         | AstStmt::Rollback { .. }
         | AstStmt::ShowTables { .. }
+        | AstStmt::ShowFunctions { .. }
         | AstStmt::ExplainTable { .. }
         | AstStmt::CreateView(_)
         | AstStmt::Insert(_)
@@ -114,6 +115,7 @@ impl BoundStatement {
             | Self::RollbackTxn
             | Self::ShowTables
             | Self::ShowIndexes { .. }
+            | Self::ShowFunctions
             | Self::DescribeTable { .. }
             | Self::CreateView { .. }
             | Self::CreateMaterializedView { .. }
@@ -147,7 +149,6 @@ impl BoundStatement {
             Self::ShowGrants { .. } => Some("SHOW GRANTS"),
             Self::CreateFunction { .. } => Some("CREATE FUNCTION"),
             Self::DropFunction { .. } => Some("DROP FUNCTION"),
-            Self::ShowFunctions => Some("SHOW FUNCTIONS"),
             Self::CreateTrigger { .. } => Some("CREATE TRIGGER"),
             Self::DropTrigger { .. } => Some("DROP TRIGGER"),
             Self::ShowTriggers { .. } => Some("SHOW TRIGGERS"),

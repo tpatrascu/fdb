@@ -26,6 +26,7 @@ pub use store::{TABLE_NAME, describe_row};
 
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::exec::udf::FunctionId;
 use crate::ingest::RelationId;
 use crate::sql::binder::{ReadAccess, has_column};
 use crate::sql::ir::MirExpr;
@@ -38,19 +39,22 @@ pub enum Action {
     Insert = 1,
     Update = 2,
     Delete = 3,
-    /// The last two apply to the database, the others to a relation.
+    /// Apply to the database.
     CreateTable = 4,
     CreateView = 5,
+    /// Applies to a native scalar function.
+    Execute = 6,
 }
 
 impl Action {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Select,
         Self::Insert,
         Self::Update,
         Self::Delete,
         Self::CreateTable,
         Self::CreateView,
+        Self::Execute,
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -61,17 +65,33 @@ impl Action {
             Self::Delete => "DELETE",
             Self::CreateTable => "CREATE TABLE",
             Self::CreateView => "CREATE VIEW",
+            Self::Execute => "EXECUTE",
         }
     }
 
     pub(crate) fn is_for_database(self) -> bool {
         matches!(self, Self::CreateTable | Self::CreateView)
     }
+
+    pub(crate) fn is_for_function(self) -> bool {
+        matches!(self, Self::Execute)
+    }
+
+    pub(crate) fn is_for_relation(self) -> bool {
+        !self.is_for_database() && !self.is_for_function()
+    }
 }
 
-/// Every user has at most one right for each relation and action. The relation is `None` for a
-/// right to the database.
-pub(crate) type RightKey = (UserId, Option<RelationId>, Action);
+/// Object that a right applies to. Functions have their own namespace and are not ingest relations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RightTarget {
+    Database,
+    Relation(RelationId),
+    Function(FunctionId),
+}
+
+/// Every user has at most one right for each target and action.
+pub(crate) type RightKey = (UserId, RightTarget, Action);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Right {
@@ -154,9 +174,9 @@ impl Rights {
         user.ok_or_else(|| Error::UserNotFound(name.into()))
     }
 
-    /// The rights of `user`. Those for the same relation are next to each other.
+    /// The rights of `user`. Those for the same target are next to each other.
     fn of(&self, user: UserId) -> impl Iterator<Item = (&RightKey, &Arc<Right>)> {
-        let first = (user, None, Action::ALL[0]);
+        let first = (user, RightTarget::Database, Action::ALL[0]);
         let rights = self.rights.range(first..);
         rights.take_while(move |((owner, _, _), _)| *owner == user)
     }
@@ -168,14 +188,14 @@ impl Rights {
     }
 
     /// Give a new version to the users that `before` does not have with the same rights. Those to the
-    /// relations in `gone`, which no longer exist, do not count: whatever read one ends with the
-    /// relation, and its ID is never used again.
-    fn set_versions(&mut self, before: &Self, gone: &BTreeSet<RelationId>) {
+    /// objects in `gone`, which no longer exist, do not count: whatever used one ends with the
+    /// object, and its ID is never used again.
+    fn set_versions(&mut self, before: &Self, gone: &BTreeSet<RightTarget>) {
         let version = |(user, name): (&UserId, &String)| {
             let known = before.versions.get(user);
-            let left = before.of(*user).filter(|((_, relation, _), _)| {
-                relation.is_none_or(|relation| !gone.contains(&relation))
-            });
+            let left = before
+                .of(*user)
+                .filter(|((_, target, _), _)| !gone.contains(target));
             let same = before.users.get(user) == Some(name) && left.eq(self.of(*user));
             (
                 *user,
@@ -183,6 +203,15 @@ impl Rights {
             )
         };
         self.versions = self.users.iter().map(version).collect();
+    }
+
+    /// Whether `user` holds an undamaged `EXECUTE` right on `function`.
+    pub(crate) fn can_execute(&self, user: UserId, function: FunctionId) -> bool {
+        self.users.contains_key(&user)
+            && self
+                .rights
+                .get(&(user, RightTarget::Function(function), Action::Execute))
+                .is_some_and(|right| right.problem.is_none())
     }
 
     /// What `user` may do to `relation`. Its creator may do everything (UP-6).
@@ -197,7 +226,9 @@ impl Rights {
             return Access::Granted(None);
         }
         let right = |action| {
-            let right = self.rights.get(&(user, Some(relation), action));
+            let right = self
+                .rights
+                .get(&(user, RightTarget::Relation(relation), action));
             right.filter(|right| right.problem.is_none())
         };
         if let Some(right) = right(action) {
@@ -205,6 +236,7 @@ impl Rights {
         }
         if Action::ALL
             .into_iter()
+            .filter(|action| action.is_for_relation())
             .any(|action| right(action).is_some())
         {
             Access::Denied
@@ -324,6 +356,10 @@ impl Caller<'_> {
         }
     }
 
+    pub(crate) fn can_execute(&self, function: FunctionId) -> bool {
+        self.rights.can_execute(self.user, function)
+    }
+
     pub(crate) fn can_read(&self, db: &Database, name: &str) -> bool {
         self.read_right(db, name).is_ok()
     }
@@ -367,6 +403,14 @@ pub enum RightsStatement {
         relation: Option<String>,
         user: String,
     },
+    GrantFunction {
+        function: String,
+        user: String,
+    },
+    RevokeFunction {
+        function: String,
+        user: String,
+    },
 }
 
 impl RightsStatement {
@@ -374,8 +418,8 @@ impl RightsStatement {
         match self {
             Self::CreateUser(_) => "CREATE USER",
             Self::DropUser(_) => "DROP USER",
-            Self::Grant { .. } => "GRANT",
-            Self::Revoke { .. } => "REVOKE",
+            Self::Grant { .. } | Self::GrantFunction { .. } => "GRANT",
+            Self::Revoke { .. } | Self::RevokeFunction { .. } => "REVOKE",
         }
     }
 }

@@ -264,9 +264,11 @@ impl Database {
                     .table_bindings
                     .iter()
                     .map(|b| (b.table_id, b.schema_version)))
+            || plan.functions != entry.function_ids
         {
             return Err(Error::InvalidSchema(
-                "the definition reads other tables or views than the catalog lists".into(),
+                "the definition reads other tables, views or functions than the catalog lists"
+                    .into(),
             ));
         }
         let graph = match entry.refresh_mode {
@@ -296,6 +298,7 @@ impl Database {
         graph: &PlanGraph,
         table_bindings: Vec<ViewTableBinding>,
         views: &BTreeMap<ViewId, u64>,
+        function_ids: Vec<crate::exec::udf::FunctionId>,
     ) -> Result<ViewCatalogEntry> {
         Ok(ViewCatalogEntry {
             view_id,
@@ -311,6 +314,7 @@ impl Database {
                 .collect(),
             source_view_ids: views.keys().copied().collect(),
             table_bindings,
+            function_ids,
         })
     }
 
@@ -533,6 +537,7 @@ impl Database {
             entry.refresh_mode,
             entry.source_view_ids.clone(),
             entry.table_bindings.clone(),
+            entry.function_ids.clone(),
             Arc::new(planned.graph),
             planned.circuit,
             Arc::clone(&self.memory_mgr),

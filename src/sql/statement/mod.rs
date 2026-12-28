@@ -58,7 +58,8 @@ use merge::*;
 mod ordinary;
 use ordinary::*;
 pub(crate) use ordinary::{
-    expand_view, reject_ordinary_sources, validate_ordinary_view, validate_trigger,
+    expand_view, reject_ordinary_sources, validate_ordinary_view, validate_ordinary_view_metadata,
+    validate_trigger,
 };
 mod trigger;
 use trigger::*;

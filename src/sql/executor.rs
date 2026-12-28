@@ -1654,10 +1654,14 @@ fn execute_plan_inner(
                 .map(|name| vec![Value::VarChar(name)])
                 .collect(),
         }),
-        PhysicalPlan::ShowGrants { relation, user } => {
+        PhysicalPlan::ShowGrants {
+            relation,
+            function,
+            user,
+        } => {
             let optional = |value: Option<String>| value.map_or(Value::Null, Value::VarChar);
             let rows = db
-                .list_grants(relation.as_deref(), user.as_deref())?
+                .list_grants(relation.as_deref(), function.as_deref(), user.as_deref())?
                 .into_iter()
                 .map(|grant| {
                     vec![
@@ -1711,15 +1715,10 @@ fn execute_plan_inner(
             })
         }
         PhysicalPlan::ShowFunctions => {
-            if caller.is_some() {
-                return Err(Error::AccessDenied {
-                    action: "SHOW FUNCTIONS".into(),
-                    relation: None,
-                });
-            }
             let rows = db
                 .list_functions()
                 .into_iter()
+                .filter(|info| caller.is_none_or(|c| c.can_execute(info.id)))
                 .map(|info| {
                     let params: Vec<&str> = info.parameters.iter().map(|t| t.name()).collect();
                     vec![

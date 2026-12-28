@@ -11,16 +11,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use super::{
-    Action, Condition, Right, RightKey, Rights, RightsStamp, RightsStatement, TableGrantSpec,
-    condition,
+    Action, Condition, Right, RightKey, RightTarget, Rights, RightsStamp, RightsStatement,
+    TableGrantSpec, condition,
 };
 use crate::db::Database;
 use crate::error::{Error, Result};
+use crate::exec::udf::FunctionId;
 use crate::ingest::RelationId;
 use crate::sql::binder::parse_rights_statement;
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::view_columns;
 use crate::types::{ColumnDef, DataType, RowId, TableId, TableSchema, UserId, Value, ViewId};
+use crate::udf::{MAX_FUNCTION_ID, normalize_function_name};
 
 /// The name of the table in the catalog. No statement finds it.
 pub const TABLE_NAME: &str = "fdb_rights";
@@ -65,7 +67,10 @@ enum RowKey {
 impl RowKey {
     /// Rights to an in-memory view end with the view, at the latest when the database closes.
     fn is_stored(&self) -> bool {
-        !matches!(self, Self::Right((_, Some(RelationId::View(id)), _)) if id.is_in_memory())
+        !matches!(
+            self,
+            Self::Right((_, RightTarget::Relation(RelationId::View(id)), _)) if id.is_in_memory()
+        )
     }
 }
 
@@ -120,10 +125,16 @@ impl RightsStore {
         self.current().rights.len()
     }
 
-    /// Put `rights` into effect unless nothing changed. They have no rights to `gone`, the relations
-    /// that no longer exist.
-    fn replace(&self, mut rights: Rights, gone: &BTreeSet<RelationId>) -> Arc<Rights> {
+    /// Put `rights` into effect unless nothing changed. They have no rights to `gone`, the objects
+    /// that no longer exist. Returns the new rights and `(user, min_valid_version)` pairs for every
+    /// user whose rights changed or who was dropped (`u64::MAX`).
+    fn replace(
+        &self,
+        mut rights: Rights,
+        gone: &BTreeSet<RightTarget>,
+    ) -> (Arc<Rights>, Vec<(UserId, u64)>) {
         let mut current = self.current.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed = Vec::new();
         if current.next_user != rights.next_user
             || current.users != rights.users
             || current.rights != rights.rights
@@ -131,9 +142,16 @@ impl RightsStore {
             static LAST: AtomicU64 = AtomicU64::new(0);
             rights.version = LAST.fetch_add(1, Ordering::Relaxed) + 1;
             rights.set_versions(&current, gone);
+            for (&user, &old_ver) in &current.versions {
+                match rights.versions.get(&user) {
+                    None => changed.push((user, u64::MAX)),
+                    Some(&new_ver) if new_ver != old_ver => changed.push((user, new_ver)),
+                    Some(_) => {}
+                }
+            }
             *current = Arc::new(rights);
         }
-        Arc::clone(&current)
+        (Arc::clone(&current), changed)
     }
 }
 
@@ -185,11 +203,14 @@ fn encode_next_user(id: u32) -> Vec<Value> {
     row
 }
 
-fn encode_right((user, relation, action): RightKey, right: &Right) -> Vec<Value> {
-    let (kind, id) = match relation {
-        None => (Value::Null, Value::Null),
-        Some(RelationId::Table(id)) => (Value::Int64(0), Value::Int64(id.0.into())),
-        Some(RelationId::View(id)) => (Value::Int64(1), Value::Int64(id.0.into())),
+fn encode_right((user, target, action): RightKey, right: &Right) -> Vec<Value> {
+    let (kind, id) = match target {
+        RightTarget::Database => (Value::Null, Value::Null),
+        RightTarget::Relation(RelationId::Table(id)) => {
+            (Value::Int64(0), Value::Int64(id.0.into()))
+        }
+        RightTarget::Relation(RelationId::View(id)) => (Value::Int64(1), Value::Int64(id.0.into())),
+        RightTarget::Function(id) => (Value::Int64(2), Value::Int64(id.0 as i64)),
     };
     let columns = right.columns.as_ref().map(|columns| {
         let bytes = columns.iter().flat_map(|c| c.to_le_bytes()).collect();
@@ -220,6 +241,10 @@ fn decode(row: &[Value]) -> Option<StoredRow> {
         Value::Int64(id) => u32::try_from(*id).ok().filter(|id| *id != 0),
         _ => None,
     };
+    let func_id = |value: &Value| match value {
+        Value::Int64(id) if *id > 0 && (*id as u64) <= MAX_FUNCTION_ID => Some(*id as u64),
+        _ => None,
+    };
     let [
         Value::Int64(row_kind),
         user,
@@ -242,17 +267,23 @@ fn decode(row: &[Value]) -> Option<StoredRow> {
         (RIGHT, _) => {}
         _ => return None,
     }
-    let relation = match kind {
-        Value::Null => None,
-        Value::Int64(0) => Some(RelationId::Table(TableId(id(relation)?))),
-        Value::Int64(1) => Some(RelationId::View(ViewId(id(relation)?))),
+    let target = match kind {
+        Value::Null => RightTarget::Database,
+        Value::Int64(0) => RightTarget::Relation(RelationId::Table(TableId(id(relation)?))),
+        Value::Int64(1) => RightTarget::Relation(RelationId::View(ViewId(id(relation)?))),
+        Value::Int64(2) => RightTarget::Function(FunctionId(func_id(relation)?)),
         _ => return None,
     };
     let Value::Int64(action) = action else {
         return None;
     };
     let action = Action::ALL.into_iter().find(|a| *a as i64 == *action)?;
-    if action.is_for_database() != relation.is_none() {
+    let matches_scope = match target {
+        RightTarget::Database => action.is_for_database(),
+        RightTarget::Relation(_) => action.is_for_relation(),
+        RightTarget::Function(_) => action.is_for_function(),
+    };
+    if !matches_scope {
         return None;
     }
     let mut damaged = false;
@@ -284,13 +315,14 @@ fn decode(row: &[Value]) -> Option<StoredRow> {
             None
         }
     };
-    damaged |= relation.is_none() && (columns.is_some() || condition.is_some());
+    damaged |=
+        !matches!(target, RightTarget::Relation(_)) && (columns.is_some() || condition.is_some());
     let right = Right {
         columns,
         condition,
         problem: damaged.then(|| "the stored right is damaged".into()),
     };
-    Some(StoredRow::Right((UserId(user), relation, action), right))
+    Some(StoredRow::Right((UserId(user), target, action), right))
 }
 
 /// What `pax-inspect` prints about a row of the table.
@@ -301,15 +333,16 @@ pub fn describe_row(row: &[Value]) -> String {
         Some(StoredRow::User(id, name)) => return format!("user '{name}' (id={})", id.0),
         Some(StoredRow::Right(key, right)) => (key, right),
     };
-    let (user, relation, action) = key;
+    let (user, target, action) = key;
     let mut text = format!("user {} may {}", user.0, action.name());
     if let Some(columns) = right.columns {
         text += &format!(" columns {columns:?}");
     }
-    text += &match relation {
-        None => String::new(),
-        Some(RelationId::Table(id)) => format!(" on table {}", id.0),
-        Some(RelationId::View(id)) => format!(" on view {}", id.0),
+    text += &match target {
+        RightTarget::Database => String::new(),
+        RightTarget::Relation(RelationId::Table(id)) => format!(" on table {}", id.0),
+        RightTarget::Relation(RelationId::View(id)) => format!(" on view {}", id.0),
+        RightTarget::Function(id) => format!(" on function {}", id.0),
     };
     if let Some(condition) = right.condition {
         text += &format!(" where {} [{}]", condition.sql, condition.relation_name);
@@ -408,7 +441,7 @@ impl Database {
                     };
                     rights
                         .rights
-                        .insert((user_id, None, action), Arc::new(right));
+                        .insert((user_id, RightTarget::Database, action), Arc::new(right));
                 }
             }
             let mut seen_grants = BTreeSet::new();
@@ -446,19 +479,31 @@ impl Database {
                         condition: condition.clone(),
                         problem: None,
                     };
-                    rights
-                        .rights
-                        .insert((user_id, Some(id), *action), Arc::new(right));
+                    rights.rights.insert(
+                        (user_id, RightTarget::Relation(id), *action),
+                        Arc::new(right),
+                    );
                 }
             }
             Ok(())
         })?;
         self.store_rights(&mut stored, &rights)?;
-        self.rights().replace(rights, &gone);
+        self.replace_rights(rights, &gone);
         if self.drop_views_without_rights() {
             self.forget_rights_to_dropped(&mut stored);
         }
         Ok(())
+    }
+
+    fn replace_rights(&self, rights: Rights, gone: &BTreeSet<RightTarget>) -> Arc<Rights> {
+        let (published, changed) = self.rights().replace(rights, gone);
+        if !changed.is_empty()
+            && self.udf_runtime().is_enabled()
+            && !self.function_snapshot().is_empty()
+        {
+            self.udf_runtime().invalidate_user_rights(&changed);
+        }
+        published
     }
 
     pub(crate) fn apply_rights_statements(&self, statements: &[RightsStatement]) -> Result<()> {
@@ -493,7 +538,7 @@ impl Database {
         #[cfg(test)]
         self.run_test_rights_hook("users checked");
         self.store_rights(&mut stored, &rights)?;
-        self.rights().replace(rights, &gone);
+        self.replace_rights(rights, &gone);
         #[cfg(test)]
         self.run_test_rights_hook("rights replaced");
         if self.drop_views_without_rights() {
@@ -564,8 +609,13 @@ impl Database {
                         condition: condition.clone(),
                         problem: None,
                     };
-                    let key = (user, relation.map(|(id, _)| id), *action);
-                    rights.rights.insert(key, Arc::new(right));
+                    let target = match relation {
+                        Some((id, _)) => RightTarget::Relation(id),
+                        None => RightTarget::Database,
+                    };
+                    rights
+                        .rights
+                        .insert((user, target, *action), Arc::new(right));
                 }
             }
             RightsStatement::Revoke {
@@ -578,11 +628,42 @@ impl Database {
                 }
                 validate_actions(actions.iter().copied(), relation.is_none())?;
                 let user = rights.user(user)?;
-                let relation = relation.as_ref();
-                let relation = relation.map(|name| self.relation_id(name)).transpose()?;
+                let target = match relation.as_ref() {
+                    Some(name) => RightTarget::Relation(self.relation_id(name)?),
+                    None => RightTarget::Database,
+                };
                 for action in actions {
-                    rights.rights.remove(&(user, relation, *action));
+                    rights.rights.remove(&(user, target, *action));
                 }
+            }
+            RightsStatement::GrantFunction { function, user } => {
+                let user = rights.user(user)?;
+                let name = normalize_function_name(function)?;
+                let snap = self.function_snapshot();
+                let def = snap
+                    .get_by_name(&name)
+                    .filter(|d| !self.functions().is_being_dropped(d.id))
+                    .ok_or_else(|| Error::SqlPlan(format!("function '{name}' does not exist")))?;
+                let right = Right {
+                    columns: None,
+                    condition: None,
+                    problem: None,
+                };
+                rights.rights.insert(
+                    (user, RightTarget::Function(def.id), Action::Execute),
+                    Arc::new(right),
+                );
+            }
+            RightsStatement::RevokeFunction { function, user } => {
+                let user = rights.user(user)?;
+                let name = normalize_function_name(function)?;
+                let snap = self.function_snapshot();
+                let def = snap
+                    .get_by_name(&name)
+                    .ok_or_else(|| Error::SqlPlan(format!("function '{name}' does not exist")))?;
+                rights
+                    .rights
+                    .remove(&(user, RightTarget::Function(def.id), Action::Execute));
             }
         }
         Ok(())
@@ -672,23 +753,28 @@ impl Database {
     fn forget_rights_to_dropped(&self, stored: &mut Stored) {
         let mut rights = Rights::clone(&self.rights().current());
         let gone = self.forget_dropped(&mut rights);
-        let rights = self.rights().replace(rights, &gone);
+        let rights = self.replace_rights(rights, &gone);
         if stored.check_known().is_ok() {
             let _ = self.store_rights(stored, &rights);
         }
     }
 
-    /// Returns the relations.
-    fn forget_dropped(&self, rights: &mut Rights) -> BTreeSet<RelationId> {
-        let mut last = (None, true);
+    /// Returns the dropped relations and functions whose rights were removed.
+    fn forget_dropped(&self, rights: &mut Rights) -> BTreeSet<RightTarget> {
+        let functions = self.function_snapshot();
+        let mut last = (RightTarget::Database, true);
         let mut gone = BTreeSet::new();
-        rights.rights.retain(|(_, relation, _), _| {
-            if last.0 != *relation {
-                last = (
-                    *relation,
-                    relation.is_none_or(|id| self.relation_name(id).is_some()),
-                );
-                gone.extend(relation.filter(|_| !last.1));
+        rights.rights.retain(|(_, target, _), _| {
+            if last.0 != *target {
+                let exists = match *target {
+                    RightTarget::Database => true,
+                    RightTarget::Relation(id) => self.relation_name(id).is_some(),
+                    RightTarget::Function(id) => functions.get_by_id(id).is_some(),
+                };
+                last = (*target, exists);
+                if !exists {
+                    gone.insert(*target);
+                }
             }
             last.1
         });
@@ -757,7 +843,7 @@ impl Database {
             .retain(|(user, ..), _| users.contains_key(user));
         self.check_loaded(&mut rights, |_, _| true);
         stored.rights = Arc::new(rights.clone());
-        self.rights().replace(rights, &BTreeSet::new());
+        let _ = self.rights().replace(rights, &BTreeSet::new());
         Ok(())
     }
 
@@ -775,7 +861,7 @@ impl Database {
         self.check_loaded(&mut rights, |relation, right| {
             relation == RelationId::View(view) && right.problem.as_deref() == Some(VIEW_NOT_LOADED)
         });
-        stored.rights = self.rights().replace(rights, &BTreeSet::new());
+        stored.rights = self.rights().replace(rights, &BTreeSet::new()).0;
     }
 
     /// The part of [`Self::load_rights`] that needs the materialized views.
@@ -785,7 +871,7 @@ impl Database {
         self.check_loaded(&mut rights, |_, right| {
             right.problem.as_deref() == Some(VIEW_NOT_LOADED)
         });
-        stored.rights = self.rights().replace(rights, &BTreeSet::new());
+        stored.rights = self.rights().replace(rights, &BTreeSet::new()).0;
         if self.system_table_exists(TableId::RIGHTS) && stored.check_known().is_ok() {
             // Later changes reuse the space of deleted rows once a page is full.
             let _ = self.vacuum_system_table(TableId::RIGHTS);
@@ -796,10 +882,13 @@ impl Database {
 
     /// Set the problems of the rights that `select` accepts.
     fn check_loaded(&self, rights: &mut Rights, select: impl Fn(RelationId, &Right) -> bool) {
-        for ((_, relation, _), right) in &mut rights.rights {
-            let Some(relation) = relation.filter(|id| select(*id, right)) else {
+        for ((_, target, _), right) in &mut rights.rights {
+            let RightTarget::Relation(relation) = *target else {
                 continue;
             };
+            if !select(relation, right) {
+                continue;
+            }
             let right = Arc::make_mut(right);
             let Some(columns) = self.relation_columns(relation) else {
                 right.problem = Some(VIEW_NOT_LOADED.into());
@@ -836,28 +925,51 @@ impl Database {
         Ok(names)
     }
 
-    /// The rights to one relation or of one user, if given, sorted by user and relation.
+    /// The rights to one relation, one function, or of one user, if given, sorted by user and
+    /// target name.
     pub(crate) fn list_grants(
         &self,
         relation: Option<&str>,
+        function: Option<&str>,
         user: Option<&str>,
     ) -> Result<Vec<GrantInfo>> {
         self.check_rights_known()?;
         let rights = self.rights().current();
-        let relation = relation.map(|name| self.relation_id(name)).transpose()?;
+        let functions = self.function_snapshot();
+        let filter_target = if let Some(name) = relation {
+            Some(RightTarget::Relation(self.relation_id(name)?))
+        } else if let Some(name) = function {
+            let norm = normalize_function_name(name)?;
+            let def = functions
+                .get_by_name(&norm)
+                .ok_or_else(|| Error::SqlPlan(format!("function '{norm}' does not exist")))?;
+            Some(RightTarget::Function(def.id))
+        } else {
+            None
+        };
         let user = user.map(|name| rights.user(name)).transpose()?;
         let mut grants = Vec::new();
         for ((owner, target, action), right) in &rights.rights {
-            if relation.is_some() && *target != relation || user.is_some_and(|user| user != *owner)
+            if filter_target.is_some_and(|want| want != *target)
+                || user.is_some_and(|user| user != *owner)
             {
                 continue;
             }
-            let name = target.map(|id| self.relation_name(id));
-            // Dropped since.
-            if name == Some(None) {
-                continue;
-            }
-            let all = target.and_then(|id| self.relation_columns(id));
+            let (name, all) = match *target {
+                RightTarget::Database => (None, None),
+                RightTarget::Relation(id) => {
+                    let Some(rel_name) = self.relation_name(id) else {
+                        continue;
+                    };
+                    (Some(rel_name), self.relation_columns(id))
+                }
+                RightTarget::Function(id) => {
+                    let Some(def) = functions.get_by_id(id) else {
+                        continue;
+                    };
+                    (Some(def.name.to_string()), None)
+                }
+            };
             let columns = right.columns.as_ref().map(|columns| {
                 let name = |c: &u32| {
                     let column = all.as_ref().and_then(|all| all.get(*c as usize));
@@ -867,7 +979,7 @@ impl Database {
             });
             grants.push(GrantInfo {
                 user: rights.users[owner].clone(),
-                relation: name.flatten(),
+                relation: name,
                 action: *action,
                 columns,
                 condition: right.condition.as_ref().map(|c| c.sql.clone()),
@@ -939,6 +1051,11 @@ fn validate_actions(actions: impl Iterator<Item = Action>, database: bool) -> Re
         let name = action.name();
         if seen.contains(&action) {
             return Err(Error::SqlPlan(format!("{name} is listed twice")));
+        }
+        if action.is_for_function() {
+            return Err(Error::SqlPlan(format!(
+                "{name} is a right to a function, use ON FUNCTION"
+            )));
         }
         if action.is_for_database() != database {
             return Err(Error::SqlPlan(if database {

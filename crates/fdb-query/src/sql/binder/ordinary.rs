@@ -21,6 +21,9 @@ pub struct OrdinaryView {
     /// The tables as they were when the view was created.
     #[doc(hidden)]
     pub tables: Vec<ViewTableBinding>,
+    /// Native scalar functions directly referenced by the view, ascending and unique.
+    #[doc(hidden)]
+    pub functions: Vec<crate::exec::udf::FunctionId>,
     /// The user with whose rights the definition runs, `None` for the host. The binder only hands
     /// it to [`OrdinaryViews::catalog`].
     #[doc(hidden)]
@@ -122,6 +125,7 @@ pub fn expand_definition(
                     .keys()
                     .copied()
                     .eq(view.tables.iter().map(|b| b.table_id))
+                || ctx.bindings.direct_function_ids() != view.functions
                 || bound.output_columns.len() != view.columns.len()
             {
                 return Err(Error::InvalidSchema(format!(
@@ -138,7 +142,11 @@ pub fn expand_definition(
                     )));
                 }
             }
-            bound.expanded_view = Some(ExpandedView { id: view.id, plain });
+            bound.expanded_view = Some(ExpandedView {
+                id: view.id,
+                plain,
+                functions: ctx.bindings.all_function_ids(),
+            });
             Ok(bound)
         },
     )

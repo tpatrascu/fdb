@@ -38,6 +38,7 @@ use crate::exec::spill::{
     ReservationKind, RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns,
     SpineSnapshot, ViewMemoryBudget, ViewPoolStats, exec_batch_memory_bytes,
 };
+use crate::exec::udf::FunctionId;
 use crate::exec::{AtomicExecutionStats, stop};
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::panics::contained;
@@ -1243,6 +1244,7 @@ pub struct MaterializedView {
     scan_keys: Vec<Option<Vec<Vec<ScanKey>>>>,
     source_view_ids: Vec<ViewId>,
     table_bindings: Vec<ViewTableBinding>,
+    function_ids: Vec<FunctionId>,
     optimized_graph: Arc<PlanGraph>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
@@ -1332,6 +1334,7 @@ impl MaterializedView {
         refresh_mode: ViewRefreshMode,
         source_view_ids: Vec<ViewId>,
         table_bindings: Vec<ViewTableBinding>,
+        function_ids: Vec<FunctionId>,
         optimized_graph: Arc<PlanGraph>,
         circuit: DbspCircuit,
         shared_memory: Arc<MemoryManager>,
@@ -1383,6 +1386,7 @@ impl MaterializedView {
             scan_keys,
             source_view_ids,
             table_bindings,
+            function_ids,
             optimized_graph,
             commit_mode,
             linear_eval,
@@ -1563,6 +1567,11 @@ impl MaterializedView {
     /// The tables the definition names directly, as they were when the view was created.
     pub(crate) fn table_bindings(&self) -> &[ViewTableBinding] {
         &self.table_bindings
+    }
+
+    /// The native scalar functions the definition names directly, ascending and unique.
+    pub(crate) fn function_ids(&self) -> &[FunctionId] {
+        &self.function_ids
     }
 
     #[inline]

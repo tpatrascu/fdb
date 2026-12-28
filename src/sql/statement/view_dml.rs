@@ -245,7 +245,7 @@ impl ViewMapping {
                     query = &stored;
                 }
                 BoundSource::Derived(q) if q.expanded_view.is_some() => {
-                    let source = q.expanded_view.expect("checked");
+                    let source = q.expanded_view.as_ref().expect("checked");
                     let (level, generations) = db
                         .ordinary_view_state(source.id)
                         .ok_or_else(|| changed(&rel.name))?;
@@ -551,6 +551,8 @@ pub(crate) struct ViewChain {
     pub bare: Vec<Option<usize>>,
     /// What the user and the creators of the views may write to the table.
     pub policy: Option<WritePolicy>,
+    /// Native scalar functions referenced directly or transitively by views in the chain.
+    pub functions: Vec<crate::exec::udf::FunctionId>,
 }
 
 pub(crate) struct ViewChainLevel {
@@ -590,6 +592,7 @@ pub(crate) fn resolve_view_chain(
     let mapping;
     let mut columns;
     let relation;
+    let mut functions = Vec::new();
     if access.is_some()
         && let Ok(id) = db.table_id(name)
     {
@@ -604,12 +607,26 @@ pub(crate) fn resolve_view_chain(
     } else if let Some(id) = db.ordinary_view_id(name) {
         relation = RelationId::View(id);
         let (entry, generations) = db.ordinary_view_state(id).ok_or_else(|| changed(name))?;
-        let query = expand_view(db, &entry, false, &mut 0, &mut ViewExpansion::default())?;
-        let plain = query.expanded_view.is_some_and(|view| view.plain);
+        let invoker = access.map(|a| a.stamp);
+        let query = expand_view(
+            db,
+            &entry,
+            false,
+            invoker,
+            false,
+            &mut 0,
+            &mut ViewExpansion::default(),
+        )?;
+        let (plain, expanded_funcs) = match &query.expanded_view {
+            Some(view) => (view.plain, view.functions.clone()),
+            None => (false, Vec::new()),
+        };
+        functions = expanded_funcs;
         mapping = ViewMapping::new(db, &entry, generations, &query, plain)?;
         columns = entry.columns;
     } else if let Some(view) = db.get_view(name) {
         let (query, plain) = bind_materialized(db, &view)?;
+        functions = view.function_ids().to_vec();
         mapping = ViewMapping::walk(db, ViewLevel::materialized(db, &view), &query, plain)?;
         columns = view_columns(&view);
         relation = RelationId::View(view.view_id());
@@ -693,6 +710,7 @@ pub(crate) fn resolve_view_chain(
         writable: shown.iter().map(|&c| mapping.writable[c]).collect(),
         bare: shown.iter().map(|&c| mapping.bare[c]).collect(),
         policy,
+        functions,
     }))
 }
 
@@ -773,6 +791,7 @@ pub(super) fn factor_view_target(
 struct ExpandedTarget {
     relation: BoundRelation,
     plain: bool,
+    functions: Vec<crate::exec::udf::FunctionId>,
     next_cte_id: u32,
     expansion: ViewExpansion,
 }
@@ -855,20 +874,37 @@ impl ViewTarget {
         )))
     }
 
-    fn expand(&self, db: &Database, alias: Option<&ast::Ident>) -> Result<ExpandedTarget> {
+    fn expand(
+        &self,
+        db: &SessionCatalog<'_>,
+        alias: Option<&ast::Ident>,
+    ) -> Result<ExpandedTarget> {
         let mut next_cte_id = 0;
         let mut expansion = ViewExpansion::default();
-        let query = expand_view(db, &self.entry, false, &mut next_cte_id, &mut expansion);
+        let invoker = db.caller.map(|c| c.stamp());
+        let query = expand_view(
+            db.db,
+            &self.entry,
+            false,
+            invoker,
+            false,
+            &mut next_cte_id,
+            &mut expansion,
+        );
         let query = query.map_err(|err| self.general(err))?;
         let name = self.entry.name.clone();
         let alias = alias.map_or_else(|| name.clone(), normalize_ident);
-        let plain = query.expanded_view.is_some_and(|v| v.plain);
+        let (plain, functions) = match &query.expanded_view {
+            Some(v) => (v.plain, v.functions.clone()),
+            None => (false, Vec::new()),
+        };
         let mut relation = derived_relation(query, name, alias, 0);
         if let Some(user) = &self.user {
             user.hide(&mut relation.columns);
         }
         Ok(ExpandedTarget {
             plain,
+            functions,
             relation,
             next_cte_id,
             expansion,
@@ -998,6 +1034,7 @@ impl ViewTarget {
             return self.unsupported("INSERT without VALUES or a query");
         };
         let target = self.expand(db, ins.table_alias.as_ref().map(|a| &a.alias))?;
+        let target_functions = target.functions.clone();
         let user = self.user.as_ref();
         let ordinals = if ins.columns.is_empty() {
             insert_columns(self.entry.columns.len(), user)?
@@ -1028,10 +1065,11 @@ impl ViewTarget {
             reject_default(e)?;
             bind_statement_expr(db, e, &Scope::empty())
         })?;
-        let sources = match &source {
+        let mut sources = match &source {
             BoundInsertSource::Query(q) => q.bindings.as_deref().cloned().unwrap_or_default(),
             BoundInsertSource::Values(_) => QueryBindings::default(),
         };
+        sources.expanded_functions.extend(target_functions);
         match route {
             Route::Automatic(mapping) => {
                 let missing = |column: usize| mapping.missing_value(user, column);
@@ -1084,6 +1122,7 @@ impl ViewTarget {
         }
         let (_, alias) = dml_table_factor(upd.table.relation)?;
         let target = self.expand(db, self.target_alias(alias.as_ref())?)?;
+        let target_functions = target.functions.clone();
         let scope = Scope::from_single(&target.relation);
         let user = self.user.as_ref();
         let assignments =
@@ -1091,6 +1130,8 @@ impl ViewTarget {
                 reject_default(e)?;
                 bind_statement_expr(db, e, &scope)
             })?;
+        let mut sources = QueryBindings::default();
+        sources.expanded_functions.extend(target_functions);
         match self.route(db, &target)? {
             Route::Automatic(mapping) => {
                 let assignments = assignments
@@ -1121,7 +1162,7 @@ impl ViewTarget {
                     returning: mapping.compose_returning(returning)?,
                 }));
                 let checks = mapping.checks_for(user)?;
-                self.finish_automatic(QueryBindings::default(), &mapping, checks, statement)
+                self.finish_automatic(sources, &mapping, checks, statement)
             }
             Route::Trigger {
                 name,
@@ -1143,7 +1184,7 @@ impl ViewTarget {
                     actions,
                     returning,
                 });
-                self.finish(QueryBindings::default(), stamps, Limits::default(), route)
+                self.finish(sources, stamps, Limits::default(), route)
             }
         }
     }
@@ -1163,6 +1204,9 @@ impl ViewTarget {
         }
         let (_, alias) = dml_table_factor(delete_target(del.from)?)?;
         let target = self.expand(db, self.target_alias(alias.as_ref())?)?;
+        let target_functions = target.functions.clone();
+        let mut sources = QueryBindings::default();
+        sources.expanded_functions.extend(target_functions);
         let user = self.user.as_ref();
         match self.route(db, &target)? {
             Route::Automatic(mapping) => {
@@ -1185,7 +1229,7 @@ impl ViewTarget {
                         filter: mapping.found(user, predicate)?,
                         returning: mapping.compose_returning(returning)?,
                     })));
-                self.finish_automatic(QueryBindings::default(), &mapping, Vec::new(), statement)
+                self.finish_automatic(sources, &mapping, Vec::new(), statement)
             }
             Route::Trigger {
                 name,
@@ -1207,7 +1251,7 @@ impl ViewTarget {
                     actions,
                     returning,
                 });
-                self.finish(QueryBindings::default(), stamps, Limits::default(), route)
+                self.finish(sources, stamps, Limits::default(), route)
             }
         }
     }
@@ -1233,6 +1277,7 @@ impl ViewTarget {
     ) -> Result<Box<BoundQuery>> {
         let mut ctx = BinderCtx::new(db, keys);
         ctx.next_cte_id = target.next_cte_id;
+        ctx.bindings.expanded_functions.extend(target.functions);
         let mut relation = target.relation;
         if let Some(user) = &self.user {
             relation = BoundRelation {

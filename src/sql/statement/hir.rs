@@ -124,9 +124,10 @@ pub enum BoundStatement {
     ShowSubscriptions,
     ChangeRights(RightsStatement),
     ShowUsers,
-    /// Only the rights to one relation or of one user, if given.
+    /// Only the rights to one relation, one function, or of one user, if given.
     ShowGrants {
         relation: Option<String>,
+        function: Option<String>,
         user: Option<String>,
     },
     CreateFunction {

@@ -543,9 +543,25 @@ fn n4_sql_subset_rejections_allowlists_users_and_explicit_txn() {
         alice.execute("DROP FUNCTION nonexistent"),
         Err(Error::AccessDenied { .. })
     ));
+    // Users may run SHOW FUNCTIONS, seeing only functions they hold EXECUTE on.
     assert!(matches!(
         alice.execute("SHOW FUNCTIONS"),
-        Err(Error::AccessDenied { .. })
+        Ok(SqlResult::Query { ref rows, .. }) if rows.is_empty()
+    ));
+    db.change_rights(&["GRANT EXECUTE ON FUNCTION gross TO alice"])
+        .unwrap();
+    match alice.execute("SHOW FUNCTIONS").unwrap() {
+        SqlResult::Query { rows, .. } => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][0], Value::VarChar("gross".into()));
+        }
+        other => panic!("expected SHOW FUNCTIONS rows, got {other:?}"),
+    }
+    db.change_rights(&["REVOKE EXECUTE ON FUNCTION gross FROM alice"])
+        .unwrap();
+    assert!(matches!(
+        alice.execute("SHOW FUNCTIONS"),
+        Ok(SqlResult::Query { ref rows, .. }) if rows.is_empty()
     ));
 }
 
@@ -844,6 +860,9 @@ fn native_sql_is_strict_fallible_and_never_runs_during_planning() {
     let dir = TestDir::new("binding");
     let db = host_db(&dir);
     let mut sql = SqlSession::new(db.clone());
+    let mut vol_spec = FunctionSpec::new("vol_calls", vec![], DataType::Int64);
+    vol_spec.export = Some("calls".into());
+    db.create_function(&vol_spec, &fixtures().c).unwrap();
     let before = db.udf_runtime().stats();
     for invalid in [
         "SELECT positive()",
@@ -851,7 +870,7 @@ fn native_sql_is_strict_fallible_and_never_runs_during_planning() {
         "SELECT positive(true)",
         "SELECT positive(DISTINCT 1)",
         "SELECT log(1,2,3)",
-        "CREATE VIEW bad AS SELECT positive(1) AS x",
+        "CREATE VIEW bad AS SELECT vol_calls() AS x",
         "CREATE MATERIALIZED VIEW bad AS SELECT positive(1) AS x",
         "CREATE TABLE bad(x BIGINT DEFAULT positive(1))",
     ] {
