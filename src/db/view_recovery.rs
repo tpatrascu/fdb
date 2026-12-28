@@ -10,7 +10,7 @@ use super::view_replication::Backlog;
 use super::*;
 use crate::cdc::view_log::{Epoch, Output};
 use crate::dbsp::checkpoint::{
-    ViewManifest, ViewStore, peek_view_checkpoint_ts, sweep_dropped_views,
+    Saved, ViewManifest, ViewStore, peek_view_checkpoint_ts, sweep_dropped_views,
 };
 use crate::dbsp::usage::ViewUsage;
 use crate::error::MemoryLimitScope;
@@ -32,6 +32,8 @@ pub struct ViewRecoveryStats {
     pub replay_steps: u64,
     /// Views computed again because they had no checkpoint.
     pub reseeded_no_checkpoint: u64,
+    /// Views computed again because another build of fdb saved them with another circuit.
+    pub reseeded_other_layout: u64,
     /// Views computed again because changes after their checkpoint were no longer retained.
     pub reseeded_missing_history: u64,
     /// Views computed again because the WAL tail could not be projected into the CDC log.
@@ -47,6 +49,7 @@ pub struct ViewRecoveryStats {
 #[derive(Debug, Clone, Copy)]
 enum Reseed {
     NoCheckpoint,
+    OtherLayout,
     MissingHistory,
     UnprojectedWal,
     Upstream,
@@ -64,6 +67,8 @@ struct RecoveringView {
     view: Arc<MaterializedView>,
     store: Arc<ViewStore>,
     manifest: Option<ViewManifest>,
+    /// There is a manifest, but of another circuit.
+    other_layout: bool,
     reseed: Option<Reseed>,
 }
 
@@ -942,7 +947,12 @@ impl Database {
         view.attach_store(Arc::clone(&store));
         // Downstream definitions are planned against the registry.
         self.views.register(Arc::clone(&view))?;
-        let manifest = store.load()?;
+        let saved = store.load()?;
+        let other_layout = matches!(saved, Saved::OtherLayout);
+        let manifest = match saved {
+            Saved::State(manifest) => Some(manifest),
+            Saved::Nothing | Saved::OtherLayout => None,
+        };
         if let Some(m) = &manifest
             && m.checkpoint_ts > head
         {
@@ -960,6 +970,7 @@ impl Database {
             view,
             store,
             manifest,
+            other_layout,
             reseed: None,
         })
     }
@@ -973,6 +984,7 @@ impl Database {
             let transitive_tables = self.views.transitive_source_table_ids(v.view.view_id());
             let is_constant = transitive_tables.is_empty();
             v.reseed = match v.cut() {
+                None if v.other_layout => Some(Reseed::OtherLayout),
                 None => Some(Reseed::NoCheckpoint),
                 Some(cut) if cut == head => None,
                 Some(_) if !is_constant && unprojected => Some(Reseed::UnprojectedWal),
@@ -1093,6 +1105,7 @@ impl Database {
             let mut stats = self.view_recovery.lock().unwrap();
             match v.reseed.expect("chosen for reseeding") {
                 Reseed::NoCheckpoint => stats.reseeded_no_checkpoint += 1,
+                Reseed::OtherLayout => stats.reseeded_other_layout += 1,
                 Reseed::MissingHistory => stats.reseeded_missing_history += 1,
                 Reseed::UnprojectedWal => stats.reseeded_unprojected_wal += 1,
                 Reseed::Upstream => stats.reseeded_upstream += 1,

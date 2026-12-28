@@ -1,7 +1,7 @@
 //! Faults and races at every step of a view checkpoint, of CREATE and of DROP.
 
 use super::*;
-use crate::dbsp::checkpoint::{CheckpointStep, at_checkpoint_step};
+use crate::dbsp::checkpoint::{CheckpointStep, ViewManifest, at_checkpoint_step};
 use std::sync::mpsc::channel;
 
 const SUMS: &str = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
@@ -505,6 +505,52 @@ fn an_inconsistent_view_catalog_fails_the_open() {
     std::fs::remove_dir_all(&bad).unwrap();
     let db = Arc::new(Database::open(&dir, config()).unwrap());
     assert_eq!(db.stats().view_recovery.restored, 2);
+    a4_cleanup(dir, db);
+}
+
+/// An update of fdb can compute the same view with another circuit. The saved state is of no use then,
+/// but the tables have everything.
+#[test]
+fn a_view_that_another_build_saved_is_computed_again() {
+    let (dir, db, a) = setup("other_layout");
+    db.create_materialized_view("g", SUMS, ViewRefreshMode::Sync)
+        .unwrap();
+    db.create_materialized_view("c", "SELECT k, s FROM g", ViewRefreshMode::Sync)
+        .unwrap();
+    db.create_materialized_view("later", SUMS, ViewRefreshMode::Async)
+        .unwrap();
+    db.checkpoint().unwrap();
+    let ids = ["g", "later"].map(|view| db.get_view(view).unwrap().view_id());
+    // Whether the log has more than the checkpoint, or nothing has changed since.
+    let mut db = db;
+    for expected in [6, 16] {
+        assert!(Arc::into_inner(db).is_some());
+        for id in ids {
+            let path = dir.join(format!("views/v_{}/manifest.current", id.0));
+            let mut saved = ViewManifest::decode(&std::fs::read(&path).unwrap()).unwrap();
+            saved.layout.push(0);
+            std::fs::write(&path, saved.encode()).unwrap();
+        }
+        db = Arc::new(Database::open(&dir, config()).unwrap());
+        let stats = db.stats().view_recovery;
+        assert_eq!(
+            (stats.reseeded_other_layout, stats.reseeded_no_checkpoint),
+            (2, 0)
+        );
+        for view in ["g", "c", "later"] {
+            assert_eq!(total(&db, view), expected, "{view}");
+        }
+        // They are saved again, and restored like any other view.
+        db.checkpoint().unwrap();
+        db = reopen(&dir, db);
+        let stats = db.stats().view_recovery;
+        assert_eq!((stats.restored, stats.base_scans), (3, 0));
+        for view in ["g", "c", "later"] {
+            assert_eq!(total(&db, view), expected, "{view}");
+        }
+        let head = insert(&db, a, 10);
+        db.wait_for_view_commit_ts("later", head, None).unwrap();
+    }
     a4_cleanup(dir, db);
 }
 

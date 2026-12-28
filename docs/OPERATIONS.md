@@ -663,7 +663,8 @@ many tiny commits take longer than a few large ones with the same rows. To keep 
 planned shutdown, or lower `exec.view_checkpoint_delta_bytes`.
 
 `db.stats().view_recovery` shows what the open did. A nonzero `base_scans` means views were computed
-from their tables again, and the `reseeded_*` counters say why. If `reseeded_missing_history` keeps
+from their tables again, and the `reseeded_*` counters say why. `reseeded_other_layout` is normal at the
+first open after an update of fdb that computes views differently. If `reseeded_missing_history` keeps
 growing, checkpoints are too rare for `cdc.max_retention_bytes`.
 
 `db.stats().view_checkpoints` shows `failures` and `last_background_error`. While checkpoints fail,
@@ -820,7 +821,7 @@ open, `SHOW SUBSCRIPTIONS` shows the position and the last error.
 | `Error::CdcRepairRequired` | A base append failed after commit or a view writer stalled. | Fix the underlying cause. Reopen for base log recovery from `wal.log`. View writers retry automatically. |
 | `Error::ViewBlocked { view, reason }` | A stored materialized view (or an upstream view) uses native functions while `udf.enabled = false`, or its native function failed/was missing during recovery. | Reopen with `udf.enabled = true` if disabled; otherwise drop attached view CDC slots and run host `DROP MATERIALIZED VIEW` in dependency order (dependents before roots) to resume writes immediately. See [Native scalar functions and blocked views](#native-scalar-functions-and-blocked-views). |
 | `Error::UdfUnavailable { reason }` / `Error::UdfFailed { function, reason }` / `Error::InvalidFunction { function, reason }` | Native functions are disabled, platform is not Linux x86-64, `fdb-udf-worker` is missing or failed confinement, the submitted ELF failed validation, or a confined call failed/crashed/timed out. | Verify `DbConfig::udf.enabled = true`, install the matching `fdb-udf-worker` beside the host binary, check Linux x86-64 kernel support, and inspect `DatabaseStats::udf` and the function binary/limits. |
-| `Error::ViewCheckpointCorrupt { view, path, reason }` on `Database::open` | The current checkpoint of a materialized view is damaged, incomplete or belongs to another definition or build. | See [Restore or rebuild a materialized view](#restore-or-rebuild-a-materialized-view). |
+| `Error::ViewCheckpointCorrupt { view, path, reason }` on `Database::open` | The current checkpoint of a materialized view is damaged, incomplete or belongs to another definition. | See [Restore or rebuild a materialized view](#restore-or-rebuild-a-materialized-view). |
 | `Error::InvalidSchema("cannot reload materialized view ...")` on `Database::open` | The definition in the catalog cannot be planned by this build, or the catalog is inconsistent. | Open the database with the build that created the view, drop it there, and create it again. |
 | A base slot is missing and `cdc_degradation()` says `wal.log recovered only through` an earlier commit | WAL bytes that were already synced were lost, and the slot's destination had applied commits that the database no longer has. | Investigate the storage. Rebuild the destination from a new snapshot. |
 | `Database::open` returns `Error::CdcCorrupt` with `inconsistent cuts` and an output range ending above the committed head | Durable output for a view slot extends beyond the recovered WAL. Recovery preserves the slot and output files, so repeated opens fail. | Preserve the directory, investigate storage loss and restore a consistent database backup. Check downstream destinations for commits missing from the restored database. |

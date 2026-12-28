@@ -1612,6 +1612,9 @@ pub struct PlanGraph {
     /// Bodies of `AS MATERIALIZED` CTEs. Each counts as shared even with one consumer, so
     /// rewrites do not cross it and the planner spools it.
     pub(crate) materialized: BTreeSet<NodeId>,
+    /// Those conditions in filters that `opt::derive` has added. They follow from others and from
+    /// the keys of joins, so a join returns no fewer rows because of them.
+    pub(crate) derived_filters: Vec<MirExpr>,
 }
 
 impl PlanGraph {
@@ -1624,7 +1627,13 @@ impl PlanGraph {
             cte_names: BTreeMap::new(),
             correlation_domains: BTreeSet::new(),
             materialized: BTreeSet::new(),
+            derived_filters: Vec::new(),
         }
+    }
+
+    /// Whether there are filters, and `opt::derive` has added all of them.
+    pub(crate) fn only_derived(&self, filters: &[MirExpr]) -> bool {
+        !filters.is_empty() && filters.iter().all(|f| self.derived_filters.contains(f))
     }
 
     pub fn add_node(&mut self, node: RelNode) -> NodeId {
@@ -2003,11 +2012,16 @@ impl PlanGraph {
                     );
                 }
                 if !pushed_filters.is_empty() {
-                    let fs: Vec<String> = pushed_filters
-                        .iter()
-                        .map(|f| f.fmt_with_cols(&self.cols))
-                        .collect();
-                    let _ = write!(out, ", filters=[{}]", fs.join(" AND "));
+                    let (derived, own): (Vec<_>, Vec<_>) =
+                        (pushed_filters.iter()).partition(|f| self.derived_filters.contains(f));
+                    for (name, filters) in [("filters", own), ("derived", derived)] {
+                        if !filters.is_empty() {
+                            let fs: Vec<String> = (filters.iter())
+                                .map(|f| f.fmt_with_cols(&self.cols))
+                                .collect();
+                            let _ = write!(out, ", {name}=[{}]", fs.join(" AND "));
+                        }
+                    }
                 }
                 let _ = writeln!(out, "{rc_str}{est_str}]");
             }

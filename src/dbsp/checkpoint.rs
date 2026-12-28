@@ -8,7 +8,8 @@
 //!
 //! The manifest also carries the view's catalog entry and the layout of its circuit
 //! ([`DbspCircuit::describe_layout`]). Recovery rebuilds both from the catalog and compares, so
-//! saved rows are never read under a plan that would give them another meaning.
+//! saved rows are never read under a plan that would give them another meaning. If only the layout
+//! differs, another build has planned the view in another way, and it is computed again.
 //!
 //! [`DbspCircuit::describe_layout`]: crate::dbsp::circuit::DbspCircuit::describe_layout
 
@@ -288,6 +289,17 @@ pub(crate) struct CheckpointOutcome {
     pub runs_reused: u64,
 }
 
+/// What [`ViewStore::load`] finds.
+#[derive(Debug)]
+pub(crate) enum Saved {
+    /// The view was never checkpointed.
+    Nothing,
+    /// The state of another circuit for the same definition, which this one cannot use. The checksum
+    /// of the manifest is right, so it is not damaged.
+    OtherLayout,
+    State(ViewManifest),
+}
+
 /// The checkpoint directory of one view. All writes go through [`Self::begin`], which admits
 /// one writer at a time.
 pub(crate) struct ViewStore {
@@ -414,14 +426,14 @@ impl ViewStore {
         Ok(Some(names))
     }
 
-    /// Read `manifest.current` and check that it belongs to this view, definition and circuit.
-    /// `None` when the view was never checkpointed. Staging files are not consulted.
+    /// Read `manifest.current` and check that it belongs to this view and definition. Staging files
+    /// are not consulted.
     ///
     /// Must run before the first [`Self::begin`] of a reopened view, so that new runs never
     /// take the name of one already there.
-    pub(crate) fn load(&self) -> Result<Option<ViewManifest>> {
+    pub(crate) fn load(&self) -> Result<Saved> {
         let Some(names) = self.file_names()? else {
-            return Ok(None);
+            return Ok(Saved::Nothing);
         };
         let highest = names
             .iter()
@@ -437,7 +449,7 @@ impl ViewStore {
         let file = match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => File::open(&path)?,
             Ok(_) => return Err(self.corrupt(&path, "the manifest is not a regular file")),
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Saved::Nothing),
             Err(e) => return Err(e.into()),
         };
         let mut bytes = Vec::new();
@@ -460,12 +472,9 @@ impl ViewStore {
             return Err(self.corrupt(&path, "the manifest was written for another definition"));
         }
         if manifest.layout != self.layout {
-            return Err(self.corrupt(
-                &path,
-                "the saved state has a different layout than the view's circuit",
-            ));
+            return Ok(Saved::OtherLayout);
         }
-        Ok(Some(manifest))
+        Ok(Saved::State(manifest))
     }
 
     /// Open every run `manifest` names. `expected` lists the circuit's slots in address order.

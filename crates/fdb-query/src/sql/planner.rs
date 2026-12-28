@@ -1997,6 +1997,15 @@ impl<'a> PhysicalLowerer<'a> {
     /// deliberately rather than silently defaulting to "not selective".
     fn node_is_filtered_or_selective(&self, id: NodeId) -> bool {
         match self.graph.node(id) {
+            // A filter that follows from the join itself says nothing about which side is the
+            // smaller one, because the other side has it as well.
+            RelNode::Scan {
+                pushed_filters: filters,
+                ..
+            } if self.graph.only_derived(filters) => false,
+            RelNode::Filter { input, predicates } if self.graph.only_derived(predicates) => {
+                self.node_is_filtered_or_selective(*input)
+            }
             // Bounded, or already carrying a predicate.
             RelNode::Empty { .. } | RelNode::Values { .. } | RelNode::Filter { .. } => true,
             RelNode::Scan {

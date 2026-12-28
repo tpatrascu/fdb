@@ -25,7 +25,8 @@ flowchart TB
     OPT1 --> OPT2["Phase 2: Fixed-point rewrites (<= 16 rounds)\nsrc/sql/opt/rewrite.rs"]
     OPT2 --> OPT3["Phase 3: DPccp / greedy join ordering\nsrc/sql/opt/join_order.rs + opt/stats.rs"]
     OPT3 --> OPT3C["Phase 3c: Cyclic core selection\nsrc/sql/opt/wcoj.rs"]
-    OPT3C --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
+    OPT3C --> OPT3D["Phase 3d: Filters from join keys\nsrc/sql/opt/derive.rs"]
+    OPT3D --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
     OPT4 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
 
     PLAN -- "PreparedStatement\n(schema / view / index stamps)" --> EXEC["Synchronous Executor\nsrc/sql/executor.rs (execute_plan / execute_plan_stream)"]
@@ -312,6 +313,7 @@ The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 | `max_rewrite_rounds` | `16` | Maximum fixed-point iterations in Phase 2 (`rewrite.rs`). Each `Boundary` in the plan adds two, since nested ones disappear one after another. |
 | `enable_join_reorder` | `true` | Enables Phase 3 DPccp/greedy join ordering + post-reorder cleanup. |
 | `enable_multiway_join` | `true` | Enables Phase 3c when join reordering is enabled. The incremental view compiler disables it. |
+| `derive_join_filters` | `true` | Enables Phase 3d. |
 | `enable_access_paths` | `true` | Enables Phase 4 `_row_id` bound and secondary-index hint extraction. |
 | `validate_each_pass` | `true` | Calls `ir::validate::validate` before Phase 1 and after every pass that mutates the graph. |
 
@@ -323,7 +325,8 @@ flowchart LR
     P1 --> P2["Phase 2 (<= 16 rounds)\nsimplify_exprs\n-> pushdown_predicates\n-> prune_columns\n-> eliminate_redundant"]
     P2 --> P3["Phase 3\nreorder_joins (DPccp / greedy)\n+ 1 cleanup sweep"]
     P3 --> P3C["Phase 3c\nselect_multiway_joins"]
-    P3C --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
+    P3C --> P3D["Phase 3d\nderive_join_filters"]
+    P3D --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
     P4 --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
@@ -494,6 +497,23 @@ After binary ordering, [`select_multiway_joins`](../crates/fdb-query/src/sql/opt
 With `multiway_join = auto` the two candidate costs both include the sum of input sizes. The multiway cost adds an Atserias–Grohe–Marx (AGM) bound, taking the best integral edge cover or a uniform fractional cover of weight `1/k`, where every variable occurs in at least `k` inputs. For a triangle with `N` rows per input the fractional cover gives `N^1.5`. The binary cost adds bounds for non-final joins in the selected binary tree. The degree estimate uses the key's maximum frequency times the input size and falls back to the full input size when statistics are missing. Only a strictly lower multiway cost triggers the rewrite. The `on` and `off` modes bypass the cost decision.
 
 The optimizer greedily chooses the smallest prefix bound, breaking ties by variable coverage and then by applicable predicates. Comparisons such as `a < b` within one ordered integer domain become `var_predicates`. Other core conditions remain residual filters. The optimizer orders any remaining inputs around the new `RelNode::MultiwayJoin` and prunes columns again. Physical lowering reuses spools across pure column renames and feeds their IDs to [`MultiwayJoinSource`](../crates/fdb-query/src/exec/pipeline/multiway_join.rs).
+
+#### Phase 3d · Filters from join keys
+
+[`derive_join_filters`](../crates/fdb-query/src/sql/opt/derive.rs) copies a filter on one key of a join to the other side. With `tasks t JOIN lists l ON l.id = t.list WHERE t.list = 7`, only one row of `lists` can match, so its scan gets `l.id = 7`. An index then finds that row, and a materialized view does not keep the other lists in memory.
+
+- **Which filters:** comparisons of one column with literals or parameters (`=`, `<`, `<=`, `>`, `>=`, `IN`, `BETWEEN`, and `AND` or `OR` of them) that `is_infallible_pred` accepts, because no row may cause an error that it did not cause before. They come from anywhere below the join, also from the rights of a user.
+- **Which joins:** `Inner` in both directions, `Left`, `Semi` and `Anti` only from left to right. Others are left alone. For example, `NOT IN` is a `Mark` join that has to see rows with `NULL`.
+- **Which keys:** two plain columns of the same type. Values that match are then the same bit by bit, so also for `NaN` and `-0.0` a filter gives the same result for both.
+- **Where to:** only if `pushdown_predicates` can move the filter down to a table or view. It is not derived into something that others read as well, and not in recursive steps.
+
+The phase repeats until nothing is new, so a filter gets through a chain of joins. It runs after the join order was chosen, because the join returns as many rows as before, and the estimates would count the filter twice. `PlanGraph::derived_filters` remembers what was added:
+
+- `compute_meta` estimates joins without them, but scans with them.
+- `lower_join` does not call a side selective only because of them. An `IndexNestedLoopJoin` is chosen as if they did not exist.
+- `EXPLAIN LOGICAL` lists them as `derived=[...]` instead of `filters=[...]`.
+
+Incremental views use this phase too. Since the filters are part of a circuit, a stored view with such a join is [computed again](OPERATIONS.md#restore-or-rebuild-a-materialized-view) from its tables at the first open after an update from before this phase.
 
 ---
 

@@ -2,6 +2,7 @@
 
 pub mod access_path;
 pub mod decorrelate;
+pub mod derive;
 pub mod join_order;
 pub mod rewrite;
 pub mod stats;
@@ -21,6 +22,8 @@ pub struct OptimizeConfig {
     /// Allow Phase 3c to plan worst-case optimal multiway joins (subject to the session's
     /// `multiway_join` setting). Off for incremental views, which have no such operator.
     pub enable_multiway_join: bool,
+    /// Copy filters on join keys to the other side of the join.
+    pub derive_join_filters: bool,
 }
 
 impl Default for OptimizeConfig {
@@ -31,6 +34,7 @@ impl Default for OptimizeConfig {
             enable_access_paths: true,
             validate_each_pass: true,
             enable_multiway_join: true,
+            derive_join_filters: true,
         }
     }
 }
@@ -130,6 +134,13 @@ pub fn optimize_with_config(
         if cfg.validate_each_pass {
             validate(&graph, false)?;
         }
+    }
+
+    // Phase 3d: Filters that follow from join keys. Not earlier, because a join that they reduce
+    // on both sides returns as many rows as before, and the estimates above would not know that.
+    if cfg.derive_join_filters && derive::derive_join_filters(&mut graph)? && cfg.validate_each_pass
+    {
+        validate(&graph, false)?;
     }
 
     // Phase 4a: Access-path extraction (`_row_id` bounds & secondary index hints)

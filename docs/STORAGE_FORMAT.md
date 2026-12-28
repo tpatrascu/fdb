@@ -869,8 +869,9 @@ A crash at any step leaves one complete checkpoint. If the sync in step 4 fails,
 be the durable one, so the runs of both are kept.
 
 Opening compares the definition and the layout byte for byte with what the current build derives from
-the catalog, and checks each run's length, row count, schema and checksummed metadata. Any difference
-is `Error::ViewCheckpointCorrupt`. Data blocks are checked when they are first read.
+the catalog, and checks each run's length, row count, schema and checksummed metadata. If only the
+layout differs, another build has planned the view differently, and it is computed again from its
+tables. Any other difference is `Error::ViewCheckpointCorrupt`. Data blocks are checked when they are first read.
 
 ### 8.7 View output logs (`views/v_<id>/cdc/e_<epoch>/`)
 

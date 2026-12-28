@@ -7,7 +7,7 @@ use crate::cdc::{
     subscription::Predicates,
     view_log::{Epoch, Output, RING, ViewCdcStats},
 };
-use crate::dbsp::checkpoint::ViewStore;
+use crate::dbsp::checkpoint::{Saved, ViewStore};
 use crate::exec::spill::memory::ViewOutputBytes;
 use crate::page::meta::ViewTableBinding;
 use crate::sql::opt::stats::StaticStatsProvider;
@@ -545,11 +545,14 @@ impl RepairPlan {
             bindings,
         } in &self.chain
         {
-            let manifest = store.load()?.ok_or_else(|| Error::CdcSlotExpired {
-                slot: v.name().into(),
-                requested_ts: epoch.durable() + 1,
-                min_available_ts: *through + 1,
-            })?;
+            let Saved::State(manifest) = store.load()? else {
+                return Err(Error::CdcSlotExpired {
+                    slot: v.name().into(),
+                    requested_ts: epoch.durable() + 1,
+                    min_available_ts: *through + 1,
+                }
+                .into());
+            };
             let graph = v.optimized_graph();
             let meta = compute_meta(graph, &StaticStatsProvider::default())?;
             let mut circuit = lower_plan_graph_to_circuit(

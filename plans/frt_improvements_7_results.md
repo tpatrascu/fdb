@@ -103,3 +103,23 @@ What an in-memory view makes commits record is only remembered in memory, so cre
 | Opens views | 37 | 147 | 9.98 | 3.58 | 32.12 | 13.23 |
 
 An earlier run with the same code for this gave p99 12.94 without and 12.67 with the app that opens views, so the 48.43 is the disk.
+
+## P3: Filters from join keys (FI-43)
+
+**`live-view-bench open rows=10000000`**, the join whose filters are not repeated for the second table:
+
+| | Median ms | p99 ms | KiB of memory |
+| --- | --- | --- | --- |
+| Before | 223.97 | 240.23 | 9,096 |
+| After | 2.60 | 3.53 | 25 |
+
+**Plans of queries:** a temporary comparison of all plans in eight test suites with SQL, with and without the new phase. 31,142 were the same. In 43 there was an additional filter, and in 13 of these an index then finds the rows that a scan of the table had to find before. No plan has lost an `IndexNestedLoopJoin`.
+
+**Different from the plan:**
+
+- It is a phase of its own after the order of joins was chosen, not a part of phase 2. The estimates for that order then never see the derived filters.
+- **Stored views from an earlier build were refused.** The plan asked to check this. Their circuit has other filters, and opening the database ended with `ViewCheckpointCorrupt`. A saved view with another layout is now computed again from its tables, and `ViewRecoveryStats::reseeded_other_layout` counts it. This was checked with a database that the previous build had created.
+
+**Compatibility:** the first open after this update computes stored views with such joins again.
+
+**An older bug found by the random joins,** fixed in its own commit: the optimizer took `0.0` and `-0.0` for the same literal. `f >= -0.0 AND f >= 0.0` lost its second condition, and a view of `f IN (0.0, -0.0)` was filled without the rows that have `-0.0`.

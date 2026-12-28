@@ -188,6 +188,32 @@ pub fn estimate_type_bytes(dt: DataType) -> usize {
 /// Compute `PlanMeta` (`output_schema`, `ref_counts`, `unique_keys`, `stats`, `dbsp_compat`)
 /// in a single bottom-up topological pass over `graph`.
 pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Result<PlanMeta> {
+    // Filters that follow from a join make its inputs smaller, but not its result.
+    let joins = if graph.derived_filters.is_empty() {
+        None
+    } else {
+        let mut own = graph.clone();
+        let derived = std::mem::take(&mut own.derived_filters);
+        for node in &mut own.nodes {
+            if let RelNode::Scan {
+                pushed_filters: filters,
+                ..
+            }
+            | RelNode::Filter {
+                predicates: filters,
+                ..
+            } = node
+            {
+                filters.retain(|filter| !derived.contains(filter));
+            }
+        }
+        Some(compute_meta(&own, provider)?.stats)
+    };
+    let of_join = |id: usize, est_rows: f64| match &joins {
+        Some(stats) => stats[id].est_rows,
+        None => est_rows,
+    };
+
     let n = graph.nodes.len();
     let output_schema = graph.compute_output_schemas()?;
     let ref_counts = graph.compute_ref_counts();
@@ -576,7 +602,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 };
 
                 stats[idx] = PlanStats {
-                    est_rows,
+                    est_rows: of_join(idx, est_rows),
                     est_row_bytes: row_bytes,
                 };
                 let child_compat = merge_compat(&dbsp_compat[l_idx], dbsp_compat[r_idx].clone());
@@ -630,7 +656,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     (est * estimate_filter_selectivity(&preds, est, &[])).max(1.0)
                 };
                 stats[idx] = PlanStats {
-                    est_rows,
+                    est_rows: of_join(idx, est_rows),
                     est_row_bytes: row_bytes,
                 };
                 unique_keys[idx] = Vec::new();
