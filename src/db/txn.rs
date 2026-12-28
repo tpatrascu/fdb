@@ -1180,6 +1180,16 @@ impl TxnState {
             return Err(Error::CdcConsumerRaced { txn: txn_id });
         }
 
+        // Pre-wake idle UDF workers for synchronous views touching mutated tables BEFORE delta
+        // consolidation and WAL chunk encoding so wakeup overlaps commit prep (NU-5, N8a.2).
+        if db.udf_runtime().is_enabled()
+            && !db.udf_runtime().config().poll.is_zero()
+            && !self.pending_deltas.is_empty()
+        {
+            db.views
+                .pre_wake_sync_views(self.pending_deltas.keys().copied());
+        }
+
         let PreparedCommitDeltas {
             view_deltas,
             wal_chunks,

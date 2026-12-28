@@ -52,7 +52,7 @@ matching signature and CPU baseline.
   a calibrated finite instruction count. Elapsed time can exceed the
   target under scheduling delays. Set `poll` to zero for immediate sleep.
 
-See the [real channel tests](tests/channel.rs) for C and Rust examples
-and [wire layout](src/wire.rs) for ownership and ordering. The
-[results](../../plans/native_udfs_results.md) describe the checks to date
-and remaining isolation work.
+See the [real channel tests](tests/channel.rs) for C and Rust examples,
+[wire layout](src/wire.rs) for ownership and ordering, and
+[results](../../plans/native_udfs_results.md) for isolation, correctness, and
+performance measurements.

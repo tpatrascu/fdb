@@ -699,6 +699,10 @@ Materializing an entire result set is avoided by `SqlSession::execute_stream*` (
 3. **Incremental EOF flush & early resource release**: Once the source reaches EOF (or an upstream operator stops), `StageStepperState` releases the source and finished prefix operators/locals immediately (`StageResources::Owned`), stepping remaining `flush_next` operators one bounded emission at a time.
 4. **Catalog re-check & MVCC snapshot lifetime**: `SqlBatchStream::next_batch` re-validates `PreparedStamps` before every batch (protecting against concurrent `ALTER TABLE ADD COLUMN` or `DROP MATERIALIZED VIEW`). An autocommit stream owns a `ReadOnlyGuard` that pins `oldest_active_read_ts()` until the stream is exhausted, cancelled (`stream.cancel()` / `token.cancel()`), errors, or drops.
 
+### Native Scalar Functions in Vectorized Execution
+
+Native scalar function calls (`VecExpr::Udf`) evaluate through the [`Udf`](../crates/fdb-query/src/exec/udf.rs) trait implemented by `UdfRuntime` ([`src/udf/`](../src/udf/mod.rs)). Active-row masks from `WHERE`, `CASE`, `COALESCE`, and aggregate `FILTER` are intersected with argument validity bitmaps before acquiring a worker slot so inactive and `NULL`-argument rows are never sent to a worker (empty or all-`NULL` batches skip the worker completely). Dense fixed-width Arrow columns are borrowed directly without copying, while sparse selections and variable-length columns pack into memory-accounted staging buffers charged to `MemoryManager` alongside worker image, scratch, and shared-ring reservations. Returned errors map worker-local dense row indices back to original batch row indices via the inverse row map, and cancellation propagates cooperatively through `stop::check` / `stop::link` across pool waits, crash-throttle backoff, worker startup, and in-flight calls.
+
 ```rust
 use std::sync::Arc;
 use fdb::{CancelToken, Database, SqlSession, Value};

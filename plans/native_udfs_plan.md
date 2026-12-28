@@ -2,9 +2,10 @@
 
 - **Specification** — [Native UDFs](../specs/native_udfs.md), D1–D14, NU-1–NU-28 and M1–M5
 - **Starting point** — `2cdef81` (the specification on top of `77c7afb`)
-- **Status** — N1–N8 and M1–M4 implemented. The 10 µs polling bound remains unverified.
-  N9 (M5) pending. Record completed phases, deviations, test seeds and measurements in
-  [the results](native_udfs_results.md) as implementation proceeds.
+- **Status** — N1–N9 and M1–M5 implemented and verified. Open notes (strict 10 µs wall-time
+  polling bound under OS/KVM descheduling, integrated 1-row `UdfRuntime::call` overhead vs the
+  0.3 µs estimate, and ARM64/non-Linux compile-only coverage) are recorded in
+  [the results](native_udfs_results.md).
 
 ## 1. Delivery order
 

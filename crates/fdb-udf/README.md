@@ -1,8 +1,10 @@
 # Native scalar functions for fdb
 
-This crate defines the V1 author ABI for Linux x86-64. The workspace currently
-provides author tools and an [isolated worker](../fdb-udf-worker/README.md).
-Database registration and SQL calls are still pending.
+This crate defines the V1 author ABI for Linux x86-64. Native scalar functions
+run inside the [isolated worker](../fdb-udf-worker/README.md) and are registered
+and called from SQL and Rust in `fdb` (see [SQL.md](../../docs/SQL.md#native-scalar-functions),
+[RUST_API.md](../../docs/RUST_API.md#native-scalar-functions), and
+[CONFIGURATION.md](../../docs/CONFIGURATION.md#udfconfig-native-scalar-functions)).
 
 ## Writing a Rust function
 

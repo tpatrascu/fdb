@@ -259,6 +259,7 @@ impl Worker {
         process: &mut Process,
         ticket: u32,
         deadline: Instant,
+        strict_deadline: bool,
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
         let response = self.responses.slot(ticket);
@@ -268,6 +269,9 @@ impl Worker {
         loop {
             if cancel() {
                 return Err(Error::Cancelled);
+            }
+            if !strict_deadline && response.ready(ticket) {
+                return Ok(());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -367,24 +371,95 @@ impl Worker {
                 .try_reserve_exact(rows.checked_mul(kind.width()).ok_or(Error::InputTooLarge)?)
                 .map_err(|_| Error::InputTooLarge)?;
         }
-        if self.wake_pending {
-            self.receive(
-                process,
-                self.next,
-                clamp(
-                    Instant::now()
+        let strict_deadline =
+            overall_deadline.is_some() || self.config.timeout < Duration::from_millis(1);
+        // Fast path for a single-part call without a tight external deadline:
+        // pipelines the real request behind any pending `pre_wake` ticket so the worker
+        // processes both in one wakeup instead of sleeping between them.
+        if rows > 0 && rows <= crate::MAX_ROWS && !strict_deadline {
+            let (end, layout) = batch::part(0, rows, inputs);
+            if end == rows {
+                let wake_ticket = if self.wake_pending {
+                    let t = self.next;
+                    self.wake_pending = false;
+                    self.next = t.wrapping_add(1);
+                    Some(t)
+                } else {
+                    None
+                };
+                let ticket = self.next;
+                let slot = self.requests.slot(ticket);
+                let mut header = rows as u64 | (layout.offsets().len() as u64) << 12 | FINAL_PART;
+                if last_use {
+                    header |= LAST_USE;
+                }
+                // SAFETY: the host is the sole writer. Layout bounds a
+                // disjoint payload and offset table. This slot's previous
+                // ticket has retired (SLOTS == 4, at most 2 tickets in flight).
+                // No worker-writable memory is borrowed.
+                unsafe {
+                    batch::pack(&mut *slot.data.get(), &layout, 0, rows, inputs);
+                    for (i, &offset) in layout.offsets().iter().enumerate() {
+                        if offset >= EXTENDED {
+                            (*slot.extended.get())[i] = offset;
+                        }
+                        header |= (offset.min(EXTENDED) as u64) << (16 + 6 * i);
+                    }
+                }
+                slot.header.store(header, Ordering::Relaxed);
+                let response = self.responses.slot(ticket);
+                slot.publish(ticket, response);
+                self.next = ticket.wrapping_add(1);
+
+                // Wait for the real response directly (strictly ordered after `wake_ticket` by
+                // the single-threaded worker), then verify the pre-wake acknowledgement and
+                // collect the real result.
+                if !response.ready(ticket) {
+                    poll(&response.sequence, ticket, self.pauses);
+                }
+                if cancel() {
+                    return Err(Error::Cancelled);
+                }
+                if !response.ready(ticket) {
+                    let deadline = Instant::now()
                         .checked_add(self.config.timeout)
-                        .ok_or(Error::InvalidInput)?,
-                ),
-                cancel,
-            )?;
-            if self
-                .responses
-                .slot(self.next)
-                .header
-                .load(Ordering::Relaxed) as i64
-                != fdb_udf::OK
-            {
+                        .ok_or(Error::InvalidInput)?;
+                    self.receive(process, ticket, deadline, false, cancel)?;
+                }
+                if let Some(wt) = wake_ticket {
+                    let wresp = self.responses.slot(wt);
+                    if !wresp.ready(wt)
+                        || wresp.header.load(Ordering::Relaxed) as i64 != fdb_udf::OK
+                    {
+                        return Err(Error::InvalidOutput);
+                    }
+                }
+                return match memory::collect(response, rows, self.config.capacity, &mut out) {
+                    Ok(()) => Ok(out),
+                    Err(err @ Error::Failed(_)) => {
+                        *clean_error = true;
+                        Err(err)
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+        }
+        if self.wake_pending {
+            let response = self.responses.slot(self.next);
+            if !response.ready(self.next) {
+                self.receive(
+                    process,
+                    self.next,
+                    clamp(
+                        Instant::now()
+                            .checked_add(self.config.timeout)
+                            .ok_or(Error::InvalidInput)?,
+                    ),
+                    strict_deadline,
+                    cancel,
+                )?;
+            }
+            if response.header.load(Ordering::Relaxed) as i64 != fdb_udf::OK {
                 return Err(Error::InvalidOutput);
             }
             self.wake_pending = false;
@@ -447,7 +522,7 @@ impl Worker {
             }
             let oldest = self.next.wrapping_sub(pending as u32);
             let (len, deadline) = queue[oldest as usize % SLOTS].take().unwrap();
-            self.receive(process, oldest, deadline, cancel)?;
+            self.receive(process, oldest, deadline, strict_deadline, cancel)?;
             match memory::collect(
                 self.responses.slot(oldest),
                 len,

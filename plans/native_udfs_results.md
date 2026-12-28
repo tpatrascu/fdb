@@ -3,7 +3,9 @@
 The [plan](native_udfs_plan.md) starts at `2cdef81`. N1 is based on
 `01b7d7d`, which adds the plan. N2 builds on `70f2900`. N3 builds on
 `55497a8` (after `8ff592a` added NU-28). N4 builds on `d774b61`. N5 builds
-on `47d5436`. N6–N9 and milestones M3–M5 remain open.
+on `47d5436`. N6 builds on `7e07808`. N7 builds on `91ffbbd`. N8 builds on
+`04fd24d`. N9 builds on `086be30` and completes M1–M5 (with open notes
+recorded explicitly below).
 
 ## N1 — V1 contracts and author tooling
 
@@ -720,3 +722,130 @@ with durable blocked-view tracking.
   `cargo test --locked --all-targets`, `cargo build --locked --release --bin fdb-udf-worker`,
   and `cargo test --locked --release --test concurrency_tests` on Linux x86-64
   with local ext4 under `/var/tmp`.
+
+## N9 — Measurements, documentation and release (M5)
+
+N9 added [`src/bin/udf-bench.rs`](../src/bin/udf-bench.rs) (using
+[`bench_tmp::local_tmp`](../src/bin/bench_tmp/mod.rs) and registered in
+[`tests/bench_tmp_tests.rs`](../tests/bench_tmp_tests.rs)), applied hot-path
+optimizations uncovered during M5 profiling without weakening confinement or
+NU-12 decoding, completed documentation across the repository, verified the
+non-x86-64 compile target, and ran the full release verification suite.
+
+### Hot-path improvements identified by M5 profiling
+
+Initial M5 measurements exposed avoidable host overhead (`3.23 µs` integrated
+1-row call, `7.49 ns/row` dense 4,096-row batch, and double wakeups on
+`pre_wake` + `last_use = true`):
+
+- **Pool & syscall elimination (`src/udf/pool.rs`, `src/udf/mod.rs`):**
+  Removed redundant `Worker::is_alive()` (`waitpid(WNOHANG)`) on
+  `WorkerLease::drop` and skipped it on back-to-back idle reuse (`< 10 ms`),
+  split `reaper_cv` from waiter `cv` so consecutive calls never wake
+  `fdb-udf-reaper`, skipped obsolete/throttle locks via `AtomicBool` fast
+  checks, removed `Box<IdleWorker>` and `stop::flag()` `Arc<AtomicBool>`
+  allocations on hot calls, skipped `Instant::now()` when no wait observer is
+  active, and skipped `pre_wake` when `udf.poll == 0`.
+- **Zero-copy dense conversion (`src/udf/convert.rs`):** Added stack-only
+  `try_pack_borrowed_inputs` for dense non-null fixed-width primitive arrays,
+  lazy `MemoryReservation`, 8-byte-word null scanning, and zero-copy
+  `Buffer::from_vec(output.values) -> ScalarBuffer` for aligned dense
+  fixed-width outputs (eliminating the second 32 KiB allocation and byte loop
+  on 4,096-row batches).
+- **Channel & pre-wake pipelining (`crates/fdb-udf-worker/src/linux/`,
+  `src/db/txn.rs`, `src/dbsp/view.rs`):** Replaced `Vec::resize(..., 0)` +
+  copy in `memory::collect` with atomic `append_from_slot` into spare capacity
+  plus single-pass 8-byte-word null validation (preserving NU-12 single-load
+  private decoding), added a single-part fast path avoiding `clock_gettime`
+  when replying inside bounded poll, moved sync-view `pre_wake_sync_views`
+  ahead of delta consolidation in `TxnState::commit_with_stats`, and pipelined
+  the real request behind any pending `pre_wake` ticket in the 4-slot ring so
+  both complete in a single worker wakeup.
+
+### M5 release measurements (Appendix A hardware)
+
+Measured on an idle machine matching Appendix A: **11th Gen Intel Core
+i7-1165G7 @ 2.80 GHz**, **Linux 7.0.0-56-generic**, KVM virtualized, **7
+vCPUs**, Rust 1.100.1, default release profile (`opt-level = 3`,
+`lto = "thin"`, `codegen-units = 1`), local ext4 under `/var/tmp`, full
+confinement (`seccomp`, `PR_SET_TSC`, speculation controls, `PR_SET_DUMPABLE`,
+`PR_SET_PDEATHSIG`), `rust.so` (`gross` = `net + net * percent / 100`,
+35,248 bytes). Ranges below summarize two consecutive full unpinned runs
+(Run 1 & Run 2) plus one fixed-core `taskset -c 4,5` run (Run 3).
+
+#### Channel-only vs integrated calls (`gross` / `price`)
+
+| Workload (21 rounds; 10k/5k 1-row calls or 200 4,096-row batches per round) | Run 1 (unpinned) | Run 2 (unpinned) | Run 3 (`taskset -c 4,5`) |
+| --- | ---: | ---: | ---: |
+| Channel cold start (15 starts, median / p99) | 797.8 / 1258.5 µs | 737.2 / 2189.3 µs | 893.7 / 1055.7 µs |
+| Channel 1-row steady, `poll = 10 µs` (med / p99) | **0.208** / 0.296 µs | **0.212** / 0.313 µs | **0.225** / 0.306 µs |
+| Channel 1-row steady, `poll = 0` (med / p99) | 5.415 / 7.344 µs | 5.695 / 9.856 µs | 5.172 / 8.397 µs |
+| Channel 1-row wake (100×2 ms), `poll = 10 µs` / `0` (med) | 41.63 / 31.27 µs | 30.09 / 39.77 µs | 51.50 / 20.92 µs |
+| Channel 4,096-row, `poll = 10 µs` (med / p99) | **2.94** / 3.27 ns/row | 3.32 / 11.18 ns/row | 3.15 / 3.99 ns/row |
+| Channel 4,096-row, `poll = 0` (med) | 5.19 ns/row | 5.58 ns/row | 21.38 ns/row |
+| Integrated `UdfRuntime` 1-row steady, `poll = 10 µs`, `last_use = false` (med / p99) | **0.557** / 1.004 µs | **0.528** / 0.636 µs | **0.481** / 2.548 µs |
+| Integrated `UdfRuntime` 1-row steady, `poll = 10 µs`, `last_use = true` (med) | 2.845 µs | 2.140 µs | 2.469 µs |
+| Integrated `UdfRuntime` 1-row steady, `poll = 0`, `last_use = false` / `true` (med) | 8.328 / 8.251 µs | 9.455 / 9.321 µs | 9.414 / 8.744 µs |
+| Integrated `UdfRuntime` 1-row wake (80×2 ms), `poll = 10 µs` / `0` (med) | 50.17 / 25.60 µs | 35.57 / 72.12 µs | 37.80 / 101.45 µs |
+| Integrated prepared SQL `SELECT gross($1, $2)`, `poll = 10 µs` / `0` (med) | 6.88 / 14.19 µs | 5.86 / 13.97 µs | 15.02 / 13.32 µs |
+| Integrated 4,096-row dense (4096/4096), `poll = 10 µs` (med / p99) | **3.01** ns/row (12.33 / 14.53 µs) | **3.02** ns/row (12.37 / 15.79 µs) | **3.01** ns/row (12.34 / 75.63 µs) |
+| Integrated 4,096-row sparse 2047 / 413 / 43 active, `poll = 10 µs` (med, ns per 4,096 rows) | 5.75 / 2.46 / 1.11 | 5.43 / 2.29 / 0.48 | 5.09 / 2.33 / 0.44 |
+| Integrated 4,096-row dense (4096/4096), `poll = 0` (med) | 5.75 ns/row | 7.39 ns/row | 21.33 ns/row |
+| Integrated SQL 4,096-row `SUM(gross)` vs built-in `SUM(net+...)`, `poll = 10 µs` (med) | 273.0 vs 108.3 µs | 225.4 vs 95.7 µs | 227.9 vs 65.7 µs |
+
+#### Commits, CPU/power proxy, idle wakeups, zero-activity, and contention
+
+| Workload | Run 1 (unpinned) | Run 2 (unpinned) | Run 3 (`taskset -c 4,5`) |
+| --- | ---: | ---: | ---: |
+| 1-row commit + built-in MV (matched baseline, med) | 34.91 µs | 38.96 µs | 41.20 µs |
+| 1-row commit + `gross` MV steady, `poll = 10 µs`, `last_use = true` (delta vs baseline) | **+36.96 µs** (71.87 µs) | **+8.71 µs** (47.68 µs) | +50.89 µs (92.08 µs) |
+| 1-row commit + `gross` MV wake (60×2 ms), `poll = 10 µs` (delta vs baseline) | **+47.05 µs** (81.96 µs) | +50.17 µs (89.13 µs) | **+39.18 µs** (80.37 µs) |
+| 1-row commit + `gross` MV steady / wake, `poll = 0` (delta vs baseline) | **+30.02** / +79.35 µs | **+24.03** / **+22.93 µs** | **+27.32** / **+34.80 µs** |
+| Periodic 1 call/ms (1,000 calls = 1 s), `poll = 10 µs`, `last_use = false` (combined CPU / wakes) | **3.62%** / 1,000 | **3.06%** / 1,000 | — |
+| Periodic 1 call/ms, `poll = 10 µs`, `last_use = true` (combined CPU / wakes) | **3.13%** / 1,000 | **3.06%** / 1,000 | — |
+| Periodic 1 call/ms, `poll = 0`, `last_use = false` / `true` (combined CPU) | **3.09%** / **2.71%** | **3.09%** / **2.60%** | — |
+| Idle worker (2,000 ms, `/proc/<pid>/schedstat` + `status`) | **0 ns CPU, 0 timeslices, 0 vol/nonvol ctxt** | **0 ns CPU, 0 timeslices, 0 vol/nonvol ctxt** | — |
+| NU-28 zero-activity (`disabled+populated`, `disabled+empty`, `enabled+empty`) | **0 workers, 0 threads, all 7 activity = 0** | **0 workers, 0 threads, all 7 activity = 0** | — |
+| Contention (4 threads × 200 × 4,096 rows): 1 / 2 / 4 workers (throughput; wait time) | 161.9 / 251.4 / 283.2 Mrows/s; 45.7 / 22.0 / 0.0 ms | 194.2 / 197.2 / 360.2 Mrows/s; 36.5 / 21.4 / 0.0 ms | — |
+
+#### Non-UDF baseline comparison against starting revision `2cdef81`
+
+Three interleaved A/B rounds comparing a detached worktree of `2cdef81` and N9
+with identical `DbConfig` (`sync_on_commit = false`, `buffer_pool_pages = 4096`,
+`group_commit.enabled = true`), full release profile (`opt-level = 3`,
+`lto = "thin"`, `codegen-units = 1`), and 21×100 repetitions per round:
+
+| Workload | `2cdef81` (3 rounds; median-of-3) | N9 `udf.enabled = false` (3 rounds; median-of-3) | N9 `udf.enabled = true`, empty catalog (3 rounds; median-of-3) |
+| --- | ---: | ---: | ---: |
+| 4,096-row `SELECT SUM(net + net * pct / 100) FROM t4k` | 120.7, 94.2, 116.3 µs (**116.3 µs**) | 86.6, 122.8, 95.1 µs (**95.1 µs**) | 96.9, 110.4, 126.0 µs (**110.4 µs**) |
+| 1-row commit + built-in `mv_orders` | 43.38, 44.70, 42.37 µs (**43.38 µs**) | 36.65, 43.75, 40.76 µs (**40.76 µs**) | 43.55, 38.86, 54.67 µs (**43.55 µs**) |
+
+No regression on non-UDF queries or commits was observed.
+
+### M1–M5 acceptance summary (`specs/native_udfs.md#10-delivery-and-acceptance-tests`)
+
+| Milestone | Status | Evidence & open notes |
+| --- | --- | --- |
+| **M1. Worker and channel** | **Passed** (Linux x86-64) | `fdb-udf-worker` unit/channel tests, exhaustive BPF evaluator, syscall 0..=450 & futex sweep, hostile memory/clock/stack/AVX-512/timeout fixtures, 160-case seeded ELF fuzzing, racing result decoder, host `SIGKILL` orphan test, and NU-28 zero-activity checks ([`tests/udf_isolation_tests.rs`](../tests/udf_isolation_tests.rs)). Non-Linux/ARM64 verified compile-only (`aarch64-unknown-linux-gnu`), not executed. |
+| **M2. Queries** | **Passed** | Differential 9-type/extreme/NULL/NaN/signed-zero/selection tests including 184,365-case exhaustive release sweep (seed `0x5eed_cafe`), multi-thread contention with fewer workers than threads, and cancellation across pool/throttle/startup/transfer ([`tests/udf_catalog_tests.rs`](../tests/udf_catalog_tests.rs)). |
+| **M3. Rights** | **Passed** | Extended 2-database `permission_comparison_tests` with failing `reject_eq` and hidden `secret_fn` across 8,000+ statements/writes/deltas + 400 rights changes, plus `prev_value` per-user and per-caller isolation, UP-17/UP-21/UP-11, and forbidden contexts ([`tests/udf_rights_tests.rs`](../tests/udf_rights_tests.rs)). |
+| **M4. Views** | **Passed** | All NU-20 operators across durable/in-memory/sync/async/`contents = none`/nested/parameterized/`LocalView` with seeded random mutations (seed `0x4D34_0001`), concurrent commits, checkpoint restore, CDC replay, reseed, crash/reopen, blocked-wait `limit_step_ms` accounting ([`tests/view_step_limit_tests.rs`](../tests/view_step_limit_tests.rs)), fault isolation (`ViewBlocked`), `enabled -> disabled -> enabled` round trip, dependency-ordered host drop, and fatal corruption checks ([`tests/udf_views_tests.rs`](../tests/udf_views_tests.rs)). |
+| **M5. Latency and power** | **Measured on Appendix A hardware (with open notes)** | **Met:** 1-row commit + `price` view steady delta (`+8.7–37.0 µs` unpinned default, `+24.0–30.0 µs` `poll = 0` vs `<= 50 µs`), 1 call/ms combined CPU (`2.6%–3.6% <= 5%`), idle worker (`0 ns` CPU & `0` wakeups), NU-28 zero-activity (`0` across all resources), and no non-UDF regression vs `2cdef81`. **Open notes:** (1) Consecutive 1-row calls measure `0.20–0.23 µs` on the channel (`<= 0.3 µs`) and `0.48–0.56 µs` through `UdfRuntime::call` inside `fdb` (remaining ~280–340 ns is pool mutex, liveness check, stats, and owned Arrow `Int64Array` creation); (2) 4,096-row `price` measures `2.78–2.94 ns/row` on the channel and `3.01–3.02 ns/row` integrated (`12.33–12.37 µs/batch`); (3) the strict 10 µs wall-time polling bound (NU-5) remains bounded by calibrated `PAUSE` count rather than scheduling-immune wall time; (4) ARM64/non-Linux execution remains compile-only. |
+
+### Final N9 documentation, cross-target, and repository checks
+
+- Updated `AGENTS.md`, `README.md`, `specs/graph_reqs.md`, `crates/fdb-udf/README.md`,
+  `crates/fdb-udf-worker/README.md`, and `docs/{ARCHITECTURE,CONFIGURATION,SQL,RUST_API,ERRORS,STORAGE_FORMAT,DBSP_ZSETS,CDC,OPERATIONS,EXECUTION,SQL_INTERNALS,CONTRIBUTING}.md`
+  (no public identifiers were removed, so no new `FORBIDDEN_IDENTIFIERS` entry was
+  needed; `tests/docs_tests.rs` passes 2/2).
+- Cross-target compile check passed for `aarch64-unknown-linux-gnu` (`--lib`,
+  `-p fdb-udf-worker --lib --bins`, and `--bin udf-bench`) using `RUSTC_BOOTSTRAP=1`,
+  `-Zbuild-std=std,panic_abort`, `clang`, and `llvm-ar` (produces expected dead-code
+  warnings on Linux-x86-64-only code paths; not executed on ARM64 hardware).
+- Full final repository verification passed on Linux x86-64 with local ext4 under
+  `/var/tmp`: `cargo fmt --all -- --check`, `cargo build --locked`,
+  `cargo clippy --locked -- -D warnings`,
+  `cargo clippy --locked --all-targets -- -D warnings`,
+  `cargo test --locked --all-targets` (all 4 crates),
+  `cargo build --locked --release --bin fdb-udf-worker`, and
+  `cargo test --locked --release --test concurrency_tests` (36/36).

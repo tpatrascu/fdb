@@ -35,7 +35,7 @@ The following are explicitly **out of scope**:
 | Graph data model | No `CREATE PROPERTY GRAPH`, vertex/edge tables as catalog objects, labels or property-graph metadata. |
 | Graph query languages | No SQL/PGQ (`GRAPH_TABLE`, `MATCH`), GQL, Cypher, Gremlin or SPARQL, and no path-pattern syntax (`ANY SHORTEST`, `->`, quantified path patterns). |
 | Graph-specific user-visible storage | No CSR/adjacency-list catalog objects or graph indexes. Engine-internal, transient structures such as hash tables, tries or sorted runs are in scope (§8). |
-| Procedural languages | No PL/pgSQL, `DO` blocks, stored procedures, user-defined functions or loops in SQL text. Iteration is expressed with recursive CTEs (§4) or client-driven statement loops (§7). |
+| Procedural languages | No PL/pgSQL, `DO` blocks, stored procedures, or loops in SQL text. Iteration is expressed with recursive CTEs (§4) or client-driven statement loops (§7). Compiled out-of-process native scalar functions (`LANGUAGE native`) are specified separately in [native_udfs.md](native_udfs.md). |
 | Built-in graph algorithm functions | No `pagerank()`, `shortest_path()` or similar black-box table functions. Every algorithm is plain SQL. |
 | Distributed execution | Single-process only. |
 

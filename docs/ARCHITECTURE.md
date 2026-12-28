@@ -14,18 +14,21 @@ This document is the high-level architectural map across all seven layers. For s
 
 ## 1. Layered Architecture
 
-The code is in two crates, which always have the same version:
+The workspace has four crates, which always have the same version:
 
 | Crate | Folder | Contains |
 | --- | --- | --- |
-| `fdb-query` | [`crates/fdb-query/`](../crates/fdb-query/) | Types, errors, SQL queries with their optimizer, execution and spilling, Z-sets, incremental operators and the circuits of views, views without a database |
-| `fdb` | [the root](../src/lib.rs) | Pages, transactions, the log, CDC, indexes, rights, ingestion, sessions, all other statements, the views of a database, and the programs |
+| `fdb-query` | [`crates/fdb-query/`](../crates/fdb-query/) | Types, errors, SQL queries with their optimizer, execution and spilling, Z-sets, incremental operators and the circuits of views, views without a database, and the `Udf`/`UdfProvider` traits |
+| `fdb` | [the root](../src/lib.rs) | Pages, transactions, the log, CDC, indexes, rights, ingestion, native scalar function catalog and worker pool (`src/udf/`), sessions, all other statements, the views of a database, and the programs |
+| `fdb-udf` | [`crates/fdb-udf/`](../crates/fdb-udf/) | Dependency-free `no_std` author macros (`scalar!`, `batch!`, `runtime!`), C header (`include/fdb_udf.h`), and buildable Rust/C fixtures for compiled native scalar functions |
+| `fdb-udf-worker` | [`crates/fdb-udf-worker/`](../crates/fdb-udf-worker/) | Host channel library and separate confined worker executable (`fdb-udf-worker`) that alone parses ELF images, installs seccomp filters, and executes native scalar function code on Linux x86-64 |
 
-`fdb` uses `fdb-query`, never the other way round. What a query needs from a database, it gets through traits of `fdb-query`:
+`fdb` uses `fdb-query` and `fdb-udf-worker`, never the other way round. `fdb-query` has no dependency on `fdb`, `fdb-udf`, or `fdb-udf-worker`. What a query needs from a database, it gets through traits of `fdb-query`:
 
 | Trait | Gives a query | In `fdb` | In a `LocalView` |
 | --- | --- | --- | --- |
-| [`RelationCatalog`](../crates/fdb-query/src/sql/binder/catalog.rs) | Names, columns and rights, while it is bound | `Database`, `SessionCatalog` for temporary tables, `SavedCatalog` and `OrdinaryCatalog` inside of views | The declared tables |
+| [`RelationCatalog`](../crates/fdb-query/src/sql/binder/catalog.rs) | Names, columns, rights, and native function lookup while bound | `Database`, `SessionCatalog` for temporary tables, `SavedCatalog` and `OrdinaryCatalog` inside of views | The declared tables and optional `UdfProvider` |
+| [`UdfProvider` / `Udf`](../crates/fdb-query/src/exec/udf.rs) | Metadata and batch invocation for compiled native scalar functions | `UdfRuntime` in [`src/udf/`](../src/udf/mod.rs) (per-open opt-in via `DbConfig::udf.enabled`) | Optional `Arc<dyn UdfProvider>` passed to `LocalQuery::new` (`None` starts no processes) |
 | [`TableStatsProvider`](../crates/fdb-query/src/sql/opt/stats.rs) and [`PlanCatalog`](../crates/fdb-query/src/sql/planner.rs) | Sizes, statistics and indexes, for its plan | `SessionCatalog`, `CatalogStats` for views | Fixed sizes, no `PlanCatalog` |
 | [`TableAccess`](../crates/fdb-query/src/exec/pipeline/access.rs) | Scans, index scans and joins, contents of views | `OwnedTransaction` | Not needed |
 | [`ExecResources`](../crates/fdb-query/src/exec/pipeline/access.rs) | Memory, space for spilling, helper threads | `Database` | Not needed |

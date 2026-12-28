@@ -404,6 +404,10 @@ pub(crate) fn note_udf_retry_used() {
     });
 }
 
+pub(crate) fn has_wait_observer() -> bool {
+    CALL_CTX.with_borrow(|ctx| ctx.as_ref().is_some_and(|c| c.wait_observer.is_some()))
+}
+
 pub(crate) fn note_wait_elapsed(elapsed: Duration) {
     if elapsed.is_zero() {
         return;

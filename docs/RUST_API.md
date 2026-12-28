@@ -34,6 +34,7 @@ The crate root [lib.rs](../src/lib.rs) re-exports the engine surface by function
 | Z-set ingestion | `IngestTarget`, `IngestDelta`, `IngestRowsDelta`, `IngestCounts`, `IngestConfig`, `RowConflict`, `ConflictKind`, `IngestStream`, `IngestPosition`, `IngestStreamInfo`, `PushOutcome` | [ingest/mod.rs](../src/ingest/mod.rs) |
 | Copies of other databases | `Subscription`, `StepOutcome`, `SubscriptionWorker`, `SubscriptionStatus`, `SubscriptionActivity`, `SubscriptionOptions`, `ReplicationScope`, `SubscriptionEntry`, `SubscriptionState`, `OnDrop`, `AbandonedSlot`, `ReplicationSource`, `DatabaseSource`, `SnapshotEvent`, `SourceEvent`, `SourceIdentity`, `SourceSlotState`, `RestrictedScope`, `SlotRights` | [ingest/subscriber.rs](../src/ingest/subscriber.rs), [ingest/source.rs](../src/ingest/source.rs), [rights/scope.rs](../src/rights/scope.rs) |
 | DBSP, spines & live views | `AbelianGroup`, `ZSet`, `IndexedZSet`, `ArrowZSetBatch`, `Delay`, `Integrate`, `Differentiate`, `IncrementalFilter`, `IncrementalMap`, `IncrementalDistinct`, `IncrementalGroupBy`, `IncrementalJoin`, `AggSpec`, `AggValue`, `ColumnarSpine`, `SpineKeySpec`, `SpineSnapshot`, `SpineStats`, `DbspCircuit`, `MaterializedView`, `ViewSpineStats` | [dbsp/mod.rs](../src/dbsp/mod.rs), [zset.rs](../crates/fdb-query/src/dbsp/zset.rs), [operator.rs](../crates/fdb-query/src/dbsp/operator.rs), [circuit.rs](../crates/fdb-query/src/dbsp/circuit/mod.rs), [view.rs](../src/dbsp/view.rs), [spine.rs](../crates/fdb-query/src/exec/spill/spine/mod.rs) |
+| Native scalar functions | `UdfConfig`, `FunctionSpec`, `FunctionInfo`, `UdfStats`, `WorkerLauncher`, `WorkerHandles`, `WorkerProcess`, `UdfFailure`, `InvalidFunctionReason`, `UdfUnavailableReason` | [udf/mod.rs](../src/udf/mod.rs), [error.rs](../crates/fdb-query/src/error.rs) |
 
 `fdb-query` has more public names than these, because `fdb` needs them. **What is not in the table, and what is hidden in the generated documentation, can change at any time.** Meant for others are only [`fdb_query::local`](#views-without-a-database-localrs), `types`, `error` and `exec::batch::ExecBatch`.
 
@@ -96,6 +97,7 @@ Key behaviors of `Database::open`:
 | `ingest` | `IngestConfig` | `max_rows_per_txn: 8 Mi` | Limit for one `OwnedTransaction::apply_zset` call. |
 | `max_database_bytes` | `Option<u64>` | `None` | Limit for all files of the database together, see [A full database](OPERATIONS.md#a-full-database). |
 | `always_buffer_logical_deltas` | `bool` | `false` | Buffer logical deltas in every write transaction even when no CDC consumer is registered, avoiding `Error::CdcConsumerRaced` without writing WAL/CDC frames when unwatched. |
+| `udf` | `UdfConfig` | `enabled: false`, `workers: (cores / 2).max(1)`, `poll: 10 µs`, `memory: 16 MiB`, `timeout: 100 ms`, `launcher: None` | Per-open opt-in and worker pool settings for compiled native scalar functions (never persisted; see [CONFIGURATION.md](CONFIGURATION.md#udfconfig-native-scalar-functions)). |
 
 Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather than `DbConfig` — inspect and mutate them via `Database::cdc_config()`, `Database::set_cdc_config(...)`, `Database::update_cdc_config(...)`, `Database::set_table_cdc_retention(...)`, `Database::set_view_cdc_retention(...)`, or SQL DDL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`). See [CONFIGURATION.md](CONFIGURATION.md) for validation rules and workload tuning guidance.
 
@@ -142,6 +144,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `view_checkpoints` | `ViewCheckpointStats` | Since open: `attempts`, `published`, `failures`, `bytes_written`, `runs_written`, `runs_reused`, `last_background_error`, `deferred_unlinks` ([view_checkpoint.rs](../src/db/view_checkpoint.rs)). |
 | `view_ttl` | `ViewTtlStats` | Views dropped because nobody used them, since open: `expired`, `failures`, `last_expired`, `last_error` ([view_ttl.rs](../src/db/view_ttl.rs)). |
 | `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (live bytes currently reserved across all in-memory views), for [pools of users](CONFIGURATION.md#memory-for-the-views-of-a-user) `user_budget_bytes`, `user_pools`, `user_pools_used_bytes` and `fullest_user_pool_bytes`, and since open `evictions`, of which `evicted_out_of_memory`, `evicted_failed` and `evicted_too_slow` ([db.rs](../src/db/mod.rs)). |
+| `udf` | `UdfStats` | Cumulative native scalar function counters since open: `calls` (logical worker batch attempts), `rows` (active input rows), `starts` (workers launched including validators), `crashes`, and `wait_time` (pool-queue and crash-throttle wait time) ([udf/mod.rs](../src/udf/mod.rs)). |
 
 #### Maintenance APIs ([db.rs](../src/db/mod.rs))
 
@@ -185,6 +188,36 @@ write while it works.
 | `index_def` | `(&self, index_id: IndexId) -> Result<IndexDef>` | Returns the `IndexDef` for `index_id` (`Error::IndexIdNotFound` if missing). |
 | `list_indexes` | `(&self, table_id: TableId) -> Result<Vec<IndexDef>>` | Lists all indexes attached to `table_id` (`Error::TableIdNotFound` if missing). |
 | `all_indexes` | `(&self) -> Vec<IndexDef>` | Lists all indexes across all tables, sorted by `IndexId`. |
+
+#### Native scalar functions ([udf/mod.rs](../src/udf/mod.rs))
+
+Native scalar functions are disabled by default (`DbConfig::udf.enabled = false`). Open the database with `cfg.udf.enabled = true` (and `fdb-udf-worker` installed beside the host binary, or a custom `cfg.udf.launcher: Option<Arc<dyn WorkerLauncher>>`) to register and call compiled ELF64 shared objects on Linux x86-64:
+
+| Method / Type | Signature / Role |
+| --- | --- |
+| `FunctionSpec::new(name, parameters, return_type)` | Builds a function specification with optional `export: Option<String>`, `immutable: bool`, `memory: Option<usize>`, and `timeout: Option<Duration>`. |
+| `Database::create_function(&self, spec: &FunctionSpec, code: &[u8]) -> Result<FunctionInfo>` | Validates signature, limits, and ELF binary in a disposable confined worker without starting pool threads, then durably stores and publishes the definition in `fdb_functions`. |
+| `Database::drop_function(&self, name: &str) -> Result<()>` | Refuses if referenced by any ordinary or materialized view, removes the catalog entry and `EXECUTE` grants, retires pooled workers, and shuts down the worker pool on last drop. |
+| `Database::list_functions(&self) -> Vec<FunctionInfo>` | Metadata-only listing sorted by name (`id`, `name`, `parameters`, `return_type`, `export`, `immutable`, `memory`, `timeout`, `code_bytes`; never exposes ELF bytes and works when `udf.enabled = false`). |
+| `Database::stats().udf` | Returns [`UdfStats`](../src/udf/mod.rs) (`calls`, `rows`, `starts`, `crashes`, `wait_time`). |
+
+```rust
+use std::sync::Arc;
+use fdb::{DataType, Database, DbConfig, FunctionSpec, SqlSession};
+
+let mut cfg = DbConfig::default();
+cfg.udf.enabled = true;
+let db = Arc::new(Database::open(path, cfg)?);
+
+let mut spec = FunctionSpec::new("gross", vec![DataType::Int64, DataType::Int64], DataType::Int64);
+spec.immutable = true;
+db.create_function(&spec, &rust_so_bytes)?;
+
+let mut session = SqlSession::new(Arc::clone(&db));
+let res = session.execute("SELECT gross(1000, 19)")?;
+```
+
+To use native functions in `fdb_query::local` (`LocalView`), pass `Some(provider)` implementing `fdb_query::exec::udf::UdfProvider` as the fourth argument of `LocalQuery::new(tables, types, sql, udfs)`. Passing `None` starts no processes and treats function names as unknown.
 
 #### Users and rights ([rights/store.rs](../src/rights/store.rs))
 

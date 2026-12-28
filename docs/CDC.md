@@ -713,3 +713,8 @@ Verification PASSED.
 ## Event-time constraints
 
 A view event-time floor constrains both signs of the consolidated base delta before sync view selection and WAL submission, including async-only sources. A no-op passes. The floor is independent of slot acknowledgements and log retention. Recursive rounds and physical reclamation produce no extra events. A covered commit with zero net output contributes to `CdcReadEvent::Progress`.
+
+## Native scalar functions and CDC
+
+- **System table exclusion & predicates:** The hidden `fdb_functions` catalog table (`TableId(0x7fff_fffd)`) is excluded from CDC capture and never emits `ZSetDelta` or `Ddl` frames. CDC subscription predicates forbid native scalar functions (`Error::CdcInvalidSubscription` / `Error::SqlPlan`).
+- **Blocked views and checkpoint pins:** Mutable `blocked_views` flags live outside `ViewCatalogEntry` bytes, so view output log fingerprints and checkpoints are unaffected. When a stored materialized view is blocked on open (either because `udf.enabled = false` or because a native function failed during recovery), its CDC checkpoint pin is preserved so required history is not evicted, no output cut is advertised, and `open_cdc_slot` / `create_view_cdc_slot*` fail with `Error::ViewBlocked` until the database is reopened with `udf.enabled = true` or the host drops the view's slots and then drops the view in dependency order.

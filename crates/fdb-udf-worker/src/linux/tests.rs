@@ -379,7 +379,7 @@ fn spurious_wake_then_silent_publication() {
         // No wake. A bounded recheck must eventually find this ticket.
     });
     worker
-        .receive(&mut process, ticket, deadline, &|| false)
+        .receive(&mut process, ticket, deadline, true, &|| false)
         .unwrap();
     assert!(worker.responses.slot(ticket).ready(ticket));
     publisher.join().unwrap();

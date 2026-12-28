@@ -4436,6 +4436,60 @@ impl ViewRegistry {
         }
     }
 
+    /// Best-effort pre-wake of idle UDF workers for synchronous views subscribed to `tables`,
+    /// invoked early in commit preparation so worker wakeup overlaps delta consolidation and WAL
+    /// encoding (NU-5, N8a.2).
+    pub(crate) fn pre_wake_sync_views(&self, tables: impl IntoIterator<Item = TableId>) {
+        let mut table_buf = [TableId(0); 8];
+        let mut table_len = 0usize;
+        let mut table_vec = Vec::new();
+        for tid in tables {
+            if table_len < table_buf.len() {
+                table_buf[table_len] = tid;
+                table_len += 1;
+            } else {
+                if table_vec.is_empty() {
+                    table_vec.extend_from_slice(&table_buf);
+                }
+                table_vec.push(tid);
+            }
+        }
+        let table_slice: &[TableId] = if table_vec.is_empty() {
+            &table_buf[..table_len]
+        } else {
+            &table_vec
+        };
+        if table_slice.is_empty() {
+            return;
+        }
+        let views: Vec<Arc<MaterializedView>> = {
+            let guard = self.inner.read().unwrap();
+            if !table_slice
+                .iter()
+                .any(|tid| guard.table_readers.contains_key(tid))
+            {
+                return;
+            }
+            guard
+                .views_by_id
+                .values()
+                .filter(|v| {
+                    v.refresh_mode() == ViewRefreshMode::Sync
+                        && !v.live_functions.is_empty()
+                        && !v.is_gone()
+                        && !v.is_cancelled()
+                        && v.source_table_ids
+                            .iter()
+                            .any(|tid| table_slice.contains(tid))
+                })
+                .cloned()
+                .collect()
+        };
+        for view in &views {
+            view.pre_wake_functions();
+        }
+    }
+
     /// Attempt Tier-1 lock-free optimistic group-commit preparation for all affected `Sync` views.
     ///
     /// Returns `Ok(Some(prepared))` when every affected `Sync` view is a non-cascading
@@ -4479,7 +4533,8 @@ impl ViewRegistry {
         let mut sorted = affected;
         sorted.sort_unstable_by_key(|v| v.view_id());
 
-        for view in &sorted {
+        // `sorted[0]` was already pre-woken before delta consolidation; wake remaining views.
+        for view in sorted.iter().skip(1) {
             view.pre_wake_functions();
         }
 

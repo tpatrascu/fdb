@@ -8,12 +8,13 @@ For error handling when validation fails, see the [error reference](ERRORS.md). 
 
 ## Configuration Hierarchy and Open-Time Lifecycle
 
-Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds four per-open subsystem structs:
+Embedded callers pass a [`DbConfig`](../src/db/mod.rs) to `Database::open(dir, config)`. `DbConfig` embeds five per-open subsystem structs:
 
 - [`GroupCommitConfig`](../src/wal/manager.rs) (`DbConfig::group_commit`) — WAL sync coalescing and write-only auto-spill thresholds.
 - [`HintSweeperConfig`](../src/mvcc/hint_sweeper.rs) (`DbConfig::hint_sweeper`) — quiet-read and background MVCC visibility hint stamping.
 - [`ExecutionConfig`](../crates/fdb-query/src/exec/mod.rs) (`DbConfig::exec`) — execution RAM budget, spill policy, parallel workers, batch sizing, and scan chunking.
 - [`IngestConfig`](../src/ingest/mod.rs) (`DbConfig::ingest`) — size limit for Z-set deltas applied to tables.
+- [`UdfConfig`](../src/udf/mod.rs) (`DbConfig::udf`) — per-open opt-in, worker count, bounded polling, memory, timeout, and custom launcher for compiled native scalar functions (disabled by default).
 
 Logical CDC settings ([`CdcConfig`](../src/cdc/mod.rs)) are **not** part of `DbConfig` — `CdcConfig` is an internal database catalog object persisted in WAL-backed `CatalogData` (`PageId(1)`) and configured live via `Database::set_cdc_config` / `update_cdc_config` / `set_table_cdc_retention` / `set_view_cdc_retention` or SQL (`ALTER DATABASE SET CDC`, `ALTER TABLE ... ENABLE/DISABLE CDC`, `ALTER TABLE/MATERIALIZED VIEW ... SET CDC RETENTION`).
 
@@ -62,6 +63,7 @@ Re-exported at the crate root as `fdb::DbConfig` ([`lib.rs`](../src/lib.rs)).
 | `ingest` | `IngestConfig` | `IngestConfig::default()` | `max_rows_per_txn` (default `8_388_608`, `0` = unlimited) limits one [`OwnedTransaction::apply_zset`](RUST_API.md#applying-z-set-deltas-ingestmodrs) call, counted as the sum of absolute weights after folding. A larger delta fails with `Error::IngestRejected` before any write. No validation error. | **Per-open**. |
 | `max_database_bytes` | `Option<u64>` | `None` (unlimited) | At least 512 pages (4 MiB with 8 KiB pages, 16 MiB with 32 KiB pages). Otherwise `Error::InvalidConfig`. Limits all files of the database together, also the temporary ones. A write that does not fit fails with `Error::DatabaseFull`. See [A full database](OPERATIONS.md#a-full-database). | **Per-open**. |
 | `always_buffer_logical_deltas` | `bool` | `false` | Any `bool`. When `true`, every write transaction buffers logical deltas in memory (as if `Database::set_delta_buffering(CdcRecordingScope::AllTables)` were called at open), eliminating `Error::CdcConsumerRaced` when views or CDC slots attach concurrently while writing zero WAL `LogicalDeltaChunk` or `.clog` frames for unwatched tables. | **Per-open**. |
+| `udf` | `UdfConfig` | `UdfConfig::default()` (`enabled: false`) | Validated via `UdfConfig::validate()` without touching the filesystem or starting workers. See [`UdfConfig`](#udfconfig-native-scalar-functions). | **Per-open** (never persisted on disk). |
 
 ### Tuning Notes for `DbConfig`
 
@@ -193,6 +195,27 @@ A commit computes all `REFRESH SYNC` views of its tables [that it can concern](S
 - **The commit that evicts can take up to twice the limit.** The fast path of a commit stops when the time is used up, and the exact path begins again.
 - **Users still add up.** Three users with 30 ms each can make a commit take 90 ms longer.
 - `Transaction::set_view_step_limits` overrides or turns off the per-view and per-user limits independently for one transaction.
+
+## `UdfConfig` (Native Scalar Functions)
+
+Defined in [`udf/mod.rs`](../src/udf/mod.rs) and re-exported as `fdb::UdfConfig` ([`lib.rs`](../src/lib.rs)). Controls out-of-process execution of compiled native scalar functions (`LANGUAGE native`, Linux x86-64 only). Native functions are **disabled by default** (`enabled = false`).
+
+| Field | Type | Default (Constant) | Exact Validation (`UdfConfig::validate`) & Limits | Scope |
+| --- | --- | --- | --- | --- |
+| `enabled` | `bool` | `false` | Any `bool`. Per-open opt-in only; never persisted on disk. | Per-open |
+| `workers` | `usize` | `(available_parallelism / 2).max(1)` | Must be `>= 1`. Otherwise `Error::InvalidConfig`. Caps concurrent worker processes across the pool and active `CREATE FUNCTION` validators. | Per-open |
+| `poll` | `Duration` | `10 µs` (`DEFAULT_UDF_POLL`) | Must be `<= 10 µs` (`MAX_UDF_POLL`). Otherwise `Error::InvalidConfig`. `Duration::ZERO` disables busy polling so workers sleep immediately on `futex`. | Per-open |
+| `memory` | `usize` | `16 MiB` (`DEFAULT_UDF_MEMORY_BYTES`) | Must be positive and `<= isize::MAX`. Otherwise `Error::InvalidConfig`. Default per-worker function memory reservation (page-rounded ELF image plus scratch arena); individual functions may override via `FunctionSpec::memory`. | Per-open |
+| `timeout` | `Duration` | `100 ms` (`DEFAULT_UDF_TIMEOUT`) | Must be positive and finite. Otherwise `Error::InvalidConfig`. Default per-part execution deadline for up to 512 active rows; individual functions may override via `FunctionSpec::timeout`. | Per-open |
+| `launcher` | `Option<Arc<dyn WorkerLauncher>>` | `None` (sibling `fdb-udf-worker`) | Optional trusted replacement launcher (for example, a process broker or test harness). Must return promptly and reap its own children. | Per-open |
+
+### Per-Open Opt-In and Empty-Catalog Behavior
+
+- **Disabled (`udf.enabled = false`, the default):** `Database::open` never searches for `fdb-udf-worker`, never reserves worker memory, never creates shared mappings, and starts zero UDF worker processes, pool threads, or timers. Existing definitions stored in `fdb_functions` stay intact on disk: the host can inspect them (`SHOW FUNCTIONS`, `Database::list_functions`) and drop them (`DROP FUNCTION`), and authorized users see metadata in `SHOW FUNCTIONS`. Creating or calling a function fails with `Error::UdfUnavailable { reason: UdfUnavailableReason::Disabled }` (users without `EXECUTE` still see an unknown function name). Stored materialized views referencing native functions are marked blocked for that open (blocking affected reads and base-table writes without launching workers or persisting a failure marker) and resume catching up when the database is reopened with `udf.enabled = true`.
+- **Enabled with an empty catalog (`udf.enabled = true` and zero live definitions):** Starts zero UDF processes, pool threads, timers, mappings, or runtime reservations from `Database::open` through `Database::drop` (including after a failed first `CREATE FUNCTION` or after dropping the last function, which shuts down and joins the worker pool before returning).
+- **Memory accounting & statistics:** Worker function memory, both shared rings (`MAPPING_BYTES`), page-rounded code, and host staging/output buffers are reserved from `ExecutionConfig::memory_limit_bytes` (`MemoryManager`). Monitor activity through `DatabaseStats::udf` (`UdfStats`: `calls`, `rows`, `starts`, `crashes`, and `wait_time`).
+
+---
 
 ## `CdcConfig` (Internal Persisted CDC Configuration)
 

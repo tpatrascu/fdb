@@ -9,14 +9,69 @@ use arrow_array::{
     Int32Array, Int64Array, PrimitiveArray, StringViewArray, TimestampMicrosecondArray,
     UInt64Array, new_null_array,
 };
-use arrow_buffer::{BooleanBuffer, NullBuffer, NullBufferBuilder, ScalarBuffer};
+use arrow_buffer::{BooleanBuffer, Buffer, NullBuffer, NullBufferBuilder, ScalarBuffer};
 
 use crate::error::{Error, InvalidFunctionReason, Result, UdfFailure, UdfUnavailableReason};
 use crate::exec::spill::{MemoryManager, MemoryReservation, ReservationKind};
 use crate::exec::udf::{EffectiveRows, UdfBatch};
 use crate::exec::{ColumnarValue, stop};
 use crate::types::{ScalarType, Value};
-use fdb_udf_worker::{Input, Kind, MAX_BYTES, Output};
+use fdb_udf_worker::{Input, Kind, MAX_BYTES, MAX_ENTRIES, Output};
+
+/// Lazily initializes a [`MemoryReservation`] on the first non-zero charge so
+/// zero-copy dense primitive calls incur zero `Arc<MemoryManager>` refcount traffic.
+pub(crate) struct LazyReservation<'a> {
+    memory: &'a Arc<MemoryManager>,
+    label: &'static str,
+    inner: Option<MemoryReservation>,
+}
+
+impl<'a> LazyReservation<'a> {
+    #[inline]
+    pub(crate) fn new(memory: &'a Arc<MemoryManager>, label: &'static str) -> Self {
+        Self {
+            memory,
+            label,
+            inner: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn try_grow(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let res = self.inner.get_or_insert_with(|| {
+            self.memory
+                .reserve_with_kind(self.label, ReservationKind::Olap, None)
+        });
+        res.try_grow(bytes).map(|_| ())
+    }
+
+    #[inline]
+    pub(crate) fn reserved(&self) -> usize {
+        self.inner.as_ref().map_or(0, MemoryReservation::reserved)
+    }
+}
+
+/// Inline stack container for at most [`MAX_ENTRIES`] staged columns (zero heap alloc).
+pub(crate) struct StagedArgs<'a> {
+    cols: [Option<StagedColumn<'a>>; MAX_ENTRIES],
+    len: usize,
+}
+
+impl<'a> StagedArgs<'a> {
+    #[inline]
+    pub(crate) fn fill_inputs<'b>(
+        &'b self,
+        buf: &'b mut [Input<'b>; MAX_ENTRIES],
+    ) -> &'b [Input<'b>] {
+        for (slot, col) in buf.iter_mut().zip(self.cols[..self.len].iter()) {
+            *slot = col.as_ref().unwrap().as_input();
+        }
+        &buf[..self.len]
+    }
+}
 
 /// Map a `ScalarType` to its V1 channel representation.
 #[inline]
@@ -140,29 +195,90 @@ impl<'a> StagedColumn<'a> {
     }
 }
 
+/// Fast path for dense batches where every argument is a non-null fixed-width primitive Arrow
+/// array (`Int32`/`Int64`/`UInt64`/`Float32`/`Float64`/`Timestamp`): fills `out[..len]` with
+/// direct borrowed slices without constructing `StagedColumn`s or touching `MemoryReservation`.
+#[inline]
+pub(crate) fn try_pack_borrowed_inputs<'a>(
+    batch: &'a UdfBatch<'a>,
+    active: &EffectiveRows<'a>,
+    out: &mut [Input<'a>; MAX_ENTRIES],
+) -> Option<usize> {
+    if active.indices().is_some() {
+        return None;
+    }
+    let params = batch.function.signature.parameters();
+    for (idx, (arg, &ty)) in batch.arguments.iter().zip(params).enumerate() {
+        let ColumnarValue::Array(arr) = arg else {
+            return None;
+        };
+        let bytes = match ty {
+            ScalarType::Int32 => {
+                slice_as_le_bytes(arr.as_any().downcast_ref::<Int32Array>()?.values().as_ref())
+            }
+            ScalarType::Int64 => {
+                slice_as_le_bytes(arr.as_any().downcast_ref::<Int64Array>()?.values().as_ref())
+            }
+            ScalarType::UInt64 => slice_as_le_bytes(
+                arr.as_any()
+                    .downcast_ref::<UInt64Array>()?
+                    .values()
+                    .as_ref(),
+            ),
+            ScalarType::Float32 => slice_as_le_bytes(
+                arr.as_any()
+                    .downcast_ref::<Float32Array>()?
+                    .values()
+                    .as_ref(),
+            ),
+            ScalarType::Float64 => slice_as_le_bytes(
+                arr.as_any()
+                    .downcast_ref::<Float64Array>()?
+                    .values()
+                    .as_ref(),
+            ),
+            ScalarType::Timestamp => slice_as_le_bytes(
+                arr.as_any()
+                    .downcast_ref::<TimestampMicrosecondArray>()?
+                    .values()
+                    .as_ref(),
+            ),
+            ScalarType::Bool | ScalarType::VarChar | ScalarType::VarBytes => return None,
+        };
+        out[idx] = Input {
+            kind: scalar_to_kind(ty),
+            values: bytes,
+            offsets: &[],
+        };
+    }
+    Some(params.len())
+}
+
 /// Pack all arguments for the active lanes into dense V1 buffers, charging staging memory to
 /// `reservation`. Bulk-borrows dense primitive Arrow buffers directly when all rows are active.
 pub(crate) fn pack_arguments<'a>(
     batch: &'a UdfBatch<'a>,
     active: &EffectiveRows<'a>,
-    reservation: &mut MemoryReservation,
-) -> Result<Vec<StagedColumn<'a>>> {
+    reservation: &mut LazyReservation<'_>,
+) -> Result<StagedArgs<'a>> {
     let dense_rows = active.len();
     let params = batch.function.signature.parameters();
-    let mut staged = Vec::with_capacity(params.len());
-    for (arg, &ty) in batch.arguments.iter().zip(params) {
+    let mut cols: [Option<StagedColumn<'a>>; MAX_ENTRIES] = [const { None }; MAX_ENTRIES];
+    for (idx, (arg, &ty)) in batch.arguments.iter().zip(params).enumerate() {
         stop::check()?;
-        let col = pack_one(
+        cols[idx] = Some(pack_one(
             batch.function.name.as_ref(),
             arg,
             ty,
             dense_rows,
             active.indices(),
             reservation,
-        )?;
-        staged.push(col);
+        )?);
     }
-    Ok(staged)
+    Ok(StagedArgs {
+        cols,
+        len: params.len(),
+    })
 }
 
 fn slice_as_le_bytes<T: Copy>(slice: &[T]) -> &[u8] {
@@ -178,7 +294,7 @@ fn pack_primitive<'a, T>(
     array: &'a ArrayRef,
     kind: Kind,
     indices: Option<&[u32]>,
-    reservation: &mut MemoryReservation,
+    reservation: &mut LazyReservation<'_>,
 ) -> Result<StagedColumn<'a>>
 where
     T: ArrowPrimitiveType,
@@ -223,7 +339,7 @@ fn pack_one<'a>(
     ty: ScalarType,
     dense_rows: usize,
     indices: Option<&[u32]>,
-    reservation: &mut MemoryReservation,
+    reservation: &mut LazyReservation<'_>,
 ) -> Result<StagedColumn<'a>> {
     let kind = scalar_to_kind(ty);
     match arg {
@@ -311,7 +427,7 @@ fn pack_dynamic<'a>(
     kind: Kind,
     dense_rows: usize,
     indices: Option<&[u32]>,
-    reservation: &mut MemoryReservation,
+    reservation: &mut LazyReservation<'_>,
 ) -> Result<StagedColumn<'a>> {
     let get = |k: usize| -> &'a Value {
         let row = match indices {
@@ -447,7 +563,7 @@ fn pack_scalar<'a>(
     ty: ScalarType,
     kind: Kind,
     dense_rows: usize,
-    reservation: &mut MemoryReservation,
+    reservation: &mut LazyReservation<'_>,
 ) -> Result<StagedColumn<'a>> {
     match (ty, val) {
         (ScalarType::Bool, Value::Bool(b)) => {
@@ -625,7 +741,7 @@ fn pack_varlen<'a, F>(
     kind: Kind,
     dense_rows: usize,
     indices: Option<&[u32]>,
-    reservation: &mut MemoryReservation,
+    reservation: &mut LazyReservation<'_>,
     get: F,
 ) -> Result<StagedColumn<'a>>
 where
@@ -721,8 +837,6 @@ pub(crate) fn output_to_arrow(
     output: Output,
     memory: &Arc<MemoryManager>,
 ) -> Result<ArrayRef> {
-    stop::check()?;
-    let mut res = memory.reserve_with_kind("udf_output_scatter", ReservationKind::Olap, None);
     let dense_rows = output.nulls.len();
     if dense_rows == 0 {
         return Ok(new_null_array(
@@ -730,12 +844,76 @@ pub(crate) fn output_to_arrow(
             total_rows,
         ));
     }
-    // Account for the owned Output received from the worker while converting to Arrow.
     let output_bytes = output
         .values
         .capacity()
         .saturating_add(output.offsets.capacity() * std::mem::size_of::<usize>())
         .saturating_add(output.nulls.capacity());
+
+    // Zero-copy fast path for dense non-null fixed-width primitive outputs when well under the
+    // memory limit: avoids cloning `Arc<MemoryManager>` and creating a transient reservation
+    // while still failing through the full reservation path whenever close to `limit_bytes()`.
+    #[cfg(target_endian = "little")]
+    if indices.is_none()
+        && !has_any_null_byte(&output.nulls)
+        && memory.used_bytes().saturating_add(output_bytes) <= memory.limit_bytes()
+    {
+        match result_type {
+            ScalarType::Int32
+                if output.values.len() == total_rows.saturating_mul(4)
+                    && (output.values.as_ptr() as usize).is_multiple_of(4) =>
+            {
+                let scalar =
+                    ScalarBuffer::<i32>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(Int32Array::new(scalar, None)));
+            }
+            ScalarType::Int64
+                if output.values.len() == total_rows.saturating_mul(8)
+                    && (output.values.as_ptr() as usize).is_multiple_of(8) =>
+            {
+                let scalar =
+                    ScalarBuffer::<i64>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(Int64Array::new(scalar, None)));
+            }
+            ScalarType::UInt64
+                if output.values.len() == total_rows.saturating_mul(8)
+                    && (output.values.as_ptr() as usize).is_multiple_of(8) =>
+            {
+                let scalar =
+                    ScalarBuffer::<u64>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(UInt64Array::new(scalar, None)));
+            }
+            ScalarType::Float32
+                if output.values.len() == total_rows.saturating_mul(4)
+                    && (output.values.as_ptr() as usize).is_multiple_of(4) =>
+            {
+                let scalar =
+                    ScalarBuffer::<f32>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(Float32Array::new(scalar, None)));
+            }
+            ScalarType::Float64
+                if output.values.len() == total_rows.saturating_mul(8)
+                    && (output.values.as_ptr() as usize).is_multiple_of(8) =>
+            {
+                let scalar =
+                    ScalarBuffer::<f64>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(Float64Array::new(scalar, None)));
+            }
+            ScalarType::Timestamp
+                if output.values.len() == total_rows.saturating_mul(8)
+                    && (output.values.as_ptr() as usize).is_multiple_of(8) =>
+            {
+                let scalar =
+                    ScalarBuffer::<i64>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(TimestampMicrosecondArray::new(scalar, None)));
+            }
+            _ => {}
+        }
+    }
+
+    stop::check()?;
+    let mut res = memory.reserve_with_kind("udf_output_scatter", ReservationKind::Olap, None);
+    // Account for the owned Output received from the worker while converting to Arrow.
     res.try_grow(output_bytes)?;
 
     match result_type {
@@ -743,7 +921,7 @@ pub(crate) fn output_to_arrow(
         ScalarType::Int32 => scatter_fixed::<arrow_array::types::Int32Type, _>(
             total_rows,
             indices,
-            &output,
+            output,
             &mut res,
             |chunk| i32::from_le_bytes(chunk.try_into().unwrap()),
             Int32Array::new,
@@ -751,7 +929,7 @@ pub(crate) fn output_to_arrow(
         ScalarType::Int64 => scatter_fixed::<arrow_array::types::Int64Type, _>(
             total_rows,
             indices,
-            &output,
+            output,
             &mut res,
             |chunk| i64::from_le_bytes(chunk.try_into().unwrap()),
             Int64Array::new,
@@ -759,7 +937,7 @@ pub(crate) fn output_to_arrow(
         ScalarType::UInt64 => scatter_fixed::<arrow_array::types::UInt64Type, _>(
             total_rows,
             indices,
-            &output,
+            output,
             &mut res,
             |chunk| u64::from_le_bytes(chunk.try_into().unwrap()),
             UInt64Array::new,
@@ -767,7 +945,7 @@ pub(crate) fn output_to_arrow(
         ScalarType::Float32 => scatter_fixed::<arrow_array::types::Float32Type, _>(
             total_rows,
             indices,
-            &output,
+            output,
             &mut res,
             |chunk| f32::from_le_bytes(chunk.try_into().unwrap()),
             Float32Array::new,
@@ -775,7 +953,7 @@ pub(crate) fn output_to_arrow(
         ScalarType::Float64 => scatter_fixed::<arrow_array::types::Float64Type, _>(
             total_rows,
             indices,
-            &output,
+            output,
             &mut res,
             |chunk| f64::from_le_bytes(chunk.try_into().unwrap()),
             Float64Array::new,
@@ -783,7 +961,7 @@ pub(crate) fn output_to_arrow(
         ScalarType::Timestamp => scatter_fixed::<arrow_array::types::TimestampMicrosecondType, _>(
             total_rows,
             indices,
-            &output,
+            output,
             &mut res,
             |chunk| i64::from_le_bytes(chunk.try_into().unwrap()),
             TimestampMicrosecondArray::new,
@@ -793,8 +971,22 @@ pub(crate) fn output_to_arrow(
     }
 }
 
+#[inline]
+fn has_any_null_byte(nulls: &[u8]) -> bool {
+    if nulls.len() == 1 {
+        return nulls[0] != 0;
+    }
+    let (chunks, rem) = nulls.as_chunks::<8>();
+    for &chunk in chunks {
+        if u64::from_ne_bytes(chunk) != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|&b| b != 0)
+}
+
 fn dense_nulls(nulls: &[u8]) -> Option<NullBuffer> {
-    if !nulls.contains(&1) {
+    if !has_any_null_byte(nulls) {
         return None;
     }
     let mut builder = NullBufferBuilder::new(nulls.len());
@@ -839,7 +1031,7 @@ fn scatter_bool(
 fn scatter_fixed<T, F>(
     total_rows: usize,
     indices: Option<&[u32]>,
-    output: &Output,
+    output: Output,
     res: &mut MemoryReservation,
     decode: F,
     build: fn(ScalarBuffer<T::Native>, Option<NullBuffer>) -> PrimitiveArray<T>,
@@ -851,13 +1043,25 @@ where
     F: Fn(&[u8]) -> T::Native,
 {
     let width = std::mem::size_of::<T::Native>();
-    res.try_grow(
-        total_rows
-            .saturating_mul(width)
-            .saturating_add(total_rows.div_ceil(8)),
-    )?;
     match indices {
         None => {
+            let nulls = dense_nulls(&output.nulls);
+            if nulls.is_some() {
+                res.try_grow(total_rows.div_ceil(8))?;
+            }
+            // Zero-copy conversion on little-endian hosts when the private `Vec<u8>` returned
+            // by the worker decoder is already aligned for `T::Native` (always true for
+            // glibc allocations of >= 8 bytes). No second buffer allocation or copy needed.
+            #[cfg(target_endian = "little")]
+            if output.values.len() == total_rows.saturating_mul(width)
+                && (output.values.as_ptr() as usize)
+                    .is_multiple_of(std::mem::align_of::<T::Native>())
+            {
+                let scalar =
+                    ScalarBuffer::<T::Native>::new(Buffer::from_vec(output.values), 0, total_rows);
+                return Ok(Arc::new(build(scalar, nulls)));
+            }
+            res.try_grow(total_rows.saturating_mul(width))?;
             let mut vals = Vec::with_capacity(total_rows);
             for (i, chunk) in output.values.chunks_exact(width).enumerate() {
                 if i % 4096 == 0 {
@@ -865,10 +1069,14 @@ where
                 }
                 vals.push(decode(chunk));
             }
-            let nulls = dense_nulls(&output.nulls);
             Ok(Arc::new(build(ScalarBuffer::from(vals), nulls)))
         }
         Some(idx) => {
+            res.try_grow(
+                total_rows
+                    .saturating_mul(width)
+                    .saturating_add(total_rows.div_ceil(8)),
+            )?;
             let mut vals = vec![T::Native::default(); total_rows];
             let mut valid = vec![false; total_rows];
             for (k, (&row, chunk)) in idx
@@ -1036,7 +1244,7 @@ mod tests {
                 resolve_active_rows(&batch, |_| Ok(())),
                 Err(Error::Cancelled)
             ));
-            let mut reservation = memory.reserve_with_kind("pack", ReservationKind::Olap, None);
+            let mut reservation = LazyReservation::new(&memory, "pack");
             assert!(matches!(
                 pack_arguments(&batch, &active, &mut reservation),
                 Err(Error::Cancelled)

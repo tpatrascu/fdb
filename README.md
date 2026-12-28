@@ -14,6 +14,7 @@ An OLTP/HTAP database storage engine in Rust combining **mutable PAX (Partition 
 - **DBSP Z-Sets & Out-of-Core Incremental Views**: Algebraic `ZSet`/`IndexedZSet` over an Abelian group, columnar `ArrowZSetBatch`, size-tiered out-of-core `ColumnarSpine`s, and a composable `PlanGraph -> DbspCircuit` engine backing unified `MaterializedView`s (`REFRESH SYNC` and background `REFRESH ASYNC` tailing CDC, plus live `open_view_cdc_reader` streams) fed consolidated deltas in strict commit order. Views are durable: a restart restores their [checkpoints](docs/DBSP_ZSETS.md#keep-views-across-restarts) and replays the CDC log instead of scanning the base tables. [Durable view subscriptions](docs/CDC.md#durable-view-subscriptions) deliver every commit's signed output changes to other systems, also after a disconnection or restart.
 - **Z-Set Ingestion and Replication**: `apply_zset` writes signed row deltas to tables and to views that filter and project one table, and reports conflicts before the first write. Ingest streams apply each numbered batch once. Subscriptions copy tables or a view of another database and follow its commits and schema changes ([Rust API](docs/RUST_API.md#applying-z-set-deltas-ingestmodrs)).
 - **Views Without a Database**: [`fdb_query::local`](docs/RUST_API.md#views-without-a-database-localrs) keeps the result of a query over the rows of an app up to date, with the SQL and the circuits of materialized views, in a crate without storage. It needs no files or threads, so it also runs in a sandbox.
+- **Native Scalar Functions**: Optional per-open compiled Rust or C scalar functions (`LANGUAGE native`, Linux x86-64, disabled by default via `DbConfig::udf.enabled`) executed inside confined out-of-process [`fdb-udf-worker`](crates/fdb-udf-worker/README.md) workers with `EXECUTE ON FUNCTION` rights, per-user worker isolation, bounded memory and timeouts, and full support in queries, ordinary views, and incremental materialized views ([SQL reference](docs/SQL.md#native-scalar-functions)).
 - **Stratified Cost-Based Optimizer**: Four phases over a logical `PlanGraph` IR — expression simplification plus Neumann/Kemper `Apply` decorrelation of correlated subqueries, fixed-point rewrites (CNF predicate pushdown, column pruning, redundant-operator elimination), DPccp/greedy join ordering with build-side orientation, and access-path extraction for `_row_id` range bounds and index selection, all driven by table statistics.
 - **Synchronous Morsel-Driven Vectorized Executor**: Push-based `Source -> Op* -> Sink` pipelines (PAX morsel scans, index scans, hash / nested-loop / index-nested-loop joins, hash aggregation, distinct, sort, top-k, window, CTE spools) with `std::thread::scope` worker fan-out, streaming `SqlBatchStream` results, and cancellation — zero async runtime.
 - **Bounded-Memory Out-of-Core Execution**: A lock-free `MemoryManager` with RAII reservations plus a `SpillManager` give every pipeline breaker a spill path — checksummed `.run`/`.spine` sorted runs with sparse block indexes and blocked Bloom filters, a k-way `MergeCursor`, Grace hash-join radix partitioning, and orphan-spill sweeping on open.
@@ -53,6 +54,10 @@ cargo test --locked --release --test concurrency_tests
 
 # Run 16 KB vs 32 KB vs 64 KB benchmark suite (preserving a 32 KB sample DB at /var/tmp/fdb_bench_32768)
 TMPDIR=/var/tmp cargo run --release --bin pax-bench -- --keep-sample
+
+# Build the confined worker binary and run the native scalar function benchmark suite (Linux x86-64)
+cargo build --locked --release --bin fdb-udf-worker
+TMPDIR=/var/tmp cargo run --locked --release --bin udf-bench
 
 # Inspect and verify an on-disk database directory
 # (`verify` also checks secondary index pages and the <db_dir>/cdc/ log)

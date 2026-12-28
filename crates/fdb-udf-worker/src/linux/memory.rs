@@ -112,6 +112,69 @@ fn copy(slot: &Slot, at: usize, dst: &mut [u8]) {
     }
 }
 
+/// NU-12: atomic single-load copy directly into uninitialized private `Vec`
+/// spare capacity, avoiding a redundant zeroing pass before overwriting.
+fn append_from_slot<'a>(slot: &Slot, at: usize, len: usize, dst: &'a mut Vec<u8>) -> &'a mut [u8] {
+    assert!(at <= PAYLOAD && len <= PAYLOAD - at);
+    let old_len = dst.len();
+    dst.reserve(len);
+    let base = slot.data.get().cast::<u8>();
+    let spare = dst.spare_capacity_mut();
+    let out = spare.as_mut_ptr().cast::<u8>();
+    let mut i = 0;
+    // SAFETY: `dst.reserve(len)` ensures at least `len` writable spare bytes.
+    // Slot is 64-aligned, data starts at 16, and the mapping remains live and
+    // size-sealed for the borrow. Every byte in `0..len` is initialized once
+    // from an aligned atomic load (NU-12) before `set_len(old_len + len)`.
+    unsafe {
+        while i < len && !(at + i).is_multiple_of(8) {
+            out.add(i)
+                .write(AtomicU8::from_ptr(base.add(at + i)).load(Relaxed));
+            i += 1;
+        }
+        while len - i >= 8 {
+            let word = AtomicU64::from_ptr(base.add(at + i).cast()).load(Relaxed);
+            out.add(i).cast::<u64>().write_unaligned(word.to_le());
+            i += 8;
+        }
+        while i < len {
+            out.add(i)
+                .write(AtomicU8::from_ptr(base.add(at + i)).load(Relaxed));
+            i += 1;
+        }
+        dst.set_len(old_len + len);
+    }
+    &mut dst[old_len..old_len + len]
+}
+
+#[inline]
+fn scan_nulls(nulls: &[u8]) -> (bool, bool) {
+    if nulls.len() == 1 {
+        let v = nulls[0];
+        return (v > 1, v == 1);
+    }
+    let mut has_null = false;
+    let (chunks, rem) = nulls.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
+        if word != 0 {
+            if word & 0xfe_fe_fe_fe_fe_fe_fe_fe != 0 {
+                return (true, true);
+            }
+            has_null = true;
+        }
+    }
+    for &v in rem {
+        if v > 1 {
+            return (true, true);
+        }
+        if v == 1 {
+            has_null = true;
+        }
+    }
+    (false, has_null)
+}
+
 pub(super) fn collect(slot: &Slot, rows: usize, capacity: usize, out: &mut Output) -> Result<()> {
     match Status::checked(slot.header.load(Relaxed) as i64, rows) {
         Status::Success => (),
@@ -119,15 +182,17 @@ pub(super) fn collect(slot: &Slot, rows: usize, capacity: usize, out: &mut Outpu
         Status::Invalid => return Err(Error::InvalidOutput),
     }
     let layout = Layout::result(rows, out.kind.shape(capacity)).ok_or(Error::InvalidOutput)?;
-    let first = out.nulls.len();
-    out.nulls.resize(first + rows, 0);
-    let nulls = &mut out.nulls[first..];
-    copy(slot, *layout.offsets().last().unwrap() as usize, nulls);
-    if nulls.iter().any(|&v| v > 1) {
+    let nulls = append_from_slot(
+        slot,
+        *layout.offsets().last().unwrap() as usize,
+        rows,
+        &mut out.nulls,
+    );
+    let (has_invalid, has_null) = scan_nulls(nulls);
+    if has_invalid {
         return Err(Error::InvalidOutput);
     }
     let width = out.kind.width();
-    let base = out.values.len();
     if width == 0 {
         let mut offsets = [0u8; (crate::MAX_ROWS + 1) * 4];
         copy(slot, 0, &mut offsets[..(rows + 1) * 4]);
@@ -139,17 +204,16 @@ pub(super) fn collect(slot: &Slot, rows: usize, capacity: usize, out: &mut Outpu
             }
             if i > 0 {
                 if nulls[i - 1] == 0 {
-                    let pos = out.values.len();
                     out.values
                         .try_reserve(end - prev)
                         .map_err(|_| Error::InvalidOutput)?;
-                    out.values.resize(pos + (end - prev), 0);
-                    copy(
+                    let bytes = append_from_slot(
                         slot,
                         layout.offsets()[1] as usize + prev,
-                        &mut out.values[pos..],
+                        end - prev,
+                        &mut out.values,
                     );
-                    if out.kind == Kind::Text && std::str::from_utf8(&out.values[pos..]).is_err() {
+                    if out.kind == Kind::Text && std::str::from_utf8(bytes).is_err() {
                         return Err(Error::InvalidOutput);
                     }
                 }
@@ -158,10 +222,8 @@ pub(super) fn collect(slot: &Slot, rows: usize, capacity: usize, out: &mut Outpu
             prev = end;
         }
     } else {
-        out.values.resize(base + rows * width, 0);
-        let values = &mut out.values[base..];
-        copy(slot, 0, values);
-        if !matches!(out.kind, Kind::Bool | Kind::Float32 | Kind::Float64) && !nulls.contains(&1) {
+        let values = append_from_slot(slot, 0, rows * width, &mut out.values);
+        if !matches!(out.kind, Kind::Bool | Kind::Float32 | Kind::Float64) && !has_null {
             return Ok(());
         }
         for (&null, value) in nulls.iter().zip(values.chunks_exact_mut(width)) {

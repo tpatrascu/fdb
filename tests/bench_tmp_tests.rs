@@ -4,12 +4,13 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-const BENCHMARKS: [(&str, &str); 6] = [
+const BENCHMARKS: [(&str, &str); 7] = [
     ("graph-bench", env!("CARGO_BIN_EXE_graph-bench")),
     ("ingest-bench", env!("CARGO_BIN_EXE_ingest-bench")),
     ("live-view-bench", env!("CARGO_BIN_EXE_live-view-bench")),
     ("pax-bench", env!("CARGO_BIN_EXE_pax-bench")),
     ("rights-bench", env!("CARGO_BIN_EXE_rights-bench")),
+    ("udf-bench", env!("CARGO_BIN_EXE_udf-bench")),
     ("view-cdc-bench", env!("CARGO_BIN_EXE_view-cdc-bench")),
 ];
 

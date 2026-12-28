@@ -465,6 +465,30 @@ The options may come in any order, each at most once. So may those of `IN MEMORY
 - For views without `IN MEMORY`, these statements are durable when they return. The view's text is stored in the catalog page, which all tables, indexes and views share. If it does not fit, the statement fails with `Error::PageFull`.
 - Dropping a view referenced by another view, or named by a [durable subscription](CDC.md#durable-view-subscriptions), fails with `Error::SqlExec`.
 
+#### Native Scalar Functions
+
+Compiled Rust or C scalar functions (`LANGUAGE native`, Linux x86-64 only) execute inside confined out-of-process [`fdb-udf-worker`](../crates/fdb-udf-worker/README.md) workers. Native functions are **disabled by default** and must be opted into per open via [`DbConfig::udf.enabled`](CONFIGURATION.md#udfconfig-native-scalar-functions) (never persisted on disk).
+
+```sql
+CREATE FUNCTION name (arg_type [, ...]) RETURNS return_type
+    LANGUAGE native [IMMUTABLE]
+    AS '<hex-encoded ELF shared object>' [, '<export_symbol>'];
+DROP FUNCTION [IF EXISTS] name;
+SHOW FUNCTIONS;
+GRANT EXECUTE ON FUNCTION name TO user;
+REVOKE EXECUTE ON FUNCTION name FROM user;
+SHOW GRANTS [ON FUNCTION name | FOR user];
+```
+
+- **Worker installation & compilation:** Build the matching worker with `cargo build --locked --release --bin fdb-udf-worker` and install it beside the host executable in a trusted directory. Compile self-contained shared objects (`<= 4 MiB`, relative relocations only, no external libraries) using `fdb-udf` (`#![no_std]` with `runtime!()`, `scalar!`, `batch!`) or `crates/fdb-udf/include/fdb_udf.h` (`crates/fdb-udf/fixtures/build.sh` builds `rust.so` and `c.so` for baseline `x86-64` or optional `x86-64-v3`). Only register artifacts whose CPU instruction baseline is supported by the host CPU; unsupported instructions terminate the worker with `UdfFailure::Crash`. On non-Linux or non-x86-64 hosts, `CREATE FUNCTION` fails with `Error::UdfUnavailable { reason: UnsupportedPlatform }`.
+- **Signatures & naming:** Function names are case-folded to ASCII lowercase, cannot overload, cannot shadow built-in functions or aliases, and cannot use `CREATE OR REPLACE`. Parameter and return types must be scalar (`BOOL`, `INT`, `BIGINT`, `UINT64`, `REAL`, `DOUBLE`, `TIMESTAMP`, `VARCHAR`/`TEXT`, `VARBYTES`/`BYTES`; arrays are not supported in V1). At most 8 input pointer entries are allowed (`VARCHAR` and `VARBYTES` consume 2 entries each; fixed-width scalars consume 1). Any `NULL` argument skips the worker for that row and produces `NULL` (strict / null-propagating semantics).
+- **Host-only administration & `EXECUTE` rights:** Only the host can run `CREATE FUNCTION`, `DROP FUNCTION`, `GRANT EXECUTE ON FUNCTION`, and `REVOKE EXECUTE ON FUNCTION` (permanent DDL, outside explicit transactions). `SHOW FUNCTIONS` returns metadata only (`function_name`, `parameters`, `return_type`, `export`, `immutable`, `memory_bytes`, `timeout_ms`, `code_bytes`) — ELF bytes never appear in `SHOW FUNCTIONS`, `EXPLAIN`, or error text. Users see only functions for which they hold `EXECUTE`; calling a function without `EXECUTE` returns an unknown function error indistinguishable from a nonexistent name. Worker processes are strictly partitioned by `(database_open, function_id, effective_principal, invoker_principal, rights_generation)` so users and distinct callers of an ordinary view never share worker memory or state.
+- **Immutability (`IMMUTABLE`) and views:** Only `IMMUTABLE` native functions are allowed in ordinary views, materialized views, and `LocalView`s (checked before optimization so dead branches and unused CTEs are also rejected). Views execute native functions with their creator's `EXECUTE` right; revoking a creator's `EXECUTE` right drops dependent materialized views (and invalidates ordinary views) under the same rules as `SELECT` revocation. `DROP FUNCTION` is refused while any ordinary view, stored materialized view, or in-memory view references the function.
+  > [!WARNING]
+  > **Violating `IMMUTABLE` corrupts incremental views:** `fdb` cannot prove purity of arbitrary machine code. Incremental view maintenance retracts updated or deleted rows by re-evaluating view expressions on the old row values. If a function declared `IMMUTABLE` returns different results for the same inputs (for example, by depending on mutable process state or changing across worker restarts), retractions will not match earlier insertions and can leave incorrect or orphaned rows in materialized views. Fixing such corruption requires dropping and recreating the affected views.
+- **Forbidden contexts:** Native scalar functions are rejected in `GRANT ... WHERE` row predicates, column `DEFAULT` expressions, `INSTEAD OF` trigger `WHEN` clauses, and CDC subscription predicates.
+- **Disabled opens:** When `DbConfig::udf.enabled = false`, stored definitions remain intact in `fdb_functions`; `SHOW FUNCTIONS`, `Database::list_functions`, and host `DROP FUNCTION` continue to work without starting workers, while creating or calling a function fails with `Error::UdfUnavailable { reason: Disabled }` (for the host or authorized users).
+
 #### Users and Rights
 
 ```sql
@@ -475,7 +499,8 @@ GRANT { CREATE TABLE | CREATE VIEW } [, ...] ON DATABASE TO user;
 REVOKE { action [, ...] | ALL } ON relation FROM user;
 REVOKE { CREATE TABLE | CREATE VIEW } [, ...] ON DATABASE FROM user;
 SHOW USERS;
-SHOW GRANTS [ON relation | FOR user];
+SHOW FUNCTIONS;
+SHOW GRANTS [ON relation | ON FUNCTION name | FOR user];
 ```
 
 > [!IMPORTANT]
@@ -493,7 +518,8 @@ A user stands for a program whose SQL the host runs, not for a person. `action` 
 - **Views run with the rights of whoever created them.** A user needs a right to the view, but not to what the view reads. The host has every right, for users see [Views of a user](#views-of-a-user). The definition of a view runs in full before the conditions of the user, so **no expression in a statement can fail because of a hidden row**. This can cost time, see [Boundaries](SQL_INTERNALS.md#boundaries).
 - **Statements of a user.** Allowed are `SELECT`, [writes](#writes-of-a-user), `BEGIN`, `COMMIT`, `ROLLBACK`, `SHOW TABLES`, `SHOW INDEXES`, `DESCRIBE`, `CREATE` and `DROP` of [views](#views-of-a-user), and creating and changing [its own tables](#tables-of-a-user). Everything else fails with `access denied`, also `EXPLAIN` and `SET`. `COMMIT` and `ROLLBACK` also end a transaction that the host has begun. The three introspection statements only show what the user can read, and an index only if the user reads all its columns. Temporary tables of the session do not exist for users.
 - **`SHOW USERS`:** Returns `(user_name VARCHAR)`, ordered by name.
-- **`SHOW GRANTS`:** Returns `(user_name VARCHAR, action VARCHAR, relation_name VARCHAR, columns VARCHAR, condition VARCHAR, problem VARCHAR)`, ordered by user and relation. `relation_name` is `NULL` for the database, and `columns` is `NULL` for all columns. **If `problem` is not `NULL`, the right grants nothing.** The stored right is then damaged, or its condition can no longer be bound. Run the `GRANT` again.
+- **`SHOW FUNCTIONS`:** Metadata-only listing of registered native scalar functions (host sees all; users see only functions they hold `EXECUTE` on).
+- **`SHOW GRANTS`:** Returns `(user_name VARCHAR, action VARCHAR, relation_name VARCHAR, columns VARCHAR, condition VARCHAR, problem VARCHAR)`, ordered by user and target (including `EXECUTE` grants on functions via `SHOW GRANTS ON FUNCTION <name>`). `relation_name` is `NULL` for the database, and `columns` is `NULL` for all columns or functions. **If `problem` is not `NULL`, the right grants nothing.** The stored right is then damaged, or its condition can no longer be bound. Run the `GRANT` again.
 
 ##### Writes of a user
 
@@ -542,7 +568,8 @@ SHOW CDC OBJECTS;
 SHOW INGEST STREAMS;
 SHOW SUBSCRIPTIONS;
 SHOW USERS;
-SHOW GRANTS [ON relation | FOR user];
+SHOW FUNCTIONS;
+SHOW GRANTS [ON relation | ON FUNCTION name | FOR user];
 SHOW { setting_name | ALL };
 SET [SESSION | LOCAL] setting_name { = | TO } { literal | DEFAULT };
 RESET { setting_name | ALL };

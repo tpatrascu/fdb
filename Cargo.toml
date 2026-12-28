@@ -72,6 +72,10 @@ path = "src/bin/fdb-sql.rs"
 name = "graph-bench"
 path = "src/bin/graph-bench.rs"
 
+[[bin]]
+name = "udf-bench"
+path = "src/bin/udf-bench.rs"
+
 [[test]]
 name = "local_view_sandbox_tests"
 path = "tests/local_view_sandbox_tests.rs"

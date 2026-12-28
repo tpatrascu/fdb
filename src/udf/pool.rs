@@ -2,7 +2,7 @@
 //! memory accounting, and NU-28 zero-activity telemetry.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,11 +13,14 @@ use crate::exec::stop;
 use crate::exec::udf::{FunctionId, UdfBatch};
 use crate::types::UserId;
 use fdb_udf_worker::{
-    Config as WorkerConfig, Error as WorkerError, Launcher, MAPPING_BYTES, MAX_FILE, Worker,
-    WorkerHandles, WorkerLauncher, WorkerProcess, worker_path,
+    Config as WorkerConfig, Error as WorkerError, Input, Kind, Launcher, MAPPING_BYTES,
+    MAX_ENTRIES, MAX_FILE, Worker, WorkerHandles, WorkerLauncher, WorkerProcess, worker_path,
 };
 
-use super::convert::{map_worker_error, output_to_arrow, pack_arguments, scalar_to_kind};
+use super::convert::{
+    LazyReservation, map_worker_error, output_to_arrow, pack_arguments, scalar_to_kind,
+    try_pack_borrowed_inputs,
+};
 use super::{CallOptions, UdfConfig, UdfDefinition, UdfStats};
 
 /// Default idle timeout after which an unused worker is terminated and reaped (NU-5).
@@ -166,6 +169,7 @@ struct PoolInner {
     min_user_generation: HashMap<UserId, u64>,
     threads: ThreadState,
     reaper_stop: bool,
+    reaper_sleeping_empty: bool,
     draining: bool,
     closed: bool,
     idle_timeout: Duration,
@@ -187,6 +191,7 @@ impl PoolInner {
             min_user_generation: HashMap::new(),
             threads: ThreadState::Stopped,
             reaper_stop: false,
+            reaper_sleeping_empty: false,
             draining: false,
             closed: false,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
@@ -292,10 +297,14 @@ pub struct UdfRuntime {
     activity: Arc<AtomicActivity>,
     inner: Arc<Mutex<PoolInner>>,
     cv: Arc<Condvar>,
+    reaper_cv: Arc<Condvar>,
+    has_invalidations: AtomicBool,
+    has_throttles: AtomicBool,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SlotOutcome {
-    Reused(Box<IdleWorker>),
+    Reused(IdleWorker),
     LaunchNew,
 }
 
@@ -348,14 +357,16 @@ struct WorkerLease<'a> {
 
 impl Drop for WorkerLease<'_> {
     fn drop(&mut self) {
-        let mut worker = self.worker.take();
+        let worker = self.worker.take();
         let reservation = self.reservation.take();
-        // Check OS liveness outside `PoolInner` so no external callback runs under the lock.
-        let alive = self.reusable && worker.as_mut().is_some_and(Worker::is_alive);
+        // `reusable` is only true after a successful reply (worker just responded) or after
+        // an explicit `Worker::is_alive()` check on a clean row error.
+        let alive = self.reusable;
         let mut to_drop: Option<(Worker, MemoryReservation)> = None;
         {
             let mut inner = self.runtime.inner.lock().unwrap();
             inner.active_leases -= 1;
+            let mut pushed_idle = false;
             if let (Some(w), Some(res)) = (worker, reservation) {
                 if alive && !inner.draining && !inner.is_key_obsolete(&self.key) {
                     inner.idle.push_back(IdleWorker {
@@ -364,11 +375,18 @@ impl Drop for WorkerLease<'_> {
                         reservation: res,
                         idle_since: Instant::now(),
                     });
+                    pushed_idle = true;
                 } else {
                     to_drop = Some((w, res));
                 }
             }
-            self.runtime.cv.notify_all();
+            if !inner.waiters.is_empty() || inner.draining {
+                self.runtime.cv.notify_all();
+            }
+            if pushed_idle && inner.reaper_sleeping_empty {
+                inner.reaper_sleeping_empty = false;
+                self.runtime.reaper_cv.notify_one();
+            }
         }
         // Drop and reap outside `PoolInner`.
         drop(to_drop);
@@ -384,6 +402,9 @@ impl UdfRuntime {
             activity: Arc::new(AtomicActivity::default()),
             inner: Arc::new(Mutex::new(PoolInner::new())),
             cv: Arc::new(Condvar::new()),
+            reaper_cv: Arc::new(Condvar::new()),
+            has_invalidations: AtomicBool::new(false),
+            has_throttles: AtomicBool::new(false),
         }
     }
 
@@ -423,7 +444,7 @@ impl UdfRuntime {
     pub fn set_idle_timeout_for_test(&self, timeout: Duration) {
         let mut inner = self.inner.lock().unwrap();
         inner.idle_timeout = timeout;
-        self.cv.notify_all();
+        self.reaper_cv.notify_all();
     }
 
     /// Override crash-throttle spacing (for fast deterministic tests).
@@ -669,9 +690,10 @@ impl UdfRuntime {
     }
 
     /// Best-effort pre-wake of an already-idle matching worker (NU-5, N5.6).
-    /// Never blocks, never reserves across operators, and does nothing if disabled or cold.
+    /// Never blocks, never reserves across operators, and does nothing if disabled, `poll == 0`,
+    /// or cold.
     pub fn pre_wake(&self, key: WorkerKey, def: &UdfDefinition) {
-        if !self.config.enabled || stop::check().is_err() {
+        if !self.config.enabled || self.config.poll.is_zero() || stop::check().is_err() {
             return;
         }
         let idle_worker = {
@@ -691,13 +713,15 @@ impl UdfRuntime {
             key,
             mut worker,
             reservation,
-            ..
+            idle_since,
         } = idle_worker;
-        let alive = worker.is_alive() && worker.pre_wake().is_ok();
+        let alive = (idle_since.elapsed() < Duration::from_millis(10) || worker.is_alive())
+            && worker.pre_wake().is_ok();
         let mut to_drop = None;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.active_leases -= 1;
+            let mut pushed_idle = false;
             if alive && !inner.draining && !inner.is_key_obsolete(&key) {
                 inner.idle.push_back(IdleWorker {
                     key,
@@ -705,13 +729,20 @@ impl UdfRuntime {
                     reservation,
                     idle_since: Instant::now(),
                 });
+                pushed_idle = true;
             } else {
                 if !alive {
                     self.record_crash_locked(&mut inner, key);
                 }
                 to_drop = Some((worker, reservation));
             }
-            self.cv.notify_all();
+            if !inner.waiters.is_empty() || inner.draining {
+                self.cv.notify_all();
+            }
+            if pushed_idle && inner.reaper_sleeping_empty {
+                inner.reaper_sleeping_empty = false;
+                self.reaper_cv.notify_one();
+            }
         }
         let _ = def;
         drop(to_drop);
@@ -737,7 +768,7 @@ impl UdfRuntime {
             )));
         }
         stop::check()?;
-        {
+        if self.has_invalidations.load(Ordering::Relaxed) {
             let inner = self.inner.lock().unwrap();
             if inner.is_key_obsolete(&key) {
                 return Err(Error::StatementInvalidated(format!(
@@ -749,12 +780,9 @@ impl UdfRuntime {
 
         // Pack and filter active rows BEFORE acquiring a worker slot so empty/all-NULL batches
         // skip the worker completely (NU-7) and nested argument evaluation never holds a worker.
-        let mut stage_res =
-            self.memory
-                .reserve_with_kind("udf_staging", ReservationKind::Olap, None);
-        let active = crate::exec::udf::resolve_active_rows(&batch, |bytes| {
-            stage_res.try_grow(bytes).map(|_| ())
-        })?;
+        let mut stage_res = LazyReservation::new(&self.memory, "udf_staging");
+        let active =
+            crate::exec::udf::resolve_active_rows(&batch, |bytes| stage_res.try_grow(bytes))?;
         if active.is_empty() {
             return Ok(arrow_array::new_null_array(
                 &def.signature.result().to_data_type().to_arrow_type(),
@@ -773,16 +801,26 @@ impl UdfRuntime {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             Self::check_code_and_export(&def.name, &def.code, &def.export)?;
-            let staged = pack_arguments(&batch, &active, &mut stage_res)?;
-            if stage_res.reserved() > 0 {
-                self.activity
-                    .memory_reservations
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            let inputs: Vec<fdb_udf_worker::Input<'_>> = staged
-                .iter()
-                .map(super::convert::StagedColumn::as_input)
-                .collect();
+            let mut input_buf = [Input {
+                kind: Kind::Bool,
+                values: &[],
+                offsets: &[],
+            }; MAX_ENTRIES];
+            let staged;
+            let inputs: &[Input<'_>] =
+                if let Some(len) = try_pack_borrowed_inputs(&batch, &active, &mut input_buf) {
+                    staged = None;
+                    &input_buf[..len]
+                } else {
+                    let owned = pack_arguments(&batch, &active, &mut stage_res)?;
+                    if stage_res.reserved() > 0 {
+                        self.activity
+                            .memory_reservations
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    staged = Some(owned);
+                    staged.as_ref().unwrap().fill_inputs(&mut input_buf)
+                };
             let dense_rows = active.len();
 
             // Immutable view maintenance retries Crash or per-part Timeout once in a fresh worker
@@ -793,6 +831,8 @@ impl UdfRuntime {
             } else {
                 1
             };
+
+            let observe_wait = super::has_wait_observer();
 
             for attempt in 0..max_attempts {
                 stop::check()?;
@@ -844,34 +884,37 @@ impl UdfRuntime {
                     .rows
                     .fetch_add(dense_rows as u64, Ordering::Relaxed);
 
-                let flag = stop::flag();
-                let cancel = || flag.load(Ordering::Relaxed);
-                let call_start = Instant::now();
+                let cancel = || stop::check().is_err();
+                let call_start = observe_wait.then(Instant::now);
                 let (result, call_deadline) = {
                     let wait = super::enter_udf_wait();
                     let call_deadline = merge_deadlines(options.deadline, wait.deadline());
                     let worker = lease.worker.as_mut().unwrap();
                     let res = worker.call_until(
                         dense_rows,
-                        &inputs,
+                        inputs,
                         options.last_use,
                         call_deadline,
                         &cancel,
                     );
                     (res, call_deadline)
                 };
-                super::note_wait_elapsed(call_start.elapsed());
+                if let Some(start) = call_start {
+                    super::note_wait_elapsed(start.elapsed());
+                }
 
                 match result {
                     Ok(output) => {
                         lease.reusable = true;
-                        {
+                        if self.has_throttles.load(Ordering::Relaxed) {
                             let mut inner = self.inner.lock().unwrap();
                             inner.throttles.remove(&key);
+                            if inner.throttles.is_empty() {
+                                self.has_throttles.store(false, Ordering::Relaxed);
+                            }
                         }
                         // Release worker back to pool before converting output to Arrow!
                         drop(lease);
-                        drop(inputs);
                         drop(staged);
                         drop(stage_res);
                         let column = output_to_arrow(
@@ -928,6 +971,7 @@ impl UdfRuntime {
         if entry.consecutive_crashes >= CRASH_THROTTLE_THRESHOLD {
             entry.last_throttled_at = Some(Instant::now());
         }
+        self.has_throttles.store(true, Ordering::Relaxed);
     }
 
     /// Wait out crash-throttle backoff for `key` without holding a worker slot.
@@ -1005,10 +1049,12 @@ impl UdfRuntime {
     ) -> Result<WorkerLease<'_>> {
         loop {
             match self.acquire_slot_or_idle(key, &def.name, deadline)? {
-                SlotOutcome::Reused(idle) => {
-                    let mut idle = *idle;
-                    // Verify liveness via OS `waitpid(WNOHANG)` outside `PoolInner`.
-                    if idle.worker.is_alive() {
+                SlotOutcome::Reused(mut idle) => {
+                    // Skip the `waitpid(WNOHANG)` syscall on hot back-to-back calls; still
+                    // verify liveness outside `PoolInner` after a real idle interval.
+                    let alive = idle.idle_since.elapsed() < Duration::from_millis(10)
+                        || idle.worker.is_alive();
+                    if alive {
                         return Ok(WorkerLease {
                             runtime: self,
                             key,
@@ -1050,13 +1096,16 @@ impl UdfRuntime {
                     "function '{function_name}' is no longer available"
                 )));
             }
-            if !inner.draining
-                && inner.waiters.is_empty()
-                && let Some(pos) = inner.idle.iter().rposition(|w| w.key == key)
-            {
-                let idle = inner.idle.remove(pos).unwrap();
-                inner.active_leases += 1;
-                return Ok(SlotOutcome::Reused(Box::new(idle)));
+            if !inner.draining && inner.waiters.is_empty() {
+                if let Some(idle) = inner.idle.pop_back_if(|w| w.key == key) {
+                    inner.active_leases += 1;
+                    return Ok(SlotOutcome::Reused(idle));
+                }
+                if let Some(pos) = inner.idle.iter().rposition(|w| w.key == key) {
+                    let idle = inner.idle.remove(pos).unwrap();
+                    inner.active_leases += 1;
+                    return Ok(SlotOutcome::Reused(idle));
+                }
             }
         }
 
@@ -1124,7 +1173,7 @@ impl UdfRuntime {
                         }
                         inner.active_leases += 1;
                         self.cv.notify_all();
-                        Some(SlotOutcome::Reused(Box::new(idle)))
+                        Some(SlotOutcome::Reused(idle))
                     } else if inner.in_use() < self.config.workers {
                         if inner.total_slots() >= self.config.workers {
                             evicted = inner.idle.pop_front();
@@ -1299,10 +1348,11 @@ impl UdfRuntime {
 
             let inner_arc = Arc::clone(&self.inner);
             let cv_arc = Arc::clone(&self.cv);
+            let reaper_cv_arc = Arc::clone(&self.reaper_cv);
             let activity_arc = Arc::clone(&self.activity);
             let reaper_res = std::thread::Builder::new()
                 .name("fdb-udf-reaper".into())
-                .spawn(move || reaper_loop(inner_arc, cv_arc, activity_arc));
+                .spawn(move || reaper_loop(inner_arc, cv_arc, reaper_cv_arc, activity_arc));
 
             match (launcher_res, reaper_res) {
                 (Ok(launcher_handle), Ok(reaper_handle)) => {
@@ -1326,6 +1376,7 @@ impl UdfRuntime {
                         inner.reaper_stop = true;
                         inner.threads = ThreadState::Stopped;
                         self.cv.notify_all();
+                        self.reaper_cv.notify_all();
                     }
                     if let Ok(h) = launcher_res {
                         let _ = h.join();
@@ -1347,7 +1398,11 @@ impl UdfRuntime {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.retired_functions.insert(function_id);
+            self.has_invalidations.store(true, Ordering::Relaxed);
             inner.throttles.retain(|k, _| k.function_id != function_id);
+            if inner.throttles.is_empty() {
+                self.has_throttles.store(false, Ordering::Relaxed);
+            }
             let mut kept = VecDeque::with_capacity(inner.idle.len());
             while let Some(w) = inner.idle.pop_front() {
                 if w.key.function_id == function_id {
@@ -1369,12 +1424,16 @@ impl UdfRuntime {
             let mut inner = self.inner.lock().unwrap();
             if new_generation > inner.min_rights_generation {
                 inner.min_rights_generation = new_generation;
+                self.has_invalidations.store(true, Ordering::Relaxed);
             }
             let min_gen = inner.min_rights_generation;
             inner.throttles.retain(|k, _| {
                 (k.effective == Principal::Host && k.invoker == Principal::Host)
                     || k.rights_generation >= min_gen
             });
+            if inner.throttles.is_empty() {
+                self.has_throttles.store(false, Ordering::Relaxed);
+            }
             let mut kept = VecDeque::with_capacity(inner.idle.len());
             while let Some(w) = inner.idle.pop_front() {
                 if inner.is_key_obsolete(&w.key) {
@@ -1398,6 +1457,7 @@ impl UdfRuntime {
         let mut evicted = Vec::new();
         {
             let mut inner = self.inner.lock().unwrap();
+            self.has_invalidations.store(true, Ordering::Relaxed);
             for &(user, min_gen) in changes {
                 inner
                     .min_user_generation
@@ -1424,6 +1484,9 @@ impl UdfRuntime {
                 };
                 global_ok && eff_ok && inv_ok
             });
+            if inner.throttles.is_empty() {
+                self.has_throttles.store(false, Ordering::Relaxed);
+            }
             let mut kept = VecDeque::with_capacity(inner.idle.len());
             while let Some(w) = inner.idle.pop_front() {
                 if inner.is_key_obsolete(&w.key) {
@@ -1454,6 +1517,7 @@ impl UdfRuntime {
             let mut inner = self.inner.lock().unwrap();
             if permanent {
                 inner.closed = true;
+                self.has_invalidations.store(true, Ordering::Relaxed);
             }
             // Wait if another teardown is already in progress.
             while inner.draining {
@@ -1464,6 +1528,7 @@ impl UdfRuntime {
             }
             inner.draining = true;
             self.cv.notify_all();
+            self.reaper_cv.notify_all();
         }
 
         let taken_threads = loop {
@@ -1504,6 +1569,7 @@ impl UdfRuntime {
                     ThreadState::Starting => unreachable!(),
                 };
                 self.cv.notify_all();
+                self.reaper_cv.notify_all();
             }
             break taken;
         };
@@ -1525,7 +1591,12 @@ impl UdfRuntime {
     }
 }
 
-fn reaper_loop(inner: Arc<Mutex<PoolInner>>, cv: Arc<Condvar>, activity: Arc<AtomicActivity>) {
+fn reaper_loop(
+    inner: Arc<Mutex<PoolInner>>,
+    cv: Arc<Condvar>,
+    reaper_cv: Arc<Condvar>,
+    activity: Arc<AtomicActivity>,
+) {
     loop {
         let expired: Vec<IdleWorker>;
         {
@@ -1533,17 +1604,19 @@ fn reaper_loop(inner: Arc<Mutex<PoolInner>>, cv: Arc<Condvar>, activity: Arc<Ato
             if guard.reaper_stop {
                 return;
             }
-            let Some(oldest) = guard.idle.front() else {
+            let Some(oldest_since) = guard.idle.front().map(|w| w.idle_since) else {
                 // No idle workers: sleep with zero timer activity until notified.
-                drop(cv.wait(guard).unwrap_or_else(|p| p.into_inner()));
+                guard.reaper_sleeping_empty = true;
+                drop(reaper_cv.wait(guard).unwrap_or_else(|p| p.into_inner()));
                 continue;
             };
-            let deadline = oldest.idle_since + guard.idle_timeout;
+            guard.reaper_sleeping_empty = false;
+            let deadline = oldest_since + guard.idle_timeout;
             let now = Instant::now();
             if now < deadline {
                 let wait = deadline - now;
                 activity.timers_scheduled.fetch_add(1, Ordering::Relaxed);
-                let _ = cv
+                let _ = reaper_cv
                     .wait_timeout(guard, wait)
                     .unwrap_or_else(|p| p.into_inner());
                 continue;
