@@ -1,6 +1,6 @@
 # Improvements for FRT, part 8: `LIMIT` views, the log of index builds, and tests with real failures
 
-**Status:** proposed on 2026-12-28. The numbers continue those of [part 7](frt_improvements_7.md).
+**Status:** proposed on 2026-12-28. Only the defect in [FI-48](#fi-48-fuzz-everything-that-decodes-bytes) is fixed. The numbers continue those of [part 7](frt_improvements_7.md).
 **Based on:** fdb `ceda72d`, plus trials with a changed copy of it ([appendix A](#appendix-a-trials)). Nothing in this repository has been changed for them.
 
 With part 7, everything that was planned is implemented. This part has what earlier parts put off or only noticed, now measured and with a proposal for each.
@@ -12,11 +12,11 @@ With part 7, everything that was planned is implemented. This part has what earl
 | [FI-45](#fi-45-limit-views-that-keep-only-the-rows-they-need) | `LIMIT` views that keep only the rows they need | Performance | A view of 20 rows over a million needs 77 MB and is refused. The query takes 30 ms | [topk.rs](../crates/fdb-query/src/dbsp/ops/topk.rs) |
 | [FI-46](#fi-46-start-a-new-log-during-an-index-build) | Start a new log during an index build | Reliability | The log grows to 2.5 GB for 10 million rows, and no checkpoint can shorten it | [checkpoint.rs](../src/db/checkpoint.rs), [index_build.rs](../src/db/index_build.rs) |
 | [FI-47](#fi-47-sync-the-log-before-evictions-need-it) | Sync the log before evictions need it | Performance | Since FI-41, large updates and deletes with a tiny buffer pool take 18 to 19 % longer. **With the change, 2 to 12 %** | [buffer_pool.rs](../src/storage/buffer_pool.rs) |
-| [FI-48](#fi-48-fuzz-everything-that-decodes-bytes) | Fuzz everything that decodes bytes | Security, Reliability | A trial found a damaged log record that makes fdb request 32 GB of memory | [record.rs](../src/wal/record.rs), [frame.rs](../src/ingest/frame.rs) |
+| [FI-48](#fi-48-fuzz-everything-that-decodes-bytes) | Fuzz everything that decodes bytes | Security, Reliability | A trial found a damaged log record that made fdb request 32 GB of memory (fixed) | [record.rs](../src/wal/record.rs), [frame.rs](../src/ingest/frame.rs) |
 | [FI-49](#fi-49-write-less-to-the-log-during-an-index-build) | Write less to the log during an index build | Performance | 580 MiB of log for 86 MiB of index. More than half are page images of splits | [index/mod.rs](../src/index/mod.rs) |
 | [FI-50](#fi-50-test-with-a-real-file-system-that-fails) | Test with a real file system that fails | Reliability | Not measured. All tests of power failures and full disks simulate them inside the process | [failed_sync_tests.rs](../tests/failed_sync_tests.rs), [full_disk_tests.rs](../tests/full_disk_tests.rs) |
 
-**Recommended order:** as listed. FI-45 matters most, because apps will want `LIMIT` over large tables. The fix at the start of FI-48 is a few lines and can be made at any time. FI-46 limits the log and FI-49 only makes it smaller, so FI-46 comes first. FI-50 needs root and finds nothing for certain.
+**Recommended order:** as listed. FI-45 matters most, because apps will want `LIMIT` over large tables. FI-46 limits the log and FI-49 only makes it smaller, so FI-46 comes first. FI-50 needs root and finds nothing for certain.
 
 ---
 
@@ -136,11 +136,13 @@ An error reaches the next one who writes or syncs through `syncs`, as for the wr
 | `FrameDecoder::decode`, starting with 7 valid frames | 613,679 | No error. Reached code grew from 1,530 to 2,254 places |
 | `WalRecord::decode_payload`, starting with nothing | About 30,000, a few seconds | **Ends the process:** `memory allocation of 32749125632 bytes failed` |
 
-The second one is a real defect. When decoding a `Checkpoint` record, `committed_txns` and `aborted_txns` are created with `Vec::with_capacity` for a number from the file that nobody has checked ([record.rs](../src/wal/record.rs), lines 860 and 867). [CONTRIBUTING.md](../docs/CONTRIBUTING.md) requires that check. **It is not urgent:** the checksum of the record has to be right, so a defective disk practically never causes it, and whoever can write such a log has the database anyway. But `open` should fail with `CorruptWal`.
+The second one is a real defect. When decoding a `Checkpoint` record, `committed_txns` and `aborted_txns` were created with `Vec::with_capacity` for a number from the file that nobody had checked ([record.rs](../src/wal/record.rs)). [CONTRIBUTING.md](../docs/CONTRIBUTING.md) requires that check. **It was not urgent:** the checksum of the record has to be right, so a defective disk practically never causes it, and whoever can write such a log has the database anyway.
+
+*Fixed on 2026-12-28.* Such a record is now `CorruptWal`. As with a wrong checksum, `open` takes it for the end of the log.
 
 **Proposal.**
 
-1. **Fix the defect:** compare both numbers with the bytes that are left, 16 and 8 for each entry, before anything is allocated. Add a test with both.
+1. **Fix the defect** (done): compare both numbers with the bytes that are left, 16 and 8 for each entry, before anything is allocated. The test is `checkpoint_counts_are_checked_before_memory_is_reserved`.
 2. **A crate `fuzz/`** with a workspace of its own and `libfuzzer-sys`, so that the normal build gets no new dependency. It has a target for each of these:
 
    | Target | Why |
@@ -158,7 +160,6 @@ The trial worked with the installed stable Rust and `RUSTC_BOOTSTRAP=1`, but wit
 
 **Done when**
 
-- the defect is fixed;
 - every target has run for an hour without a failure, or its failures are fixed;
 - [CONTRIBUTING.md](../docs/CONTRIBUTING.md) says how to run them, and `cargo build --locked` in the repository downloads and builds nothing new.
 

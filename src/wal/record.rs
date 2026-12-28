@@ -856,7 +856,15 @@ impl WalRecord {
                 let committed_head = read_u64(&mut input).map_err(map_err)?;
                 let cdc_flushed_commit_ts = read_u64(&mut input).map_err(map_err)?;
                 let settled_before = TxnId(read_u64(&mut input).map_err(map_err)?);
+                // Check the counts before reserving memory for them.
+                let invalid = |reason: &str| Error::CorruptWal {
+                    offset,
+                    reason: reason.into(),
+                };
                 let c_len = read_u32(&mut input).map_err(map_err)? as usize;
+                if c_len > input.len() / 16 {
+                    return Err(invalid("invalid checkpoint committed transaction count"));
+                }
                 let mut committed_txns = Vec::with_capacity(c_len);
                 for _ in 0..c_len {
                     let tid = TxnId(read_u64(&mut input).map_err(map_err)?);
@@ -864,6 +872,9 @@ impl WalRecord {
                     committed_txns.push((tid, ts));
                 }
                 let a_len = read_u32(&mut input).map_err(map_err)? as usize;
+                if a_len > input.len() / 8 {
+                    return Err(invalid("invalid checkpoint aborted transaction count"));
+                }
                 let mut aborted_txns = Vec::with_capacity(a_len);
                 for _ in 0..a_len {
                     aborted_txns.push(TxnId(read_u64(&mut input).map_err(map_err)?));
@@ -1201,6 +1212,50 @@ mod tests {
         ));
         assert!(over.is_empty());
         set_test_max_frame_payload_len(u32::MAX as usize);
+    }
+
+    /// The counts are only as good as the checksum, so a damaged one must not reserve memory for
+    /// billions of transactions.
+    #[test]
+    fn checkpoint_counts_are_checked_before_memory_is_reserved() {
+        let record = WalRecord::Checkpoint {
+            checkpoint_lsn: Lsn(9),
+            next_txn_id: TxnId(8),
+            next_commit_ts: 7,
+            committed_head: 6,
+            cdc_flushed_commit_ts: 5,
+            settled_before: TxnId(4),
+            committed_txns: vec![(TxnId(4), 5), (TxnId(6), 6)],
+            aborted_txns: vec![TxnId(5), TxnId(7), TxnId(3)],
+        };
+        let mut bytes = Vec::new();
+        encode_wal_frame(Lsn(9), TxnId::NONE, &record, &mut bytes).unwrap();
+        let (decoded, end) = decode_wal_frame(&bytes, 0).unwrap().unwrap();
+        assert_eq!((decoded.record, end), (record, bytes.len()));
+
+        let committed_at = WAL_FRAME_HEADER_SIZE + 6 * 8;
+        let aborted_at = committed_at + 4 + 2 * 16;
+        // Behind the committed transactions are 28 more bytes, enough for one more.
+        for (at, stored, too_many, list) in [
+            (committed_at, 2, 4, "committed"),
+            (aborted_at, 3, 4, "aborted"),
+        ] {
+            let field = at..at + 4;
+            assert_eq!(bytes[field.clone()], u32::to_le_bytes(stored));
+            for count in [too_many, 0x7a00_0000, u32::MAX] {
+                let mut damaged = bytes.clone();
+                damaged[field.clone()].copy_from_slice(&count.to_le_bytes());
+                let checksum = crc32c(&damaged[8..]);
+                damaged[4..8].copy_from_slice(&checksum.to_le_bytes());
+                match decode_wal_frame(&damaged, 0) {
+                    Err(Error::CorruptWal { offset: 0, reason }) => assert_eq!(
+                        reason,
+                        format!("invalid checkpoint {list} transaction count")
+                    ),
+                    other => panic!("{list} {count}: {other:?}"),
+                }
+            }
+        }
     }
 
     #[test]
