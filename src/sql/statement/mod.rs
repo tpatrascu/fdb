@@ -155,7 +155,15 @@ fn bind_statement_with_ctas(
             }
             let name = normalize_object_name(&cv.name)?;
             let mut query = bind_query(db, &cv.query, keys)?;
-            ordinary::reject_view_functions(&query)?;
+            if query
+                .bindings
+                .as_ref()
+                .is_some_and(|b| b.functions.values().any(|f| !f.0.immutable))
+            {
+                return Err(Error::ViewNotIncremental(
+                    "non-immutable native functions are not allowed in materialized views".into(),
+                ));
+            }
             if cv.columns.len() > query.output_columns.len() {
                 return Err(Error::SqlPlan(
                     "too many materialized view column aliases".into(),

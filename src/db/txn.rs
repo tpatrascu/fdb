@@ -1154,6 +1154,20 @@ impl TxnState {
         // Sample the live per-table recording policy under `commit_ddl_gate.read()`.
         let live_policy = db.cdc.recording_policy();
 
+        // Reject commits touching any user table read by a blocked materialized view before the
+        // transaction becomes durable (NU-27, N8c.5).
+        if let Some(err) = db.blocked_view_for_tables(
+            self.written_tables
+                .iter()
+                .chain(self.pending_deltas.keys())
+                .chain(self.dropped_delta_tables.iter())
+                .copied()
+                .filter(|tid| !tid.is_system() && !tid.is_temp()),
+        ) {
+            self.abort_only = true;
+            return Err(err);
+        }
+
         // Fail closed only if a table whose deltas this transaction skipped buffering has since
         // gained a CDC consumer or synchronous view. Mutations on unwatched tables never abort
         // when an unrelated table gains a consumer.

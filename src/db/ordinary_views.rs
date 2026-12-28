@@ -176,7 +176,10 @@ impl Database {
         let _order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
         let name = &entry.name;
-        if self.table_exists(name) || self.get_view(name).is_some() {
+        if self.table_exists(name)
+            || self.get_view(name).is_some()
+            || self.is_blocked_view_name(name)
+        {
             return Err(Error::SqlPlan(format!("relation '{name}' already exists")));
         }
         if if_not_exists && self.ordinary_view_id(name).is_some() {

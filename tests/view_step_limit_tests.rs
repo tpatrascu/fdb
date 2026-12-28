@@ -1061,3 +1061,340 @@ fn set_view_step_limits_enforces_overridden_per_user_isolation() {
         db.check(&format!("b{i}"), fast_query);
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod udf_step_limits {
+    use super::*;
+    use fdb::types::DataType;
+    use fdb::udf::{FunctionSpec, Launcher};
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::{Barrier, OnceLock};
+
+    fn worker_binary() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        for dir in exe.ancestors().skip(1) {
+            let candidate = dir.join("fdb-udf-worker");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!("missing fdb-udf-worker binary above {}", exe.display());
+    }
+
+    fn c_fixture() -> &'static Vec<u8> {
+        static BIN: OnceLock<Vec<u8>> = OnceLock::new();
+        BIN.get_or_init(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let out = std::env::temp_dir().join(format!("fdb_step_udf_fix_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            std::fs::create_dir_all(&out).unwrap();
+            assert!(
+                Command::new("sh")
+                    .arg(root.join("crates/fdb-udf/fixtures/build.sh"))
+                    .arg(&out)
+                    .arg("x86-64")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let bytes = std::fs::read(out.join("c.so")).unwrap();
+            let _ = std::fs::remove_dir_all(&out);
+            bytes
+        })
+    }
+
+    fn register_spin_and_hang(db: &Database, part_timeout: Duration) {
+        let mut spin = FunctionSpec::new(
+            "spin_work",
+            vec![DataType::Int64, DataType::Int64],
+            DataType::Int64,
+        );
+        spin.immutable = true;
+        spin.timeout = Some(part_timeout);
+        db.create_function(&spin, c_fixture()).unwrap();
+
+        let mut hang = FunctionSpec::new(
+            "hang_if",
+            vec![DataType::Int64, DataType::Int64],
+            DataType::Int64,
+        );
+        hang.immutable = true;
+        hang.timeout = Some(part_timeout);
+        db.create_function(&hang, c_fixture()).unwrap();
+    }
+
+    fn measure_spin_iters(db: &Arc<Database>, target_ms: u64) -> i64 {
+        let mut s = SqlSession::new(Arc::clone(db));
+        // Warm worker first so startup time is excluded.
+        s.execute("SELECT spin_work(1, 1000)").unwrap();
+        let probe = 8_000_000i64;
+        let start = Instant::now();
+        s.execute(&format!("SELECT spin_work(1, {probe})")).unwrap();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let per_ms = (probe as f64) / elapsed_ms.max(0.5);
+        ((per_ms * target_ms as f64) as i64).max(1_000_000)
+    }
+
+    /// N8b: A short `limit_step_ms` with a long worker part timeout evicts the in-memory view as
+    /// `TooSlow` while the committing thread is blocked waiting on the worker (both group-commit
+    /// fast path and exact path).
+    #[test]
+    fn udf_short_step_limit_with_long_part_timeout_evicts_while_blocked() {
+        for group in [true, false] {
+            let mut db = TestDb::new(if group { "udf_grp" } else { "udf_exact" }, |cfg| {
+                TestDb::grouping(cfg, group);
+                cfg.udf.enabled = true;
+                cfg.udf.workers = 2;
+                cfg.udf.timeout = Duration::from_secs(2);
+                cfg.udf.launcher = Some(Arc::new(Launcher {
+                    executable: Some(worker_binary()),
+                }));
+            });
+            register_spin_and_hang(db.s.db(), Duration::from_secs(2));
+            let slow_iters = measure_spin_iters(db.s.db(), 180);
+
+            db.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, iters BIGINT)");
+            db.view("v_udf", 25, "SELECT id, spin_work(id, iters) AS y FROM t");
+            db.view("v_ok", 0, "SELECT id FROM t");
+
+            // Fast commit succeeds and keeps view live.
+            db.sql("INSERT INTO t VALUES (1, 0)");
+            db.check("v_udf", "SELECT id, spin_work(id, iters) AS y FROM t");
+
+            // Slow commit blocks in worker for ~180 ms while part timeout is 2,000 ms;
+            // `limit_step_ms = 25` must cut it off well before 2 s and evict with `TooSlow`.
+            let start = Instant::now();
+            db.sql(&format!("INSERT INTO t VALUES (2, {slow_iters})"));
+            let wall = start.elapsed();
+            assert!(
+                wall < Duration::from_millis(800),
+                "group={group}: commit took {wall:?}, should have stopped near 25 ms, not 2 s part timeout"
+            );
+            assert_eq!(db.too_slow("v_udf", "v_udf"), Duration::from_millis(25));
+            db.check("v_ok", "SELECT id FROM t");
+        }
+    }
+
+    /// N8b: Waiting in a saturated worker pool (`workers = 1`) counts against `limit_step_ms`
+    /// while blocked in slot acquisition and evicts with `TooSlow`.
+    #[test]
+    fn udf_saturated_pool_wait_exhausts_step_limit_while_blocked() {
+        let mut db = TestDb::new("udf_sat_pool", |cfg| {
+            cfg.udf.enabled = true;
+            cfg.udf.workers = 1;
+            cfg.udf.timeout = Duration::from_secs(2);
+            cfg.udf.launcher = Some(Arc::new(Launcher {
+                executable: Some(worker_binary()),
+            }));
+        });
+        register_spin_and_hang(db.s.db(), Duration::from_secs(2));
+        let hold_iters = measure_spin_iters(db.s.db(), 250);
+
+        db.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT)");
+        db.view("v_sat", 25, "SELECT id, spin_work(x, 0) AS y FROM t");
+
+        // Hold the sole worker busy in another query thread.
+        let holder_db = Arc::clone(db.s.db());
+        let started = Arc::new(Barrier::new(2));
+        let started_t = Arc::clone(&started);
+        let holder = std::thread::spawn(move || {
+            let mut s = SqlSession::new(holder_db);
+            started_t.wait();
+            s.execute(&format!("SELECT spin_work(1, {hold_iters})"))
+                .unwrap();
+        });
+        started.wait();
+        std::thread::sleep(Duration::from_millis(15));
+
+        let start = Instant::now();
+        db.sql("INSERT INTO t VALUES (1, 10)");
+        let wall = start.elapsed();
+        holder.join().unwrap();
+
+        assert!(
+            wall < Duration::from_millis(200),
+            "saturated pool wait should time out near 25 ms, took {wall:?}"
+        );
+        assert_eq!(db.too_slow("v_sat", "v_sat"), Duration::from_millis(25));
+    }
+
+    /// N8b: A batch-boundary retry shares the remaining step budget across attempts rather than
+    /// getting a fresh budget, and evicts as `TooSlow` once the combined time hits `limit_step_ms`.
+    #[test]
+    fn udf_retry_shares_remaining_step_budget() {
+        let mut db = TestDb::new("udf_retry_budget", |cfg| {
+            cfg.udf.enabled = true;
+            cfg.udf.workers = 2;
+            cfg.udf.timeout = Duration::from_millis(25);
+            cfg.udf.launcher = Some(Arc::new(Launcher {
+                executable: Some(worker_binary()),
+            }));
+        });
+        register_spin_and_hang(db.s.db(), Duration::from_millis(25));
+        db.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT)");
+        db.view("v_hang", 40, "SELECT id, hang_if(x, 99) AS y FROM t");
+
+        // Attempt 1 hits 25 ms part timeout, attempt 2 only gets ~15 ms remaining of the 40 ms
+        // step budget -> hits step deadline -> evicted as TooSlow (not Failed!).
+        let before_calls = db.s.db().stats().udf.calls;
+        let start = Instant::now();
+        db.sql("INSERT INTO t VALUES (1, 99)");
+        let wall = start.elapsed();
+        let after_calls = db.s.db().stats().udf.calls;
+        assert!(
+            wall < Duration::from_millis(500),
+            "retry should share 40 ms budget, took {wall:?}"
+        );
+        assert!(
+            (1..=2).contains(&(after_calls - before_calls)),
+            "expected 1 or 2 attempts, got {}",
+            after_calls - before_calls
+        );
+        assert_eq!(db.too_slow("v_hang", "v_hang"), Duration::from_millis(40));
+    }
+
+    /// N8b: Two concurrent commits on the fast path where only one times out on a slow UDF:
+    /// the fast commit finishes cleanly and the slow one evicts its view as `TooSlow`.
+    #[test]
+    fn udf_two_concurrent_commits_only_slow_one_times_out() {
+        let mut db = TestDb::new("udf_two_commits", |cfg| {
+            TestDb::grouping(cfg, true);
+            cfg.udf.enabled = true;
+            cfg.udf.workers = 4;
+            cfg.udf.timeout = Duration::from_secs(2);
+            cfg.udf.launcher = Some(Arc::new(Launcher {
+                executable: Some(worker_binary()),
+            }));
+        });
+        register_spin_and_hang(db.s.db(), Duration::from_secs(2));
+        let slow_iters = measure_spin_iters(db.s.db(), 200);
+
+        db.sql("CREATE TABLE t_fast (id BIGINT PRIMARY KEY, iters BIGINT)");
+        db.sql("CREATE TABLE t_slow (id BIGINT PRIMARY KEY, iters BIGINT)");
+        db.view(
+            "v_fast",
+            500,
+            "SELECT id, spin_work(id, iters) AS y FROM t_fast",
+        );
+        db.view(
+            "v_slow",
+            25,
+            "SELECT id, spin_work(id, iters) AS y FROM t_slow",
+        );
+
+        let db_arc = Arc::clone(db.s.db());
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let d1 = Arc::clone(&db_arc);
+        let t_fast = std::thread::spawn(move || {
+            let mut s = SqlSession::new(d1);
+            b1.wait();
+            let start = Instant::now();
+            s.execute("INSERT INTO t_fast VALUES (1, 0)").unwrap();
+            start.elapsed()
+        });
+        let b2 = Arc::clone(&barrier);
+        let d2 = Arc::clone(&db_arc);
+        let t_slow = std::thread::spawn(move || {
+            let mut s = SqlSession::new(d2);
+            b2.wait();
+            s.execute(&format!("INSERT INTO t_slow VALUES (1, {slow_iters})"))
+                .unwrap();
+        });
+
+        let fast_elapsed = t_fast.join().unwrap();
+        t_slow.join().unwrap();
+        assert!(
+            fast_elapsed < Duration::from_millis(500),
+            "fast commit stalled: {fast_elapsed:?}"
+        );
+        db.check("v_fast", "SELECT id, spin_work(id, iters) AS y FROM t_fast");
+        assert_eq!(db.too_slow("v_slow", "v_slow"), Duration::from_millis(25));
+    }
+
+    /// N8b: Per-user aggregate step cap and per-commit override apply to UDF wait time, and
+    /// statement cancellation during a UDF wait returns `Cancelled` without evicting the view.
+    #[test]
+    fn udf_per_user_cap_override_and_cancellation() {
+        let (mut db, mut app) = with_user("udf_user_cap", |cfg| {
+            cfg.exec.in_memory_view_default_limit_step_ms = 500;
+            cfg.exec.in_memory_view_user_limit_step_ms = 40;
+            cfg.udf.enabled = true;
+            cfg.udf.workers = 2;
+            cfg.udf.timeout = Duration::from_secs(2);
+            cfg.udf.launcher = Some(Arc::new(Launcher {
+                executable: Some(worker_binary()),
+            }));
+        });
+        register_spin_and_hang(db.s.db(), Duration::from_secs(2));
+        let iters_120ms = measure_spin_iters(db.s.db(), 120);
+        db.sql("GRANT EXECUTE ON FUNCTION spin_work TO app");
+
+        app.execute(
+            "CREATE MATERIALIZED VIEW u1 IN MEMORY AS SELECT id, spin_work(id, 0) AS y FROM t",
+        )
+        .unwrap();
+        app.execute(
+            "CREATE MATERIALIZED VIEW u2 IN MEMORY AS SELECT id, spin_work(id, n) AS y FROM t",
+        )
+        .unwrap();
+
+        // `u1` is fast (< 1 ms) and `u2` spins ~120 ms (< 500 ms own limit, > 40 ms per-user cap),
+        // so `u1` stays live and `u2` is evicted with `UserTooSlow { limit: 40ms }`.
+        db.sql(&format!(
+            "INSERT INTO t (id, g, n) VALUES (1, 1, {iters_120ms})"
+        ));
+        db.check("u1", "SELECT id, spin_work(id, 0) AS y FROM t");
+        match db.s.execute("SELECT * FROM u2") {
+            Err(Error::ViewEvicted {
+                reason: EvictionReason::UserTooSlow { limit },
+                ..
+            }) => assert_eq!(limit, Duration::from_millis(40)),
+            other => panic!("u2: expected UserTooSlow(40ms), got {other:?}"),
+        }
+
+        // Statement cancellation during a long UDF wait returns `Cancelled` and does NOT evict.
+        let iters_300ms = measure_spin_iters(db.s.db(), 300);
+        db.view("v_cancel", 5000, "SELECT id, spin_work(id, n) AS y FROM t");
+        let cancel_db = Arc::clone(db.s.db());
+        let mut cancel_session = SqlSession::new(cancel_db);
+        let token = fdb::CancelToken::new();
+        cancel_session.set_cancel_token(Some(token.clone()));
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            token.cancel();
+        });
+        let res = cancel_session.execute(&format!(
+            "INSERT INTO t (id, g, n) VALUES (2, 1, {iters_300ms})"
+        ));
+        canceller.join().unwrap();
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        // View must remain live (not evicted by statement cancellation)!
+        db.check("v_cancel", "SELECT id, spin_work(id, n) AS y FROM t");
+
+        // Per-commit override (`set_view_step_limits`) overrides the step budget around UDF waits.
+        let tid = db.s.db().table_id("t").unwrap();
+        let mut txn = db.s.db().begin_txn();
+        txn.set_view_step_limits(Some(Duration::from_millis(20)), None);
+        txn.insert(
+            tid,
+            vec![
+                Value::Int64(3),
+                Value::Int64(1),
+                Value::Int64(iters_300ms),
+                Value::Null,
+                Value::Null,
+            ],
+        )
+        .unwrap();
+        txn.commit().unwrap();
+        assert_eq!(
+            db.too_slow("v_cancel", "v_cancel"),
+            Duration::from_millis(20)
+        );
+    }
+}

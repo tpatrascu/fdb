@@ -79,3 +79,66 @@ int64_t reject_eq(const struct fdb_batch *b) {
     }
     return FDB_OK;
 }
+
+/* Deterministic CPU work inside worker while host waits blocked on futex (N8b/M4). */
+int64_t spin_work(const struct fdb_batch *b) {
+    const int64_t *x = b->args[0];
+    const int64_t *iters = b->args[1];
+    int64_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) {
+        if (iters[i] < 0) return (int64_t)i;
+        volatile uint64_t acc = (uint64_t)x[i] ^ 0x9e3779b97f4a7c15ULL;
+        for (int64_t k = 0; k < iters[i]; ++k) {
+            acc = acc * 6364136223846793005ULL + 1442695040888963407ULL;
+        }
+        (void)acc;
+        out[i] = x[i];
+    }
+    return FDB_OK;
+}
+
+/* Crashes the worker with SIGSEGV when x == trigger, else returns x (M4). */
+int64_t crash_if(const struct fdb_batch *b) {
+    const int64_t *x = b->args[0];
+    const int64_t *trigger = b->args[1];
+    int64_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) {
+        if (x[i] == trigger[i]) {
+            *(volatile int *)0 = 1;
+        }
+        out[i] = x[i];
+    }
+    return FDB_OK;
+}
+
+/* Hangs the worker indefinitely when x == trigger, else returns x (M4). */
+int64_t hang_if(const struct fdb_batch *b) {
+    const int64_t *x = b->args[0];
+    const int64_t *trigger = b->args[1];
+    int64_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) {
+        if (x[i] == trigger[i]) {
+            volatile uint64_t spin = 1;
+            while (spin) {
+                spin ^= (spin << 13);
+            }
+        }
+        out[i] = x[i];
+    }
+    return FDB_OK;
+}
+
+/* Writes an invalid boolean byte (2) when x == trigger, else returns x > 0 (M4). */
+int64_t bad_bool_if(const struct fdb_batch *b) {
+    const int64_t *x = b->args[0];
+    const int64_t *trigger = b->args[1];
+    uint8_t *out = b->out;
+    for (size_t i = 0; i < b->rows; ++i) {
+        if (x[i] == trigger[i]) {
+            out[i] = 2;
+        } else {
+            out[i] = (uint8_t)(x[i] > 0);
+        }
+    }
+    return FDB_OK;
+}

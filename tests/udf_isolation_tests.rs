@@ -548,6 +548,7 @@ fn m1_hostile_syscalls_denied_and_host_recovers() {
                     CallOptions {
                         last_use: true,
                         deadline: None,
+                        retry_on_worker_fault: false,
                     },
                 );
                 match res {
@@ -614,6 +615,7 @@ fn m1_hostile_faults_and_known_good_recovery() {
                 CallOptions {
                     last_use: true,
                     deadline: None,
+                    retry_on_worker_fault: false,
                 },
             );
             assert!(

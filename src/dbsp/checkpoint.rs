@@ -824,6 +824,36 @@ fn remove_regular_file(path: &Path) -> Result<bool> {
     }
 }
 
+/// Read only the `checkpoint_ts` of a stored view's `manifest.current` without building its
+/// circuit or validating layout. Returns `None` if no valid manifest exists.
+pub(crate) fn peek_view_checkpoint_ts(db_dir: &Path, view_id: ViewId) -> Option<u64> {
+    let path = views_root(db_dir)
+        .join(format!("v_{}", view_id.0))
+        .join(MANIFEST_CURRENT);
+    let bytes = std::fs::read(path).ok()?;
+    ViewManifest::decode(&bytes).ok().map(|m| m.checkpoint_ts)
+}
+
+/// Remove the checkpoint and view-CDC files of a single view directory (`<db_dir>/views/v_<id>`)
+/// when dropping a blocked view that has no live [`ViewStore`].
+pub(crate) fn destroy_view_dir(db_dir: &Path, view_id: ViewId) {
+    let dir = views_root(db_dir).join(format!("v_{}", view_id.0));
+    let _ = crate::cdc::view_log::sweep_epochs(&dir.join("cdc"), None);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name == MANIFEST_CURRENT || is_manifest_tmp(&name) || parse_run_name(&name).is_some() {
+            let _ = remove_regular_file(&entry.path());
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
+    let _ = sync_dir(&views_root(db_dir));
+}
+
 /// Remove the checkpoint directories of views the catalog does not have: those of a DROP or a
 /// CREATE that a crash interrupted. Only files this module writes are touched, so a directory
 /// that holds anything else stays.

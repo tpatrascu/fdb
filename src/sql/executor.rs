@@ -371,6 +371,7 @@ impl<'a> SqlBatchStream<'a> {
                 crate::udf::CallOptions {
                     last_use: true,
                     deadline: None,
+                    retry_on_worker_fault: false,
                 },
                 None,
             )

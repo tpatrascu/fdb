@@ -27,6 +27,8 @@ pub(super) struct CatalogChange<'a> {
     pub(super) added_pending_drops: &'a [PendingDropEntry],
     /// A pending drop root page to remove once its physical pages are reclaimed.
     pub(super) removed_pending_root: Option<PageId>,
+    /// Replacement durable blocked-view set (NU-27).
+    pub(super) blocked_views: Option<&'a BTreeSet<ViewId>>,
 }
 
 #[derive(Clone)]
@@ -135,6 +137,11 @@ impl CatalogWriter {
                 .map(|p| p.entry.clone())
                 .collect();
             pending_drops.extend(change.added_pending_drops.iter().cloned());
+            let mut blocked_views = change
+                .blocked_views
+                .cloned()
+                .unwrap_or_else(|| cat.blocked_views.clone());
+            blocked_views.retain(|id| views.iter().any(|v| v.view_id == *id));
             CatalogData {
                 tables,
                 indexes,
@@ -151,6 +158,7 @@ impl CatalogWriter {
                 subscriptions,
                 next_subscription_id: cat.next_subscription_id,
                 pending_drops,
+                blocked_views,
                 lsn: Lsn::ZERO,
             }
         };
@@ -299,6 +307,9 @@ impl ViewDropper {
         cat.cdc_config.remove_view(id);
         cat.view_ttl.remove(&id);
         cat.view_creators.remove(&id);
+        cat.blocked_views.remove(&id);
+        cat.blocked_reasons.remove(&id);
+        cat.blocked_runtime = BlockedViews::rebuild(&cat.views_catalog, &cat.blocked_reasons);
         Ok((image, lsn))
     }
 

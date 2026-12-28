@@ -248,15 +248,66 @@ pub struct CallOptions {
     pub last_use: bool,
     /// Optional overall deadline tighter than the per-part timeout (e.g. view step budget).
     pub deadline: Option<Instant>,
+    /// Allow one batch-boundary retry in a fresh worker on Crash or per-part Timeout (NU-25).
+    pub retry_on_worker_fault: bool,
+}
+
+/// RAII guard for one active UDF wait interval (acquisition, throttle, launch, or worker call).
+#[must_use]
+pub(crate) struct UdfWaitGuard {
+    deadline: Option<Instant>,
+    on_drop: Option<Box<dyn FnOnce()>>,
+}
+
+impl UdfWaitGuard {
+    pub(crate) fn none() -> Self {
+        Self {
+            deadline: None,
+            on_drop: None,
+        }
+    }
+
+    pub(crate) fn new(deadline: Option<Instant>, on_drop: impl FnOnce() + 'static) -> Self {
+        Self {
+            deadline,
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    /// Wall-clock deadline anchored to the exact start of this wait interval, if a step budget
+    /// is active.
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+}
+
+impl Drop for UdfWaitGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
+
+/// Tracks active UDF waiting time and step deadlines on behalf of `dbsp::step::StepTimer` (NU-26).
+pub(crate) trait UdfWaitTracker: Send + Sync {
+    /// Earliest wall-clock deadline remaining for the active step/user budget, if any.
+    fn remaining_deadline(&self) -> Option<Instant>;
+    /// Enter a blocking UDF wait interval. The guard credits non-CPU wall waiting time on drop.
+    fn enter_wait(&self) -> UdfWaitGuard;
 }
 
 /// Thread-local execution context allowing query and view pipelines to supply hints, deadlines,
-/// and wait-time accounting without coupling `fdb-query` to worker types.
-#[derive(Clone)]
+/// retry tracking, and wait-time accounting without coupling `fdb-query` to worker types.
+#[derive(Clone, Default)]
 struct ThreadCallContext {
     options: CallOptions,
     /// Optional callback notified of wall-clock waiting time spent inside UDF pool/worker waits.
     wait_observer: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
+    /// Active DBSP step wait tracker (NU-26). Preserved across nested `CallOptions` scopes.
+    wait_tracker: Option<Arc<dyn UdfWaitTracker>>,
+    /// Set to `true` if a batch-boundary retry was consumed during this view step.
+    retry_used: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 thread_local! {
@@ -282,10 +333,43 @@ pub fn with_call_context(
     options: CallOptions,
     wait_observer: Option<Arc<dyn Fn(Duration) + Send + Sync>>,
 ) -> CallContextGuard {
-    let previous = CALL_CTX.replace(Some(ThreadCallContext {
+    let previous = CALL_CTX.with_borrow(|c| c.clone());
+    let next = ThreadCallContext {
         options,
         wait_observer,
-    }));
+        wait_tracker: previous.as_ref().and_then(|p| p.wait_tracker.clone()),
+        retry_used: previous.as_ref().and_then(|p| p.retry_used.clone()),
+    };
+    CALL_CTX.set(Some(next));
+    CallContextGuard {
+        previous,
+        _not_send: PhantomData,
+    }
+}
+
+pub(crate) fn with_view_call_context(
+    options: CallOptions,
+    retry_used: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> CallContextGuard {
+    let previous = CALL_CTX.with_borrow(|c| c.clone());
+    let next = ThreadCallContext {
+        options,
+        wait_observer: previous.as_ref().and_then(|p| p.wait_observer.clone()),
+        wait_tracker: previous.as_ref().and_then(|p| p.wait_tracker.clone()),
+        retry_used,
+    };
+    CALL_CTX.set(Some(next));
+    CallContextGuard {
+        previous,
+        _not_send: PhantomData,
+    }
+}
+
+pub(crate) fn with_udf_wait_tracker(tracker: Arc<dyn UdfWaitTracker>) -> CallContextGuard {
+    let previous = CALL_CTX.with_borrow(|c| c.clone());
+    let mut next = previous.clone().unwrap_or_default();
+    next.wait_tracker = Some(tracker);
+    CALL_CTX.set(Some(next));
     CallContextGuard {
         previous,
         _not_send: PhantomData,
@@ -294,6 +378,30 @@ pub fn with_call_context(
 
 pub(crate) fn current_call_options() -> CallOptions {
     CALL_CTX.with_borrow(|ctx| ctx.as_ref().map_or(CallOptions::default(), |c| c.options))
+}
+
+pub(crate) fn remaining_udf_deadline() -> Option<Instant> {
+    CALL_CTX.with_borrow(|ctx| {
+        ctx.as_ref()
+            .and_then(|c| c.wait_tracker.as_ref())
+            .and_then(|t| t.remaining_deadline())
+    })
+}
+
+pub(crate) fn enter_udf_wait() -> UdfWaitGuard {
+    CALL_CTX.with_borrow(|ctx| {
+        ctx.as_ref()
+            .and_then(|c| c.wait_tracker.as_ref())
+            .map_or_else(UdfWaitGuard::none, |t| t.enter_wait())
+    })
+}
+
+pub(crate) fn note_udf_retry_used() {
+    CALL_CTX.with_borrow(|ctx| {
+        if let Some(flag) = ctx.as_ref().and_then(|c| c.retry_used.as_ref()) {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
 }
 
 pub(crate) fn note_wait_elapsed(elapsed: Duration) {

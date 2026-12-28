@@ -185,6 +185,9 @@ impl Database {
         predicate: Option<&str>,
         f: impl FnOnce(&Arc<MaterializedView>, CdcSlot, Predicates) -> Result<T>,
     ) -> Result<T> {
+        if let Some(err) = self.blocked_view_error(view_name) {
+            return Err(err);
+        }
         let invalid = || Error::CdcInvalidSubscription(format!("no durable view '{view_name}'"));
         let (view, one) = self.try_use_view(view_name).ok_or_else(invalid)?;
         one.finish(

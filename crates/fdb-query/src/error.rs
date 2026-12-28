@@ -240,6 +240,14 @@ pub enum Error {
     /// The named view was created with `contents = none`, so it can only be followed. Its rows have
     /// to come from an ordinary query.
     ViewWithoutContents(String),
+    /// A stored materialized view is blocked because its native functions are disabled or failed
+    /// during recovery. Reads of the view and its dependents and writes to its affected base
+    /// tables fail with this error until the host drops the view or reopens with native functions
+    /// enabled.
+    ViewBlocked {
+        view: String,
+        reason: String,
+    },
     SpillLimitExceeded {
         requested: u64,
         active: u64,
@@ -763,6 +771,9 @@ impl fmt::Display for Error {
             ),
             Error::ViewNotIncremental(msg) => {
                 write!(f, "materialized view query is not incrementalizable: {msg}")
+            }
+            Error::ViewBlocked { view, reason } => {
+                write!(f, "materialized view '{view}' is blocked: {reason}")
             }
             Error::UdfFailed { function, reason } => write!(f, "function '{function}' {reason}"),
             Error::InvalidFunction { function, reason } => {

@@ -92,6 +92,9 @@ impl RelationCatalog for SessionCatalog<'_> {
     }
     fn relation_table(&self, name: &str) -> Result<Option<RelationTable>> {
         let Ok(table_id) = self.table_id(name) else {
+            if let Some(err) = self.db.blocked_view_error(name) {
+                return Err(err);
+            }
             return Ok(None);
         };
         self.check_complete_table(table_id)?;
@@ -121,6 +124,7 @@ pub(crate) struct SavedCatalog<'a> {
     db: &'a Database,
     tables: &'a [ViewTableBinding],
     views: &'a [ViewId],
+    functions: &'a [crate::exec::udf::FunctionId],
     creator: Option<Creator>,
 }
 
@@ -135,6 +139,7 @@ impl<'a> SavedCatalog<'a> {
             db,
             tables: &entry.table_bindings,
             views: &entry.source_view_ids,
+            functions: &entry.function_ids,
             creator: Creator::of(db, creator, &entry.name)?,
         })
     }
@@ -146,6 +151,7 @@ impl<'a> SavedCatalog<'a> {
             db,
             tables: view.table_bindings(),
             views: view.source_view_ids(),
+            functions: view.function_ids(),
             creator: Creator::of(db, creator, view.name())?,
         })
     }
@@ -154,9 +160,35 @@ impl<'a> SavedCatalog<'a> {
 impl RelationCatalog for SavedCatalog<'_> {
     fn lookup_udf(
         &self,
-        _name: &str,
+        name: &str,
     ) -> crate::error::Result<Option<crate::exec::udf::ResolvedUdf>> {
-        Ok(None)
+        use crate::udf::{UdfCallable, WorkerKey};
+        let snapshot = self.db.function_snapshot();
+        let Some(def) = snapshot.get_by_name(name) else {
+            return Ok(None);
+        };
+        if let Some(creator) = &self.creator
+            && !creator.can_execute(def.id)
+        {
+            return Ok(None);
+        }
+        if !self.functions.contains(&def.id) {
+            return Err(Error::InvalidSchema(format!(
+                "stored view definition names function '{name}', which its catalog entry does not list"
+            )));
+        }
+        if !self.db.udf_runtime().is_enabled() {
+            return Err(Error::UdfUnavailable {
+                reason: crate::error::UdfUnavailableReason::Disabled,
+            });
+        }
+        // Materialized views execute with their creator's principal (Host for host views),
+        // independent of whoever commits to the base tables (NU-1, NU-16).
+        let effective = self.creator.as_ref().map(Creator::stamp);
+        let key = WorkerKey::for_call(self.db, def.id, effective, effective);
+        Ok(Some(
+            UdfCallable::new(self.db.udf_runtime().clone(), key, def.clone()).into_resolved(),
+        ))
     }
 
     fn registered_view(&self, id: ViewId) -> Option<u64> {

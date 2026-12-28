@@ -69,10 +69,18 @@ impl Database {
             let below = above(view.view_id, &view.source_view_ids);
             (view.name, below)
         });
-        let materialized = self.views.views_in_order().into_iter().map(|view| {
-            let below = above(view.view_id(), view.source_view_ids());
-            (view.name().to_string(), below)
-        });
+        let materialized = self.views.views_in_order();
+        let catalog_views = self.catalog.read().unwrap().views_catalog.clone();
+        let materialized = materialized
+            .into_iter()
+            .map(|view| {
+                let below = above(view.view_id(), view.source_view_ids());
+                (view.name().to_string(), below)
+            })
+            .chain(catalog_views.into_iter().map(|entry| {
+                let below = above(entry.view_id, &entry.source_view_ids);
+                (entry.name, below)
+            }));
         (ordinary.chain(materialized)).find_map(|(name, below)| Some((name, below?)))
     }
 
@@ -94,7 +102,42 @@ impl Database {
             #[cfg(test)]
             self.run_test_rights_hook("view dropped");
         }
-        ordinary || !revoked.is_empty()
+        let blocked_stale = self.drop_blocked_views_without_rights();
+        ordinary || !revoked.is_empty() || blocked_stale
+    }
+
+    /// Drop any blocked stored materialized views whose creator lost rights (UP-21), e.g. while
+    /// native functions are disabled or after a recovery block.
+    fn drop_blocked_views_without_rights(&self) -> bool {
+        let (mut entries, blocked_ids) = {
+            let cat = self.catalog.read().unwrap();
+            if cat.blocked_runtime.by_id.is_empty() {
+                return false;
+            }
+            (
+                cat.views_catalog.clone(),
+                cat.blocked_runtime
+                    .by_id
+                    .keys()
+                    .copied()
+                    .collect::<HashSet<_>>(),
+            )
+        };
+        entries.sort_by_key(|e| e.view_id);
+        let mut stale = Vec::new();
+        for entry in &entries {
+            if !blocked_ids.contains(&entry.view_id) {
+                continue;
+            }
+            if self.is_stale_view(entry, &stale, &blocked_ids) {
+                stale.push(entry.view_id);
+            }
+        }
+        if stale.is_empty() {
+            return false;
+        }
+        let _ = self.drop_stale_views(&stale);
+        true
     }
 
     #[cfg(test)]
@@ -201,21 +244,44 @@ impl Database {
     }
 
     /// Whether [`Self::open`] has to drop the materialized view of `entry` instead of restoring it:
-    /// its creator has other rights now, or it reads one of `dropped`. The rights to all views
-    /// that it reads must be loaded.
-    pub(super) fn is_stale_view(&self, entry: &ViewCatalogEntry, dropped: &[ViewId]) -> bool {
+    /// its creator has other rights now, or it reads one of `dropped`. The rights to all non-blocked
+    /// views that it reads must be loaded. Dependents of non-stale `blocked` views are not dropped
+    /// merely because their upstream view is unloaded (N8c).
+    pub(super) fn is_stale_view(
+        &self,
+        entry: &ViewCatalogEntry,
+        dropped: &[ViewId],
+        blocked: &HashSet<ViewId>,
+    ) -> bool {
         if entry.source_view_ids.iter().any(|id| dropped.contains(id)) {
             return true;
         }
         let creator = (self.catalog.read().unwrap().view_creators)
             .get(&entry.view_id)
             .copied();
+        let Some(c) = creator else {
+            return false;
+        };
+        let rights = self.rights().current();
+        if !rights.users.contains_key(&c.user) {
+            return true;
+        }
+        if entry.source_view_ids.iter().any(|id| blocked.contains(id)) {
+            // An unloaded blocked upstream view has `VIEW_NOT_LOADED` on its grants, so comparing
+            // the full `view_creator` hash would falsely mark healthy dependents stale when UDFs
+            // are disabled. Still drop if the creator directly lost `EXECUTE` on any function this
+            // view names.
+            return entry
+                .function_ids
+                .iter()
+                .any(|&fid| !rights.can_execute(c.user, fid));
+        }
         let sources = ViewSources::new(
             &entry.table_bindings,
             &entry.source_view_ids,
             &entry.function_ids,
         );
-        creator.is_some_and(|c| self.differs(&self.rights().current(), &c, &sources))
+        self.differs(&rights, &c, &sources)
     }
 
     /// Drop materialized views that [`Self::open`] has not restored, given in the order of their
@@ -238,13 +304,17 @@ impl Database {
             };
             self.cdc.apply_config(config);
             self.cdc.release_view(id)?;
+            crate::dbsp::checkpoint::destroy_view_dir(&self.dir, id);
         }
         Ok(())
     }
 
     /// The views that read the table `id` directly, or have a trigger that writes to it.
     pub(crate) fn views_over_table(&self, id: TableId) -> Vec<RelationId> {
-        let ordinary = self.catalog.read().unwrap().ordinary_views.clone();
+        let (ordinary, catalog_views) = {
+            let cat = self.catalog.read().unwrap();
+            (cat.ordinary_views.clone(), cat.views_catalog.clone())
+        };
         let ordinary = (ordinary.iter())
             .filter(|view| {
                 let mut actions = view.triggers.iter().flat_map(|trigger| &trigger.actions);
@@ -256,12 +326,23 @@ impl Database {
         let materialized = (materialized.iter())
             .filter(|view| view.source_table_ids().contains(&id))
             .map(|view| view.view_id());
-        ordinary.chain(materialized).map(RelationId::View).collect()
+        let blocked = catalog_views
+            .iter()
+            .filter(|entry| {
+                entry.source_table_ids.contains(&id)
+                    || entry.table_bindings.iter().any(|b| b.table_id == id)
+            })
+            .map(|entry| entry.view_id);
+        let ids: BTreeSet<ViewId> = ordinary.chain(materialized).chain(blocked).collect();
+        ids.into_iter().map(RelationId::View).collect()
     }
 
     /// The relations that read the view `id` directly.
     pub(crate) fn views_over(&self, id: ViewId) -> Vec<RelationId> {
-        let ordinary = self.catalog.read().unwrap().ordinary_views.clone();
+        let (ordinary, catalog_views) = {
+            let cat = self.catalog.read().unwrap();
+            (cat.ordinary_views.clone(), cat.views_catalog.clone())
+        };
         let ordinary = (ordinary.iter())
             .filter(|view| view.source_view_ids.contains(&id))
             .map(|view| view.view_id);
@@ -269,6 +350,11 @@ impl Database {
         let materialized = (materialized.iter())
             .filter(|view| view.source_view_ids().contains(&id))
             .map(|view| view.view_id());
-        ordinary.chain(materialized).map(RelationId::View).collect()
+        let blocked = catalog_views
+            .iter()
+            .filter(|entry| entry.source_view_ids.contains(&id))
+            .map(|entry| entry.view_id);
+        let ids: BTreeSet<ViewId> = ordinary.chain(materialized).chain(blocked).collect();
+        ids.into_iter().map(RelationId::View).collect()
     }
 }

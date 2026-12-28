@@ -289,10 +289,14 @@ struct WatchedStep {
     id: u64,
     /// The clock of a thread that lives, because the step is taken out before it returns.
     clock: ThreadClock,
-    /// Where `clock` is when the time is used up.
+    /// Where `clock + wait_credit` is when the time is used up.
     stop_at: Duration,
-    /// CPU time is never faster than real time, so there is no need to look earlier. `None` once
-    /// the step was stopped.
+    /// Non-CPU waiting time already credited from completed UDF waits in this step.
+    wait_credit: Duration,
+    /// Active blocking UDF wait `(wall_start, cpu_start)` so the watcher can expire a step while
+    /// blocked without double-counting CPU time spent polling (NU-26).
+    active_wait: Option<(Instant, Duration)>,
+    /// Earliest moment the budget could be exhausted. `None` once the step was stopped.
     look_at: Option<Instant>,
     flag: Arc<StepFlag>,
 }
@@ -332,8 +336,19 @@ impl WatchShared {
                     continue;
                 }
                 // It ends when the thread does, which is after the step.
-                let used = step.clock.read().unwrap_or(Duration::MAX);
-                step.look_at = match step.stop_at.checked_sub(used) {
+                let cpu_now = step.clock.read().unwrap_or(Duration::MAX);
+                let active_extra = match step.active_wait {
+                    Some((wall_start, cpu_start)) => {
+                        let dw = now.saturating_duration_since(wall_start);
+                        let dc = cpu_now.saturating_sub(cpu_start);
+                        dw.saturating_sub(dc)
+                    }
+                    None => Duration::ZERO,
+                };
+                let effective = cpu_now
+                    .saturating_add(step.wait_credit)
+                    .saturating_add(active_extra);
+                step.look_at = match step.stop_at.checked_sub(effective) {
                     Some(left) if !left.is_zero() => Some(now + left.max(MIN_SLEEP)),
                     _ => {
                         step.flag.stop_step();
@@ -366,6 +381,8 @@ impl WatchShared {
             id,
             clock,
             stop_at: now + left,
+            wait_credit: Duration::ZERO,
+            active_wait: None,
             look_at: Some(look_at),
             flag: Arc::clone(flag),
         });
@@ -376,6 +393,53 @@ impl WatchShared {
             self.cv.notify_all();
         }
         id
+    }
+
+    fn begin_udf_wait(&self, id: u64, wall_start: Instant, cpu_start: Duration) {
+        let mut state = lock(&self.state);
+        let Some(step) = state.steps.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        if step.look_at.is_none() {
+            return;
+        }
+        step.active_wait = Some((wall_start, cpu_start));
+        let effective = cpu_start.saturating_add(step.wait_credit);
+        let left = step.stop_at.saturating_sub(effective);
+        let wake = wall_start + left;
+        step.look_at = Some(wake);
+        if state.wakes_at.is_none_or(|at| wake < at) {
+            state.wakes_at = Some(wake);
+            self.cv.notify_all();
+        }
+    }
+
+    fn end_udf_wait(&self, id: u64, extra_wait: Duration) {
+        let mut state = lock(&self.state);
+        let Some(step) = state.steps.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        step.active_wait = None;
+        step.wait_credit = step.wait_credit.saturating_add(extra_wait);
+        if step.look_at.is_none() {
+            return;
+        }
+        let cpu_now = step.clock.read().unwrap_or(Duration::MAX);
+        let effective = cpu_now.saturating_add(step.wait_credit);
+        match step.stop_at.checked_sub(effective) {
+            Some(left) if !left.is_zero() => {
+                let wake = Instant::now() + left.max(MIN_SLEEP);
+                step.look_at = Some(wake);
+                if state.wakes_at.is_none_or(|at| wake < at) {
+                    state.wakes_at = Some(wake);
+                    self.cv.notify_all();
+                }
+            }
+            _ => {
+                step.flag.stop_step();
+                step.look_at = None;
+            }
+        }
     }
 
     fn remove(&self, id: u64) {
@@ -413,6 +477,11 @@ pub(crate) struct CommitSteps {
     used: Vec<(ViewId, Duration)>,
     /// The sums for the users whose views share a limit, on the current path.
     used_by_user: Vec<(UserId, Duration)>,
+    /// Views that already consumed their single NU-25 batch-boundary retry in this commit.
+    udf_retried: Vec<ViewId>,
+    /// In-memory views that already failed definitively on the fast path (e.g. after exhausting
+    /// their single UDF retry) so the exact fallback evicts directly without re-running them.
+    optimistic_evictions: Vec<(ViewId, Error)>,
 }
 
 fn used_by<K: Copy + PartialEq>(used: &[(K, Duration)], key: K) -> Duration {
@@ -477,6 +546,30 @@ impl CommitSteps {
     /// The exact path begins.
     pub(crate) fn begin_exact(&mut self) {
         self.used_by_user.clear();
+    }
+
+    pub(crate) fn mark_udf_retried(&mut self, view: ViewId) {
+        if !self.udf_retried.contains(&view) {
+            self.udf_retried.push(view);
+        }
+    }
+
+    pub(crate) fn has_udf_retried(&self, view: ViewId) -> bool {
+        self.udf_retried.contains(&view)
+    }
+
+    pub(crate) fn record_optimistic_eviction(&mut self, view: ViewId, err: Error) {
+        if !self.optimistic_evictions.iter().any(|(v, _)| *v == view) {
+            self.optimistic_evictions.push((view, err));
+        }
+    }
+
+    pub(crate) fn take_optimistic_eviction(&mut self, view: ViewId) -> Option<Error> {
+        let pos = self
+            .optimistic_evictions
+            .iter()
+            .position(|(v, _)| *v == view)?;
+        Some(self.optimistic_evictions.swap_remove(pos).1)
     }
 }
 
@@ -549,20 +642,34 @@ impl StepTimer {
         let clock = (self.watch.as_ref())
             .and_then(|_| ThreadClock::current())
             .and_then(|clock| Some((clock, clock.read()?)));
-        let watched = self
-            .watch
-            .as_ref()
-            .zip(clock)
-            .and_then(|(watch, (clock, start))| {
-                let left = watch.left(self.used)?;
-                let id = watch.watcher.add(clock, start, left, flag);
-                Some((&*watch.watcher, id))
+        let left = self.watch.as_ref().and_then(|watch| watch.left(self.used));
+        let watched =
+            self.watch
+                .as_ref()
+                .zip(clock)
+                .zip(left)
+                .map(|((watch, (clock, start)), left)| {
+                    let id = watch.watcher.add(clock, start, left, flag);
+                    (Arc::clone(&watch.watcher), id)
+                });
+        let wait_credit_ns = Arc::new(AtomicU64::new(0));
+        let tracker_guard = clock.map(|(clk, start)| {
+            let tracker: Arc<dyn crate::udf::UdfWaitTracker> = Arc::new(StepWaitTracker {
+                clock: clk,
+                start_cpu: start,
+                budget: left,
+                wait_credit_ns: Arc::clone(&wait_credit_ns),
+                watched: watched.clone(),
             });
+            crate::udf::with_udf_wait_tracker(tracker)
+        });
         let stoppable = link.is_some() || watched.is_some();
         // Dropped on a panic as well.
         let _running = Running {
             clock,
             watched,
+            wait_credit_ns,
+            _tracker_guard: tracker_guard,
             link,
             flag,
             used: &mut self.used,
@@ -581,10 +688,64 @@ impl StepTimer {
     }
 }
 
+struct StepWaitTracker {
+    clock: ThreadClock,
+    start_cpu: Duration,
+    budget: Option<Duration>,
+    wait_credit_ns: Arc<AtomicU64>,
+    watched: Option<(Arc<WatchShared>, u64)>,
+}
+
+impl crate::udf::UdfWaitTracker for StepWaitTracker {
+    fn remaining_deadline(&self) -> Option<Instant> {
+        let budget = self.budget?;
+        let cpu_now = self.clock.read().unwrap_or(self.start_cpu);
+        let cpu_elapsed = cpu_now.saturating_sub(self.start_cpu);
+        let wait_credit = Duration::from_nanos(self.wait_credit_ns.load(Ordering::Acquire));
+        let used = cpu_elapsed.saturating_add(wait_credit);
+        let left = budget.saturating_sub(used);
+        Some(Instant::now() + left)
+    }
+
+    fn enter_wait(&self) -> crate::udf::UdfWaitGuard {
+        let wall_start = Instant::now();
+        let cpu_start = self.clock.read().unwrap_or(self.start_cpu);
+        let deadline = self.budget.map(|budget| {
+            let cpu_elapsed = cpu_start.saturating_sub(self.start_cpu);
+            let wait_credit = Duration::from_nanos(self.wait_credit_ns.load(Ordering::Acquire));
+            let used = cpu_elapsed.saturating_add(wait_credit);
+            wall_start + budget.saturating_sub(used)
+        });
+        if let Some((watcher, id)) = &self.watched {
+            watcher.begin_udf_wait(*id, wall_start, cpu_start);
+        }
+        let clock = self.clock;
+        let credit = Arc::clone(&self.wait_credit_ns);
+        let watched = self.watched.clone();
+        crate::udf::UdfWaitGuard::new(deadline, move || {
+            let wall_elapsed = wall_start.elapsed();
+            let cpu_end = clock.read().unwrap_or(cpu_start);
+            let cpu_elapsed = cpu_end.saturating_sub(cpu_start);
+            // Only charge waiting time not already accounted for by the thread CPU clock,
+            // so host polling spins are never double-counted (NU-26).
+            let extra = wall_elapsed.saturating_sub(cpu_elapsed);
+            let extra_ns = u64::try_from(extra.as_nanos()).unwrap_or(u64::MAX);
+            if extra_ns > 0 {
+                credit.fetch_add(extra_ns, Ordering::AcqRel);
+            }
+            if let Some((watcher, id)) = watched {
+                watcher.end_udf_wait(id, extra);
+            }
+        })
+    }
+}
+
 struct Running<'a> {
     /// And where it was at the start. `None` if the step is not measured.
     clock: Option<(ThreadClock, Duration)>,
-    watched: Option<(&'a WatchShared, u64)>,
+    watched: Option<(Arc<WatchShared>, u64)>,
+    wait_credit_ns: Arc<AtomicU64>,
+    _tracker_guard: Option<crate::udf::CallContextGuard>,
     link: Option<stop::Link>,
     flag: &'a StepFlag,
     used: &'a mut Duration,
@@ -592,19 +753,24 @@ struct Running<'a> {
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
+        // Restore thread-local wait tracker first.
+        drop(self._tracker_guard.take());
         let stoppable = self.link.is_some() || self.watched.is_some();
         // After these two, nobody stops the step any more.
-        if let Some((watcher, id)) = self.watched {
+        if let Some((watcher, id)) = self.watched.take() {
             watcher.remove(id);
         }
         drop(self.link.take());
         if stoppable {
             self.flag.end_step();
         }
+        let wait_credit = Duration::from_nanos(self.wait_credit_ns.load(Ordering::Acquire));
         if let Some((clock, start)) = self.clock
             && let Some(end) = clock.read()
         {
-            *self.used += end.saturating_sub(start);
+            *self.used += end.saturating_sub(start).saturating_add(wait_credit);
+        } else if !wait_credit.is_zero() {
+            *self.used += wait_credit;
         }
     }
 }
@@ -930,5 +1096,66 @@ mod tests {
             Some(EvictionReason::UserTooSlow { .. })
         ));
         assert!(!is_set(control.exact()));
+    }
+
+    #[test]
+    fn udf_wait_expires_while_blocked_does_not_double_charge_polling_and_leaves_unrelated_sleep_uncharged()
+     {
+        let watcher = StepWatcher::default();
+        let control = StepControl::new(Arc::default());
+
+        // 1. Unrelated sleep outside `enter_udf_wait` must remain uncharged (NU-26).
+        let limits = limited(&watcher, 50);
+        let mut timer = CommitSteps::default().timer(ViewId(1), Some(&limits));
+        timer.run(control.exact(), || {
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(!is_set(control.exact()));
+        });
+        assert_eq!(timer.exceeded(), None);
+        assert!(
+            timer.used < Duration::from_millis(20),
+            "used={:?}",
+            timer.used
+        );
+
+        // 2. Blocking inside `enter_udf_wait` expires the step flag WHILE blocked.
+        let limits = limited(&watcher, 25);
+        let mut timer = CommitSteps::default().timer(ViewId(2), Some(&limits));
+        let mut fired_while_blocked = false;
+        timer.run(control.exact(), || {
+            let wait = crate::udf::enter_udf_wait();
+            assert!(wait.deadline().is_some());
+            let start = Instant::now();
+            while !is_set(control.exact()) && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            fired_while_blocked = is_set(control.exact());
+        });
+        assert!(
+            fired_while_blocked,
+            "watcher must set flag while blocked in UDF wait"
+        );
+        assert_eq!(timer.exceeded(), too_slow(&limits));
+
+        // 3. Spinning CPU polling inside `enter_udf_wait` must not be double-counted.
+        let limits = limited(&watcher, 200);
+        let mut timer = CommitSteps::default().timer(ViewId(3), Some(&limits));
+        let wall_start = Instant::now();
+        timer.run(control.exact(), || {
+            let _wait = crate::udf::enter_udf_wait();
+            let spin_start = Instant::now();
+            while spin_start.elapsed() < Duration::from_millis(20) {
+                std::hint::spin_loop();
+            }
+        });
+        let wall = wall_start.elapsed();
+        assert_eq!(timer.exceeded(), None);
+        // If CPU + wall were double-counted, `used` would be ~2x wall (>= 40ms).
+        assert!(
+            timer.used <= wall + Duration::from_millis(10),
+            "spinning inside UDF wait was double-counted: used={:?}, wall={:?}",
+            timer.used,
+            wall
+        );
     }
 }

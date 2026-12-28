@@ -92,6 +92,7 @@ impl PreparedStatement {
             CallOptions {
                 last_use: self.single_native_call(),
                 deadline: None,
+                retry_on_worker_fault: false,
             },
             None,
         ))

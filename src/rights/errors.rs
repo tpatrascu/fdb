@@ -281,6 +281,7 @@ impl ErrorScope<'_> {
             // Can name anything, or show how much hidden data there is. Subscriptions are created
             // by the host, also those of a user.
             Error::ViewEvicted { .. }
+            | Error::ViewBlocked { .. }
             | Error::LateEvent { .. }
             | Error::ReplicatedTableReadOnly { .. }
             | Error::IngestConflict { .. }
@@ -617,6 +618,8 @@ mod tests {
                 limit: 1,
             };
         Error::ViewNotIncremental(_) => Kept, Error::ViewNotIncremental("a kind".into());
+        Error::ViewBlocked { .. } => Withheld,
+            Error::ViewBlocked { view: secret(), reason: secret() };
         Error::UdfFailed { .. } => Withheld,
             Error::UdfFailed { function: secret(), reason: crate::error::UdfFailure::Row(1) };
         Error::InvalidFunction { .. } => Withheld,

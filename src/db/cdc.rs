@@ -401,6 +401,11 @@ impl Database {
         // Eagerly enforce hard age/byte retention before checking slot validity.
         let _ = self.cdc.collect_retention_only();
         let slot = self.cdc.get_slot(name)?;
+        if let Some(id) = slot.view_id()
+            && let Some(err) = self.blocked_view_error_by_id(id)
+        {
+            return Err(err);
+        }
         let epoch = slot
             .view_id()
             .and_then(|id| self.views.get_view_by_id(id))

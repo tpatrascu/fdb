@@ -158,7 +158,7 @@ impl Database {
     /// a view of that name from being registered meanwhile.
     fn check_no_view_named(&self, name: &str) -> Result<()> {
         self.check_no_ordinary_view(name)?;
-        if self.views.get_view(name).is_some() {
+        if self.views.get_view(name).is_some() || self.is_blocked_view_name(name) {
             return Err(Error::SqlPlan(format!(
                 "cannot create table '{name}': a materialized view with that name already exists"
             )));
@@ -202,16 +202,28 @@ impl Database {
                 )));
             }
         }
-        let views: Vec<String> = self
+        let mut views: Vec<String> = self
             .views
             .views_in_order()
             .iter()
             .filter(|v| v.source_table_ids().contains(&table_id))
             .map(|v| v.name().to_string())
             .collect();
+        {
+            let cat = self.catalog.read().unwrap();
+            for entry in &cat.views_catalog {
+                if (entry.source_table_ids.contains(&table_id)
+                    || entry.table_bindings.iter().any(|b| b.table_id == table_id))
+                    && !views.iter().any(|name| name == &entry.name)
+                {
+                    views.push(entry.name.clone());
+                }
+            }
+        }
         if views.is_empty() {
             return Ok(());
         }
+        views.sort_unstable();
         Err(Error::SqlExec(format!(
             "cannot {action} table '{table}' because materialized views depend on it: {}",
             views.join(", ")
@@ -1181,6 +1193,9 @@ impl Database {
         for (_, tid) in &targets {
             self.check_local_write(*tid)?;
         }
+        if let Some(err) = self.blocked_view_for_tables(targets.iter().map(|(_, tid)| *tid)) {
+            return Err(err);
+        }
 
         let mut watched = Vec::new();
         let mut unwatched = Vec::new();
@@ -1261,6 +1276,9 @@ impl Database {
         let _reserve = may_use_reserve();
         let (_checkpoint, _commit_order) = self.ddl_after_seeds();
         let _persist = self.catalog_persist_lock.lock().unwrap();
+        if let Some(err) = self.blocked_view_for_tables([table_id]) {
+            return Err(err);
+        }
         if self.cdc.recording_policy().includes(table_id)
             || self.views.has_views_for_table(table_id)
             || self.check_no_index_build(table_id, String::new).is_err()

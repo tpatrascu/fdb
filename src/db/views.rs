@@ -129,15 +129,86 @@ impl Database {
     }
 
     /// [`Self::drop_view`], which fails if `name` is not the view `expected`.
+    /// Also supports dependency-ordered dropping of blocked stored materialized views that have
+    /// no live registered circuit (NU-27, N8c.5).
     pub(crate) fn drop_view_if(&self, name: &str, expected: Option<ViewId>) -> Result<bool> {
         let dropped = match self.view_dropper.begin_if(name, expected)? {
             Some(pending) => self.view_dropper.finish(pending)?,
-            None => false,
+            None => self.drop_blocked_view_if(name, expected)?,
         };
         if dropped {
             self.remove_rights_to_dropped();
         }
         Ok(dropped)
+    }
+
+    fn drop_blocked_view_if(&self, name: &str, expected: Option<ViewId>) -> Result<bool> {
+        let (id, released) = {
+            let _reserve = may_use_reserve();
+            let _checkpoint = self.checkpoint_gate.read().unwrap();
+            let _commit_order = self.commit_ddl_gate.write().unwrap();
+            let _persist = self.catalog_persist_lock.lock().unwrap();
+            let id = {
+                let cat = self.catalog.read().unwrap();
+                let Some(&id) = cat.blocked_runtime.by_name.get(name) else {
+                    return Ok(false);
+                };
+                if expected.is_some_and(|exp| exp != id) {
+                    return Err(Error::SqlPlan(format!(
+                        "materialized view '{name}' was created again"
+                    )));
+                }
+                let mut dependents: Vec<String> = cat
+                    .views_catalog
+                    .iter()
+                    .filter(|v| v.view_id != id && v.source_view_ids.contains(&id))
+                    .map(|v| v.name.clone())
+                    .chain(
+                        cat.ordinary_views
+                            .iter()
+                            .filter(|v| v.source_view_ids.contains(&id))
+                            .map(|v| v.name.clone()),
+                    )
+                    .chain(
+                        self.views
+                            .views_in_order()
+                            .into_iter()
+                            .filter(|v| v.source_view_ids().contains(&id))
+                            .map(|v| v.name().to_string()),
+                    )
+                    .collect();
+                dependents.sort_unstable();
+                dependents.dedup();
+                if !dependents.is_empty() {
+                    return Err(Error::SqlExec(format!(
+                        "cannot drop materialized view '{name}': referenced by dependent view(s): {}",
+                        dependents.join(", ")
+                    )));
+                }
+                id
+            };
+            if self.cdc.references_view(id) {
+                return Err(Error::SqlExec(format!(
+                    "drop CDC slots for view '{name}' first"
+                )));
+            }
+            let (image, lsn) = self.view_dropper.log_removal(id)?;
+            self.install_logged_catalog_image(image, lsn)?;
+            self.wal.sync_up_to(lsn)?;
+            let released = {
+                let _publish = self.view_checkpoints.lock_publish();
+                let cfg = self.catalog.read().unwrap().cdc_config.clone();
+                self.cdc.apply_config(cfg);
+                self.catalog.write().unwrap().event_time.remove(&id);
+                self.cdc.release_view(id)
+            };
+            (id, released)
+        };
+        if released.is_ok() {
+            let _ = self.cdc.collect_garbage();
+        }
+        crate::dbsp::checkpoint::destroy_view_dir(&self.dir, id);
+        Ok(true)
     }
 
     /// Create, seed, and register a live spine-backed DBSP materialized view from a SQL query.
@@ -229,6 +300,9 @@ impl Database {
 
     /// Memory use of in-memory view `name`.
     pub fn view_memory_stats(&self, name: &str) -> Result<ViewMemoryStats> {
+        if let Some(err) = self.blocked_view_error(name) {
+            return Err(err);
+        }
         let view = self
             .views
             .get_view(name)
@@ -313,6 +387,9 @@ impl Database {
 
     /// Return the highest `commit_ts` applied to materialized view `name`.
     pub fn view_applied_commit_ts(&self, name: &str) -> Result<u64> {
+        if let Some(err) = self.blocked_view_error(name) {
+            return Err(err);
+        }
         let view = self
             .views
             .get_view(name)
@@ -1250,6 +1327,9 @@ impl Database {
         if self.table_exists(name) {
             return Err(table_has_name(name));
         }
+        if let Some(err) = self.blocked_view_error(name) {
+            return Err(err);
+        }
         if if_not_exists && let Some((existing, _use)) = self.try_use_view(name) {
             return Ok(Some(existing));
         }
@@ -1373,7 +1453,11 @@ impl Database {
         stop::check_statement()?;
         match (result, timer.exceeded()) {
             (
-                Err(Error::Cancelled),
+                Err(Error::Cancelled)
+                | Err(Error::UdfFailed {
+                    reason: crate::error::UdfFailure::Timeout,
+                    ..
+                }),
                 Some(EvictionReason::TooSlow { limit } | EvictionReason::UserTooSlow { limit }),
             ) => {
                 self.view_seeds.lock().unwrap().gated_timeouts += 1;
@@ -1422,6 +1506,14 @@ impl Database {
         upstream: &HashMap<ViewId, SpineSnapshot>,
         recovering: bool,
     ) -> Result<()> {
+        let _udf_ctx = crate::udf::with_view_call_context(
+            crate::udf::CallOptions {
+                last_use: false,
+                deadline: None,
+                retry_on_worker_fault: true,
+            },
+            None,
+        );
         let seed_plans = extract_seed_index_plans(graph, self);
         let cancelled = Arc::clone(circuit.cancellation());
         circuit.bootstrap_from_snapshot_indexed(
@@ -1784,6 +1876,14 @@ impl Database {
                 concat.try_grow(estimate_burst_concat_bytes(&burst))?;
                 let (deltas, charge) = build_burst_table_deltas(burst, Some(concat), memory)?;
                 if !deltas.is_empty() || !deltas_by_view.is_empty() {
+                    let _udf_ctx = crate::udf::with_view_call_context(
+                        crate::udf::CallOptions {
+                            last_use: false,
+                            deadline: None,
+                            retry_on_worker_fault: true,
+                        },
+                        None,
+                    );
                     let step = circuit
                         .prepare_step(&deltas, &deltas_by_view)
                         .map_err(|err| {

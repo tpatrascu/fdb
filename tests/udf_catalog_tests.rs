@@ -871,7 +871,7 @@ fn native_sql_is_strict_fallible_and_never_runs_during_planning() {
         "SELECT positive(DISTINCT 1)",
         "SELECT log(1,2,3)",
         "CREATE VIEW bad AS SELECT vol_calls() AS x",
-        "CREATE MATERIALIZED VIEW bad AS SELECT positive(1) AS x",
+        "CREATE MATERIALIZED VIEW bad AS SELECT vol_calls() AS x",
         "CREATE TABLE bad(x BIGINT DEFAULT positive(1))",
     ] {
         assert!(sql.prepare(invalid).is_err(), "{invalid}");

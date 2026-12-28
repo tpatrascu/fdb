@@ -9,7 +9,9 @@
 use super::view_replication::Backlog;
 use super::*;
 use crate::cdc::view_log::{Epoch, Output};
-use crate::dbsp::checkpoint::{ViewManifest, ViewStore, sweep_dropped_views};
+use crate::dbsp::checkpoint::{
+    ViewManifest, ViewStore, peek_view_checkpoint_ts, sweep_dropped_views,
+};
 use crate::dbsp::usage::ViewUsage;
 use crate::error::MemoryLimitScope;
 use crate::ingest::RelationId;
@@ -58,10 +60,58 @@ pub(super) struct PlannedView {
 }
 
 struct RecoveringView {
+    entry: ViewCatalogEntry,
     view: Arc<MaterializedView>,
     store: Arc<ViewStore>,
     manifest: Option<ViewManifest>,
     reseed: Option<Reseed>,
+}
+
+/// Errors that belong to native UDF execution/availability during view recovery (NU-27).
+/// Catalog, schema, checkpoint, WAL, CDC, memory, and I/O errors remain fatal on open.
+pub(super) fn is_udf_recovery_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::UdfFailed { .. } | Error::UdfUnavailable { .. } | Error::InvalidFunction { .. }
+    )
+}
+
+#[cfg(test)]
+type BlockedPersistHook = Box<dyn FnMut(&'static str) -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static BLOCKED_PERSIST_HOOK: std::cell::RefCell<Option<BlockedPersistHook>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) struct BlockedPersistHookGuard;
+
+#[cfg(test)]
+impl Drop for BlockedPersistHookGuard {
+    fn drop(&mut self) {
+        BLOCKED_PERSIST_HOOK.set(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_blocked_persist_hook(
+    hook: impl FnMut(&'static str) -> Result<()> + 'static,
+) -> BlockedPersistHookGuard {
+    BLOCKED_PERSIST_HOOK.set(Some(Box::new(hook)));
+    BlockedPersistHookGuard
+}
+
+#[cfg(test)]
+fn run_blocked_persist_hook(stage: &'static str) -> Result<()> {
+    BLOCKED_PERSIST_HOOK.with_borrow_mut(|slot| {
+        if let Some(hook) = slot.as_mut() {
+            hook(stage)
+        } else {
+            Ok(())
+        }
+    })
 }
 
 impl RecoveringView {
@@ -138,6 +188,19 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
     stats: &mut ViewRecoveryStats,
     stopped: impl Fn() -> bool,
 ) -> std::result::Result<(), ReplayError> {
+    replay_through_with_isolation(reader, memory, through, views, stats, stopped, None)
+}
+
+fn replay_through_with_isolation<E: std::ops::Deref<Target = Epoch>>(
+    reader: &mut CdcReader,
+    memory: &Arc<MemoryManager>,
+    through: u64,
+    views: &mut [ReplayView<'_, E>],
+    stats: &mut ViewRecoveryStats,
+    stopped: impl Fn() -> bool,
+    mut isolated_udf_failures: Option<&mut BTreeMap<ViewId, String>>,
+) -> std::result::Result<(), ReplayError> {
+    let mut failed_ids: HashSet<ViewId> = HashSet::new();
     while !stopped() {
         let frame = match reader.next_batch_through(memory, through)? {
             AdmittedReadOutcome::Batch(frame) => frame,
@@ -175,6 +238,19 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
         let mut outputs = HashMap::new();
         for replay in &mut *views {
             let view = replay.view;
+            if failed_ids.contains(&view.view_id()) {
+                continue;
+            }
+            if view
+                .source_view_ids()
+                .iter()
+                .any(|u| failed_ids.contains(u))
+            {
+                // Exclude descendants of a view that failed at or before this frame before
+                // stepping them so no partial/stale delta propagates (N8c.2).
+                failed_ids.insert(view.view_id());
+                continue;
+            }
             let reached = view
                 .source_table_ids()
                 .iter()
@@ -202,12 +278,31 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
                 .into());
             }
             let step = |c: &mut DbspCircuit| {
+                let _udf_ctx = crate::udf::with_view_call_context(
+                    crate::udf::CallOptions {
+                        last_use: false,
+                        deadline: None,
+                        retry_on_worker_fault: true,
+                    },
+                    None,
+                );
                 let prepared = c.prepare_step(&deltas, &outputs)?;
                 Ok::<_, Error>(c.apply_prepared(prepared).0)
             };
             let delta = match replay.circuit.as_deref_mut() {
-                Some(circuit) => step(circuit)?,
-                None => view.with_private_circuit(step)?,
+                Some(circuit) => step(circuit),
+                None => view.with_private_circuit(step),
+            };
+            let delta = match delta {
+                Ok(delta) => delta,
+                Err(err) if isolated_udf_failures.is_some() && is_udf_recovery_error(&err) => {
+                    failed_ids.insert(view.view_id());
+                    if let Some(map) = isolated_udf_failures.as_deref_mut() {
+                        map.entry(view.view_id()).or_insert_with(|| err.to_string());
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
             };
             stats.replay_steps += 1;
             if !delta.is_physically_empty() {
@@ -217,6 +312,9 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
         stats.replayed_frames += 1;
         stats.replayed_bytes += reader.last_frame_bytes();
         for replay in &mut *views {
+            if failed_ids.contains(&replay.view.view_id()) {
+                continue;
+            }
             if let Some((epoch, backlog)) = &mut replay.output
                 && let Some(delta) = outputs.remove(&replay.view.view_id())
             {
@@ -225,6 +323,9 @@ pub(super) fn replay_through<E: std::ops::Deref<Target = Epoch>>(
         }
     }
     for replay in views {
+        if failed_ids.contains(&replay.view.view_id()) {
+            continue;
+        }
         if let Some((epoch, backlog)) = &mut replay.output {
             backlog.flush(epoch, through)?;
         }
@@ -349,6 +450,106 @@ impl Database {
         ))
     }
 
+    /// Return `Error::ViewBlocked` if `name` is a stored materialized view blocked on this open.
+    pub(crate) fn blocked_view_error(&self, name: &str) -> Option<Error> {
+        let cat = self.catalog.read().unwrap();
+        let id = cat.blocked_runtime.by_name.get(name)?;
+        let info = cat.blocked_runtime.by_id.get(id)?;
+        Some(Error::ViewBlocked {
+            view: info.name.clone(),
+            reason: info.reason.clone(),
+        })
+    }
+
+    pub(crate) fn blocked_view_error_by_id(&self, id: ViewId) -> Option<Error> {
+        let cat = self.catalog.read().unwrap();
+        let info = cat.blocked_runtime.by_id.get(&id)?;
+        Some(Error::ViewBlocked {
+            view: info.name.clone(),
+            reason: info.reason.clone(),
+        })
+    }
+
+    pub(crate) fn blocked_view_id(&self, name: &str) -> Option<ViewId> {
+        self.catalog
+            .read()
+            .unwrap()
+            .blocked_runtime
+            .by_name
+            .get(name)
+            .copied()
+    }
+
+    pub(crate) fn is_blocked_view_name(&self, name: &str) -> bool {
+        self.catalog
+            .read()
+            .unwrap()
+            .blocked_runtime
+            .by_name
+            .contains_key(name)
+    }
+
+    /// Return `Error::ViewBlocked` if any base table in `tables` is referenced (directly or
+    /// transitively) by a blocked materialized view.
+    pub(crate) fn blocked_view_for_tables(
+        &self,
+        tables: impl IntoIterator<Item = TableId>,
+    ) -> Option<Error> {
+        let cat = self.catalog.read().unwrap();
+        if cat.blocked_runtime.by_table.is_empty() {
+            return None;
+        }
+        let mut found: Option<(TableId, &str, &str)> = None;
+        for tid in tables {
+            if let Some((view, reason)) = cat.blocked_runtime.by_table.get(&tid)
+                && found.is_none_or(|(prev, _, _)| tid < prev)
+            {
+                found = Some((tid, view.as_str(), reason.as_str()));
+            }
+        }
+        found.map(|(_, view, reason)| Error::ViewBlocked {
+            view: view.to_string(),
+            reason: reason.to_string(),
+        })
+    }
+
+    /// Persist newly discovered durable blocked-view flags via the catalog WAL path. Because each
+    /// stored view reserves its 1-byte status slot at creation, this never grows the catalog page.
+    fn persist_blocked_views(&self, newly_blocked: &BTreeMap<ViewId, String>) -> Result<()> {
+        if newly_blocked.is_empty() {
+            return Ok(());
+        }
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        let mut next_blocked = self.catalog.read().unwrap().blocked_views.clone();
+        let before_len = next_blocked.len();
+        for &id in newly_blocked.keys() {
+            next_blocked.insert(id);
+        }
+        if next_blocked.len() == before_len {
+            return Ok(());
+        }
+        let image = self.view_dropper.writer.page(&CatalogChange {
+            blocked_views: Some(&next_blocked),
+            ..CatalogChange::default()
+        })?;
+        #[cfg(test)]
+        run_blocked_persist_hook("before_log")?;
+        let lsn = self.view_dropper.writer.log(&image)?;
+        {
+            let mut cat = self.catalog.write().unwrap();
+            cat.blocked_views = next_blocked;
+            for (&id, reason) in newly_blocked {
+                cat.blocked_reasons.insert(id, (reason.clone(), true));
+            }
+            cat.blocked_runtime = BlockedViews::rebuild(&cat.views_catalog, &cat.blocked_reasons);
+        }
+        self.install_logged_catalog_image(image, lsn)?;
+        self.wal.sync_up_to(lsn)?;
+        #[cfg(test)]
+        run_blocked_persist_hook("after_sync")?;
+        Ok(())
+    }
+
     /// Runs last in `open`, on a database nobody else can see yet.
     pub(super) fn recover_views(&self) -> Result<()> {
         let mut entries = self.catalog.read().unwrap().views_catalog.clone();
@@ -373,15 +574,72 @@ impl Database {
         let head = self.committed_ts();
         self.check_view_entries(&entries, head)?;
 
+        let persisted_blocked = self.catalog.read().unwrap().blocked_views.clone();
+        let mut block_reasons: BTreeMap<ViewId, (String, bool)> = persisted_blocked
+            .iter()
+            .map(|&id| (id, ("previous recovery failure".to_string(), true)))
+            .collect();
+        let mut blocked_ids: HashSet<ViewId> = persisted_blocked.into_iter().collect();
+        let mut new_durable_blocks: BTreeMap<ViewId, String> = BTreeMap::new();
+        let fn_snapshot = self.function_snapshot();
+        let udf_enabled = self.udf_runtime().is_enabled();
+
         let mut views = Vec::with_capacity(entries.len());
         let mut stale = Vec::new();
         for entry in &entries {
-            // The rights to the views before it are loaded, because it can depend on them.
-            if self.is_stale_view(entry, &stale) {
+            // Run UP-21 stale-view checks BEFORE UDF availability checks (N8a.1): a creator's
+            // lost right drops the view rather than blocking it, even after a crash. Dependents of
+            // non-stale blocked views are NOT falsely dropped because their upstream is unloaded.
+            if self.is_stale_view(entry, &stale, &blocked_ids) {
                 stale.push(entry.view_id);
+                blocked_ids.remove(&entry.view_id);
+                block_reasons.remove(&entry.view_id);
                 continue;
             }
-            let planned = self.replan_view(entry, head)?;
+            if blocked_ids.contains(&entry.view_id)
+                || entry
+                    .source_view_ids
+                    .iter()
+                    .any(|id| blocked_ids.contains(id))
+            {
+                blocked_ids.insert(entry.view_id);
+                continue;
+            }
+            if !entry.function_ids.is_empty() {
+                if !udf_enabled {
+                    // Disabled UDFs (NU-27/NU-28): temporarily block from stored bindings alone
+                    // without launching workers or persisting a durable failure flag.
+                    blocked_ids.insert(entry.view_id);
+                    block_reasons.insert(
+                        entry.view_id,
+                        ("native functions are disabled for this open".into(), false),
+                    );
+                    continue;
+                }
+                if let Some(missing_id) = entry
+                    .function_ids
+                    .iter()
+                    .copied()
+                    .find(|fid| fn_snapshot.get_by_id(*fid).is_none())
+                {
+                    let reason = format!("missing native function ID {}", missing_id.0);
+                    blocked_ids.insert(entry.view_id);
+                    block_reasons.insert(entry.view_id, (reason.clone(), true));
+                    new_durable_blocks.insert(entry.view_id, reason);
+                    continue;
+                }
+            }
+            let planned = match self.replan_view(entry, head) {
+                Ok(planned) => planned,
+                Err(err) if is_udf_recovery_error(&err) => {
+                    let reason = err.to_string();
+                    blocked_ids.insert(entry.view_id);
+                    block_reasons.insert(entry.view_id, (reason.clone(), true));
+                    new_durable_blocks.insert(entry.view_id, reason);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
             self.load_rights_to(entry.view_id);
             if let Some(floor) = self.catalog.read().unwrap().event_time.get(&entry.view_id)
                 && (floor.cut > head || planned.view.event_sources(floor.micros)? != floor.sources)
@@ -396,9 +654,25 @@ impl Database {
         self.drop_stale_views(&stale)?;
         entries.retain(|entry| !stale.contains(&entry.view_id));
         let slots = self.cdc.list_slots();
-        // Resolve all referenced epochs before deleting any private files or
+        // Validate slot bindings for blocked views against their persisted catalog entries so
+        // corrupt slot manifests remain fatal without starting epochs or workers for them.
+        for entry in entries.iter().filter(|e| blocked_ids.contains(&e.view_id)) {
+            let mut definition = Vec::new();
+            entry.encode(&mut definition);
+            for slot in slots.iter().filter(|s| s.view_id() == Some(entry.view_id)) {
+                if slot.definition != definition {
+                    return Err(Error::CdcCorrupt {
+                        path: self.cdc.cdc_dir().join("manifest.current"),
+                        offset: 0,
+                        reason: format!("view binding mismatch for slot {}", slot.name),
+                    });
+                }
+            }
+        }
+        // Resolve all referenced epochs for healthy views before deleting any private files or
         // allowing a reseed to replace the only replay baseline.
-        for (v, entry) in views.iter().zip(&entries) {
+        for v in &views {
+            let entry = &v.entry;
             let mut definition = Vec::new();
             entry.encode(&mut definition);
             for slot in slots.iter().filter(|s| s.view_id() == Some(entry.view_id)) {
@@ -442,6 +716,7 @@ impl Database {
                 }
             }
         }
+        // Keep checkpoint directories of BOTH healthy and blocked views (N8c.4).
         sweep_dropped_views(&self.dir, &entries.iter().map(|e| e.view_id).collect())?;
         for v in &views {
             let epoch = v.view.epoch();
@@ -457,16 +732,80 @@ impl Database {
         for v in views.iter().filter(|v| v.reseed.is_none()) {
             self.restore_view(v)?;
         }
-        self.replay_sync_views(&views, &entries, head)?;
+        let replay_failures = self.replay_sync_views(&views, head)?;
+        if !replay_failures.is_empty() {
+            self.exclude_failed_recovering_views(
+                &mut views,
+                &replay_failures,
+                &mut blocked_ids,
+                &mut block_reasons,
+                &mut new_durable_blocks,
+            );
+        }
+
+        let mut reseed_failed: HashSet<ViewId> = HashSet::new();
+        let mut reseed_failures: BTreeMap<ViewId, String> = BTreeMap::new();
         for v in &views {
+            let vid = v.view.view_id();
+            if v.view
+                .source_view_ids()
+                .iter()
+                .any(|u| reseed_failed.contains(u))
+            {
+                reseed_failed.insert(vid);
+                continue;
+            }
             match v.cut() {
                 Some(cut) if v.reseed.is_none() => {
                     v.view.finish_seeding(if v.is_sync() { head } else { cut });
+                    v.store.sweep()?;
                 }
-                _ => self.reseed_view(v, head)?,
+                _ => match self.reseed_view(v, head) {
+                    Ok(()) => v.store.sweep()?,
+                    Err(err) if is_udf_recovery_error(&err) => {
+                        reseed_failed.insert(vid);
+                        reseed_failures.insert(vid, err.to_string());
+                    }
+                    Err(err) => return Err(err),
+                },
             }
-            v.store.sweep()?;
         }
+        if !reseed_failures.is_empty() {
+            self.exclude_failed_recovering_views(
+                &mut views,
+                &reseed_failures,
+                &mut blocked_ids,
+                &mut block_reasons,
+                &mut new_durable_blocks,
+            );
+        }
+
+        // Persist any newly discovered durable blocks before publishing runtime state or starting
+        // healthy views (N8c.3). Temporary disabled blocks are NEVER persisted.
+        if !new_durable_blocks.is_empty() {
+            self.persist_blocked_views(&new_durable_blocks)?;
+        }
+        {
+            let mut cat = self.catalog.write().unwrap();
+            cat.blocked_reasons = block_reasons;
+            cat.blocked_runtime = BlockedViews::rebuild(&cat.views_catalog, &cat.blocked_reasons);
+        }
+        // Pin base CDC history for every blocked view at its saved checkpoint cut (or creation cut)
+        // so temporarily disabled views can catch up on a later enabled open and blocked views
+        // neither lose history nor silently advance output watermarks (N8c.4).
+        if !blocked_ids.is_empty() {
+            let transitive_tables = transitive_tables_from_entries(&entries);
+            for entry in entries.iter().filter(|e| blocked_ids.contains(&e.view_id)) {
+                let pin_ts = peek_view_checkpoint_ts(&self.dir, entry.view_id)
+                    .unwrap_or(entry.created_at_commit_ts);
+                let tables = transitive_tables
+                    .get(&entry.view_id)
+                    .cloned()
+                    .unwrap_or_default();
+                self.cdc.pin_view_checkpoint(entry.view_id, pin_ts, &tables);
+            }
+        }
+
         // Replay and any reseed first need the complete historical inputs.
         let floors = self.catalog.read().unwrap().event_time.clone();
         for v in &views {
@@ -476,6 +815,48 @@ impl Database {
             }
         }
         self.start_recovered_views(&views, head)
+    }
+
+    /// Remove views that failed UDF replay/reseed (and all their downstream dependents) from the
+    /// live registry and `views`, shut down any attached output epochs without advancing cuts,
+    /// and record root failures for durable persistence.
+    fn exclude_failed_recovering_views(
+        &self,
+        views: &mut Vec<RecoveringView>,
+        root_failures: &BTreeMap<ViewId, String>,
+        blocked_ids: &mut HashSet<ViewId>,
+        block_reasons: &mut BTreeMap<ViewId, (String, bool)>,
+        new_durable_blocks: &mut BTreeMap<ViewId, String>,
+    ) {
+        let mut to_remove: HashSet<ViewId> = root_failures.keys().copied().collect();
+        for v in views.iter() {
+            let vid = v.view.view_id();
+            if v.view
+                .source_view_ids()
+                .iter()
+                .any(|u| to_remove.contains(u))
+            {
+                to_remove.insert(vid);
+            }
+        }
+        // Unregister dependents before their upstreams so `ViewRegistry::drop_view` succeeds.
+        for v in views.iter().rev() {
+            let vid = v.view.view_id();
+            if !to_remove.contains(&vid) {
+                continue;
+            }
+            if let Some(epoch) = v.view.epoch() {
+                epoch.shutdown();
+                v.view.set_epoch(None);
+            }
+            let _ = self.views.drop_view(v.view.name());
+            blocked_ids.insert(vid);
+        }
+        for (&vid, reason) in root_failures {
+            block_reasons.insert(vid, (reason.clone(), true));
+            new_durable_blocks.insert(vid, reason.clone());
+        }
+        views.retain(|v| !to_remove.contains(&v.view.view_id()));
     }
 
     fn check_view_entries(&self, entries: &[ViewCatalogEntry], head: u64) -> Result<()> {
@@ -519,8 +900,13 @@ impl Database {
         let planned = self
             .plan_saved_view(entry, creator)
             .map_err(|err| match err {
-                // Not a statement about the definition.
-                Error::Io(_) | Error::MemoryLimitExceeded { .. } => err,
+                // Not a statement about the definition, and preserve typed UDF recovery errors
+                // before `unusable()` wrapping (N8c.1).
+                Error::Io(_)
+                | Error::MemoryLimitExceeded { .. }
+                | Error::UdfFailed { .. }
+                | Error::UdfUnavailable { .. }
+                | Error::InvalidFunction { .. } => err,
                 err => unusable(entry, err),
             })?;
         if planned.circuit.source_table_ids() != entry.source_table_ids {
@@ -570,6 +956,7 @@ impl Database {
             });
         }
         Ok(RecoveringView {
+            entry: entry.clone(),
             view,
             store,
             manifest,
@@ -643,22 +1030,21 @@ impl Database {
     }
 
     /// Apply the log to the restored `Sync` views, one commit at a time, each commit to every
-    /// view it reaches before the next. Nothing is published, so an error discards the work.
+    /// view it reaches before the next. UDF failures are isolated per view so healthy siblings
+    /// finish recovery exactly once; non-UDF errors fail opening as before (N8c.2).
     fn replay_sync_views(
         &self,
         views: &[RecoveringView],
-        entries: &[ViewCatalogEntry],
         head: u64,
-    ) -> Result<()> {
+    ) -> Result<BTreeMap<ViewId, String>> {
         let mut behind: Vec<_> = views
             .iter()
-            .zip(entries)
-            .filter(|(v, _)| v.is_sync() && v.reseed.is_none())
-            .filter_map(|(v, entry)| {
+            .filter(|v| v.is_sync() && v.reseed.is_none())
+            .filter_map(|v| {
                 Some(ReplayView {
                     view: &v.view,
                     cut: v.cut()?,
-                    bindings: &entry.table_bindings,
+                    bindings: &v.entry.table_bindings,
                     circuit: None,
                     output: v
                         .view
@@ -668,10 +1054,10 @@ impl Database {
             })
             .collect();
         let Some(from) = behind.iter().map(|v| v.cut + 1).min() else {
-            return Ok(());
+            return Ok(BTreeMap::new());
         };
         if from > head {
-            return Ok(());
+            return Ok(BTreeMap::new());
         }
         let mut tables: Vec<TableId> = behind
             .iter()
@@ -686,17 +1072,19 @@ impl Database {
             Some(tables),
         )?;
         let mut stats = *self.view_recovery.lock().unwrap();
-        replay_through(
+        let mut isolated_failures = BTreeMap::new();
+        replay_through_with_isolation(
             &mut reader,
             &self.memory_mgr,
             head,
             &mut behind,
             &mut stats,
             || false,
+            Some(&mut isolated_failures),
         )?;
         self.view_checkpoints.note_replayed(stats.replayed_bytes);
         *self.view_recovery.lock().unwrap() = stats;
-        Ok(())
+        Ok(isolated_failures)
     }
 
     /// Compute a view from its base tables and upstream views at `head`.
@@ -726,6 +1114,9 @@ impl Database {
     }
 
     fn start_recovered_views(&self, views: &[RecoveringView], head: u64) -> Result<()> {
+        if views.is_empty() {
+            return Ok(());
+        }
         for v in views {
             if let Some(epoch) = v.view.epoch() {
                 if v.is_sync() {
@@ -782,5 +1173,379 @@ impl Database {
             }
         }
         Ok(())
+    }
+}
+
+/// Compute sorted, deduplicated transitive base `TableId` lists from persisted `ViewCatalogEntry`
+/// bindings alone (sorted ascending by `ViewId`), without requiring live circuits.
+fn transitive_tables_from_entries(entries: &[ViewCatalogEntry]) -> HashMap<ViewId, Vec<TableId>> {
+    let mut map: HashMap<ViewId, BTreeSet<TableId>> = HashMap::new();
+    for entry in entries {
+        let mut tables: BTreeSet<TableId> = entry
+            .source_table_ids
+            .iter()
+            .copied()
+            .chain(entry.table_bindings.iter().map(|b| b.table_id))
+            .collect();
+        for dep in &entry.source_view_ids {
+            if let Some(dep_tables) = map.get(dep) {
+                tables.extend(dep_tables.iter().copied());
+            }
+        }
+        map.insert(entry.view_id, tables);
+    }
+    map.into_iter()
+        .map(|(vid, set)| (vid, set.into_iter().collect()))
+        .collect()
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+    use crate::sql::{SqlResult, SqlSession};
+    use crate::types::DataType;
+    use crate::udf::{FunctionSpec, Launcher, WorkerLauncher};
+    use std::process::Command;
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+
+    fn worker_binary() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        for dir in exe.ancestors().skip(1) {
+            let candidate = dir.join("fdb-udf-worker");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!("missing fdb-udf-worker binary above {}", exe.display());
+    }
+
+    fn c_fixture() -> &'static Vec<u8> {
+        static BIN: OnceLock<Vec<u8>> = OnceLock::new();
+        BIN.get_or_init(|| {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let out = std::env::temp_dir().join(format!("fdb_view_rec_fix_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&out);
+            crate::private_fs::create_dir_all(&out).unwrap();
+            assert!(
+                Command::new("sh")
+                    .arg(root.join("crates/fdb-udf/fixtures/build.sh"))
+                    .arg(&out)
+                    .arg("x86-64")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let bytes = std::fs::read(out.join("c.so")).unwrap();
+            let _ = std::fs::remove_dir_all(&out);
+            bytes
+        })
+    }
+
+    fn open_udf_db(
+        dir: &Path,
+        page_size: usize,
+        launcher: Arc<dyn WorkerLauncher>,
+    ) -> Arc<Database> {
+        let mut cfg = DbConfig {
+            page_size,
+            ..Default::default()
+        };
+        cfg.udf.enabled = true;
+        cfg.udf.workers = 2;
+        cfg.udf.launcher = Some(launcher);
+        Arc::new(Database::open(dir, cfg).unwrap())
+    }
+
+    struct ToggleLauncher {
+        fail: Arc<AtomicBool>,
+        inner: Launcher,
+    }
+
+    impl WorkerLauncher for ToggleLauncher {
+        fn launch(
+            &self,
+            handles: fdb_udf_worker::WorkerHandles,
+        ) -> fdb_udf_worker::Result<Box<dyn fdb_udf_worker::WorkerProcess>> {
+            if self.fail.load(AtomicOrdering::Acquire) {
+                return Err(fdb_udf_worker::Error::UdfUnavailable);
+            }
+            self.inner.launch(handles)
+        }
+    }
+
+    #[test]
+    fn blocked_view_persist_crash_on_both_sides_and_missing_function_and_full_catalog() {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_n8c_recovery_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fail_launch = Arc::new(AtomicBool::new(false));
+        let launcher: Arc<dyn WorkerLauncher> = Arc::new(ToggleLauncher {
+            fail: Arc::clone(&fail_launch),
+            inner: Launcher {
+                executable: Some(worker_binary()),
+            },
+        });
+
+        // 1. Create a database with an 8 KiB catalog page, healthy sibling view, UDF view, and
+        //    dependent chain, then fill the catalog page near capacity so adding a new table fails
+        //    with `PageFull` (proving toggling the reserved 1-byte blocked flag adds 0 bytes!).
+        let (fn_table_id, fn_row_id) = {
+            let db = open_udf_db(&dir, 8192, Arc::clone(&launcher));
+            let mut s = SqlSession::new(Arc::clone(&db));
+            let mut spec = FunctionSpec::new(
+                "reject_eq",
+                vec![DataType::Int64, DataType::Int64],
+                DataType::Int64,
+            );
+            spec.immutable = true;
+            db.create_function(&spec, c_fixture()).unwrap();
+
+            s.execute_batch(
+                "CREATE TABLE t_ok (id BIGINT PRIMARY KEY, v BIGINT);
+                 CREATE TABLE t_bad (id BIGINT PRIMARY KEY, v BIGINT);
+                 INSERT INTO t_ok VALUES (1, 10);
+                 INSERT INTO t_bad VALUES (1, 10);
+                 CREATE MATERIALIZED VIEW mv_ok AS SELECT id, v FROM t_ok;
+                 CREATE MATERIALIZED VIEW mv_bad AS SELECT id, reject_eq(v, 999) AS r FROM t_bad;
+                 CREATE MATERIALIZED VIEW mv_child AS SELECT id, r FROM mv_bad;",
+            )
+            .unwrap();
+            db.checkpoint().unwrap();
+
+            // Pack dummy tables into Page 1 until the next table fails with `PageFull`.
+            let mut pad = 0usize;
+            loop {
+                let name = format!("pad_tbl_{pad:04}");
+                match s.execute(&format!(
+                    "CREATE TABLE {name} (c0 BIGINT, c1 BIGINT, c2 BIGINT, c3 BIGINT, c4 BIGINT, c5 BIGINT, c6 BIGINT, c7 BIGINT)"
+                )) {
+                    Ok(_) => pad += 1,
+                    Err(Error::PageFull { .. }) => break,
+                    Err(err) => panic!("unexpected error while filling catalog page: {err:?}"),
+                }
+            }
+            assert!(
+                pad > 0,
+                "expected to pack padding tables into 8 KiB catalog page"
+            );
+
+            // Drop checkpoint manifest of mv_bad so reopen must reseed it!
+            let bad_vid = db.get_view("mv_bad").unwrap().view_id();
+            let _ = std::fs::remove_dir_all(dir.join("views").join(format!("v_{}", bad_vid.0)));
+            let txn = db.begin_txn();
+            let fn_rid = txn
+                .system_row_ids(TableId::FUNCTIONS)
+                .unwrap()
+                .into_iter()
+                .find(|&rid| {
+                    txn.get_system(TableId::FUNCTIONS, rid)
+                        .unwrap()
+                        .is_some_and(|r| r.values.first() == Some(&Value::Int64(1)))
+                })
+                .expect("expected live function definition row in fdb_functions");
+            (TableId::FUNCTIONS, fn_rid)
+        };
+
+        // 2. Crash BEFORE logging the blocked-view catalog image (launcher unavailable on reseed).
+        fail_launch.store(true, AtomicOrdering::Release);
+        {
+            let _guard = install_blocked_persist_hook(|stage| {
+                if stage == "before_log" {
+                    return Err(Error::Io(std::io::Error::other(
+                        "simulated crash before_log",
+                    )));
+                }
+                Ok(())
+            });
+            let mut cfg = DbConfig {
+                page_size: 8192,
+                ..Default::default()
+            };
+            cfg.udf.enabled = true;
+            cfg.udf.launcher = Some(Arc::clone(&launcher));
+            let err = Database::open(&dir, cfg)
+                .err()
+                .expect("must fail at before_log hook");
+            assert!(matches!(err, Error::Io(_)), "got {err:?}");
+        }
+
+        // 3. Crash AFTER syncing the blocked-view catalog image -> flag IS durable even on the
+        //    100%-full 8 KiB catalog page (zero PageFull!).
+        {
+            let _guard = install_blocked_persist_hook(|stage| {
+                if stage == "after_sync" {
+                    return Err(Error::Io(std::io::Error::other(
+                        "simulated crash after_sync",
+                    )));
+                }
+                Ok(())
+            });
+            let mut cfg = DbConfig {
+                page_size: 8192,
+                ..Default::default()
+            };
+            cfg.udf.enabled = true;
+            cfg.udf.launcher = Some(Arc::clone(&launcher));
+            let err = Database::open(&dir, cfg)
+                .err()
+                .expect("must fail at after_sync hook");
+            assert!(matches!(err, Error::Io(_)), "got {err:?}");
+        }
+
+        // 4. Reopen with healthy launcher: mv_bad & mv_child MUST remain durably blocked from the
+        //    synced catalog flag, while mv_ok stays live!
+        fail_launch.store(false, AtomicOrdering::Release);
+        {
+            let db = open_udf_db(&dir, 8192, Arc::clone(&launcher));
+            let mut s = SqlSession::new(Arc::clone(&db));
+            let SqlResult::Query { rows, .. } = s.execute("SELECT id, v FROM mv_ok").unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(rows, vec![vec![Value::Int64(1), Value::Int64(10)]]);
+            assert!(matches!(
+                s.execute("SELECT * FROM mv_bad"),
+                Err(Error::ViewBlocked { ref view, .. }) if view == "mv_bad"
+            ));
+            assert!(matches!(
+                s.execute("SELECT * FROM mv_child"),
+                Err(Error::ViewBlocked { ref view, .. }) if view == "mv_child"
+            ));
+            assert!(matches!(
+                s.execute("INSERT INTO t_bad VALUES (2, 20)"),
+                Err(Error::ViewBlocked { ref view, .. }) if view == "mv_bad"
+            ));
+            // Drop dependent then root -> writes to t_bad resume!
+            s.execute("DROP MATERIALIZED VIEW mv_child").unwrap();
+            s.execute("DROP MATERIALIZED VIEW mv_bad").unwrap();
+            s.execute("INSERT INTO t_bad VALUES (2, 20)").unwrap();
+
+            // Recreate mv_bad, then delete its row directly from `fdb_functions` to simulate a
+            // missing function on reopen!
+            s.execute(
+                "CREATE MATERIALIZED VIEW mv_bad AS SELECT id, reject_eq(v, 999) AS r FROM t_bad",
+            )
+            .unwrap();
+            let mut txn = db.begin_txn();
+            assert!(txn.delete_system(fn_table_id, fn_row_id).unwrap());
+            txn.commit().unwrap();
+        }
+
+        // 5. Reopen with missing function -> database opens cleanly, mv_bad is durably blocked,
+        //    mv_ok stays healthy, and host drop unblocks t_bad!
+        {
+            let db = open_udf_db(&dir, 8192, Arc::clone(&launcher));
+            let mut s = SqlSession::new(Arc::clone(&db));
+            assert!(matches!(
+                s.execute("SELECT * FROM mv_bad"),
+                Err(Error::ViewBlocked { ref view, ref reason })
+                    if view == "mv_bad" && reason.contains("missing native function")
+            ));
+            assert!(matches!(
+                s.execute("INSERT INTO t_bad VALUES (3, 30)"),
+                Err(Error::ViewBlocked { ref view, .. }) if view == "mv_bad"
+            ));
+            s.execute("INSERT INTO t_ok VALUES (2, 20)").unwrap();
+            let SqlResult::Query { rows, .. } = s.execute("SELECT COUNT(*) FROM mv_ok").unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(rows, vec![vec![Value::Int64(2)]]);
+            s.execute("DROP MATERIALIZED VIEW mv_bad").unwrap();
+            s.execute("INSERT INTO t_bad VALUES (3, 30)").unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creator_execute_revocation_triggers_up21_drop_on_reopen_even_after_crash() {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "fdb_n8c_up21_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let launcher: Arc<dyn WorkerLauncher> = Arc::new(Launcher {
+            executable: Some(worker_binary()),
+        });
+
+        // 1. Create user `alice` with EXECUTE on `reject_eq` and durable view `v_alice`,
+        //    then simulate a crash right after persisting `REVOKE EXECUTE` before live drop runs.
+        {
+            let db = open_udf_db(&dir, 8192, Arc::clone(&launcher));
+            let mut host = SqlSession::new(Arc::clone(&db));
+            let mut spec = FunctionSpec::new(
+                "reject_eq",
+                vec![DataType::Int64, DataType::Int64],
+                DataType::Int64,
+            );
+            spec.immutable = true;
+            db.create_function(&spec, c_fixture()).unwrap();
+            host.execute_batch(
+                "CREATE TABLE t (id BIGINT PRIMARY KEY, x BIGINT);
+                 INSERT INTO t VALUES (1, 10);
+                 CREATE USER alice;
+                 GRANT CREATE VIEW ON DATABASE TO alice;
+                 GRANT SELECT ON t TO alice;
+                 GRANT EXECUTE ON FUNCTION reject_eq TO alice;",
+            )
+            .unwrap();
+            let mut alice = SqlSession::new(Arc::clone(&db));
+            alice.set_user(Some("alice")).unwrap();
+            alice
+                .execute(
+                    "CREATE MATERIALIZED VIEW v_alice AS SELECT id, reject_eq(x, 99) AS r FROM t",
+                )
+                .unwrap();
+
+            // Intercept right after the revoke commits to `fdb_rights` and before live view
+            // revocation drops `v_alice` — mimicking a crash in between.
+            let aborted = Arc::new(AtomicBool::new(false));
+            let aborted_c = Arc::clone(&aborted);
+            *db.test_rights_hook.lock().unwrap() = Some(Box::new(move |step| {
+                if step == "ordinary views dropped" && !aborted_c.swap(true, AtomicOrdering::SeqCst)
+                {
+                    panic!("simulated crash before live view revocation");
+                }
+            }));
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                db.change_rights(&["REVOKE EXECUTE ON FUNCTION reject_eq FROM alice"])
+            }));
+            assert!(res.is_err(), "hook must have aborted before live view drop");
+            // `v_alice` is still in `views_catalog` on disk!
+            assert!(
+                db.catalog
+                    .read()
+                    .unwrap()
+                    .views_catalog
+                    .iter()
+                    .any(|e| e.name == "v_alice")
+            );
+        }
+
+        // 2. Reopen EVEN WITH `udf.enabled = false`: UP-21 runs BEFORE UDF availability checks
+        //    so `v_alice` is dropped as stale (NOT blocked!), and `t` remains writable!
+        {
+            let mut cfg = DbConfig {
+                page_size: 8192,
+                ..Default::default()
+            };
+            cfg.udf.enabled = false;
+            let db = Arc::new(Database::open(&dir, cfg).unwrap());
+            assert!(db.get_view("v_alice").is_none());
+            assert!(!db.is_blocked_view_name("v_alice"));
+            assert!(db.catalog.read().unwrap().views_catalog.is_empty());
+            let mut host = SqlSession::new(Arc::clone(&db));
+            host.execute("INSERT INTO t VALUES (2, 20)").unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -897,6 +897,11 @@ pub struct CatalogData {
     pub next_subscription_id: u32,
     /// Dropped tables and indexes awaiting deferred physical page reclamation.
     pub pending_drops: Vec<PendingDropEntry>,
+    /// Durable materialized views blocked after a native-function recovery failure (NU-27).
+    /// Encoded as one fixed status byte (`0` or `1`) per entry in `views` so toggling a view's
+    /// blocked status never grows the catalog page (`PageFull` impossible), and kept outside
+    /// [`ViewCatalogEntry`] so checkpoints and durable CDC slots never observe it.
+    pub blocked_views: BTreeSet<ViewId>,
     pub lsn: Lsn,
 }
 
@@ -957,6 +962,11 @@ impl CatalogData {
         payload.extend_from_slice(&(self.pending_drops.len() as u32).to_le_bytes());
         for entry in &self.pending_drops {
             entry.encode(&mut payload);
+        }
+        // Reserve one fixed byte per stored view so marking a view blocked during recovery can
+        // never overflow a full catalog page (N8c.3).
+        for entry in &self.views {
+            payload.push(u8::from(self.blocked_views.contains(&entry.view_id)));
         }
         let max_payload = buf.len() - PAGE_HEADER_SIZE - 4;
         if payload.len() > max_payload {
@@ -1274,6 +1284,24 @@ impl CatalogData {
             }
             pending_drops.push(entry);
         }
+        if slice.len() < views.len() {
+            return Err(corrupt("truncated view blocked status bytes".into()));
+        }
+        let mut blocked_views = BTreeSet::new();
+        for view in &views {
+            match read_u8(&mut slice)? {
+                0 => {}
+                1 => {
+                    blocked_views.insert(view.view_id);
+                }
+                other => {
+                    return Err(corrupt(format!(
+                        "invalid blocked status byte {other} for view ID {}",
+                        view.view_id.0
+                    )));
+                }
+            }
+        }
         if !slice.is_empty() {
             return Err(corrupt(format!(
                 "{} unexpected bytes after the catalog payload",
@@ -1325,6 +1353,7 @@ impl CatalogData {
             subscriptions,
             next_subscription_id,
             pending_drops,
+            blocked_views,
             lsn: hdr.lsn,
         })
     }
@@ -1465,6 +1494,7 @@ mod tests {
             subscriptions: Vec::new(),
             next_subscription_id: 0,
             pending_drops: Vec::new(),
+            blocked_views: BTreeSet::new(),
             lsn: Lsn(3),
         };
         let mut buf = vec![0u8; 4096];
@@ -1848,5 +1878,43 @@ mod tests {
         for len in 0..bytes.len() {
             assert!(ViewCatalogEntry::decode(&mut &bytes[..len]).is_err());
         }
+    }
+
+    #[test]
+    fn blocked_view_flags_reserve_fixed_space_and_reject_damage() {
+        let mut cat = CatalogData {
+            views: vec![
+                view_entry(3, ViewRefreshMode::Sync),
+                view_entry(5, ViewRefreshMode::Async),
+            ],
+            next_view_id: 6,
+            ..Default::default()
+        };
+        let mut buf_unblocked = vec![0u8; 4096];
+        cat.write_to(&mut buf_unblocked).unwrap();
+        let len_unblocked = u32::from_le_bytes(buf_unblocked[32..36].try_into().unwrap());
+
+        cat.blocked_views.insert(ViewId(5));
+        let mut buf_blocked = vec![0u8; 4096];
+        cat.write_to(&mut buf_blocked).unwrap();
+        let len_blocked = u32::from_le_bytes(buf_blocked[32..36].try_into().unwrap());
+        assert_eq!(
+            len_unblocked, len_blocked,
+            "toggling blocked flag must add zero catalog bytes"
+        );
+
+        let back = CatalogData::read_from(&buf_blocked).unwrap();
+        assert_eq!(back.blocked_views, BTreeSet::from([ViewId(5)]));
+
+        // Corrupt the last blocked flag byte to 2 -> must be rejected.
+        let end = 36 + len_blocked as usize;
+        buf_blocked[end - 1] = 2;
+        stamp_page_checksum(&mut buf_blocked);
+        assert!(CatalogData::read_from(&buf_blocked).is_err());
+
+        // Truncate the blocked status bytes -> must be rejected.
+        buf_blocked[32..36].copy_from_slice(&(len_blocked - 1).to_le_bytes());
+        stamp_page_checksum(&mut buf_blocked);
+        assert!(CatalogData::read_from(&buf_blocked).is_err());
     }
 }

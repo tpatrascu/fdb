@@ -785,61 +785,134 @@ impl UdfRuntime {
                 .collect();
             let dense_rows = active.len();
 
-            // Acquire a matching idle worker or launch a fresh one within global limits.
-            let mut lease = self.acquire_worker(key, def, options.deadline)?;
+            // Immutable view maintenance retries Crash or per-part Timeout once in a fresh worker
+            // before any results reach the operator, sharing remaining step deadline across
+            // attempts (NU-25, NU-26).
+            let max_attempts = if options.retry_on_worker_fault && def.immutable {
+                2
+            } else {
+                1
+            };
 
-            self.stats.calls.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .rows
-                .fetch_add(dense_rows as u64, Ordering::Relaxed);
-
-            let flag = stop::flag();
-            let cancel = || flag.load(Ordering::Relaxed);
-            let call_start = Instant::now();
-            let worker = lease.worker.as_mut().unwrap();
-            let result = worker.call_until(
-                dense_rows,
-                &inputs,
-                options.last_use,
-                options.deadline,
-                &cancel,
-            );
-            super::note_wait_elapsed(call_start.elapsed());
-
-            match result {
-                Ok(output) => {
-                    lease.reusable = true;
-                    {
-                        let mut inner = self.inner.lock().unwrap();
-                        inner.throttles.remove(&key);
-                    }
-                    // Release worker back to pool before converting output to Arrow!
-                    drop(lease);
-                    drop(inputs);
-                    drop(staged);
-                    drop(stage_res);
-                    let column = output_to_arrow(
-                        batch.rows,
-                        def.signature.result(),
-                        active.indices(),
-                        output,
-                        &self.memory,
-                    )?;
-                    stop::check()?;
-                    Ok(column)
+            for attempt in 0..max_attempts {
+                stop::check()?;
+                let effective_deadline =
+                    merge_deadlines(options.deadline, super::remaining_udf_deadline());
+                if effective_deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(Error::UdfFailed {
+                        function: def.name.to_string(),
+                        reason: UdfFailure::Timeout,
+                    });
                 }
-                Err(err) => {
-                    let keep_alive = matches!(err, WorkerError::Failed(_))
-                        && lease.worker.as_mut().is_some_and(Worker::is_alive);
-                    lease.reusable = keep_alive;
-                    if matches!(err, WorkerError::Crash) {
-                        let mut inner = self.inner.lock().unwrap();
-                        self.record_crash_locked(&mut inner, key);
+
+                // Acquire a matching idle worker or launch a fresh one within global limits.
+                // Never retry launch refusal, OOM, cancellation, or deadline exhaustion.
+                let mut lease = match self.acquire_worker(key, def, effective_deadline) {
+                    Ok(lease) => lease,
+                    Err(err) => {
+                        if matches!(
+                            err,
+                            Error::UdfFailed {
+                                reason: UdfFailure::Timeout,
+                                ..
+                            }
+                        ) && stop::check().is_err()
+                        {
+                            return Err(Error::Cancelled);
+                        }
+                        let step_deadline_hit =
+                            merge_deadlines(options.deadline, super::remaining_udf_deadline())
+                                .is_some_and(|d| Instant::now() >= d);
+                        let retryable = matches!(
+                            err,
+                            Error::UdfFailed {
+                                reason: UdfFailure::Crash | UdfFailure::Timeout,
+                                ..
+                            }
+                        ) && !step_deadline_hit
+                            && stop::check().is_ok();
+                        if retryable && attempt + 1 < max_attempts {
+                            super::note_udf_retry_used();
+                            continue;
+                        }
+                        return Err(err);
                     }
-                    drop(lease);
-                    Err(map_worker_error(&def.name, err, active.indices()))
+                };
+
+                self.stats.calls.fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .rows
+                    .fetch_add(dense_rows as u64, Ordering::Relaxed);
+
+                let flag = stop::flag();
+                let cancel = || flag.load(Ordering::Relaxed);
+                let call_start = Instant::now();
+                let (result, call_deadline) = {
+                    let wait = super::enter_udf_wait();
+                    let call_deadline = merge_deadlines(options.deadline, wait.deadline());
+                    let worker = lease.worker.as_mut().unwrap();
+                    let res = worker.call_until(
+                        dense_rows,
+                        &inputs,
+                        options.last_use,
+                        call_deadline,
+                        &cancel,
+                    );
+                    (res, call_deadline)
+                };
+                super::note_wait_elapsed(call_start.elapsed());
+
+                match result {
+                    Ok(output) => {
+                        lease.reusable = true;
+                        {
+                            let mut inner = self.inner.lock().unwrap();
+                            inner.throttles.remove(&key);
+                        }
+                        // Release worker back to pool before converting output to Arrow!
+                        drop(lease);
+                        drop(inputs);
+                        drop(staged);
+                        drop(stage_res);
+                        let column = output_to_arrow(
+                            batch.rows,
+                            def.signature.result(),
+                            active.indices(),
+                            output,
+                            &self.memory,
+                        )?;
+                        stop::check()?;
+                        return Ok(column);
+                    }
+                    Err(err) => {
+                        let keep_alive = matches!(err, WorkerError::Failed(_))
+                            && lease.worker.as_mut().is_some_and(Worker::is_alive);
+                        lease.reusable = keep_alive;
+                        if matches!(err, WorkerError::Crash) {
+                            let mut inner = self.inner.lock().unwrap();
+                            self.record_crash_locked(&mut inner, key);
+                        }
+                        // Reap failed worker & discard all parts before any retry or return.
+                        drop(lease);
+
+                        if matches!(err, WorkerError::Timeout) && stop::check().is_err() {
+                            return Err(Error::Cancelled);
+                        }
+                        let step_deadline_hit = call_deadline.is_some_and(|d| Instant::now() >= d);
+                        let retryable = match err {
+                            WorkerError::Crash => !step_deadline_hit && stop::check().is_ok(),
+                            WorkerError::Timeout => !step_deadline_hit && stop::check().is_ok(),
+                            _ => false,
+                        };
+                        if retryable && attempt + 1 < max_attempts {
+                            super::note_udf_retry_used();
+                            continue;
+                        }
+                        return Err(map_worker_error(&def.name, err, active.indices()));
+                    }
                 }
             }
+            unreachable!("UDF call loop always returns")
         }
     }
 
@@ -903,17 +976,20 @@ impl UdfRuntime {
                 return Err(Error::Cancelled);
             }
             let now = Instant::now();
-            if deadline.is_some_and(|d| now >= d) {
+            let check_deadline = merge_deadlines(deadline, super::remaining_udf_deadline());
+            if check_deadline.is_some_and(|d| now >= d) {
                 return Err(Error::UdfFailed {
                     function: function_name.to_string(),
                     reason: UdfFailure::Timeout,
                 });
             }
-            let slice = remaining
-                .min(WAIT_RECHECK)
-                .min(deadline.map_or(remaining, |d| d.saturating_duration_since(now)));
             let wait_start = Instant::now();
             {
+                let wait = super::enter_udf_wait();
+                let eff = merge_deadlines(deadline, wait.deadline());
+                let slice = remaining
+                    .min(WAIT_RECHECK)
+                    .min(eff.map_or(remaining, |d| d.saturating_duration_since(Instant::now())));
                 let inner = self.inner.lock().unwrap();
                 let _ = self.cv.wait_timeout(inner, slice).unwrap();
             }
@@ -1027,7 +1103,8 @@ impl UdfRuntime {
                     }
                     return Err(Error::Cancelled);
                 }
-                if deadline.is_some_and(|d| Instant::now() >= d) {
+                let check_deadline = merge_deadlines(deadline, super::remaining_udf_deadline());
+                if check_deadline.is_some_and(|d| Instant::now() >= d) {
                     if let Some(id) = my_id.take() {
                         remove_waiter(&mut inner.waiters, id);
                         self.cv.notify_all();
@@ -1066,13 +1143,15 @@ impl UdfRuntime {
                             my_id = Some(id);
                         }
                         wait_rec.waited = true;
-                        let slice = next_wait_slice(deadline);
+                        let wait = super::enter_udf_wait();
+                        let slice = next_wait_slice(merge_deadlines(deadline, wait.deadline()));
                         let _ = self.cv.wait_timeout(inner, slice).unwrap();
                         None
                     }
                 } else {
                     wait_rec.waited = true;
-                    let slice = next_wait_slice(deadline);
+                    let wait = super::enter_udf_wait();
+                    let slice = next_wait_slice(merge_deadlines(deadline, wait.deadline()));
                     let _ = self.cv.wait_timeout(inner, slice).unwrap();
                     None
                 }
@@ -1120,7 +1199,18 @@ impl UdfRuntime {
         let flag = stop::flag();
         let cancel = || flag.load(Ordering::Relaxed);
         let start_time = Instant::now();
-        let started = Worker::start_until(&relay, &def.code, &def.export, wcfg, deadline, &cancel);
+        let started = {
+            let wait = super::enter_udf_wait();
+            let start_deadline = merge_deadlines(deadline, wait.deadline());
+            Worker::start_until(
+                &relay,
+                &def.code,
+                &def.export,
+                wcfg,
+                start_deadline,
+                &cancel,
+            )
+        };
         super::note_wait_elapsed(start_time.elapsed());
 
         match started {
@@ -1480,6 +1570,14 @@ fn reaper_loop(inner: Arc<Mutex<PoolInner>>, cv: Arc<Condvar>, activity: Arc<Ato
 fn remove_waiter(waiters: &mut VecDeque<u64>, id: u64) {
     if let Some(pos) = waiters.iter().position(|&w| w == id) {
         waiters.remove(pos);
+    }
+}
+
+fn merge_deadlines(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 

@@ -1008,6 +1008,33 @@ pub fn node_has_non_deterministic_expr(node: &RelNode) -> bool {
     node_any_expr(node, MirExpr::is_non_deterministic)
 }
 
+/// Collect all distinct live native UDF handles referenced in reachable nodes of `graph`,
+/// along with the total number of `MirExpr::Udf` call sites (for pre-waking and `last_use`
+/// signaling in materialized view commits).
+#[doc(hidden)]
+pub fn graph_live_udfs(graph: &PlanGraph) -> (Vec<crate::exec::udf::UdfCall>, usize) {
+    let mut live: Vec<crate::exec::udf::UdfCall> = Vec::new();
+    let mut site_count = 0usize;
+    if let Ok(order) = graph.topological_order() {
+        for id in order {
+            node_any_expr(graph.node(id), |expr| {
+                expr.any(|e| {
+                    if let MirExpr::Udf { func, .. } = e {
+                        site_count += 1;
+                        if !live.iter().any(|u| {
+                            std::sync::Arc::ptr_eq(&u.0.implementation, &func.0.implementation)
+                        }) {
+                            live.push(func.clone());
+                        }
+                    }
+                    false
+                })
+            });
+        }
+    }
+    (live, site_count)
+}
+
 pub(crate) fn node_any_expr(node: &RelNode, mut test: impl FnMut(&MirExpr) -> bool) -> bool {
     match node {
         RelNode::Scan { pushed_filters, .. } => pushed_filters.iter().any(&mut test),

@@ -38,7 +38,7 @@ use crate::exec::spill::{
     ReservationKind, RetiredSpineResources, SpillManager, SpineRun, SpineRunList, SpineRuns,
     SpineSnapshot, ViewMemoryBudget, ViewPoolStats, exec_batch_memory_bytes,
 };
-use crate::exec::udf::FunctionId;
+use crate::exec::udf::{FunctionId, UdfCall};
 use crate::exec::{AtomicExecutionStats, stop};
 use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::panics::contained;
@@ -203,6 +203,7 @@ fn evicts(err: &Error) -> bool {
         | Error::ViewTooSlow { .. }
         | Error::ViewEvicted { .. }
         | Error::ViewWithoutContents(_)
+        | Error::ViewBlocked { .. }
         | Error::CdcSlotExpired { .. }
         | Error::CdcSlotNotFound(_)
         | Error::CdcSlotAlreadyExists(_)
@@ -1245,6 +1246,8 @@ pub struct MaterializedView {
     source_view_ids: Vec<ViewId>,
     table_bindings: Vec<ViewTableBinding>,
     function_ids: Vec<FunctionId>,
+    live_functions: Vec<UdfCall>,
+    udf_site_count: usize,
     optimized_graph: Arc<PlanGraph>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
@@ -1371,6 +1374,8 @@ impl MaterializedView {
             }
             None => (OutputState::NotKept, 0),
         };
+        let (live_functions, udf_site_count) =
+            crate::sql::opt::stats::graph_live_udfs(&optimized_graph);
         let cdc_hub = Arc::new(ViewCdcHub::new(view_id, name.clone(), Arc::clone(&memory)));
         let control = StepControl::new(Arc::clone(circuit.cancellation()));
 
@@ -1387,6 +1392,8 @@ impl MaterializedView {
             source_view_ids,
             table_bindings,
             function_ids,
+            live_functions,
+            udf_site_count,
             optimized_graph,
             commit_mode,
             linear_eval,
@@ -1572,6 +1579,38 @@ impl MaterializedView {
     /// The native scalar functions the definition names directly, ascending and unique.
     pub(crate) fn function_ids(&self) -> &[FunctionId] {
         &self.function_ids
+    }
+
+    /// Best-effort pre-wake of idle workers for every live native function this view may invoke
+    /// (NU-5, N8a). Non-blocking; does nothing when this view calls no native functions.
+    pub(crate) fn pre_wake_functions(&self) {
+        for func in &self.live_functions {
+            func.0.implementation.pre_wake();
+        }
+    }
+
+    fn shares_live_function(&self, other: &Self) -> bool {
+        self.live_functions.iter().any(|a| {
+            other
+                .live_functions
+                .iter()
+                .any(|b| a.0.id == b.0.id || Arc::ptr_eq(&a.0.implementation, &b.0.implementation))
+        })
+    }
+
+    fn single_call_hint(
+        &self,
+        deltas: &HashMap<TableId, ExecBatch>,
+        last_user_in_commit: bool,
+    ) -> bool {
+        last_user_in_commit
+            && self.udf_site_count == 1
+            && self.live_functions.len() == 1
+            && self.commit_mode == CircuitCommitMode::OptimisticLinear
+            && self.source_table_ids.len() == 1
+            && deltas
+                .get(&self.source_table_ids[0])
+                .is_some_and(|b| b.num_rows() <= self.target_batch_size)
     }
 
     #[inline]
@@ -2358,7 +2397,9 @@ impl MaterializedView {
         commit_ts: u64,
         txn_id: TxnId,
         stop: &AtomicBool,
+        last_use: bool,
     ) -> Result<()> {
+        self.pre_wake_functions();
         // Sized before publication, like the sync path's pre-WAL retirement storage.
         let mut retired = RetiredViewResources::with_capacity(1);
         {
@@ -2369,7 +2410,16 @@ impl MaterializedView {
                 return Err(Error::Cancelled);
             }
             // `stop` is this view's cancellation token, which the circuit polls throughout.
+            let _udf_ctx = crate::udf::with_view_call_context(
+                crate::udf::CallOptions {
+                    last_use,
+                    deadline: None,
+                    retry_on_worker_fault: true,
+                },
+                None,
+            );
             let step = contained(|| st.reserved().prepare_step(&table_deltas, &empty_views))?;
+            drop(_udf_ctx);
             // Release input burst batches and their `ViewCdc` reservation before publishing so
             // waiters waking from `wait_for_view_commit_ts` observe the charge already freed.
             drop(table_deltas);
@@ -2460,6 +2510,9 @@ impl MaterializedView {
         self: &Arc<Self>,
         table_deltas: &HashMap<TableId, ExecBatch>,
         timer: &mut StepTimer,
+        last_use: bool,
+        allow_retry: bool,
+        retried: Arc<AtomicBool>,
     ) -> Result<OptimisticReserveOutcome> {
         let Some(ref eval) = self.linear_eval else {
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
@@ -2488,8 +2541,18 @@ impl MaterializedView {
                 Err(err) => Err(err),
             }
         };
+        let _udf_ctx = crate::udf::with_view_call_context(
+            crate::udf::CallOptions {
+                last_use,
+                deadline: None,
+                retry_on_worker_fault: allow_retry,
+            },
+            Some(retried),
+        );
         let built = timer.run(step.flag(), || contained(build));
+        drop(_udf_ctx);
         drop(step);
+        stop::check_statement()?;
         // Only the exact path gives up a view.
         if timer.exceeded().is_some() {
             return Ok(OptimisticReserveOutcome::NeedsExactFallback);
@@ -2599,6 +2662,9 @@ impl MaterializedView {
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
         timer: &mut StepTimer,
+        last_use: bool,
+        allow_retry: bool,
+        retried: Option<Arc<AtomicBool>>,
     ) -> Result<PreparedExactViewDelta<'a>> {
         // Drain any in-flight Tier-1 optimistic commits (and any other exact step) before
         // inspecting exact state, then admit this step by setting `exact_in_progress` and
@@ -2610,6 +2676,14 @@ impl MaterializedView {
         let marker = ExactInProgress { view: self };
         let step = {
             let st = self.circuit.lock().unwrap();
+            let _udf_ctx = crate::udf::with_view_call_context(
+                crate::udf::CallOptions {
+                    last_use,
+                    deadline: None,
+                    retry_on_worker_fault: allow_retry,
+                },
+                retried,
+            );
             timer.run(self.control.exact(), || {
                 contained(|| st.reserved().prepare_step(table_deltas, view_deltas))
             })?
@@ -2633,11 +2707,28 @@ impl MaterializedView {
         table_deltas: &HashMap<TableId, ExecBatch>,
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
         timer: &mut StepTimer,
+        last_use: bool,
+        allow_retry: &mut bool,
     ) -> Result<InMemoryPrepare<'a>> {
+        let run_exact = |timer: &mut StepTimer, allow_retry: &mut bool| {
+            let retried = Arc::new(AtomicBool::new(false));
+            let res = self.prepare_exact(
+                table_deltas,
+                view_deltas,
+                timer,
+                last_use,
+                *allow_retry,
+                Some(Arc::clone(&retried)),
+            );
+            if retried.load(Ordering::Acquire) {
+                *allow_retry = false;
+            }
+            res
+        };
         // The fast path may have used up the time.
         let mut attempt = match timer.exceeded() {
             Some(_) => Err(Error::Cancelled),
-            None => self.prepare_exact(table_deltas, view_deltas, timer),
+            None => run_exact(timer, allow_retry),
         };
         if matches!(attempt, Err(Error::MemoryLimitExceeded { .. })) && timer.exceeded().is_none() {
             // The step is gone, and with it the marker that merging waits for. Merging changes
@@ -2646,7 +2737,7 @@ impl MaterializedView {
             _ = self.flush_all_spines(false, timer);
             attempt = match timer.exceeded() {
                 Some(_) => Err(Error::Cancelled),
-                None => self.prepare_exact(table_deltas, view_deltas, timer),
+                None => run_exact(timer, allow_retry),
             };
         }
         // Whatever it failed with, or how long it took: the commit fails, and nothing happens to
@@ -2655,8 +2746,16 @@ impl MaterializedView {
         let reason = match (&attempt, timer.exceeded()) {
             // The commit skips it.
             (Err(Error::Cancelled), _) if self.is_cancelled() => return Err(Error::Cancelled),
-            // Also if the step is ready. The next one like it would take as long.
-            (Ok(_) | Err(Error::Cancelled), Some(too_slow)) => too_slow,
+            // Also if the step is ready or a deadline-capped UDF wait expired the budget.
+            (
+                Ok(_)
+                | Err(Error::Cancelled)
+                | Err(Error::UdfFailed {
+                    reason: crate::error::UdfFailure::Timeout,
+                    ..
+                }),
+                Some(too_slow),
+            ) => too_slow,
             (
                 Err(Error::MemoryLimitExceeded {
                     requested,
@@ -3465,8 +3564,19 @@ fn async_view_worker_loop(
             }
         }
 
-        let stepped =
-            view.step_async_batch(table_deltas, burst_res, last_commit_ts, last_txn_id, &stop);
+        let last_use = view.udf_site_count == 1
+            && view.live_functions.len() == 1
+            && view.commit_mode == CircuitCommitMode::OptimisticLinear
+            && table_deltas.len() == 1
+            && pending_frames.is_empty();
+        let stepped = view.step_async_batch(
+            table_deltas,
+            burst_res,
+            last_commit_ts,
+            last_txn_id,
+            &stop,
+            last_use,
+        );
         drop(coalesce_guard);
 
         match stepped {
@@ -4369,10 +4479,29 @@ impl ViewRegistry {
         let mut sorted = affected;
         sorted.sort_unstable_by_key(|v| v.view_id());
 
-        let mut reserved = Vec::with_capacity(sorted.len());
         for view in &sorted {
+            view.pre_wake_functions();
+        }
+
+        let mut reserved = Vec::with_capacity(sorted.len());
+        for (idx, view) in sorted.iter().enumerate() {
+            let last_user_in_commit = !sorted[idx + 1..]
+                .iter()
+                .any(|other| view.shares_live_function(other));
+            let last_use = view.single_call_hint(deltas, last_user_in_commit);
             let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
-            let outcome = view.try_reserve_optimistic(deltas, &mut timer);
+            let allow_retry = !steps.has_udf_retried(view.view_id());
+            let retried = Arc::new(AtomicBool::new(false));
+            let outcome = view.try_reserve_optimistic(
+                deltas,
+                &mut timer,
+                last_use,
+                allow_retry,
+                Arc::clone(&retried),
+            );
+            if retried.load(Ordering::Acquire) {
+                steps.mark_udf_retried(view.view_id());
+            }
             steps.keep(view.view_id(), &timer);
             match outcome {
                 Ok(OptimisticReserveOutcome::Empty) => {}
@@ -4382,8 +4511,12 @@ impl ViewRegistry {
                     drop(reserved);
                     return Ok(None);
                 }
-                // Only the exact path gives up a view.
+                // Only the exact path gives up a view. Preserve non-OOM failures so the exact
+                // fallback evicts directly without re-running the failing UDF call.
                 Err(err) if view.is_in_memory() && evicts(&err) => {
+                    if !matches!(err, Error::MemoryLimitExceeded { .. }) {
+                        steps.record_optimistic_eviction(view.view_id(), err);
+                    }
                     drop(reserved);
                     return Ok(None);
                 }
@@ -4422,6 +4555,11 @@ impl ViewRegistry {
         }
         steps.begin_exact();
         let ordered_sync_views = self.affected_sync_views(deltas)?;
+        for view in &ordered_sync_views {
+            if !view.is_gone() {
+                view.pre_wake_functions();
+            }
+        }
         let mut lock_order: Vec<&Arc<MaterializedView>> = ordered_sync_views.iter().collect();
         lock_order.sort_unstable_by_key(|v| v.view_id());
         let _fallback_guards: Vec<MutexGuard<'_, ()>> = lock_order
@@ -4451,7 +4589,7 @@ impl ViewRegistry {
         let merge_budget = CommitMergeBudget::start();
         const MAX_FAIR_EVICTIONS_PER_VIEW: usize = 8;
 
-        for view in &ordered_sync_views {
+        for (idx, view) in ordered_sync_views.iter().enumerate() {
             // Another commit (or fair-share eviction earlier in this commit) may have evicted it.
             if view.is_gone() {
                 continue;
@@ -4481,46 +4619,78 @@ impl ViewRegistry {
                 }
                 return Err(Error::Cancelled);
             }
+            let last_user_in_commit = !ordered_sync_views[idx + 1..]
+                .iter()
+                .any(|other| !other.is_gone() && view.shares_live_function(other));
+            let last_use = view.single_call_hint(deltas, last_user_in_commit);
             // An in-memory view uses its own memory, which async workers do not have.
             let mut attempt = if view.is_in_memory() {
-                let mut fair_evictions = 0usize;
-                loop {
-                    let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
-                    let res =
-                        view.prepare_in_memory_attempt(deltas, &propagated_view_deltas, &mut timer);
-                    timer.note_in(&view.control);
-                    steps.keep(view.view_id(), &timer);
-                    match res {
-                        Ok(InMemoryPrepare::Ready(prep)) => break Ok(prep),
-                        Ok(InMemoryPrepare::GlobalPoolFull { requested, limit }) => {
-                            let evicted_other = fair_evictions < MAX_FAIR_EVICTIONS_PER_VIEW
-                                && self.evict_largest_other_user_view(
-                                    view,
-                                    requested,
-                                    limit,
-                                    &held_view_ids,
-                                    &mut prepared,
-                                    &mut touched_view_ids,
-                                    &mut propagated_view_deltas,
-                                    &mut evicted,
-                                    &mut immediate_evictions,
-                                );
-                            if evicted_other {
-                                fair_evictions += 1;
-                                continue;
-                            }
-                            let info = Arc::new(EvictionInfo::new(
-                                view.name(),
-                                EvictionReason::OutOfMemory { requested, limit },
-                            ));
-                            break Ok(PreparedView::Eviction(view.prepare_eviction(info)));
+                if let Some(err) = steps.take_optimistic_eviction(view.view_id()) {
+                    let info = Arc::new(EvictionInfo::new(view.name(), EvictionReason::of(&err)));
+                    Ok(PreparedView::Eviction(view.prepare_eviction(info)))
+                } else {
+                    let mut fair_evictions = 0usize;
+                    loop {
+                        let mut timer = steps.timer(view.view_id(), view.step_limit.as_ref());
+                        let mut allow_retry = !steps.has_udf_retried(view.view_id());
+                        let res = view.prepare_in_memory_attempt(
+                            deltas,
+                            &propagated_view_deltas,
+                            &mut timer,
+                            last_use,
+                            &mut allow_retry,
+                        );
+                        if !allow_retry {
+                            steps.mark_udf_retried(view.view_id());
                         }
-                        Err(err) => break Err(err),
+                        timer.note_in(&view.control);
+                        steps.keep(view.view_id(), &timer);
+                        match res {
+                            Ok(InMemoryPrepare::Ready(prep)) => break Ok(prep),
+                            Ok(InMemoryPrepare::GlobalPoolFull { requested, limit }) => {
+                                let evicted_other = fair_evictions < MAX_FAIR_EVICTIONS_PER_VIEW
+                                    && self.evict_largest_other_user_view(
+                                        view,
+                                        requested,
+                                        limit,
+                                        &held_view_ids,
+                                        &mut prepared,
+                                        &mut touched_view_ids,
+                                        &mut propagated_view_deltas,
+                                        &mut evicted,
+                                        &mut immediate_evictions,
+                                    );
+                                if evicted_other {
+                                    fair_evictions += 1;
+                                    continue;
+                                }
+                                let info = Arc::new(EvictionInfo::new(
+                                    view.name(),
+                                    EvictionReason::OutOfMemory { requested, limit },
+                                ));
+                                break Ok(PreparedView::Eviction(view.prepare_eviction(info)));
+                            }
+                            Err(err) => break Err(err),
+                        }
                     }
                 }
             } else {
-                view.prepare_exact(deltas, &propagated_view_deltas, &mut StepTimer::off())
-                    .map(PreparedView::Step)
+                let allow_retry = !steps.has_udf_retried(view.view_id());
+                let retried = Arc::new(AtomicBool::new(false));
+                let res = view
+                    .prepare_exact(
+                        deltas,
+                        &propagated_view_deltas,
+                        &mut StepTimer::off(),
+                        last_use,
+                        allow_retry,
+                        Some(Arc::clone(&retried)),
+                    )
+                    .map(PreparedView::Step);
+                if retried.load(Ordering::Acquire) {
+                    steps.mark_udf_retried(view.view_id());
+                }
+                res
             };
             if matches!(attempt, Err(Error::MemoryLimitExceeded { .. }))
                 && !view.is_in_memory()
@@ -4530,9 +4700,21 @@ impl ViewRegistry {
                 // Preparation is private and published nothing, so it can run again. Workers
                 // stay out until every view of this commit is prepared.
                 pause = Some(self.async_gate.pause(ASYNC_PAUSE_TIMEOUT));
+                let allow_retry = !steps.has_udf_retried(view.view_id());
+                let retried = Arc::new(AtomicBool::new(false));
                 attempt = view
-                    .prepare_exact(deltas, &propagated_view_deltas, &mut StepTimer::off())
+                    .prepare_exact(
+                        deltas,
+                        &propagated_view_deltas,
+                        &mut StepTimer::off(),
+                        last_use,
+                        allow_retry,
+                        Some(Arc::clone(&retried)),
+                    )
                     .map(PreparedView::Step);
+                if retried.load(Ordering::Acquire) {
+                    steps.mark_udf_retried(view.view_id());
+                }
             }
             let prep = match attempt {
                 Ok(prep) => prep,

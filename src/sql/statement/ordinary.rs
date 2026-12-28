@@ -519,21 +519,7 @@ impl BoundStatement {
     }
 }
 
-pub(super) fn reject_view_functions(query: &BoundQuery) -> Result<()> {
-    if query
-        .bindings
-        .as_ref()
-        .is_some_and(|b| !b.functions.is_empty())
-    {
-        return Err(Error::SqlPlan(
-            "native functions are not supported in view definitions".into(),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn reject_ordinary_sources(query: &BoundQuery) -> Result<()> {
-    reject_view_functions(query)?;
     if query.bindings.as_ref().is_some_and(|b| !b.views.is_empty()) {
         return Err(Error::ViewNotIncremental(
             "materialized views cannot reference ordinary views".into(),

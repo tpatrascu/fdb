@@ -21,7 +21,9 @@ impl Database {
             return Ok(RelationId::Table(id));
         }
         let view = self.ordinary_view_id(name);
-        let view = view.or_else(|| self.get_view(name).map(|view| view.view_id()));
+        let view = view
+            .or_else(|| self.get_view(name).map(|view| view.view_id()))
+            .or_else(|| self.blocked_view_id(name));
         view.map(RelationId::View)
             .ok_or_else(|| Error::TableNotFound(name.into()))
     }

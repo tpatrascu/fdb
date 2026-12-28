@@ -596,3 +596,127 @@ keeping the database materialized-view gate closed until N8 completes):
   `cargo test --locked --test layer_tests --test docs_tests --test local_view_sandbox_tests --test local_view_tests --test dbsp_circuit_tests --test udf_catalog_tests --test udf_rights_tests`,
   and `cargo test --locked --release --test concurrency_tests` on Linux x86-64
   with local ext4 under `/var/tmp`.
+
+## N8 — Database views, commit failures, time limits, recovery and M4
+
+N8 enabled immutable native scalar functions in database materialized views
+(durable `REFRESH SYNC`, durable `REFRESH ASYNC`, `IN MEMORY SYNC`,
+`IN MEMORY ASYNC`, `contents = none`, nested views, async inlining, and
+parameterized in-memory views) with creator-principal execution, batch-boundary
+worker fault retry, blocked-wait step-time accounting, and independent recovery
+with durable blocked-view tracking.
+
+- **N8a — Creator-principal execution, pre-wake, last-use, and single retry
+  (`src/sql/statement/catalog.rs`, `src/dbsp/view.rs`, `src/udf/mod.rs`,
+  `src/udf/pool.rs`, `src/db/views.rs`):**
+  Bound stored materialized views in `SavedCatalog::lookup_udf` using the view
+  creator's `EXECUTE` right (`WorkerKey::for_call(db, id, creator, creator)`),
+  preserving original principals across async inlining (`inline_async_view_scans`),
+  nested views, and parameterized in-memory views. Collected live `UdfCall`
+  handles and call-site counts in `MaterializedView::new` (`graph_live_udfs`) to
+  pre-wake relevant idle workers before group-commit, exact, and async steps and
+  signal `last_use` for provably single-call views. Implemented single
+  batch-boundary retry in `UdfRuntime::call` (`retry_on_worker_fault && def.immutable`)
+  for `Crash` and per-part `Timeout` before any results reach operators, sharing
+  the remaining step deadline across attempts and never retrying row errors,
+  invalid outputs, launch refusals, cancellations, or exhausted step budgets.
+  Preserved retry consumption and non-OOM optimistic failures across Tier-1 to
+  Tier-2 fallback via `CommitSteps` so in-memory views neither re-run failed
+  calls nor publish evictions unless the commit succeeds.
+- **N8b — Blocked UDF wait-time accounting (`src/dbsp/step.rs`,
+  `src/udf/mod.rs`, `src/udf/pool.rs`, `src/dbsp/view.rs`, `src/db/views.rs`):**
+  Extended `StepTimer`, `WatchShared`, and `StepWaitTracker` (`UdfWaitTracker`)
+  so active UDF waits (slot acquisition, crash-throttle backoff, worker startup,
+  and worker call response) anchor their wall deadline to `(wall_start, cpu_start)`,
+  fire `StepFlag::stop_step` **while blocked**, credit only
+  `wall_elapsed.saturating_sub(cpu_elapsed)` so host polling spins are never
+  double-counted, and leave unrelated sleeps outside UDF waits uncharged.
+  Preserved per-user limits, per-commit `set_view_step_limits` overrides,
+  fast-to-exact accounting, drop flags, and statement cancellation. Mapped
+  deadline-capped UDF timeouts with `timer.exceeded().is_some()` to `TooSlow` /
+  `UserTooSlow` (and `ViewTooSlow` in `run_gated`).
+- **N8c — Independent recovery, disabled reopen, blocked views & host drop
+  (`crates/fdb-query/src/error.rs`, `src/page/meta.rs`, `src/db/mod.rs`,
+  `src/db/view_drop.rs`, `src/db/view_recovery.rs`, `src/db/revocation.rs`,
+  `src/db/txn.rs`, `src/db/catalog.rs`, `src/db/views.rs`, `src/db/view_ttl.rs`,
+  `src/db/cdc.rs`, `src/db/view_replication.rs`, `src/rights/errors.rs`):**
+  Added `Error::ViewBlocked { view, reason }` (masked as `Error::Withheld` for
+  user sessions under UP-11 while preserving host diagnostics in
+  `last_original_error()`). Reserved one fixed status byte per stored view at
+  the end of `CatalogData` (outside `ViewCatalogEntry`, so checkpoints and CDC
+  slots never see it and recording a failure adds zero catalog bytes and cannot
+  overflow a full catalog page). In `recover_views`, ran UP-21 stale-view
+  checks before UDF availability checks (without falsely dropping dependents of
+  non-stale blocked views), handled `udf.enabled = false` from persisted
+  `function_ids` alone with zero runtime activity and no persisted block,
+  preserved typed UDF recovery errors (`UdfFailed`, `UdfUnavailable`,
+  `InvalidFunction`) before `unusable()` wrapping while keeping catalog,
+  checkpoint, schema, WAL, CDC, and I/O corruption fatal, used ID-based
+  associations (`RecoveringView.entry`), isolated failing views and their
+  descendants at their frame in `replay_through_with_isolation` and in
+  `reseed_view`, preserved `<db>/views/v_<id>` files and CDC checkpoint pins
+  without advancing output cuts or starting async workers, blocked affected
+  reads/slots/view-creation and base-table writes (`TxnState::commit_with_stats`,
+  `truncate_found`, `truncate_unwatched_table`, `DROP`/`RENAME TABLE`,
+  `DROP FUNCTION`), and extended `drop_view_if` to support dependency-ordered
+  host drops of blocked views without a registered circuit so writes resume
+  immediately once the last blocker is dropped.
+
+### Checks for M4
+
+- Added deterministic C fixtures `spin_work`, `crash_if`, `hang_if`, and
+  `bad_bool_if` in
+  [`crates/fdb-udf/fixtures/functions.c`](../crates/fdb-udf/fixtures/functions.c).
+- Unit tests:
+  - `dbsp::step::tests::udf_wait_expires_while_blocked_does_not_double_charge_polling_and_leaves_unrelated_sleep_uncharged`
+  - `page::meta::tests::blocked_view_flags_reserve_fixed_space_and_reject_damage`
+  - `rights::errors::tests::every_error_has_its_treatment` (covering `ViewBlocked`)
+  - `db::view_recovery::tests::blocked_view_persist_crash_on_both_sides_and_missing_function_and_full_catalog`
+    (8 KiB catalog page packed to `PageFull`, simulated crashes at `before_log`
+    and `after_sync`, plus direct deletion of the `fdb_functions` row for
+    missing-function recovery)
+  - `db::view_recovery::tests::creator_execute_revocation_triggers_up21_drop_on_reopen_even_after_crash`
+- Step-limit integration tests in
+  [`tests/view_step_limit_tests.rs`](../tests/view_step_limit_tests.rs) (`udf_step_limits`):
+  short `limit_step_ms` with 2 s worker part timeout (both group-commit and
+  exact paths), saturated 1-worker pool queue wait, retry sharing remaining
+  budget, two concurrent fast-path commits where only the slow one times out,
+  per-user aggregate step cap, per-commit `set_view_step_limits` override, and
+  statement cancellation during a UDF wait without eviction.
+- End-to-end M4 suite in
+  [`tests/udf_views_tests.rs`](../tests/udf_views_tests.rs):
+  - `m4_all_nu20_operators_and_view_kinds_differential` (seed `0x4D34_0001`):
+    Filter/Project, Join, ASOF Join, GroupBy/Agg/`FILTER`, `DISTINCT`, TopK,
+    Window, `WITH RECURSIVE`, durable `SYNC`/`ASYNC`, `IN MEMORY SYNC`/`ASYNC`,
+    `contents = none` (reconstructed from deltas), nested `SYNC->SYNC`,
+    `SYNC->ASYNC`, `ASYNC->ASYNC` (inlined), parameterized views, concurrent
+    3-thread commits, checkpoint restore, post-checkpoint CDC replay,
+    missing-checkpoint reseed, and ephemeral view recreation after reopen.
+  - `m4_n8a_creator_principal_and_up21_revocation`: original creator principals
+    preserved across async inlining and parameterized views, disabled reopen
+    without falsely dropping dependents, and live `REVOKE EXECUTE` UP-21 drop.
+  - `m4_n8a_retry_semantics_and_normal_failure_outcomes`: crash retry succeeding
+    on attempt 2 (`calls == 2, crashes == 1`), exact attempt counts for crash
+    (2), timeout (2), row error (1), invalid output (1), launch refusal (0),
+    optimistic fallback retry/eviction preservation (exact 2 attempts on
+    in-memory crash), rollback safety when commit fails, atomic durable `SYNC`
+    rollback, and durable `ASYNC` typed error propagation.
+  - `m4_n8c_disabled_reopen_round_trip_and_zero_activity`: `enabled -> disabled -> enabled`
+    round trip with zero runtime activity (`UdfRuntimeActivity::default()`),
+    healthy sibling, dependent chain, active CDC slots, write blocking & UP-11
+    masking, checkpoint without persisting a durable block, and clean catch-up.
+  - `m4_n8c_recovery_fault_isolation_and_host_drop`: separate fault injections
+    for unavailable launcher on replay & reseed, row failure, crash, timeout,
+    and invalid output with healthy sibling, 2-level dependent chain, active
+    slots, UP-11 masking, checkpoint+reopen persistence, dependency-ordered
+    host drop, slot drop requirement, immediate write resumption, and
+    `DROP FUNCTION`.
+  - `m4_n8c_unrelated_corruption_still_fails_open`: corrupt checkpoint manifest
+    (`ViewCheckpointCorrupt`) and corrupt catalog page (`CorruptPage`) remain
+    fatal on open.
+- Passed `cargo fmt --all -- --check`, `cargo build --locked`,
+  `cargo clippy --locked -- -D warnings`,
+  `cargo clippy --locked --all-targets -- -D warnings`, full 4-crate
+  `cargo test --locked --all-targets`, `cargo build --locked --release --bin fdb-udf-worker`,
+  and `cargo test --locked --release --test concurrency_tests` on Linux x86-64
+  with local ext4 under `/var/tmp`.

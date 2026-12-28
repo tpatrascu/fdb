@@ -1,7 +1,7 @@
 //! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -284,6 +284,101 @@ pub(crate) struct PendingDrop {
     pub(crate) entry: PendingDropEntry,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct BlockedViewInfo {
+    pub(crate) view_id: ViewId,
+    pub(crate) name: String,
+    pub(crate) reason: String,
+    pub(crate) durable: bool,
+}
+
+#[derive(Default, Debug, Clone)]
+pub(crate) struct BlockedViews {
+    pub(crate) by_id: HashMap<ViewId, BlockedViewInfo>,
+    pub(crate) by_name: HashMap<String, ViewId>,
+    pub(crate) by_table: BTreeMap<TableId, (String, String)>,
+}
+
+impl BlockedViews {
+    pub(crate) fn rebuild(
+        entries: &[ViewCatalogEntry],
+        root_reasons: &BTreeMap<ViewId, (String, bool)>,
+    ) -> Self {
+        if root_reasons.is_empty() || entries.is_empty() {
+            return Self::default();
+        }
+        let mut sorted: Vec<&ViewCatalogEntry> = entries.iter().collect();
+        sorted.sort_by_key(|e| e.view_id);
+
+        let mut by_id: HashMap<ViewId, BlockedViewInfo> = HashMap::new();
+        let mut by_name: HashMap<String, ViewId> = HashMap::new();
+        let mut transitive_tables: HashMap<ViewId, BTreeSet<TableId>> = HashMap::new();
+
+        for entry in &sorted {
+            let mut tables: BTreeSet<TableId> = entry
+                .source_table_ids
+                .iter()
+                .copied()
+                .chain(entry.table_bindings.iter().map(|b| b.table_id))
+                .collect();
+            for dep in &entry.source_view_ids {
+                if let Some(dep_tables) = transitive_tables.get(dep) {
+                    tables.extend(dep_tables.iter().copied());
+                }
+            }
+            transitive_tables.insert(entry.view_id, tables);
+
+            let info = if let Some((reason, durable)) = root_reasons.get(&entry.view_id) {
+                Some(BlockedViewInfo {
+                    view_id: entry.view_id,
+                    name: entry.name.clone(),
+                    reason: reason.clone(),
+                    durable: *durable,
+                })
+            } else {
+                entry
+                    .source_view_ids
+                    .iter()
+                    .find_map(|dep| by_id.get(dep))
+                    .map(|parent| BlockedViewInfo {
+                        view_id: entry.view_id,
+                        name: entry.name.clone(),
+                        reason: format!(
+                            "depends on blocked view '{}': {}",
+                            parent.name, parent.reason
+                        ),
+                        durable: parent.durable,
+                    })
+            };
+
+            if let Some(info) = info {
+                by_name.insert(info.name.clone(), info.view_id);
+                by_id.insert(info.view_id, info);
+            }
+        }
+
+        let mut by_table: BTreeMap<TableId, (String, String)> = BTreeMap::new();
+        for entry in &sorted {
+            let Some(info) = by_id.get(&entry.view_id) else {
+                continue;
+            };
+            if let Some(tables) = transitive_tables.get(&entry.view_id) {
+                for &tid in tables {
+                    by_table
+                        .entry(tid)
+                        .or_insert_with(|| (info.name.clone(), info.reason.clone()));
+                }
+            }
+        }
+
+        Self {
+            by_id,
+            by_name,
+            by_table,
+        }
+    }
+}
+
 struct CatalogState {
     next_table_id: u32,
     next_index_id: u32,
@@ -316,6 +411,12 @@ struct CatalogState {
     pending_drops: Vec<PendingDrop>,
     /// Persisted internal CDC configuration stored inside `CatalogData` (Page 1).
     cdc_config: CdcConfig,
+    /// Durable blocked-view flags persisted in `CatalogData::blocked_views` (NU-27).
+    blocked_views: BTreeSet<ViewId>,
+    /// Active blocked root views for this open (`view_id -> (reason, durable)`).
+    blocked_reasons: BTreeMap<ViewId, (String, bool)>,
+    /// Derived runtime view/table block index covering roots, dependents, and affected tables.
+    blocked_runtime: BlockedViews,
 }
 
 impl CatalogState {
@@ -954,6 +1055,9 @@ impl Database {
             next_subscription_id: catalog_data.next_subscription_id.max(1),
             pending_drops,
             cdc_config: catalog_data.cdc_config,
+            blocked_views: catalog_data.blocked_views,
+            blocked_reasons: BTreeMap::new(),
+            blocked_runtime: BlockedViews::default(),
         }));
         let catalog_persist_lock = Arc::new(Mutex::new(()));
         let published_frontier = Arc::new(Mutex::new(committed_head));

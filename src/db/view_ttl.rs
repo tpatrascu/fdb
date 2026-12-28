@@ -250,6 +250,9 @@ impl Database {
     /// Look up view `name` for a user operation, which keeps it from expiring until the
     /// returned guard drops.
     pub(crate) fn use_view(&self, name: &str) -> Result<(Arc<MaterializedView>, ViewUse)> {
+        if let Some(err) = self.blocked_view_error(name) {
+            return Err(err);
+        }
         self.try_use_view(name).ok_or_else(|| view_not_found(name))
     }
 
