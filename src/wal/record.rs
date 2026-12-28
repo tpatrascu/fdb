@@ -128,9 +128,10 @@ pub enum WalRecord {
         /// Ascending and unique.
         retired: Vec<PageId>,
     },
-    /// Pages that were free at the last checkpoint and still are. Recovery is about to link them
-    /// anew, and a crash can tear them.
+    /// A batch of abandoned leaves or free pages relinked during recovery.
     FreePages {
+        /// Zero when the pages were already free.
+        table_id: TableId,
         /// Ascending and unique.
         pages: Vec<PageId>,
     },
@@ -382,7 +383,10 @@ impl WalRecord {
                 }
                 encode_drop_page_list(retired, out);
             }
-            WalRecord::FreePages { pages } => encode_drop_page_list(pages, out),
+            WalRecord::FreePages { table_id, pages } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                encode_drop_page_list(pages, out)
+            }
             WalRecord::UpdateColumns {
                 table_id,
                 page_id,
@@ -648,6 +652,7 @@ impl WalRecord {
                 })
             }
             WalRecordType::FreePages => Ok(WalRecord::FreePages {
+                table_id: TableId(read_u32(&mut input).map_err(map_err)?),
                 pages: decode_drop_page_list(input, offset)?,
             }),
             WalRecordType::UpdateColumns => {
@@ -1377,6 +1382,7 @@ mod tests {
                 retired: vec![PageId(12), PageId(13)],
             },
             WalRecord::FreePages {
+                table_id: TableId(42),
                 pages: vec![PageId(3), PageId(9)],
             },
             WalRecord::DropIndex {

@@ -631,11 +631,10 @@ pub fn recover(
                 }
                 pages
             }
-            WalRecord::FreePages { pages } => {
+            WalRecord::FreePages { table_id, pages } => {
                 if frame.lsn > meta.lsn {
                     for &page_id in pages {
-                        // They belong to no table.
-                        retired_pages.insert(page_id, (TableId(0), frame.lsn));
+                        retired_pages.insert(page_id, (*table_id, frame.lsn));
                         max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
                     }
                 }
@@ -741,8 +740,20 @@ pub fn recover(
         }
     }
     if !index_root_changes.is_empty() {
-        for entry in &mut catalog.indexes {
-            let owner = (entry.def.table_id, entry.def.index_id);
+        let live = catalog
+            .indexes
+            .iter_mut()
+            .map(|e| ((e.def.table_id, e.def.index_id), &mut e.root_page_id));
+        let pending = catalog
+            .pending_drops
+            .iter_mut()
+            .filter_map(|entry| match entry.kind {
+                crate::page::meta::PendingDropKind::Index { table_id, index_id } => {
+                    Some(((table_id, index_id), &mut entry.root_page_id))
+                }
+                _ => None,
+            });
+        for (owner, root_page_id) in live.chain(pending) {
             let Some((root, lsn)) = index_root_changes.remove(&owner) else {
                 continue;
             };
@@ -756,7 +767,7 @@ pub fn recover(
             if page_owner != Some(owner) {
                 continue;
             }
-            entry.root_page_id = root;
+            *root_page_id = root;
             catalog.lsn = catalog.lsn.max(lsn);
             catalog_updated = true;
         }
@@ -1182,7 +1193,13 @@ fn recover_free_list(
             .collect();
         let mut relinked = None;
         if !pages.is_empty() {
-            relinked = Some(wal.append(TxnId::NONE, WalRecord::FreePages { pages })?);
+            relinked = Some(wal.append(
+                TxnId::NONE,
+                WalRecord::FreePages {
+                    table_id: TableId(0),
+                    pages,
+                },
+            )?);
         }
         wal.flush_sync()?;
         let mut image = PageBuf::new(disk.page_size());

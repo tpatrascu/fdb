@@ -461,11 +461,12 @@ impl Database {
             let (table_id, pages) = match &entry.kind {
                 PendingDropKind::Index { table_id, index_id } => (
                     *table_id,
-                    collect_index_pages_from_root(
+                    crate::index::index_pages(
                         &self.bp,
                         *table_id,
                         *index_id,
                         entry.root_page_id,
+                        true,
                     )?,
                 ),
                 PendingDropKind::Table {

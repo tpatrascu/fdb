@@ -33,3 +33,14 @@ of changes and drops its result when a synchronous refill overtakes it.
 The model and nullable float test passed. A concurrent insert and checkpoint during the
 detached scan, an aborted commit, creation replay and recovery replay passed. The native
 function test selected by the broad filter passed after building fdb-udf-worker.
+
+## P3. Checkpoints during index builds
+
+P2 is `24d26c0`. Catalog images now include unpublished roots. The work queue can be
+empty while the active cleaner still owns the tree. Leaves can be reused after each
+synced batch. Only pending index reclamation tolerates leaves with another owner.
+A logged split that could not be installed still prevents rotation.
+
+All 17 existing build tests, 43 recovery and nine torn-page tests passed. Additional
+checks passed for an incomplete split during a build and after cancellation, and for
+reopening before and after checkpoints with reused leaves. The file magic changed.

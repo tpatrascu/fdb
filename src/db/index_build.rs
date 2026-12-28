@@ -2,7 +2,7 @@
 //!
 //! 1. **Register.** Under `checkpoint_gate`, the index joins [`CatalogState::building`]. From then
 //!    on, writers add the entries of the rows that they write. Nobody else knows the index: neither
-//!    queries, nor `SHOW INDEXES`, nor the stored catalog.
+//!    queries, nor `SHOW INDEXES`, nor the planner. The stored catalog lists its root as a pending drop.
 //! 2. **Fill.** Add an entry for every row version that a snapshot can see. Entries have no version,
 //!    and adding one twice does nothing, so it does not matter who comes first. An entry may
 //!    belong to a version that was removed after it was read. Readers check every row that an index
@@ -20,8 +20,7 @@
 //! through all of them. If a transaction has written before the third step, has not ended, and
 //! decides whether two rows have the same key, the build waits for it.
 //!
-//! **The log keeps all records of an unfinished index,** see
-//! [`CatalogState::unfinished_index_builds`]: they are how recovery finds its pages.
+//! Recovery can reclaim an interrupted build from the catalog and the latest splits.
 
 use super::index_entries::IndexEntries;
 use super::*;
@@ -71,13 +70,11 @@ pub(super) enum BuildStep {
 #[cfg(test)]
 pub(super) type BuildHook = Arc<dyn Fn(BuildStep) + Send + Sync>;
 
-/// An index that no writer knows anymore, and whose pages were not all given back yet. As long as
-/// there is one, [`CatalogState::unfinished_index_builds`] counts it, so after a crash or a reopen,
-/// recovery frees the pages.
+/// The work queue may be empty while this build is being cleaned. Its root
+/// stays in the catalog until the final DropIndex is logged.
 pub(super) struct AbandonedBuild {
     index: Arc<IndexHandle>,
-    /// What is left, once the pages were looked up, and the end of the log at that time.
-    pages: Option<(Vec<PageId>, Lsn)>,
+    pages: Option<(Vec<PageId>, Vec<PageId>)>,
 }
 
 /// An index that is being built. Dropping it before [`Self::publish`] gives back all pages. If the
@@ -176,31 +173,74 @@ impl Database {
         }
     }
 
-    /// Give back the pages of an index, or go on with that. After any error but
-    /// [`Error::Cancelled`], some may be free and others not. Then checkpoints keep the log until the
-    /// database is opened again, and recovery frees them.
+    /// Leaves first. A completed batch can be reused before the next checkpoint.
+    /// On an I/O failure leave the catalog entry for recovery.
     fn free_abandoned(&self, build: &mut AbandonedBuild) -> Result<()> {
-        let (pages, lsn) = match &mut build.pages {
-            Some(pages) => pages,
-            None => {
-                let pages = collect_index_pages(&self.bp, &build.index)?;
-                // Nothing changes these pages anymore, so this is after all their records.
-                build.pages.insert((pages, self.wal.current_lsn()))
-            }
+        let index = &build.index;
+        let (table_id, index_id, root) = (index.table_id(), index.index_id(), index.root_page());
+        index.ensure_structure_ready()?;
+        let (upper, leaves) = match &mut build.pages {
+            Some(p) => p,
+            None => build.pages.insert(crate::index::build_pages(
+                &self.bp, table_id, index_id, root, false,
+            )?),
         };
+        let _reserve = may_use_reserve();
         self.sync_backlog()?;
-        while !pages.is_empty() {
+        while !leaves.is_empty() {
             stop::check()?;
-            let left = pages.len().saturating_sub(FREE_BATCH);
+            let left = leaves.len().saturating_sub(FREE_BATCH);
             {
-                let _checkpoint = self.checkpoint_gate.read().unwrap();
-                self.bp.free_pages(&pages[left..], *lsn)?;
+                let _gate = self.checkpoint_gate.read().unwrap();
+                let batch = &leaves[left..];
+                let _room = self.bp.admit(0, 0, page_list_bytes(batch))?;
+                let _shield = stop::shield();
+                let lsn = self.wal.append(
+                    TxnId::NONE,
+                    WalRecord::FreePages {
+                        table_id,
+                        pages: batch.to_vec(),
+                    },
+                )?;
+                // Do the sync before locking the pool so unrelated reads continue.
+                self.wal.sync_up_to(lsn)?;
+                self.bp.free_pages(batch, lsn)?;
             }
-            pages.truncate(left);
+            leaves.truncate(left);
             #[cfg(test)]
             self.index_build_step(BuildStep::BatchFreed);
         }
-        self.catalog.write().unwrap().unfinished_index_builds -= 1;
+        stop::check()?;
+        let _gate = self.checkpoint_gate.write().unwrap();
+        let _persist = self.catalog_persist_lock.lock().unwrap();
+        if let Some(id) = self.catalog.read().unwrap().incomplete_drop {
+            return Err(Error::RecoveryRequired(RecoveryCause::Table(id)));
+        }
+        let image = self.view_dropper.writer.page(&CatalogChange {
+            removed_pending_root: Some(root),
+            ..Default::default()
+        })?;
+        let _room = self.bp.admit(0, 1, page_list_bytes(upper))?;
+        let _shield = stop::shield();
+        self.wal.make_room()?;
+        let lsn = self.wal.append_buffered(
+            TxnId::NONE,
+            WalRecord::DropIndex {
+                table_id,
+                index_id,
+                pages: upper.clone(),
+                catalog_image: image.to_vec(),
+            },
+        )?;
+        {
+            let mut catalog = self.catalog.write().unwrap();
+            catalog.incomplete_drop = Some(table_id);
+            catalog.abandoned.remove(&index_id);
+        }
+        self.wal.sync_up_to(lsn)?;
+        self.bp.free_pages(upper, lsn)?;
+        self.view_dropper.writer.install_page(image, lsn)?;
+        self.catalog.write().unwrap().incomplete_drop = None;
         Ok(())
     }
 
@@ -283,7 +323,6 @@ impl<'a> IndexBuild<'a> {
             let index = Arc::new(IndexHandle::unfilled(def, root));
             let mut catalog = db.catalog.write().unwrap();
             catalog.building.insert(index_id, Arc::clone(&index));
-            catalog.unfinished_index_builds += 1;
             Self {
                 db,
                 end: RowId(table.next_row_id.load(AtomicOrdering::Acquire)),
@@ -516,7 +555,6 @@ impl<'a> IndexBuild<'a> {
         {
             let mut catalog = db.catalog.write().unwrap();
             let index = catalog.building.remove(&index_id).expect("registered");
-            catalog.unfinished_index_builds -= 1;
             (catalog.index_ids_by_name).insert(index.def.name.clone(), index_id);
             let ids = catalog.table_indexes.entry(index.table_id()).or_default();
             ids.push(index_id);
@@ -550,6 +588,9 @@ impl Drop for IndexBuild<'_> {
             let _checkpoint = db.checkpoint_gate.write().unwrap();
             let mut catalog = db.catalog.write().unwrap();
             catalog.building.remove(&self.index.index_id());
+            catalog
+                .abandoned
+                .insert(self.index.index_id(), self.index.clone());
         }
         #[cfg(test)]
         db.index_build_step(BuildStep::Unregistered);

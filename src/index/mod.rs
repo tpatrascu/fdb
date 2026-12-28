@@ -37,6 +37,11 @@ pub struct IndexHandle {
 }
 
 impl IndexHandle {
+    #[cfg(test)]
+    pub(crate) fn fail_split_for_test(&self) {
+        self.structure_failed.store(true, Ordering::Release);
+    }
+
     pub fn new(def: IndexDef, root_page_id: PageId) -> Self {
         Self {
             def,
@@ -1064,10 +1069,35 @@ pub(crate) fn collect_index_pages_from_root(
     index_id: IndexId,
     root_page_id: PageId,
 ) -> Result<Vec<PageId>> {
-    let mut stack = vec![root_page_id];
+    index_pages(bp, table_id, index_id, root_page_id, false)
+}
+
+pub(crate) fn index_pages(
+    bp: &BufferPool,
+    table_id: TableId,
+    index_id: IndexId,
+    root: PageId,
+    partial: bool,
+) -> Result<Vec<PageId>> {
+    let (mut pages, leaves) = build_pages(bp, table_id, index_id, root, partial)?;
+    pages.extend(leaves);
+    pages.sort_unstable();
+    Ok(pages)
+}
+
+/// The root and internal pages must remain reachable until the final drop.
+pub(crate) fn build_pages(
+    bp: &BufferPool,
+    table_id: TableId,
+    index_id: IndexId,
+    root_page_id: PageId,
+    partial: bool,
+) -> Result<(Vec<PageId>, Vec<PageId>)> {
+    let mut stack = vec![(root_page_id, false)];
+    let (mut upper, mut leaves) = (Vec::new(), Vec::new());
     let mut pages = HashSet::new();
 
-    while let Some(pid) = stack.pop() {
+    while let Some((pid, leaf)) = stack.pop() {
         stop::check()?;
         if pid.0 < 2 || !pages.insert(pid) {
             return Err(Error::CorruptPage {
@@ -1077,6 +1107,16 @@ pub(crate) fn collect_index_pages_from_root(
         }
         let guard = bp.fetch_read(pid)?;
         let hdr = PageHeader::read_from(&guard, Some(pid))?;
+        // Only a level-one parent can refer to an already reclaimed page.
+        // Never skip the root, internal pages or malformed pages of this owner.
+        if partial
+            && leaf
+            && (hdr.table_id != table_id
+                || hdr.page_type != PageType::IndexLeaf
+                || IndexLeafRef::new(&guard)?.index_id() != index_id)
+        {
+            continue;
+        }
         if hdr.table_id != table_id {
             return Err(Error::CorruptPage {
                 page_id: pid,
@@ -1092,12 +1132,19 @@ pub(crate) fn collect_index_pages_from_root(
                         reason: "secondary index internal page has mismatched index_id".into(),
                     });
                 }
-                stack.push(internal.leftmost_child());
+                upper.push(pid);
+                let child_leaf = internal.level() == 1;
+                stack.push((internal.leftmost_child(), child_leaf));
                 for i in 0..internal.entry_count() {
-                    stack.push(internal.child_at(i));
+                    stack.push((internal.child_at(i), child_leaf));
                 }
             }
             PageType::IndexLeaf => {
+                if pid == root_page_id {
+                    upper.push(pid)
+                } else {
+                    leaves.push(pid)
+                }
                 let leaf = IndexLeafRef::new(&guard)?;
                 if leaf.index_id() != index_id {
                     return Err(Error::CorruptPage {
@@ -1115,7 +1162,7 @@ pub(crate) fn collect_index_pages_from_root(
         }
     }
 
-    let mut out: Vec<PageId> = pages.into_iter().collect();
-    out.sort_unstable();
-    Ok(out)
+    upper.sort_unstable();
+    leaves.sort_unstable();
+    Ok((upper, leaves))
 }

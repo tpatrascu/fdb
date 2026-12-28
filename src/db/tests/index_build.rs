@@ -96,7 +96,7 @@ fn no_trace(db: &Database, name: &str) {
     assert_eq!(check_pages(db).1, 0);
     let catalog = db.catalog.read().unwrap();
     assert!(catalog.building.is_empty());
-    assert_eq!(catalog.unfinished_index_builds, 0);
+    assert!(catalog.abandoned.is_empty());
     assert!(!catalog.index_ids_by_name.contains_key(name));
 }
 
@@ -431,7 +431,7 @@ fn a_crash_at_any_moment_of_a_build_leaves_a_whole_index_or_none_and_loses_no_pa
         BatchFilled => {
             batches += 1;
             if batches == 3 {
-                db.checkpoint().unwrap();
+                assert!(db.checkpoint_with_outcome().unwrap().wal_truncated);
                 commit(&mut rows, 1_000);
             }
         }
@@ -981,6 +981,23 @@ fn a_large_build_that_was_cancelled_gives_back_its_pages_later() {
         let mut freed = 0;
         let mut step = |step| {
             freed += usize::from(step == BatchFreed);
+            if step == BatchFreed && at == BatchFreed && sql_text.starts_with("CREATE") {
+                recovers();
+                // The cleaner owns the work item, so this checkpoint cannot finish the drop.
+                assert!(db.checkpoint_with_outcome().unwrap().wal_truncated);
+                let other = db
+                    .create_table(
+                        "reused",
+                        vec![
+                            ColumnDef::new("k", DataType::Int64, false),
+                            ColumnDef::new("v", DataType::VarChar, false),
+                        ],
+                    )
+                    .unwrap();
+                fx.insert(other, &mut Rows::new(), 20, 500);
+                assert!(db.checkpoint_with_outcome().unwrap().wal_truncated);
+                recovers();
+            }
             if step == at {
                 token.cancel();
             }
@@ -997,7 +1014,7 @@ fn a_large_build_that_was_cancelled_gives_back_its_pages_later() {
         let catalog = db.catalog.read().unwrap();
         assert!(catalog.building.is_empty());
         let builds = db.abandoned_index_builds.lock().unwrap().len();
-        assert_eq!(catalog.unfinished_index_builds, builds);
+        assert_eq!(catalog.abandoned.len(), builds);
         builds
     };
 
@@ -1026,5 +1043,38 @@ fn a_large_build_that_was_cancelled_gives_back_its_pages_later() {
     let index = db.create_index("new", t, vec![1], false).unwrap();
     check_entries(db, t, index);
     drop(sql);
+    fx.close();
+}
+
+#[test]
+fn a_logged_but_uninstalled_split_keeps_the_log_even_after_cancellation() {
+    let fx = Fixture::new("index_split_failure");
+    let (db, t) = (&fx.db, fx.table("t"));
+    let token = CancelToken::new();
+    let mut step = |at| {
+        if at == Registered {
+            let index = db
+                .catalog
+                .read()
+                .unwrap()
+                .building
+                .values()
+                .next()
+                .unwrap()
+                .clone();
+            index.fail_split_for_test();
+            assert!(!db.checkpoint_with_outcome().unwrap().wal_truncated);
+            token.cancel();
+        }
+    };
+    {
+        let _hook = hook(db, &mut step);
+        assert!(
+            db.create_index_with_cancel("failed", t, vec![1], false, &token)
+                .is_err()
+        );
+    }
+    assert_eq!(db.catalog.read().unwrap().abandoned.len(), 1);
+    assert!(!db.checkpoint_with_outcome().unwrap().wal_truncated);
     fx.close();
 }

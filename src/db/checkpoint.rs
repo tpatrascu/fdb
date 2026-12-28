@@ -70,7 +70,7 @@ pub struct CheckpointOutcome {
     /// LSN of the durable `WalRecord::Checkpoint` record.
     pub lsn: Lsn,
     /// `true` if `wal.log` was reset/truncated to start at this checkpoint; `false` if active
-    /// transactions, an in-progress index build, or retryable CDC degradation kept the old log.
+    /// transactions, an incomplete split, or retryable CDC degradation kept the old log.
     pub wal_truncated: bool,
 }
 
@@ -520,7 +520,7 @@ impl Database {
         // Read-only snapshots read PAX pages and do not require old WAL records: `Outcomes::settle`
         // and `WalRecord::Checkpoint` already preserve their MVCC visibility across a WAL reset.
         // Only active write transactions (and in-flight commits), retryable CDC degradation, and
-        // unfinished index builds require keeping the old WAL.
+        // logged splits whose pages were not installed require keeping the old WAL.
         let has_active_writers = self.txn_mgr.has_active_writers();
         // A *retryable* CDC degradation means part of the WAL logical tail was not projected
         // into `<db_dir>/cdc/` and is still recoverable only from `wal.log`. Truncating the WAL
@@ -530,9 +530,13 @@ impl Database {
         // `CdcStats::degraded` / `CdcStats::degraded_retryable`. A permanent (non-retryable)
         // degradation is an already-acknowledged gap, so it must not block truncation.
         let cdc_retryably_degraded = self.cdc.requires_wal_repair();
-        // Only the log knows which pages an index has that is still being built.
-        let builds_index = self.catalog.read().unwrap().unfinished_index_builds > 0;
-        has_active_writers || cdc_retryably_degraded || builds_index
+        let catalog = self.catalog.read().unwrap();
+        let incomplete_split = catalog
+            .building
+            .values()
+            .chain(catalog.abandoned.values())
+            .any(|index| index.ensure_structure_ready().is_err());
+        has_active_writers || cdc_retryably_degraded || incomplete_split
     }
 
     /// Do most of the work of a checkpoint while commits go on: write the log, the CDC log and

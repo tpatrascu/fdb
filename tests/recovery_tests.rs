@@ -854,7 +854,7 @@ fn interrupted_free_list_relink_replays_from_wal() {
     assert!(torn_tail.is_none());
     assert!(frames.iter().any(|frame| matches!(
         &frame.record,
-        fdb::wal::record::WalRecord::FreePages { pages } if pages.contains(&fdb::PageId(3))
+        fdb::wal::record::WalRecord::FreePages { pages,.. } if pages.contains(&fdb::PageId(3))
     )));
     for name in ["reused_first", "reused_second"] {
         recovered.create_table(name, schema.clone()).unwrap();
@@ -1447,7 +1447,7 @@ fn checkpointed_fixture(name: &str, cfg: &DbConfig) -> (std::path::PathBuf, Vec<
 /// than truncating a log it cannot parse.
 #[test]
 fn a_legacy_file_magic_fails_closed_and_leaves_the_wal_byte_identical() {
-    for legacy in [b"PAXDB001", b"PAXDB002"] {
+    for legacy in [b"PAXDB001", b"PAXDB002", b"PAXDB003"] {
         legacy_file_magic_fails_closed(legacy);
     }
 }

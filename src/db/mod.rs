@@ -390,9 +390,8 @@ struct CatalogState {
     /// Indexes that `CREATE INDEX` has not finished. Writers maintain them, but nobody else knows
     /// them. Changes only while `checkpoint_gate` is held for writing. See [`index_build`].
     building: BTreeMap<IndexId, Arc<IndexHandle>>,
-    /// How many indexes have pages that neither the stored catalog nor the free list has. They
-    /// include those in `building`. Only the log knows these pages, so a checkpoint must keep it.
-    unfinished_index_builds: usize,
+    /// Stays visible to catalog writers even while a cleaner owns the work item.
+    abandoned: BTreeMap<IndexId, Arc<IndexHandle>>,
     tables_by_id: HashMap<TableId, Arc<TableHandle>>,
     table_ids_by_name: HashMap<String, TableId>,
     indexes_by_id: HashMap<IndexId, Arc<IndexHandle>>,
@@ -1043,7 +1042,7 @@ impl Database {
             next_view_id: max_vid.max(1),
             incomplete_drop: None,
             building: BTreeMap::new(),
-            unfinished_index_builds: 0,
+            abandoned: BTreeMap::new(),
             tables_by_id,
             table_ids_by_name,
             indexes_by_id,

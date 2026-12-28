@@ -137,6 +137,27 @@ impl CatalogWriter {
                 .map(|p| p.entry.clone())
                 .collect();
             pending_drops.extend(change.added_pending_drops.iter().cloned());
+            // Only the stored page treats these builds as drops. The live
+            // reclaimer must never follow a tree still maintained by writers.
+            for index in cat.building.values().chain(cat.abandoned.values()) {
+                let index_id = index.index_id();
+                let root_page_id = index.root_page();
+                if change
+                    .extra_indexes
+                    .iter()
+                    .any(|i| i.index_id() == index_id)
+                    || Some(root_page_id) == change.removed_pending_root
+                {
+                    continue;
+                }
+                pending_drops.push(PendingDropEntry {
+                    root_page_id,
+                    kind: PendingDropKind::Index {
+                        table_id: index.table_id(),
+                        index_id,
+                    },
+                });
+            }
             let mut blocked_views = change
                 .blocked_views
                 .cloned()
