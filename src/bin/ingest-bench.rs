@@ -4,7 +4,7 @@
 //!
 //! Name any of `apply`, `streams`, `catchup` and `live` as arguments to run only those parts.
 //! `commits=<n>` changes the number of source commits to catch up with, 100,000 by default, and
-//! `pages=<n>` the size of the buffer pools, 4096 pages by default. All parts take about two minutes. Uses up to about 1.1 GiB in a directory of its own under `$TMPDIR`, which
+//! `pages=<n>` the size of the buffer pools, 4096 pages by default. Uses up to about 8 GiB in a directory of its own under `$TMPDIR`, which
 //! has to be on a local disk.
 
 use std::path::Path;
@@ -32,8 +32,8 @@ const STRIDE: i64 = 618_033;
 /// How long each case of `streams` and `live` writes, and how often.
 const RUN: Duration = Duration::from_secs(1);
 const ROUNDS: usize = 3;
-/// What `apply` needs, about 1.1 GiB of files.
-const DISK: u64 = 1200 << 20;
+/// What `apply` needs, about 8 GiB of files.
+const DISK: u64 = 8192_u64 << 20;
 /// What `catchup` needs on the source and the copy together for every commit it catches up with.
 const DISK_PER_COMMIT: u64 = 3 << 10;
 const RAM: u64 = 1 << 30;
@@ -215,18 +215,24 @@ fn delta(target: &IngestTarget, rows: Vec<(Vec<Value>, i64)>) -> Result<IngestDe
 /// The cost of finding rows by their contents. Each round updates, deletes and inserts other rows.
 fn apply(dir: &Path) -> Result<()> {
     println!("\n## Deltas applied to {ROWS} rows, `sync_on_commit` on, median times\n");
-    println!("| rows found through | operation | rows | rounds | apply ms | commit ms |");
-    println!("|{}", " --- |".repeat(6));
+    println!(
+        "| rows found through | early writeback | operation | rows | rounds | apply ms | commit ms |"
+    );
+    println!("|{}", " --- |".repeat(7));
     let mut disk = 0;
     for access in [Access::PrimaryKey, Access::Index, Access::None] {
         let db = open(dir, "apply", true)?;
         load(&db, access, ROWS)?;
         let target = db.ingest_target("t")?;
         let mut next = 0;
-        for (batch, rounds) in [(1, 21), (10_000, 7)] {
+        let rounds = 24;
+        for batch in [1, 10_000] {
             // For each operation, the times of the call and of its commit.
-            let mut times: [[Vec<Duration>; 2]; 3] = Default::default();
-            for _ in 0..rounds {
+            let mut variants: [[[Vec<Duration>; 2]; 3]; 2] = Default::default();
+            for round in 0..2 * rounds {
+                let variant = round % 2;
+                db.bench_early_writeback(variant == 1);
+                let times = &mut variants[variant];
                 let ids: Vec<i64> = (next..next + batch).map(|i| i * STRIDE % ROWS).collect();
                 next += batch;
                 let update = |id| [(row(id, 0), -1), (row(id, 1), 1)];
@@ -235,7 +241,7 @@ fn apply(dir: &Path) -> Result<()> {
                     ids.iter().map(|&id| (row(id, 1), -1)).collect(),
                     ids.iter().map(|&id| (row(id, 0), 1)).collect(),
                 ];
-                for (rows, times) in steps.into_iter().zip(&mut times) {
+                for (rows, times) in steps.into_iter().zip(times) {
                     let delta = [delta(&target, rows)?];
                     let mut txn = db.begin_owned_txn();
                     let start = Instant::now();
@@ -249,15 +255,16 @@ fn apply(dir: &Path) -> Result<()> {
                     times[1].push(start.elapsed());
                 }
             }
-            for (operation, [apply, commit]) in
-                ["update", "delete", "insert"].iter().zip(&mut times)
-            {
-                println!(
-                    "| {} | {operation} | {batch} | {rounds} | {:.3} | {:.1} |",
-                    access.name(),
-                    ms(median(apply)),
-                    ms(median(commit)),
-                );
+            for (enabled, times) in [false, true].into_iter().zip(&mut variants) {
+                for (operation, [apply, commit]) in ["update", "delete", "insert"].iter().zip(times)
+                {
+                    println!(
+                        "| {} | {enabled} | {operation} | {batch} | {rounds} | {:.3} | {:.1} |",
+                        access.name(),
+                        ms(median(apply)),
+                        ms(median(commit)),
+                    );
+                }
             }
         }
         disk = disk.max(disk_bytes(dir));

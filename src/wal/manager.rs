@@ -88,7 +88,9 @@ pub struct WalStats {
     pub max_waiters_per_sync: u64,
 }
 
+type RecordSizes = std::collections::BTreeMap<&'static str, (u64, u64)>;
 struct AppendState {
+    sizes: Option<RecordSizes>,
     next_lsn: u64,
     pending: Vec<u8>,
     pending_commits: u64,
@@ -235,6 +237,14 @@ impl Drop for LeaderGuard<'_> {
 }
 
 impl WalManager {
+    pub(crate) fn measure_records(&self, enable: bool) -> RecordSizes {
+        std::mem::replace(
+            &mut self.append_buf.lock().unwrap().sizes,
+            enable.then(RecordSizes::new),
+        )
+        .unwrap_or_default()
+    }
+
     pub fn open_or_create(path: impl AsRef<Path>, sync_on_flush: bool) -> Result<Self> {
         Self::open_or_create_with_config(path, sync_on_flush, GroupCommitConfig::default())
     }
@@ -271,6 +281,7 @@ impl WalManager {
                 next_lsn: 1,
                 pending: Vec::with_capacity(64 * 1024),
                 pending_commits: 0,
+                sizes: None,
                 spare: Vec::with_capacity(64 * 1024),
             }),
             buffer_full: AtomicBool::new(false),
@@ -472,11 +483,18 @@ impl WalManager {
         for record in records {
             let lsn = Lsn(app.next_lsn);
             app.next_lsn += 1;
+            let start = app.pending.len();
             if let Err(err) = encode_wal_frame(lsn, txn_id, record, &mut app.pending) {
                 app.next_lsn = entry_next_lsn;
                 app.pending.truncate(entry_pending_len);
                 app.pending_commits = entry_pending_commits;
                 return Err(err);
+            }
+            let bytes = app.pending.len() - start;
+            if let Some(sizes) = &mut app.sizes {
+                let (count, total) = sizes.entry(record.type_name()).or_default();
+                *count += 1;
+                *total += bytes as u64;
             }
             if matches!(record, WalRecord::TxnCommit { .. }) {
                 app.pending_commits += 1;

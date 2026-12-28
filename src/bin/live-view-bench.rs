@@ -82,9 +82,11 @@ struct Args {
     secs: u32,
     pages: Option<u32>,
     rounds: u32,
+    log: Option<u32>,
 }
 
 fn arguments() -> Args {
+    let mut log = None;
     let mut parts = Vec::new();
     let (mut rows, mut secs, mut pages, mut rounds) = (None, 20, None, 1);
     for arg in std::env::args().skip(1) {
@@ -100,13 +102,17 @@ fn arguments() -> Args {
                 pages = number(n).filter(|&n| n <= 4096);
                 pages.is_some()
             }
+            Some(("log", n)) => {
+                log = number(n);
+                log.is_some()
+            }
             Some(("rounds", n)) => number(n).map(|n| rounds = n).is_some(),
             _ => PARTS.contains(&arg.as_str()),
         };
         if !known {
             eprintln!(
                 "usage: live-view-bench [{}] [rows=N] [secs=N] [pages=N, at most 4096] \
-                 [rounds=N]",
+                 [rounds=N] [log=MiB]",
                 PARTS.join("] [")
             );
             std::process::exit(2);
@@ -121,6 +127,7 @@ fn arguments() -> Args {
         secs,
         pages,
         rounds,
+        log,
     }
 }
 
@@ -131,6 +138,7 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
         secs,
         pages,
         rounds,
+        log,
     } = args;
     let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
     if wanted("views") {
@@ -141,6 +149,7 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
     }
     if wanted("limit") {
         limit(dir)?;
+        large_limit(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
     }
     if wanted("merge") {
         merge(dir)?;
@@ -164,7 +173,13 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
         open(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
     }
     if wanted("index") {
-        index(dir, rows.unwrap_or(1_000_000) as usize, *pages, *rounds)?;
+        index(
+            dir,
+            rows.unwrap_or(1_000_000) as usize,
+            *pages,
+            *rounds,
+            *log,
+        )?;
     }
     if wanted("cancel") {
         cancel(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
@@ -426,6 +441,90 @@ fn limit(dir: &Path) -> Result<()> {
             .commits(1000, |i| i * STRIDE % limit)?
             .print(&format!("LIMIT {limit}, change inside"));
     }
+    Ok(())
+}
+
+fn large_limit(dir: &Path, rows: usize, pages: Option<u32>) -> Result<()> {
+    let mut cfg = config();
+    cfg.exec.in_memory_view_default_limit_bytes = 64 << 20;
+    if let Some(n) = pages {
+        cfg.buffer_pool_pages = n as usize;
+    }
+    let mut tasks = Tasks::new(dir, rows, cfg)?;
+    tasks.sql("CREATE INDEX votes ON tasks(n)")?;
+    tasks.sql("CREATE INDEX by_list ON tasks(list,n)")?;
+    tasks.sql("CREATE TABLE other (id BIGINT PRIMARY KEY)")?;
+    tasks.sql("CHECKPOINT")?;
+    let (median, p99) = sync_alone(dir)?;
+    println!(
+        "Disk sync median {:.2} ms p99 {:.2} ms",
+        ms(median),
+        ms(p99)
+    );
+    for (name, filter) in [("one_list", "WHERE list=3"), ("whole", "")] {
+        let q = format!("SELECT id,n,title FROM tasks {filter} ORDER BY n,id LIMIT 20");
+        let start = Instant::now();
+        tasks.sql(&q)?;
+        let query = ms(start.elapsed());
+        let start = Instant::now();
+        let result = tasks.sql(&format!(
+            "CREATE MATERIALIZED VIEW {name} REFRESH SYNC IN MEMORY (limit_step_ms=50) AS {q}"
+        ));
+        let create = ms(start.elapsed());
+        if let Err(e @ (Error::MemoryLimitExceeded { .. } | Error::ViewMemoryExceeded { .. })) =
+            result
+        {
+            println!("{name} query {query:.2} ms refused after {create:.2} ms {e}");
+            continue;
+        }
+        result?;
+        let stats = tasks.db.view_memory_stats(name)?;
+        println!(
+            "{name} query {query:.2} ms create {create:.2} ms used {} peak {} bytes",
+            stats.used_bytes, stats.peak_bytes
+        );
+    }
+    let db = &tasks.db;
+    let other = db.table_id("other")?;
+    let n = rows.min(5000);
+    let writer = thread::spawn({
+        let db = db.clone();
+        move || -> Result<Times> {
+            (0..n)
+                .map(|i| {
+                    let start = Instant::now();
+                    let mut txn = db.begin_txn();
+                    txn.insert(other, vec![Value::Int64(i as i64)])?;
+                    txn.commit()?;
+                    Ok(start.elapsed())
+                })
+                .collect()
+        }
+    });
+    let delete = |ids: &[RowId]| -> Result<Duration> {
+        let start = Instant::now();
+        let mut txn = db.begin_txn();
+        for &id in ids {
+            txn.delete(tasks.table, id)?;
+        }
+        txn.commit()?;
+        Ok(start.elapsed())
+    };
+    times_header();
+    tasks.rows[..n]
+        .chunks(1)
+        .map(delete)
+        .collect::<Result<Times>>()?
+        .print("delete first");
+    writer.join().unwrap()?.print("other app");
+    println!("Evictions {}", db.stats().in_memory_views.evictions);
+    let batch = &tasks.rows[n..rows.min(n + 5000)];
+    println!(
+        "Delete {} in {:.2} ms, evictions {}",
+        batch.len(),
+        ms(delete(batch)?),
+        db.stats().in_memory_views.evictions
+    );
     Ok(())
 }
 
@@ -847,7 +946,7 @@ fn sync_alone(dir: &Path) -> Result<(Duration, Duration)> {
     Ok((times[100], times[198]))
 }
 
-fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32) -> Result<()> {
+fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32, log: Option<u32>) -> Result<()> {
     title(&format!(
         "Building an index on {rows} rows while an app changes 50 rows per second"
     ));
@@ -900,6 +999,24 @@ fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32) -> Result<()>
                 Ok(times)
             }
         });
+        let building = sql.starts_with("CREATE");
+        tasks.db.bench_record_sizes(building);
+        let monitor = log.filter(|_| building).map(|limit| {
+            let (db, stop) = (tasks.db.clone(), stop.clone());
+            thread::spawn(move || -> Result<_> {
+                let (mut high, mut count) = (0, 0);
+                while !stop.load(Ordering::Relaxed) {
+                    let bytes = db.stats().size.wal_bytes;
+                    high = high.max(bytes);
+                    if bytes > u64::from(limit) << 20 {
+                        db.checkpoint()?;
+                        count += 1;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Ok((high, count))
+            })
+        });
         let before = tasks.db.stats();
         let (start, cpu) = (Instant::now(), cpu_time());
         let result = tasks.sql(sql);
@@ -933,6 +1050,16 @@ fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32) -> Result<()>
             new >> 20,
             stats.size.wal_bytes >> 20
         );
+        if let Some(thread) = monitor {
+            let (high, count) = thread.join().unwrap()?;
+            println!(
+                "{count} checkpoints, sampled maximum {} MiB",
+                high.max(stats.size.wal_bytes) >> 20
+            );
+        }
+        for (kind, (count, bytes)) in tasks.db.bench_record_sizes(false) {
+            println!("{kind} {count} records {bytes} bytes");
+        }
         kept |= sql.starts_with("CREATE") && evicted * 2 < new;
     }
     if kept {

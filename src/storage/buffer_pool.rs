@@ -195,6 +195,7 @@ pub struct BufferPool {
     written_evictions: AtomicU64,
     /// Pages written since [`BufferPool::start_writeback`] last asked for writeback.
     unstarted_pages: AtomicUsize,
+    pub(crate) early_writeback: AtomicBool,
     /// Begins with the first request. `None` if the system could not start it.
     writeback: OnceLock<Option<WritebackThread>>,
     arrow_snapshots: AtomicU64,
@@ -251,6 +252,7 @@ impl BufferPool {
             evictions: AtomicU64::new(0),
             written_evictions: AtomicU64::new(0),
             unstarted_pages: AtomicUsize::new(0),
+            early_writeback: AtomicBool::new(true),
             writeback: OnceLock::new(),
             arrow_snapshots: AtomicU64::new(0),
             inplace_mutations: AtomicU64::new(0),
@@ -555,7 +557,10 @@ impl BufferPool {
     /// not reach the disk at all.
     fn start_writeback(&self) {
         let batch = (WRITEBACK_BYTES / self.page_size()).max(1);
-        if self.wal.is_none() || self.unstarted_pages.fetch_add(1, Ordering::Relaxed) + 1 < batch {
+        if !self.early_writeback.load(Ordering::Relaxed)
+            || self.wal.is_none()
+            || self.unstarted_pages.fetch_add(1, Ordering::Relaxed) + 1 < batch
+        {
             return;
         }
         self.unstarted_pages.store(0, Ordering::Relaxed);

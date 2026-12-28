@@ -1350,6 +1350,22 @@ impl Database {
         self.hint_sweeper.stats()
     }
 
+    #[doc(hidden)]
+    pub fn bench_early_writeback(&self, enabled: bool) {
+        self.bp
+            .early_writeback
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Start or stop counting encoded frames, including those in logs replaced during the build.
+    #[doc(hidden)]
+    pub fn bench_record_sizes(
+        &self,
+        enable: bool,
+    ) -> std::collections::BTreeMap<&'static str, (u64, u64)> {
+        self.wal.measure_records(enable)
+    }
+
     pub fn wal_stats(&self) -> WalStats {
         self.wal.stats()
     }
