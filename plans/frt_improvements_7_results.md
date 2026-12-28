@@ -72,7 +72,7 @@ These commits come in one burst of 2 to 6 s per build. A trace of the disk shows
 | None | Delete | 298, 294, 310 | 298, 319, 317 | +4 % |
 | None | Insert | 61, 68, 61 | 61, 64, 60 | −3 % |
 
-Two of nine are over the limit of 10 %. The pool holds 8 MiB there, for a table of a million rows, so the same pages are evicted again and again, and a page that is on its way to the disk can only be changed after that. What was tried:
+Two of nine are clearly over the limit of 10 %. The pool holds 8 MiB there, for a table of a million rows, so the same pages are evicted again and again, and a page that is on its way to the disk can only be changed after that. What was tried:
 
 | Way | Slower than before |
 | --- | --- |
@@ -83,3 +83,23 @@ Two of nine are over the limit of 10 %. The pool holds 8 MiB there, for a table 
 | Less than 1 MiB at once | No clear difference |
 
 **Different from the plan:** no sorted runs of pages. One call for the whole file only finds the pages that were written, and the kernel sorts them. Since a thread does it, its error reaches the next one who writes or syncs, as `PriorSyncFailure`.
+
+## P2: Views in memory without a disk sync (FI-42)
+
+What an in-memory view makes commits record is only remembered in memory, so creating or dropping one writes no manifest and syncs nothing. A test counts the syncs and compares the bytes of the manifest.
+
+**`live-view-bench open rows=10000000`**, 1,000 views each. Both targets are met: p99 below 20 ms, and the other app does not notice the views.
+
+| Query | Median ms, before | After | p99 ms, before | After |
+| --- | --- | --- | --- | --- |
+| Total | 22.54 | 2.16 | 44.37 | 3.02 |
+| `DISTINCT` | 19.73 | 2.08 | 38.40 | 2.89 |
+| `LIMIT` | 18.85 | 2.20 | 37.54 | 2.80 |
+| Join, filters repeated | 20.18 | 2.73 | 35.12 | 3.86 |
+
+| Another app | Views per second, before | After | Median commit ms, before | After | p99 commit ms, before | After |
+| --- | --- | --- | --- | --- | --- | --- |
+| Does nothing | 0 | 0 | 3.46 | 3.51 | 12.51 | 48.43 |
+| Opens views | 37 | 147 | 9.98 | 3.58 | 32.12 | 13.23 |
+
+An earlier run with the same code for this gave p99 12.94 without and 12.67 with the app that opens views, so the 48.43 is the disk.

@@ -218,7 +218,12 @@ impl CdcManifest {
 
     /// Inclusive availability floor for one base table `tid` given committed head `latest`.
     pub fn coverage_floor_for_table(&self, tid: TableId, latest: u64) -> u64 {
-        let rec_from = self.effective_recording_from_table(tid);
+        self.coverage_floor_since(tid, self.effective_recording_from_table(tid), latest)
+    }
+
+    /// [`Self::coverage_floor_for_table`] if every change to `tid` was recorded from `rec_from` on
+    /// (`0` if it is not recorded).
+    pub(crate) fn coverage_floor_since(&self, tid: TableId, rec_from: u64, latest: u64) -> u64 {
         if rec_from == 0 || self.pending_gap {
             return latest.saturating_add(1);
         }

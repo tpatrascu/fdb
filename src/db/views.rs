@@ -1299,8 +1299,9 @@ impl Database {
             }
             None => {
                 // From here on commits hand their changes to the view, and nothing has to be
-                // recorded for it. No commit is between deciding to record and publication. If
-                // this fails to write the manifest, the tables stay recorded for a while.
+                // recorded for it. No commit is between deciding to record and publication. The
+                // manifest never had the tables of this view, so usually nothing is written. If
+                // it has to be for another reason and fails, a later write does it.
                 let _ = self.cdc.release_view(id);
                 self.cdc.feed_view(id, &tables);
             }

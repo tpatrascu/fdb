@@ -1,6 +1,10 @@
 //! In-memory views with refused memory, failed commits and races forced by hooks.
 
+use super::crash_copy::crash_copy;
 use super::*;
+use crate::CdcSubscription;
+use crate::cdc::view_log::fault;
+use crate::cdc::{CdcReadEvent, CdcSlotReader};
 use crate::exec::MemoryReservation;
 use crate::exec::spill::memory::refuse_nth_admission;
 use crate::exec::spill::run_file::fail_run_reads_after;
@@ -838,4 +842,443 @@ fn a_new_view_that_runs_out_of_time_while_reading_loses_no_commits() {
     fx.sql("INSERT INTO t VALUES (200, 1, 'after')");
     fx.check();
     fx.close();
+}
+
+/// The timestamps of all commits that a slot still has to read.
+fn commits_of(slot: &mut CdcSlotReader) -> Vec<u64> {
+    let mut found = Vec::new();
+    loop {
+        match slot.next_event().unwrap() {
+            Some(CdcReadEvent::Batch(batch)) => found.push(batch.commit_ts),
+            Some(_) => {}
+            None => return found,
+        }
+    }
+}
+
+/// Counts the syncs of `data.pax` and `wal.log` and the steps of writing `manifest.current`.
+fn count_syncs(fx: &Fixture) -> (Arc<AtomicU64>, fault::Installed) {
+    let count = Arc::new(AtomicU64::new(0));
+    let observer: crate::storage::disk::IoObserver = {
+        let count = Arc::clone(&count);
+        Arc::new(move |_| _ = count.fetch_add(1, AtomicOrdering::SeqCst))
+    };
+    *fx.db.disk.test_observer.lock().unwrap() = Some(Arc::clone(&observer));
+    *fx.db.wal.test_observer.lock().unwrap() = Some(observer);
+    let steps = Arc::clone(&count);
+    let installed = fault::install(&fx.dir, move |_| {
+        steps.fetch_add(1, AtomicOrdering::SeqCst);
+        Ok(())
+    });
+    (count, installed)
+}
+
+/// Run `hook` while the next view reads its first rows.
+fn while_seeding(db: &Database, hook: impl FnOnce() + Send + 'static) {
+    *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(hook));
+}
+
+/// Nobody has to wait for the disk when an app opens a query, and it can do so all the time.
+#[test]
+fn creating_and_dropping_a_view_syncs_no_file() {
+    let fx = Fixture::new("no_sync");
+    let manifest = fx.dir.join("cdc").join("manifest.current");
+    let (before, seq) = (std::fs::read(&manifest).ok(), fx.db.cdc.test_manifest_seq());
+    let (count, _installed) = count_syncs(&fx);
+    for options in ["", "(contents = none)"] {
+        for (name, query) in QUERIES {
+            // Only simple queries can have no contents.
+            if !options.is_empty() && name != "linear" {
+                continue;
+            }
+            for mode in ["SYNC", "ASYNC"] {
+                if !options.is_empty() && mode == "ASYNC" {
+                    continue;
+                }
+                fx.sql(&format!(
+                    "CREATE MATERIALIZED VIEW v REFRESH {mode} IN MEMORY {options} AS {query}"
+                ));
+                fx.sql("DROP MATERIALIZED VIEW v");
+            }
+        }
+    }
+    // One that does not have enough memory, and one that is cancelled while it reads.
+    let db = &fx.db;
+    let query = QUERIES[2].1;
+    let small = db.create_in_memory_view("v", query, ViewRefreshMode::Sync, Some(1));
+    assert!(small.is_err());
+    let token = CancelToken::new();
+    let mut session = SqlSession::new(Arc::clone(db));
+    session.set_cancel_token(Some(token.clone()));
+    while_seeding(db, move || token.cancel());
+    let cancelled = session.execute(&format!(
+        "CREATE MATERIALIZED VIEW v REFRESH SYNC IN MEMORY AS {query}"
+    ));
+    assert!(matches!(cancelled, Err(Error::Cancelled)), "{cancelled:?}");
+    drop(session);
+
+    assert_eq!(count.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(db.cdc.test_manifest_seq(), seq);
+    assert_eq!(std::fs::read(&manifest).ok(), before);
+    assert!(db.cdc_recording_scope().is_empty());
+    for table in ["t", "u"] {
+        let table = db.table_id(table).unwrap();
+        assert_eq!(db.cdc.test_in_memory_floor(table), 0);
+    }
+    // The counters work.
+    fx.sql("INSERT INTO t VALUES (9, 9, NULL)");
+    assert!(count.load(AtomicOrdering::SeqCst) > 0);
+    fx.close();
+}
+
+/// It is the first change that this database records, so the log begins with it.
+#[test]
+fn the_first_recorded_change_reaches_the_view_that_is_reading() {
+    for mode in [ViewRefreshMode::Sync, ViewRefreshMode::Async] {
+        let fx = Fixture::new("first_frame");
+        let db = Arc::clone(&fx.db);
+        while_seeding(&fx.db, move || {
+            let mut session = SqlSession::new(db);
+            for id in 10..13 {
+                let sql = format!("INSERT INTO t VALUES ({id}, 1, 'meanwhile')");
+                session.execute(&sql).unwrap();
+            }
+        });
+        let query = QUERIES[0].1;
+        let view = fx.db.create_in_memory_view("v", query, mode, None).unwrap();
+        if mode == ViewRefreshMode::Async {
+            let ts = fx.db.latest_commit_ts();
+            fx.db.wait_for_view_commit_ts("v", ts, None).unwrap();
+        }
+        assert_eq!(fx.rows("SELECT * FROM v"), fx.rows(query));
+        assert_eq!(fx.rows(query).len(), 6);
+        // It did not have to begin again.
+        let stats = fx.db.stats().view_seeds;
+        assert_eq!((stats.fresh_snapshots, stats.gated_history_gaps), (0, 0));
+        drop(view);
+        fx.close();
+    }
+}
+
+/// The commits of which the log has a change to `table`, from `from` on.
+fn recorded(db: &Database, table: TableId, from: u64) -> Vec<u64> {
+    let mut reader = db.open_cdc_reader(from, Some(vec![table])).unwrap();
+    std::iter::from_fn(|| reader.next_batch().unwrap().map(|batch| batch.commit_ts)).collect()
+}
+
+/// If the manifest claims to have the changes to `table` after a crash, it has all of them.
+fn check_claim(dir: &std::path::Path, table: TableId, commits: &[u64], case: &str) {
+    let copy = dir.with_extension("crash");
+    let _ = std::fs::remove_dir_all(&copy);
+    crash_copy(dir, &copy);
+    let db = Database::open(&copy, DbConfig::default()).unwrap();
+    let head = db.latest_commit_ts();
+    let status = db.cdc_table_status(table);
+    assert_eq!(status.complete_from.is_some(), status.enabled, "{case}");
+    assert_eq!(db.cdc.test_in_memory_floor(table), 0, "{case}");
+    if let Some(from) = status.complete_from {
+        let from = from.max(status.min_available.unwrap());
+        let expected: Vec<u64> = (commits.iter().copied())
+            .filter(|ts| (from..=head).contains(ts))
+            .collect();
+        assert_eq!(recorded(&db, table, from), expected, "{case}, from {from}");
+    }
+    assert!(db.cdc_degradation().is_none(), "{case}");
+    drop(db);
+    std::fs::remove_dir_all(&copy).unwrap();
+}
+
+/// While an in-memory view reads, a slot or a stored view that needs the same table begins, ends,
+/// or both. The changes of each are complete, also if the manifest cannot be written, and after a
+/// crash at any step of writing it.
+#[test]
+fn other_consumers_begin_and_end_while_a_view_reads() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Other {
+        Slot,
+        View,
+    }
+    for other in [Other::Slot, Other::View] {
+        for (begins, ends) in [(true, false), (false, true), (true, true)] {
+            for fails in [false, true] {
+                let case = format!("{other:?}, begins {begins}, ends {ends}, fails {fails}");
+                let fx = Fixture::new("others");
+                let table = fx.db.table_id("t").unwrap();
+                let commits = Arc::new(Mutex::new(Vec::new()));
+                let commit = {
+                    let commits = Arc::clone(&commits);
+                    move |db: &Arc<Database>, id: i64| {
+                        let mut txn = db.begin_txn();
+                        let row = vec![Value::Int64(id), Value::Int64(1), Value::Null];
+                        txn.insert(table, row).unwrap();
+                        // Counted before anybody can read it.
+                        let mut commits = commits.lock().unwrap();
+                        commits.push(txn.commit().unwrap());
+                    }
+                };
+                let begin = move |db: &Arc<Database>| match other {
+                    Other::Slot => {
+                        let from = db.latest_commit_ts() + 1;
+                        let tables = CdcSubscription::tables([table]);
+                        db.create_cdc_slot("other", from, tables).map(drop)
+                    }
+                    Other::View => db
+                        .create_materialized_view(
+                            "other",
+                            "SELECT id FROM t",
+                            ViewRefreshMode::Sync,
+                        )
+                        .map(drop),
+                };
+                let end = move |db: &Arc<Database>| match other {
+                    Other::Slot => {
+                        let slot = db.cdc.get_slot("other")?;
+                        db.drop_cdc_slot("other", slot.generation)
+                    }
+                    Other::View => db.drop_view("other").map(drop),
+                };
+                if !begins {
+                    begin(&fx.db).unwrap();
+                    commit(&fx.db, 100);
+                }
+                // Copy the files before every step of writing the manifest.
+                let _installed = {
+                    let (dir, commits, case) = (fx.dir.clone(), Arc::clone(&commits), case.clone());
+                    fault::install(&fx.dir, move |step| {
+                        // A commit in progress has the lock, and is not known to be saved.
+                        if let Ok(commits) = commits.try_lock() {
+                            check_claim(&dir, table, &commits, &format!("{case}, {step:?}"));
+                        }
+                        Ok(())
+                    })
+                };
+                let ran = Arc::new(AtomicBool::new(false));
+                while_seeding(&fx.db, {
+                    let (db, ran, commit) =
+                        (Arc::downgrade(&fx.db), Arc::clone(&ran), commit.clone());
+                    move || {
+                        let db = db.upgrade().unwrap();
+                        let fail = || {
+                            if fails {
+                                let error = Error::Io(std::io::Error::other("injected"));
+                                db.cdc.test_fail_next_manifest_write(error);
+                            }
+                        };
+                        commit(&db, 101);
+                        if begins {
+                            fail();
+                            assert_eq!(begin(&db).is_err(), fails);
+                            // The failed attempt has left nothing behind.
+                            if fails {
+                                begin(&db).unwrap();
+                            }
+                            commit(&db, 102);
+                        }
+                        if ends {
+                            fail();
+                            let _ = end(&db);
+                            commit(&db, 103);
+                        }
+                        ran.store(true, AtomicOrdering::SeqCst);
+                    }
+                });
+                let query = QUERIES[0].1;
+                (fx.db)
+                    .create_in_memory_view("v", query, ViewRefreshMode::Sync, None)
+                    .unwrap();
+                assert!(ran.load(AtomicOrdering::SeqCst), "{case}");
+                commit(&fx.db, 104);
+                assert_eq!(fx.rows("SELECT * FROM v"), fx.rows(query), "{case}");
+                let stats = fx.db.stats().view_seeds;
+                assert_eq!((stats.fresh_snapshots, stats.gated_history_gaps), (0, 0));
+                assert_eq!(fx.db.cdc.test_in_memory_floor(table), 0, "{case}");
+                {
+                    let commits = commits.lock().unwrap();
+                    let status = fx.db.cdc_table_status(table);
+                    let gone =
+                        fx.db.cdc.get_slot("other").is_err() && fx.db.get_view("other").is_none();
+                    if gone && !fails {
+                        assert!(!status.enabled, "{case}");
+                    } else if let Some(from) = status.complete_from {
+                        let from = from.max(status.min_available.unwrap());
+                        let expected: Vec<u64> =
+                            commits.iter().copied().filter(|ts| *ts >= from).collect();
+                        assert_eq!(recorded(&fx.db, table, from), expected, "{case}");
+                    }
+                    if !gone {
+                        assert!(status.enabled, "{case}");
+                    }
+                    check_claim(&fx.dir, table, &commits, &case);
+                }
+                let _ = end(&fx.db);
+                fx.db.checkpoint().unwrap();
+                assert!(fx.db.cdc_recording_scope().is_empty(), "{case}");
+                fx.close();
+            }
+        }
+    }
+}
+
+/// A slot can begin at a change that was only recorded for a view that is still reading.
+#[test]
+fn a_slot_can_begin_with_changes_that_were_recorded_for_a_view() {
+    let fx = Fixture::new("older_start");
+    let table = fx.db.table_id("t").unwrap();
+    let seed = fx.db.latest_commit_ts();
+    let db = Arc::downgrade(&fx.db);
+    while_seeding(&fx.db, move || {
+        let db = db.upgrade().unwrap();
+        let mut session = SqlSession::new(Arc::clone(&db));
+        for id in 10..15 {
+            let sql = format!("INSERT INTO t VALUES ({id}, 1, NULL)");
+            session.execute(&sql).unwrap();
+        }
+        assert_eq!(db.cdc.test_table_recording_floor(table), 0);
+        assert_eq!(db.cdc.test_in_memory_floor(table), seed + 1);
+        assert_eq!(db.cdc_table_status(table).complete_from, Some(seed + 1));
+        let tables = || CdcSubscription::tables([table]);
+        let early = db.create_cdc_slot("s", seed, tables());
+        assert!(matches!(early, Err(Error::CdcSlotExpired { .. })));
+        db.create_cdc_slot("s", seed + 1, tables()).unwrap();
+        assert_eq!(db.cdc.test_table_recording_floor(table), seed + 1);
+    });
+    fx.db
+        .create_in_memory_view("v", QUERIES[0].1, ViewRefreshMode::Sync, None)
+        .unwrap();
+    fx.sql("INSERT INTO t VALUES (15, 1, NULL)");
+    let copy = fx.dir.with_extension("copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    crash_copy(&fx.dir, &copy);
+    let crashed = Arc::new(Database::open(&copy, DbConfig::default()).unwrap());
+    for db in [&fx.db, &crashed] {
+        let mut slot = db.open_cdc_slot("s").unwrap();
+        let found = commits_of(&mut slot);
+        assert_eq!(found, (seed + 1..=seed + 6).collect::<Vec<_>>());
+    }
+    drop(crashed);
+    std::fs::remove_dir_all(&copy).unwrap();
+    fx.close();
+}
+
+/// All kinds of consumers come and go while others write. What each of them gets is complete, and
+/// so is what the manifest claims after a crash.
+#[test]
+fn consumers_come_and_go_while_others_write() {
+    for seed in 0..6 {
+        let fx = Fixture::new(&format!("come_and_go_{seed}"));
+        let table = fx.db.table_id("t").unwrap();
+        fx.db
+            .update_cdc_config(|config| config.segment_size_bytes = 4096)
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let commits = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for writer in 0..2i64 {
+                let (db, stop, commits) = (&fx.db, &stop, &commits);
+                scope.spawn(move || {
+                    let mut id = 1000 * (writer + 1);
+                    while !stop.load(AtomicOrdering::Relaxed) {
+                        id += 1;
+                        let mut txn = db.begin_txn();
+                        let text = Value::VarChar("x".repeat(100));
+                        let row = vec![Value::Int64(id), Value::Int64(id % 5), text];
+                        txn.insert(table, row).unwrap();
+                        match txn.commit() {
+                            Ok(ts) => commits.lock().unwrap().push(ts),
+                            Err(Error::CdcConsumerRaced { .. }) => {}
+                            Err(err) => panic!("{err}"),
+                        }
+                    }
+                });
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut random = seed * 7919 + 1;
+                for step in 0..80 {
+                    random = u64::wrapping_mul(random, 6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let (name, query) = QUERIES[(random >> 40) as usize % QUERIES.len()];
+                    let mode = [ViewRefreshMode::Sync, ViewRefreshMode::Async]
+                        [(random >> 50) as usize % 2];
+                    match (random >> 33) % 8 {
+                        0..=2 => {
+                            let _ = fx.db.create_in_memory_view(name, query, mode, None);
+                        }
+                        3 => _ = fx.db.drop_view(name),
+                        4 => {
+                            let _ = fx.db.create_materialized_view("stored", query, mode);
+                        }
+                        5 => _ = fx.db.drop_view("stored"),
+                        6 => match fx.db.cdc.get_slot("s") {
+                            Ok(slot) => fx.db.drop_cdc_slot("s", slot.generation).unwrap(),
+                            Err(_) => {
+                                let from = fx.db.latest_commit_ts() + 1;
+                                // Fails if commits were not recorded since then.
+                                let tables = CdcSubscription::tables([table]);
+                                let _ = fx.db.create_cdc_slot("s", from, tables);
+                            }
+                        },
+                        _ => {
+                            fx.db.checkpoint().unwrap();
+                        }
+                    }
+                    if step % 20 == 19 {
+                        let copy = fx.dir.with_extension("claim");
+                        let _ = std::fs::remove_dir_all(&copy);
+                        crash_copy(&fx.dir, &copy);
+                        let db = Database::open(&copy, DbConfig::default()).unwrap();
+                        let head = db.latest_commit_ts();
+                        let status = db.cdc_table_status(table);
+                        if let Some(from) = status.complete_from {
+                            let from = from.max(status.min_available.unwrap());
+                            // The writers may not have noted their last commits yet.
+                            let found = recorded(&db, table, from);
+                            let known = commits.lock().unwrap();
+                            for ts in known.iter().filter(|ts| (from..=head).contains(ts)) {
+                                assert!(found.binary_search(ts).is_ok(), "{ts} from {from}");
+                            }
+                        }
+                        drop(db);
+                        std::fs::remove_dir_all(&copy).unwrap();
+                    }
+                }
+            }));
+            stop.store(true, AtomicOrdering::Relaxed);
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+        });
+        let head = fx.db.latest_commit_ts();
+        for (name, query) in QUERIES {
+            if let Some(view) = fx.db.get_view(name) {
+                if view.refresh_mode() == ViewRefreshMode::Async {
+                    fx.db.wait_for_view_commit_ts(name, head, None).unwrap();
+                }
+                assert_eq!(
+                    fx.rows(&format!("SELECT * FROM {name}")).len(),
+                    fx.rows(query).len(),
+                    "{name}"
+                );
+                if name != "top" {
+                    let found = fx.rows(&format!("SELECT * FROM {name}"));
+                    assert_eq!(found, fx.rows(query), "{name}");
+                }
+                fx.db.drop_view(name).unwrap();
+            }
+        }
+        let _ = fx.db.drop_view("stored");
+        if let Ok(slot) = fx.db.cdc.get_slot("s") {
+            let mut commits = commits.into_inner().unwrap();
+            commits.sort_unstable();
+            commits.retain(|ts| *ts > slot.acked_commit_ts);
+            let mut reader = fx.db.open_cdc_slot("s").unwrap();
+            let found = commits_of(&mut reader);
+            assert_eq!(found, commits);
+            drop(reader);
+            fx.db.drop_cdc_slot("s", slot.generation).unwrap();
+        }
+        fx.db.checkpoint().unwrap();
+        assert!(fx.db.cdc_recording_scope().is_empty());
+        assert_eq!(fx.db.cdc.test_in_memory_floor(table), 0);
+        fx.close();
+    }
 }

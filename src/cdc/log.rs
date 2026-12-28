@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::cdc::codec::{filter_frame_payload, frame_table_bytes, merge_table_bytes};
 use crate::cdc::manifest::{
-    CdcManifest, CdcSegmentMeta, MANIFEST_CURRENT_FILE, ManifestLoad, load_manifest, sync_dir,
-    write_manifest_atomic, write_manifest_counted,
+    CdcManifest, CdcSegmentMeta, MANIFEST_CURRENT_FILE, ManifestLoad, load_manifest, min_nonzero,
+    sync_dir, write_manifest_atomic, write_manifest_counted,
 };
 use crate::cdc::segment::{
     FRAME_HEADER_LEN, SEGMENT_HEADER_LEN, SanitizedSegment, SegmentReader, SegmentWriter,
@@ -83,6 +83,9 @@ pub(crate) struct CdcTableStatus {
 /// History that materialized views need, by what it is needed for. Each entry keeps every frame
 /// after its `commit_ts` for the view's transitive base tables. Views with empty `tables`
 /// (constant views) neither force base-table recording nor pin base `.clog` segments.
+///
+/// In-memory views are gone after a crash, so nothing about them is written to the manifest. What
+/// it would say about their tables is in `in_memory_from`.
 #[derive(Debug, Default)]
 struct ViewPins {
     /// Snapshot cut and transitive base tables of a view under construction.
@@ -93,9 +96,46 @@ struct ViewPins {
     checkpoints: HashMap<ViewId, (u64, Vec<TableId>)>,
     /// Transitive base tables of the `Sync` in-memory views. Those read no history.
     feeds: HashMap<ViewId, Vec<TableId>>,
+    /// From which `commit_ts` on the log has every change to a table that the pins of in-memory
+    /// views need, sorted by table. Never later than what the manifest says of the same table. A
+    /// stored view or a slot that needs the table later continues from there.
+    in_memory_from: Vec<(TableId, u64)>,
 }
 
 impl ViewPins {
+    /// Remember that the tables of in-memory views are recorded after `head`, the latest commit.
+    fn arm_in_memory(&mut self, manifest: &CdcManifest, head: u64) {
+        let mut tables = BTreeSet::new();
+        self.collect_tables(&mut tables, ViewId::is_in_memory);
+        for tid in tables {
+            if let Err(at) = self
+                .in_memory_from
+                .binary_search_by_key(&tid, |&(id, _)| id)
+            {
+                let stored = manifest.effective_recording_from_table(tid);
+                let from = min_nonzero(stored, head.saturating_add(1));
+                self.in_memory_from.insert(at, (tid, from));
+            }
+        }
+    }
+
+    /// Forget the tables that no in-memory view needs anymore. They may not be recorded further.
+    fn disarm_in_memory(&mut self) {
+        if self.in_memory_from.is_empty() {
+            return;
+        }
+        let mut tables = BTreeSet::new();
+        self.collect_tables(&mut tables, ViewId::is_in_memory);
+        self.in_memory_from.retain(|(tid, _)| tables.contains(tid));
+    }
+
+    /// `0` if no in-memory view needs `tid`.
+    fn in_memory_from_of(&self, tid: TableId) -> u64 {
+        self.in_memory_from
+            .binary_search_by_key(&tid, |&(id, _)| id)
+            .map_or(0, |at| self.in_memory_from[at].1)
+    }
+
     fn min(&self) -> Option<u64> {
         [&self.seeds, &self.positions, &self.checkpoints]
             .into_iter()
@@ -118,9 +158,9 @@ impl ViewPins {
             .min()
     }
 
-    fn collect_tables(&self, out: &mut BTreeSet<TableId>) {
+    fn collect_tables(&self, out: &mut BTreeSet<TableId>, of: impl Fn(ViewId) -> bool) {
         for pins in [&self.seeds, &self.positions, &self.checkpoints] {
-            for (_, tables) in pins.values() {
+            for (_, (_, tables)) in pins.iter().filter(|(id, _)| of(**id)) {
                 out.extend(tables.iter().copied());
             }
         }
@@ -644,7 +684,8 @@ impl CdcLog {
         }
         let appends_blocked = degradation.as_ref().is_some_and(|d| d.retryable);
         let config = Arc::new(config);
-        let initial_scope = Self::desired_scope_for(&config, &manifest.slots, &ViewPins::default());
+        let initial_scope =
+            Self::recorded_scope_for(&config, &manifest.slots, &ViewPins::default());
         let has_age_retention = config.has_age_retention();
         let initial_policy = Arc::new(RecordingPolicy {
             always_buffer: CdcRecordingScope::None,
@@ -772,10 +813,31 @@ impl CdcLog {
         ts
     }
 
-    fn desired_scope_for(
+    /// What commits have to record, and which history is kept.
+    fn recorded_scope_for(
         config: &CdcConfig,
         slots: &[CdcSlot],
         view_pins: &ViewPins,
+    ) -> CdcRecordingScope {
+        Self::scope_for(config, slots, view_pins, |_| true)
+    }
+
+    /// What the manifest claims to have every change of. It leaves out what only in-memory views
+    /// need: nobody asks for that after a crash, and creating such a view must not wait for the
+    /// disk.
+    fn stored_scope_for(
+        config: &CdcConfig,
+        slots: &[CdcSlot],
+        view_pins: &ViewPins,
+    ) -> CdcRecordingScope {
+        Self::scope_for(config, slots, view_pins, |id| !id.is_in_memory())
+    }
+
+    fn scope_for(
+        config: &CdcConfig,
+        slots: &[CdcSlot],
+        view_pins: &ViewPins,
+        of: impl Fn(ViewId) -> bool,
     ) -> CdcRecordingScope {
         if matches!(config.capture, CdcCaptureMode::AllTables)
             || slots.iter().any(|s| {
@@ -795,7 +857,7 @@ impl CdcLog {
                 tables.extend(subs.iter().map(|s| s.table_id));
             }
         }
-        view_pins.collect_tables(&mut tables);
+        view_pins.collect_tables(&mut tables, of);
         if tables.is_empty() {
             CdcRecordingScope::None
         } else {
@@ -803,12 +865,12 @@ impl CdcLog {
         }
     }
 
-    fn desired_scope_locked(guard: &CdcLogInner) -> CdcRecordingScope {
-        Self::desired_scope_for(&guard.config, &guard.manifest.slots, &guard.view_pins)
+    fn recorded_scope_locked(guard: &CdcLogInner) -> CdcRecordingScope {
+        Self::recorded_scope_for(&guard.config, &guard.manifest.slots, &guard.view_pins)
     }
 
     fn effective_scope_locked(guard: &CdcLogInner) -> CdcRecordingScope {
-        let desired = Self::desired_scope_locked(guard);
+        let desired = Self::recorded_scope_locked(guard);
         if guard.pending_disable_all || matches!(desired, CdcRecordingScope::AllTables) {
             return CdcRecordingScope::AllTables;
         }
@@ -851,13 +913,17 @@ impl CdcLog {
     }
 
     /// Reconcile a candidate manifest's continuity floors (`all_tables_complete_from` and
-    /// `table_complete_from`) against `desired` at `head`. Returns `(disabled_all, disabled_tables)`
-    /// representing scopes whose disk floor is being cleared (used by the persist-before-stop guard).
+    /// `table_complete_from`) against its slots, `config` and the stored views in `view_pins` at
+    /// `head`. A table that in-memory views need already is complete for longer than that.
+    /// Returns `(disabled_all, disabled_tables)` representing scopes whose disk floor is being
+    /// cleared (used by the persist-before-stop guard).
     fn reconcile_coverage_into(
         candidate: &mut CdcManifest,
-        desired: &CdcRecordingScope,
+        config: &CdcConfig,
+        view_pins: &ViewPins,
         head: u64,
     ) -> (bool, Vec<TableId>) {
+        let desired = &Self::stored_scope_for(config, &candidate.slots, view_pins);
         let head_next = head.saturating_add(1);
         let prev_all = candidate.all_tables_complete_from;
         let prev_tables = candidate.table_complete_from.clone();
@@ -880,7 +946,8 @@ impl CdcLog {
                 }
                 for &tid in enabled {
                     if candidate.table_complete_from_of(tid).is_none() {
-                        candidate.set_table_complete_from_min(tid, head_next);
+                        let from = min_nonzero(view_pins.in_memory_from_of(tid), head_next);
+                        candidate.set_table_complete_from_min(tid, from);
                     }
                 }
                 for &(tid, _) in &prev_tables {
@@ -906,16 +973,17 @@ impl CdcLog {
         (disabled_all, disabled_tables)
     }
 
-    /// Persist a candidate manifest reconciled to `desired_scope_locked(guard)` at `head`.
+    /// Persist a candidate manifest reconciled to what is stored at `head`. Writes nothing if only
+    /// the needs of in-memory views have changed.
     ///
     /// Enforces the **persist-before-stop** invariant: if writing `manifest.current` fails, any
     /// scope whose disk floor could not be cleared is placed into `pending_disable_*` so
     /// recording stays conservatively active until a subsequent manifest write succeeds.
     fn persist_reconciled_coverage_locked(&self, guard: &mut CdcLogInner, head: u64) -> Result<()> {
-        let desired = Self::desired_scope_locked(guard);
+        guard.view_pins.disarm_in_memory();
         let mut candidate = guard.manifest.clone();
         let (disabled_all, disabled_tables) =
-            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+            Self::reconcile_coverage_into(&mut candidate, &guard.config, &guard.view_pins, head);
         let need_write = candidate != guard.manifest
             || guard.pending_disable_all
             || !guard.pending_disable_tables.is_empty();
@@ -960,6 +1028,15 @@ impl CdcLog {
         self.persist_reconciled_coverage_locked(&mut guard, head)
     }
 
+    /// From which `commit_ts` on every change to `tid` was recorded, whether the manifest says so or
+    /// only an in-memory view needs it. `0` if it is not recorded.
+    fn recorded_from_locked(guard: &CdcLogInner, tid: TableId) -> u64 {
+        min_nonzero(
+            guard.manifest.effective_recording_from_table(tid),
+            guard.view_pins.in_memory_from_of(tid),
+        )
+    }
+
     /// Inspect one base table's CDC provenance, enablement, and floors (for `SHOW CDC OBJECTS`).
     pub(crate) fn table_status(&self, tid: TableId, latest: u64) -> CdcTableStatus {
         let guard = self.lock_inner();
@@ -984,10 +1061,10 @@ impl CdcLog {
             .count();
         let scope = Self::effective_scope_locked(&guard);
         let enabled = scope.includes(tid);
-        let rec_from = guard.manifest.effective_recording_from_table(tid);
+        let rec_from = Self::recorded_from_locked(&guard, tid);
         let complete_from = (rec_from != 0).then_some(rec_from);
         let min_available = if enabled {
-            Some(guard.manifest.coverage_floor_for_table(tid, latest))
+            Some(guard.manifest.coverage_floor_since(tid, rec_from, latest))
         } else {
             let floor = guard
                 .manifest
@@ -1070,12 +1147,18 @@ impl CdcLog {
 
     /// Record that a consumer (or config) has armed frame recording at `commit_ts` (F-003), and
     /// persist the reconciled per-object continuity floors so a reopen before the first frame
-    /// still honors them.
+    /// still honors them. Those of in-memory views are only remembered, without writing a file.
     ///
     /// Must be called with `commit_ddl_gate.write()` held, after the consumer/pin is registered
     /// and with `commit_ts` equal to the latest published commit.
     pub(crate) fn note_recording_armed_at(&self, commit_ts: u64) -> Result<()> {
         let mut guard = self.lock_inner();
+        let CdcLogInner {
+            manifest,
+            view_pins,
+            ..
+        } = &mut *guard;
+        view_pins.arm_in_memory(manifest, commit_ts);
         self.persist_reconciled_coverage_locked(&mut guard, commit_ts)
     }
 
@@ -1106,8 +1189,9 @@ impl CdcLog {
         for (_, ts) in &mut m.table_min_available {
             *ts = (*ts).min(next);
         }
-        let desired = Self::desired_scope_for(&guard.config, &m.slots, &guard.view_pins);
-        Self::reconcile_coverage_into(&mut m, &desired, head);
+        // No view has been opened yet, so nothing is recorded for an in-memory one.
+        debug_assert!(guard.view_pins.in_memory_from.is_empty());
+        Self::reconcile_coverage_into(&mut m, &guard.config, &guard.view_pins, head);
 
         let mut tail: Option<(PathBuf, SanitizedSegment)> = None;
         if guard.last_commit_ts > head {
@@ -1236,9 +1320,22 @@ impl CdcLog {
         sub: &CdcSubscription,
         latest_commit_ts: u64,
     ) -> u64 {
-        self.lock_inner()
-            .manifest
-            .coverage_floor_for_subscription(sub, latest_commit_ts)
+        let guard = self.lock_inner();
+        match sub {
+            CdcSubscription::Tables(tables) => tables
+                .iter()
+                .map(|table| {
+                    let from = Self::recorded_from_locked(&guard, table.table_id);
+                    guard
+                        .manifest
+                        .coverage_floor_since(table.table_id, from, latest_commit_ts)
+                })
+                .max()
+                .unwrap_or(0),
+            _ => guard
+                .manifest
+                .coverage_floor_for_subscription(sub, latest_commit_ts),
+        }
     }
 
     #[cfg(test)]
@@ -1251,6 +1348,18 @@ impl CdcLog {
         self.lock_inner()
             .manifest
             .effective_recording_from_table(tid)
+    }
+
+    /// What is remembered of `tid` for in-memory views, `0` if nothing.
+    #[cfg(test)]
+    pub(crate) fn test_in_memory_floor(&self, tid: TableId) -> u64 {
+        self.lock_inner().view_pins.in_memory_from_of(tid)
+    }
+
+    /// Counts the writes of `manifest.current`.
+    #[cfg(test)]
+    pub(crate) fn test_manifest_seq(&self) -> u64 {
+        self.lock_inner().manifest.seq
     }
 
     #[cfg(test)]
@@ -1633,11 +1742,13 @@ impl CdcLog {
         guard.last_commit_ts = commit_ts;
         guard.observed_commit_ts = guard.observed_commit_ts.max(commit_ts);
         if guard.manifest.min_available_commit_ts == 0 {
-            let earliest = guard.manifest.earliest_active_recording_floor();
-            guard.manifest.min_available_commit_ts = match earliest {
-                0 => commit_ts,
-                from => commit_ts.min(from),
-            };
+            // Also those of in-memory views, or this frame would cut off the reader of the view
+            // that it is recorded for.
+            let earliest = (guard.view_pins.in_memory_from.iter())
+                .fold(guard.manifest.earliest_active_recording_floor(), |a, b| {
+                    min_nonzero(a, b.1)
+                });
+            guard.manifest.min_available_commit_ts = min_nonzero(earliest, commit_ts);
         }
         guard.total_batches_appended += 1;
         self.bytes_appended
@@ -1855,8 +1966,7 @@ impl CdcLog {
             .checked_add(1)
             .ok_or_else(|| Error::CdcInvalidSubscription("generation exhausted".into()))?;
         candidate.slots.push(slot.clone());
-        let desired = Self::desired_scope_for(&guard.config, &candidate.slots, &guard.view_pins);
-        Self::reconcile_coverage_into(&mut candidate, &desired, latest);
+        Self::reconcile_coverage_into(&mut candidate, &guard.config, &guard.view_pins, latest);
         candidate.check_coverage_for_subscription(
             &slot.name,
             &slot.subscription,
@@ -2073,9 +2183,7 @@ impl CdcLog {
         }
         let head = guard.last_commit_ts.max(guard.observed_commit_ts);
         if guard.pending_disable_all || !guard.pending_disable_tables.is_empty() {
-            let desired =
-                Self::desired_scope_for(&guard.config, &candidate.slots, &guard.view_pins);
-            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+            Self::reconcile_coverage_into(&mut candidate, &guard.config, &guard.view_pins, head);
         }
         let plan = self.plan_gc(
             candidate,
@@ -2101,9 +2209,7 @@ impl CdcLog {
         let removed = candidate.slots.remove(pos);
         let head = guard.last_commit_ts.max(guard.observed_commit_ts);
         if removed.view_epoch.is_none() {
-            let desired =
-                Self::desired_scope_for(&guard.config, &candidate.slots, &guard.view_pins);
-            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+            Self::reconcile_coverage_into(&mut candidate, &guard.config, &guard.view_pins, head);
         }
         let plan = self.plan_gc(
             candidate,
@@ -2341,7 +2447,8 @@ impl CdcLog {
         }
     }
 
-    /// Release every pin kept for `view_id` and reconcile coverage floors at `head`.
+    /// Release every pin kept for `view_id` and reconcile coverage floors at `head`. For an
+    /// in-memory view this writes nothing, because the manifest never had it.
     ///
     /// Enforces the persist-before-stop invariant: if persisting the cleared coverage floors
     /// fails, affected tables remain in `pending_disable_tables` (conservatively recorded) until
@@ -2681,8 +2788,8 @@ impl CdcLog {
         mode: GcMode,
     ) -> GcPlan {
         let mut to_unlink = Vec::new();
-        let desired = Self::desired_scope_for(config, &manifest.slots, view_pins);
-        Self::reconcile_coverage_into(&mut manifest, &desired, head);
+        let desired = Self::recorded_scope_for(config, &manifest.slots, view_pins);
+        Self::reconcile_coverage_into(&mut manifest, config, view_pins, head);
 
         // 1. Per-table logical expiration: enforce each table's `max_retention_secs` and
         //    per-table `max_retention_bytes` across sealed segments.
@@ -2857,8 +2964,7 @@ impl CdcLog {
         let mut candidate = guard.manifest.clone();
         let head = guard.last_commit_ts.max(guard.observed_commit_ts);
         if guard.pending_disable_all || !guard.pending_disable_tables.is_empty() {
-            let desired = Self::desired_scope_locked(guard);
-            Self::reconcile_coverage_into(&mut candidate, &desired, head);
+            Self::reconcile_coverage_into(&mut candidate, &guard.config, &guard.view_pins, head);
         }
         self.plan_gc_with_mode(
             candidate,
@@ -2898,7 +3004,7 @@ impl CdcLog {
             let candidate = {
                 let mut guard = self.lock_inner();
                 let now_ms = self.now_ms();
-                let desired = Self::desired_scope_locked(&guard);
+                let desired = Self::recorded_scope_locked(&guard);
                 let total_bytes: u64 = guard.manifest.segments.iter().map(|s| s.byte_len).sum();
                 let over_cap = total_bytes > guard.config.max_retention_bytes as u64;
                 let min_dead = (guard.config.segment_size_bytes as u64 / 4).max(256);

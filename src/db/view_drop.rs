@@ -363,8 +363,12 @@ impl ViewDropper {
                 .remove(&view.view_id());
             self.cdc.release_view(view.view_id())
         };
-        // Phase 4: reclaim sealed segments owned solely by newly disabled tables off-gate.
-        if released.is_ok() {
+        // Phase 4: reclaim sealed segments owned solely by newly disabled tables off-gate. An
+        // in-memory view that commits feed has kept no history since it was published, and
+        // dropping it must not write anything. A checkpoint reclaims what is left of its seed.
+        let kept_history =
+            !view.view_id().is_in_memory() || view.refresh_mode() == ViewRefreshMode::Async;
+        if kept_history && released.is_ok() {
             let _ = self.cdc.collect_garbage();
         }
         if let Some(store) = view.store() {
