@@ -1433,13 +1433,13 @@ fn n3_lifecycle_limits_throttling_retirement_and_accounting() {
         assert_gross_works(&db);
         assert_eq!(db.stats().udf.starts, 1);
 
-        // Wait past idle deadline and verify reaper terminated worker & freed memory.
+        // The reaper removes the worker under the pool lock, then frees its memory
+        // outside the lock. Wait for both steps within the same deadline.
         let wait_limit = Instant::now() + Duration::from_secs(2);
-        while db.udf_runtime().idle_worker_count() > 0 {
-            assert!(Instant::now() < wait_limit, "idle worker was not reaped");
+        while db.udf_runtime().idle_worker_count() > 0 || db.memory_manager().used_bytes() > 0 {
+            assert!(Instant::now() < wait_limit, "idle worker cleanup timed out");
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(db.memory_manager().used_bytes(), 0);
 
         // Next call starts a fresh worker.
         assert_gross_works(&db);
