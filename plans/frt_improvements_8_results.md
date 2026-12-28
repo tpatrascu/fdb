@@ -44,3 +44,30 @@ A logged split that could not be installed still prevents rotation.
 All 17 existing build tests, 43 recovery and nine torn-page tests passed. Additional
 checks passed for an incomplete split during a build and after cancellation, and for
 reopening before and after checkpoints with reused leaves. The file magic changed.
+
+## P4. Early sync of the log
+
+P3 is `5357501`. The second thread uses `sync_up_to`, and not `sync_without_blocking` as first
+planned. With the latter, `durable_lsn` stays behind and evictions sync again.
+
+The first comparison was not fair. A round without early writeback left its pages to the next
+round with it, which then wrote both. `bench_early_writeback` now syncs before it switches.
+Four modes in turn, 24 rounds each, 10,000 rows per delta, one million rows, `pages=256`,
+median milliseconds:
+
+| Rows found through | Operation | Off | Pages only | Pages and log, `sync_without_blocking` | Pages and log, `sync_up_to` |
+| --- | --- | --- | --- | --- | --- |
+| Primary key | Update | 345 | 363 | 374 | 352 (+2 %) |
+| Primary key | Delete | 213 | 236 | 251 | 213 (0 %) |
+| Primary key | Insert | 326 | 340 | 362 | 307 (-6 %) |
+| Index | Update | 451 | 478 | 440 | 404 (-10 %) |
+| Index | Delete | 494 | 439 | 452 | 479 (-3 %) |
+| Index | Insert | 173 | 172 | 154 | 162 (-6 %) |
+
+Commits took 1.8 to 7.1 ms with and without the thread. So no operation is more than 10 % slower,
+and the pool keeps its default size.
+
+`failed_sync_tests`, which also has random power failures, and `idle_tests` passed. Two new unit
+tests check that the thread only starts after evictions, that the log is durable after an early
+sync, that the next one who writes gets `RecoveryRequired` after a failed one, and that a
+checkpoint can replace the log during an early sync.

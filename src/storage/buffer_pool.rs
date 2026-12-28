@@ -113,8 +113,8 @@ pub(crate) struct ResidentSample {
 /// begins with it. A sync has at most this much and what the disk is working on to wait for.
 const WRITEBACK_BYTES: usize = 1 << 20;
 
-/// A thread that tells the disk to begin with the pages that evictions have written. Doing that can
-/// take longer than writing them, and evictions should not have to wait.
+/// A thread that does something for evictions that would take them too long. It does not report
+/// errors, because after a failed write or sync, whoever comes next gets one.
 struct WritebackThread {
     /// Only `None` while it is dropped. One request can wait, and stands for all that follow.
     requests: Option<SyncSender<()>>,
@@ -122,17 +122,14 @@ struct WritebackThread {
 }
 
 impl WritebackThread {
-    fn start(disk: Arc<DiskManager>) -> std::io::Result<Self> {
+    fn start(name: &str, run: impl Fn() + Send + 'static) -> std::io::Result<Self> {
         let (requests, received) = sync_channel(1);
         let work = move || {
             while received.recv().is_ok() {
-                // One call for the whole file is cheaper than one for each page. It only finds the
-                // pages that were written, and sends them in the order of the file. After an error,
-                // `disk` refuses to write and sync, so whoever comes next reports it.
-                let _ = disk.initiate_writeback(PageId(0), u32::MAX);
+                run();
             }
         };
-        let thread = (std::thread::Builder::new().name("fdb-writeback".into())).spawn(work)?;
+        let thread = std::thread::Builder::new().name(name.into()).spawn(work)?;
         Ok(Self {
             requests: Some(requests),
             thread: Some(thread),
@@ -198,6 +195,8 @@ pub struct BufferPool {
     pub(crate) early_writeback: AtomicBool,
     /// Begins with the first request. `None` if the system could not start it.
     writeback: OnceLock<Option<WritebackThread>>,
+    /// The same for the log.
+    log_sync: OnceLock<Option<WritebackThread>>,
     arrow_snapshots: AtomicU64,
     inplace_mutations: AtomicU64,
     cow_clones: AtomicU64,
@@ -254,6 +253,7 @@ impl BufferPool {
             unstarted_pages: AtomicUsize::new(0),
             early_writeback: AtomicBool::new(true),
             writeback: OnceLock::new(),
+            log_sync: OnceLock::new(),
             arrow_snapshots: AtomicU64::new(0),
             inplace_mutations: AtomicU64::new(0),
             cow_clones: AtomicU64::new(0),
@@ -564,9 +564,29 @@ impl BufferPool {
             return;
         }
         self.unstarted_pages.store(0, Ordering::Relaxed);
-        let start = || WritebackThread::start(Arc::clone(&self.disk)).ok();
+        let start = || {
+            let disk = Arc::clone(&self.disk);
+            WritebackThread::start("fdb-writeback", move || {
+                // One call for the whole file is cheaper than one for each page. It only finds the
+                // pages that were written, and sends them in the order of the file.
+                let _ = disk.initiate_writeback(PageId(0), u32::MAX);
+            })
+            .ok()
+        };
         // Without the thread, the operating system writes them when it wants to.
         if let Some(thread) = self.writeback.get_or_init(start) {
+            thread.request();
+        }
+        // A page can only be evicted once the log is on the disk up to its last change. This does it
+        // before evictions have to.
+        let sync = || {
+            let wal = self.wal.clone()?;
+            WritebackThread::start("fdb-log-sync", move || {
+                let _ = wal.sync_up_to(wal.current_lsn());
+            })
+            .ok()
+        };
+        if let Some(thread) = self.log_sync.get_or_init(sync) {
             thread.request();
         }
     }
@@ -2180,6 +2200,94 @@ mod tests {
             let writebacks = count(IoEvent::DataWriteback);
             assert!(started.contains(&writebacks), "{writebacks}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_log_is_synced_early_only_after_evictions_and_a_failure_is_not_lost() {
+        let dir = std::env::temp_dir().join(format!("fdb_log_sync_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for fails in [false, true] {
+            let path = dir.join(format!("{fails}"));
+            std::fs::create_dir_all(&path).unwrap();
+            let (disk, _) = DiskManager::open_or_create(path.join("data.pax"), 8192).unwrap();
+            let wal = Arc::new(WalManager::open_or_create(path.join("wal.log"), false).unwrap());
+            let pool = BufferPool::new(16, Arc::new(disk), Arc::clone(&wal));
+            for i in 0..16 {
+                drop(pool.new_page(PageId(i + 2)).unwrap());
+            }
+            assert!(pool.log_sync.get().is_none(), "nothing was evicted");
+            let abort = WalRecord::TxnAbort { txn_id: TxnId(1) };
+            let lsn = wal.append(TxnId(1), abort).unwrap();
+            if fails {
+                *wal.test_sync_hook.lock().unwrap() =
+                    Some(Box::new(|| Err(std::io::Error::other("sync failed"))));
+            }
+            for _ in 0..WRITEBACK_BYTES / 8192 {
+                pool.start_writeback();
+            }
+            // Waits for the threads.
+            drop(pool);
+            assert_eq!(wal.is_durable(lsn), !fails);
+            let next = wal.syncs().check();
+            assert_eq!(matches!(next, Err(Error::RecoveryRequired(_))), fails);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_checkpoint_replaces_the_log_during_an_early_sync() {
+        let dir = std::env::temp_dir().join(format!("fdb_log_sync_reset_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = BufferPool::new(16, Arc::new(disk), Arc::clone(&wal));
+        let txn_id = TxnId(1);
+        let append = || wal.append(txn_id, WalRecord::TxnAbort { txn_id }).unwrap();
+        let evict = || (0..WRITEBACK_BYTES / 8192).for_each(|_| pool.start_writeback());
+        let first = append();
+        let (entered, syncing) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        *wal.test_sync_hook.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            released.lock().unwrap().recv().unwrap();
+            Ok(())
+        }));
+        evict();
+        syncing.recv().unwrap();
+        let checkpoint = WalRecord::Checkpoint {
+            checkpoint_lsn: Lsn(first.0 + 1),
+            next_txn_id: TxnId(2),
+            next_commit_ts: 1,
+            committed_head: 0,
+            cdc_flushed_commit_ts: 0,
+            settled_before: TxnId(2),
+            committed_txns: vec![],
+            aborted_txns: vec![],
+        };
+        std::thread::scope(|scope| {
+            let replaced = scope.spawn(|| {
+                wal.flush_sync().unwrap();
+                wal.reset_with_checkpoint(checkpoint, vec![0; 8192])
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(
+                !replaced.is_finished(),
+                "the old file is still being synced"
+            );
+            release.send(()).unwrap();
+            replaced.join().unwrap().unwrap();
+        });
+        let last = append();
+        evict();
+        drop(pool);
+        assert!(wal.is_durable(last));
+        let (frames, _, damaged) = wal.read_all_frames().unwrap();
+        assert!(!damaged);
+        let lsns: Vec<_> = frames.iter().map(|frame| frame.lsn.0).collect();
+        assert_eq!(lsns, [first.0 + 1, first.0 + 2, last.0]);
+        drop(wal);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

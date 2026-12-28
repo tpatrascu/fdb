@@ -1354,11 +1354,15 @@ impl Database {
         self.hint_sweeper.stats()
     }
 
+    /// Switch early writeback on or off. Syncs the pages first, because the next request would
+    /// otherwise also have to write those that were left without one.
     #[doc(hidden)]
-    pub fn bench_early_writeback(&self, enabled: bool) {
+    pub fn bench_early_writeback(&self, enabled: bool) -> Result<()> {
+        self.disk.sync()?;
         self.bp
             .early_writeback
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 
     /// Start or stop counting encoded frames, including those in logs replaced during the build.

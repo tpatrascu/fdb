@@ -231,7 +231,7 @@ fn apply(dir: &Path) -> Result<()> {
             let mut variants: [[[Vec<Duration>; 2]; 3]; 2] = Default::default();
             for round in 0..2 * rounds {
                 let variant = round % 2;
-                db.bench_early_writeback(variant == 1);
+                db.bench_early_writeback(variant == 1)?;
                 let times = &mut variants[variant];
                 let ids: Vec<i64> = (next..next + batch).map(|i| i * STRIDE % ROWS).collect();
                 next += batch;
