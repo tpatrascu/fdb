@@ -392,6 +392,7 @@ impl Database {
         let cdc_flushed_commit_ts = self.cdc.flush_and_sync()?;
         self.persist_catalog()?;
         self.wal.flush_sync()?;
+        self.disk.free_unwritten_pages()?;
         self.bp.flush_all()?;
         stop::check()?;
         let _shield = stop::shield();
@@ -461,11 +462,28 @@ impl Database {
         };
 
         let wal_truncated = old_log.is_some();
+        // Until a checkpoint can put them on the free list, only the log knows that they are free.
+        let unwritten = self.disk.unwritten_pages();
+        let has_unwritten = !unwritten.is_empty();
+        if has_unwritten {
+            let record = WalRecord::FreePages {
+                table_id: TableId(0),
+                pages: unwritten,
+            };
+            self.wal.append_buffered(TxnId::NONE, record)?;
+        }
 
         // The log has a copy of this page, which recovery prefers as long as it is newer. So
         // commits need not wait for it. `pass` keeps the next checkpoint out.
         drop(gate);
         drop(old_log);
+        if has_unwritten {
+            match self.wal.flush_sync() {
+                // The next commit writes it.
+                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => {}
+                result => drop(result?),
+            }
+        }
         self.disk
             .write_page_prechecksummed(PageId::META, &meta_buf)?;
         self.disk.sync()?;

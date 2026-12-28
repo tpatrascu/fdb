@@ -1208,17 +1208,12 @@ impl BufferPool {
         let cap = overflow_page_capacity(self.page_size());
         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
         let _room = self.admit(chunks.len(), chunks.len(), 0)?;
-        let mut page_ids = Vec::with_capacity(chunks.len());
-        for _ in 0..chunks.len() {
-            match self.disk.allocate_page() {
-                Ok(pid) => page_ids.push(pid),
-                Err(err) => {
-                    // A spill limit may interrupt allocation before a chain is reachable.
-                    self.free_pages(&page_ids, Lsn::ZERO)?;
-                    return Err(err);
-                }
-            }
-        }
+        // Given back after an error, except for those that the pool has already. An image of them in
+        // the log does no harm, because nothing refers to it.
+        let mut allocations = self.disk.split_pages();
+        let page_ids = (chunks.iter())
+            .map(|_| allocations.allocate())
+            .collect::<Result<Vec<_>>>()?;
 
         for (i, chunk) in chunks.iter().enumerate() {
             let pid = page_ids[i];
@@ -1242,6 +1237,7 @@ impl BufferPool {
                 stamp_page_checksum(b);
             });
             self.replace_page(pid, buf, lsn)?;
+            allocations.publish_first();
         }
 
         Ok(page_ids[0])

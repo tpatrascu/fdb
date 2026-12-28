@@ -379,3 +379,83 @@ fn a_record_that_failed_is_not_written_later() {
     drop(session);
     fx.close();
 }
+
+/// Such a page is a hole in `data.pax`, which takes no space until something is written there.
+#[test]
+fn new_pages_that_a_full_disk_keeps_off_the_free_list_are_not_lost() {
+    let fx = Fixture::new("unwritten_pages");
+    let db = &fx.db;
+    fx.table("before");
+    let full = || {
+        *db.disk.test_write_hook.lock().unwrap() =
+            Some(Box::new(|| Err(std::io::ErrorKind::StorageFull.into())));
+    };
+    // The page of a split that fails after others have used the next ones.
+    let lose_page = |name| {
+        let mut pages = db.disk.split_pages();
+        let page = pages.allocate().unwrap();
+        fx.table(name);
+        (page, pages)
+    };
+    let check = |db: &Database, page, others| {
+        assert_eq!(check_pages(db).1, others);
+        let page = db.disk.read_page(page).unwrap();
+        let header = PageHeader::read_from(&page, None).unwrap();
+        assert_eq!(header.page_type, PageType::Free);
+    };
+    let check_after_crash = |page, others| {
+        let copy = fx.dir.with_extension("copy");
+        crash_copy(&fx.dir, &copy);
+        let db = Database::open(&copy, fx.db.config().clone()).unwrap();
+        check(&db, page, others);
+        drop(db);
+        std::fs::remove_dir_all(copy).unwrap();
+    };
+
+    let (page, pages) = lose_page("first");
+    full();
+    drop(pages);
+    db.wal.flush_sync().unwrap();
+    check_after_crash(page, 0);
+    // A write can also succeed in part.
+    let data = std::fs::OpenOptions::new()
+        .write(true)
+        .open(fx.dir.join("data.pax"));
+    let at = u64::from(page.0) * db.config().page_size as u64;
+    std::os::unix::fs::FileExt::write_all_at(&data.unwrap(), &[7; 4096], at).unwrap();
+    check_after_crash(page, 0);
+    db.checkpoint().unwrap();
+    check(db, page, 0);
+    // Nobody uses it from now on.
+    assert_eq!(db.disk.allocate_page().unwrap(), page);
+
+    // The disk is still full during the next checkpoint.
+    let (other, pages) = lose_page("second");
+    let (page, more) = lose_page("third");
+    db.checkpoint().unwrap();
+    for pages in [more, pages] {
+        full();
+        drop(pages);
+    }
+    full();
+    db.checkpoint().unwrap();
+    check_after_crash(page, 1);
+    check_after_crash(other, 1);
+
+    // The log still says that both are free, but newer records use them for a table and its index.
+    fx.table("fourth");
+    db.wal.flush_sync().unwrap();
+    let check_used = |db: &Database| {
+        let (leaves, others) = check_pages(db);
+        assert!(leaves.concat().contains(&other));
+        assert_eq!(others, 1);
+    };
+    check_used(db);
+    let copy = fx.dir.with_extension("copy");
+    crash_copy(&fx.dir, &copy);
+    // The second time, recovery has less to do.
+    for _ in 0..2 {
+        check_used(&Database::open(&copy, db.config().clone()).unwrap());
+    }
+    std::fs::remove_dir_all(copy).unwrap();
+}

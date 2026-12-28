@@ -1,6 +1,6 @@
 # FRT improvements 8
 
-Work starts from `9b9ef3e`. FI-50 (P7) is excluded. FRT integration follows the merge to main.
+Work starts from `9b9ef3e`. FI-50 (P7) was added later. FRT integration follows the merge to main.
 
 ## P0. Baseline
 
@@ -148,3 +148,53 @@ Differences from the plan:
 Tests: the same leaves as with single entries, for random and ascending keys of several lengths. A
 torn leaf with many new entries is repaired. Crashes at random steps of two builds with checkpoints
 lose no page. Counts and the order of keys in the record are checked.
+
+## P7. A real file system that fails
+
+FI-50 was excluded at first and added later. `device-tests/` runs as a user and starts only
+`modprobe`, `losetup`, `dmsetup`, `mount` and `umount` as root. The kernel modules `dm-log-writes`
+and `dm-flakey` stay loaded until the next start of the computer.
+
+| Kind | Runs | Result |
+| --- | --- | --- |
+| `power`, all with a journal | 100 | passed |
+| `power`, every third without a journal | 100 | passed, 3 moments in 2 runs were skipped |
+| `full` | 100 | passed after the fix below |
+| `errors` | 100 | passed |
+| With the final fix: `full`, `power`, `errors` | 100, 30, 30 | passed |
+
+**A defect that it found:** new pages got lost on a full disk. A chain for a long value, or the root
+of a new table or index, could fail after its pages were taken. Giving a page back means to write to
+it, and a real file system refuses that too if nothing was written there before. No data was lost,
+but `pax-inspect verify` reported a corrupt page, and nothing used it again. The defect is older than
+this branch. Now such pages are remembered and used first, a checkpoint puts them on the free list,
+and until then it names them in the log. Recovery also finds those that were taken after the last
+checkpoint and never written completely.
+
+`full_disk_tests.rs` had missed it, because it let every write succeed that did not make a file
+longer. It now refuses to write into holes and runs `pax-inspect verify`. Without the fix, 2 of 60
+seeds fail with the same message, one of them among the 24 that always run.
+
+**Not a defect, but documented now:** if the log has filled the disk, `Database::open` can fail until
+there is room, because it writes the pages that only the log has.
+
+**The tool finds both deliberate mistakes,** in 21 runs each:
+
+| Removed | Runs that failed |
+| --- | --- |
+| Sync of the directory after a new `wal.log` | 7 of 7 without a journal, 0 of 14 with one |
+| `disk.sync()` before a new log | 15 of 21 |
+
+ext4 has one journal for all files. So the first sync of the new log also saves its name, and the
+missing sync cannot matter there. This is why every third run has no journal.
+
+Without a journal, ext4 itself can lose a whole file: a sync of one file also writes the inodes next to
+its own, and these can refer to a list of blocks that is not on the disk yet. One run failed because
+of that. The tool now recognizes such moments by what `e2fsck` reports, and skips them.
+
+These runs were before the last fix of P5, which only refuses impossible numbers on opening.
+
+Two runs were killed with `kill -9` while devices were mounted. `clean` removed all mounts, mapped
+devices, loop devices and files, and left other running programs alone.
+
+Differences from the plan: `mkfs.ext4` needs no root, and `chown` is not used at all.

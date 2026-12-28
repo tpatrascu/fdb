@@ -2,6 +2,7 @@
 //! into 64-byte aligned Arrow-backed `PageBuf`s.
 
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,12 +17,15 @@ use crate::storage::syncs::Syncs;
 use crate::storage::usage::{DiskUsage, Need, Room};
 use crate::types::{Lsn, PageId, TableId};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct AllocState {
     next_page_id: u32,
     free_list_head: PageId,
     /// The length of the free list.
     free_pages: u32,
+    /// Pages that are free, but could not be written as such, because nothing was ever written to
+    /// them and the disk was full. They are used first.
+    unwritten: Vec<PageId>,
 }
 
 pub struct DiskManager {
@@ -70,8 +74,8 @@ pub(crate) fn observe(observer: &Mutex<Option<IoObserver>>, event: IoEvent) {
     }
 }
 
-/// New pages staged during a split are unreachable until the split is published.
-/// Return them to the free list if a later sibling or root cannot be allocated.
+/// New pages that nothing refers to yet, such as those of a split until it is published. They are
+/// given back if anything fails before that.
 pub(crate) struct SplitPages<'a> {
     disk: &'a DiskManager,
     pending: Vec<PageId>,
@@ -87,6 +91,11 @@ impl SplitPages<'_> {
     /// The log names the pages now, so they stay whatever happens.
     pub fn publish(mut self) {
         self.pending.clear();
+    }
+
+    /// Like [`Self::publish`], for the first of the pages that are left.
+    pub fn publish_first(&mut self) {
+        self.pending.remove(0);
     }
 }
 
@@ -137,6 +146,7 @@ impl DiskManager {
                     next_page_id,
                     free_list_head: PageId::NONE,
                     free_pages: 0,
+                    unwritten: Vec::new(),
                 }),
                 syncs: Arc::default(),
                 usage: OnceLock::new(),
@@ -166,6 +176,7 @@ impl DiskManager {
                 next_page_id: 2,
                 free_list_head: PageId::NONE,
                 free_pages: 0,
+                unwritten: Vec::new(),
             }),
             syncs: Arc::default(),
             usage: OnceLock::new(),
@@ -193,6 +204,7 @@ impl DiskManager {
                 next_page_id,
                 free_list_head: PageId::NONE,
                 free_pages: 0,
+                unwritten: Vec::new(),
             }),
             syncs: Arc::default(),
             usage: OnceLock::new(),
@@ -350,6 +362,9 @@ impl DiskManager {
     /// Allocate a new page ID, reusing from the free list when available.
     pub fn allocate_page(&self) -> Result<PageId> {
         let mut guard = self.alloc.lock().unwrap();
+        if let Some(unwritten) = guard.unwritten.pop() {
+            return Ok(unwritten);
+        }
         if !guard.free_list_head.is_none() {
             let recycled = guard.free_list_head;
             guard.free_list_head = PageId::NONE;
@@ -381,8 +396,7 @@ impl DiskManager {
         Ok(pid)
     }
 
-    /// Give back a page that nothing has been written to and that the log does not name. If this
-    /// fails, the page is lost.
+    /// Give back a page that nothing refers to.
     fn unallocate_page(&self, page_id: PageId) {
         {
             let mut guard = self.alloc.lock().unwrap();
@@ -393,7 +407,54 @@ impl DiskManager {
                 return;
             }
         }
-        let _ = self.free_page(page_id, Lsn::ZERO);
+        if self.free_page(page_id, Lsn::ZERO).is_err() {
+            self.alloc.lock().unwrap().unwritten.push(page_id);
+        }
+    }
+
+    /// Put the pages on the free list that could not be written when they were given back. If the
+    /// disk is still full, they stay in [`Self::unwritten_pages`].
+    pub(crate) fn free_unwritten_pages(&self) -> Result<()> {
+        let unwritten = std::mem::take(&mut self.alloc.lock().unwrap().unwritten);
+        for (done, &page_id) in unwritten.iter().enumerate() {
+            if let Err(err) = self.free_page(page_id, Lsn::ZERO) {
+                let mut guard = self.alloc.lock().unwrap();
+                guard.unwritten.extend_from_slice(&unwritten[done..]);
+                let is_full =
+                    matches!(&err, Error::Io(err) if err.kind() == ErrorKind::StorageFull);
+                return if is_full { Ok(()) } else { Err(err) };
+            }
+        }
+        Ok(())
+    }
+
+    /// Free pages that are not on the free list, because the disk was full. In ascending order.
+    pub(crate) fn unwritten_pages(&self) -> Vec<PageId> {
+        let mut pages = self.alloc.lock().unwrap().unwritten.clone();
+        pages.sort_unstable();
+        pages
+    }
+
+    /// Which pages from `first` on were never written completely, for example because the disk was
+    /// full. For recovery, which has restored all pages that the log names: those that `is_known`.
+    /// All from `first` on have to be newer than the last checkpoint, so nothing refers to others.
+    pub(crate) fn find_unwritten_pages(
+        &self,
+        first: u32,
+        is_known: impl Fn(PageId) -> bool,
+    ) -> Result<Vec<PageId>> {
+        let mut unwritten = Vec::new();
+        for id in (first.max(2)..self.num_pages_on_disk()?).map(PageId) {
+            if is_known(id) {
+                continue;
+            }
+            match self.read_page(id) {
+                Ok(_) => {}
+                Err(Error::CorruptPage { .. }) => unwritten.push(id),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(unwritten)
     }
 
     /// Push a freed page onto the on-disk free list.

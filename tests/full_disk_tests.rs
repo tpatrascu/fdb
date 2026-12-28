@@ -2,7 +2,8 @@
 //!
 //! The functions of the C library that make a file longer are replaced for this program. While the
 //! disk of a database is "full", they fail for its files, sometimes after writing a part. As on a
-//! real disk, a write to a place that a file already has still works.
+//! real disk, a write to a place that a file already has still works, unless nothing was ever
+//! written there.
 //!
 //! `FDB_FULL_DISK_RUNS` and `FDB_FULL_DISK_SEED` make longer runs, for example
 //! `FDB_FULL_DISK_RUNS=1000 cargo test --release --test full_disk_tests`.
@@ -10,15 +11,15 @@
 
 mod support;
 
-use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, RwLock};
 
-use fdb::{Database, DbConfig, Error, SqlResult, SqlSession, Value};
+use fdb::{Database, DbConfig, Error, SqlSession};
 use support::Rng;
 use support::crash_copy::crash_copy;
+use support::statements::{Rows, change, read};
 
 /// The directories whose disk is full.
 static FULL: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
@@ -51,11 +52,19 @@ fn refused(fd: c_int, end: i64, len: usize) -> Option<usize> {
         }
         stat.st_size
     };
-    if end <= size {
+    if end <= size && !has_hole(fd, end - len as i64, end) {
         return None;
     }
     let count = REFUSED.fetch_add(1, SeqCst);
     Some(if count.is_multiple_of(3) { len / 2 } else { 0 })
+}
+
+/// Whether no space is reserved yet for a part of a file. This moves the position of the file, which
+/// does not matter: whoever uses that only writes at the end.
+fn has_hole(fd: c_int, from: i64, end: i64) -> bool {
+    // SAFETY: has no requirements.
+    let hole = unsafe { libc::lseek(fd, from, libc::SEEK_HOLE) };
+    (0..end).contains(&hole)
 }
 
 fn no_space() -> isize {
@@ -106,44 +115,6 @@ pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
     unsafe { libc::syscall(libc::SYS_ftruncate, fd, len) as c_int }
 }
 
-type Rows = BTreeMap<i64, i64>;
-
-fn read(session: &mut SqlSession, sql: &str) -> Result<Rows, Error> {
-    let SqlResult::Query { rows, .. } = session.execute(sql)? else {
-        panic!("{sql}");
-    };
-    Ok(rows
-        .into_iter()
-        .map(|row| match row[..] {
-            [Value::Int64(id), Value::Int64(n)] => (id, n),
-            _ => panic!("{row:?}"),
-        })
-        .collect())
-}
-
-/// Change `rows` like the statement that is returned.
-fn change(rng: &mut Rng, step: i64, rows: &mut Rows) -> String {
-    match rng.below(8) {
-        0..=4 => {
-            let ids = step * 100..step * 100 + 1 + rng.below(60) as i64;
-            rows.extend(ids.clone().map(|id| (id, id)));
-            let pad = "p".repeat(rng.below(6000));
-            let values: Vec<_> = ids.map(|id| format!("({id}, {id}, '{pad}')")).collect();
-            format!("INSERT INTO t VALUES {}", values.join(", "))
-        }
-        5 | 6 => {
-            let m = 2 + rng.below(9) as i64;
-            (rows.iter_mut().filter(|(id, _)| *id % m == 0)).for_each(|(_, n)| *n += 1);
-            format!("UPDATE t SET n = n + 1 WHERE id % {m} = 0")
-        }
-        _ => {
-            let m = 3 + rng.below(9) as i64;
-            rows.retain(|id, _| id % m != 0);
-            format!("DELETE FROM t WHERE id % {m} = 0")
-        }
-    }
-}
-
 /// One database with random statements. Returns how many of them failed.
 fn run(seed: u64) -> usize {
     let dir = std::env::temp_dir().join(format!("fdb_full_disk_{seed}_{}", std::process::id()));
@@ -191,12 +162,12 @@ fn run(seed: u64) -> usize {
                 let commits = rng.below(3) > 0;
                 let end = if commits { "COMMIT" } else { "ROLLBACK" };
                 let sql = (0..2 + rng.below(3) as i64)
-                    .map(|i| change(&mut rng, step * 10 + 2000 + i, &mut next))
+                    .map(|i| change(&mut rng, step * 10 + 2000 + i, &mut next, 60, 6000))
                     .collect::<Vec<_>>()
                     .join("; ");
                 (commits, format!("BEGIN; {sql}; {end}"))
             }
-            _ => (true, change(&mut rng, step, &mut next)),
+            _ => (true, change(&mut rng, step, &mut next, 60, 6000)),
         };
         let result = session.execute_batch(&sql).map(|_| ());
         if session.in_transaction() {
@@ -265,6 +236,13 @@ fn run(seed: u64) -> usize {
     states[0].insert(-1, -1);
     assert!(read(&mut session, "SELECT id, n FROM t").unwrap() == states[0]);
     drop(session);
+    let verified = std::process::Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(opened)
+        .arg("verify")
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&verified.stderr);
+    assert!(verified.status.success(), "seed {seed}: {error}: {log:#?}");
     let _ = std::fs::remove_dir_all(&copy);
     let _ = std::fs::remove_dir_all(&dir);
     failed

@@ -39,6 +39,7 @@ Direct runtime dependencies are intentionally small. `fdb-query` is part of apps
 | [crates/fdb-query/src/sql/](../crates/fdb-query/src/sql/) for queries, [src/sql/](../src/sql/) for sessions and all other statements | Queries and HIR (`binder/`), other statements (`statement/`), `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
 | [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication, `rights-bench` for users and rights, `live-view-bench` for commits with in-memory views and during maintenance | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
 | [fuzz/](../fuzz/) | Fuzz targets, in a workspace of their own | [Fuzzing](#fuzzing) |
+| [device-tests/](../device-tests/) | Databases on real file systems that lose power, are full or fail. Needs root | [Tests with real file systems](#tests-with-real-file-systems) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
 ---
@@ -95,7 +96,7 @@ Every file in [tests/](../tests/) compiles as its own Cargo integration test tar
 | [skipped_views.rs](../src/db/tests/skipped_views.rs) | Which views a commit has to compute: a table of conditions and changes, and random transactions while views come and go. Each view has a twin whose condition cannot be looked up. Both have to deliver the same changes. `FDB_SKIPPED_SEED` and `FDB_SKIPPED_ROUNDS` select the run. |
 | [hostile_app_tests.rs](../tests/hostile_app_tests.rs) | An app that uses all of its rights to stop another one: failing, slow, large and many views, unread readers, long statements and many rows. The other app must go on, and its view and reader stay complete. An ignored test runs it for a minute and allows no commit to take 100 ms, in release mode on an idle computer. `FDB_SEED` and `FDB_SECS` select the seed and the time. |
 | [cancel_tests.rs](../tests/cancel_tests.rs) | Every kind of statement, in a list that does not compile without a new one: cancelled at random moments, inside and outside of a transaction, then compared with the state before it, also after reopening, and checked with `pax-inspect verify`. Tokens of sessions and streams, also cancelled during a batch: no stream or temporary table may lack rows without an error. How soon a statement ends is measured by an ignored test, in release mode on an idle computer. `FDB_CANCEL_SEED` and `FDB_CANCEL_ONLY=<text>` repeat and select its cases. |
-| [full_disk_tests.rs](../tests/full_disk_tests.rs) | Random statements while the disk is full now and then. When the database is opened again, every commit that it reported is there and nothing else. The test replaces the functions of the C library that make a file longer, so it covers all files. `FDB_FULL_DISK_SEED` and `FDB_FULL_DISK_RUNS` make longer runs. The unit tests in [failed_log_writes.rs](../src/db/tests/failed_log_writes.rs) let each single write of the log fail. |
+| [full_disk_tests.rs](../tests/full_disk_tests.rs) | Random statements while the disk is full now and then. When the database is opened again, every commit that it reported is there and nothing else. The test replaces the functions of the C library that make a file longer or fill a hole in it, so it covers all files. At the end, `pax-inspect verify` checks the pages. `FDB_FULL_DISK_SEED` and `FDB_FULL_DISK_RUNS` make longer runs. The unit tests in [failed_log_writes.rs](../src/db/tests/failed_log_writes.rs) let each single write of the log fail. |
 | [failed_sync_tests.rs](../tests/failed_sync_tests.rs) | Failed syncs of the log, its directory, `data.pax` and CDC segments during commits, checkpoints, `VACUUM`, DDL and opening, followed by power failures. No commit that was reported as saved may be missing. The test replaces the functions that write and sync, and forgets unwritten pages like Linux. `FDB_FAILED_SYNC_RUNS` and `FDB_FAILED_SYNC_SEED` make longer runs. |
 | [torn_page_tests.rs](../tests/torn_page_tests.rs) | Leaves with blocks from before a checkpoint, from the checkpoint and from an interrupted recovery, for single changes, only new hints in blocks of 512 bytes, freed leaves and random ones (`FDB_TORN_PAGE_SEED`, `FDB_TORN_PAGE_RUNS`). Also checks that recovery changes the same bytes as the changes themselves, and that other damage is still found |
 | [index_tests.rs](../tests/index_tests.rs) | Secondary B+ tree indexes: multi-level splits, composite keys, `pax-inspect verify`, immunity to PAX compaction/splits/`ALTER TABLE`, MVCC snapshot recheck/abort/vacuum, crash recovery without checkpoint, drop page reclamation, unique `NULL`s and cross-txn conflicts, failed/dropped index identity retention, and full-catalog atomic failure handling. |
@@ -412,6 +413,30 @@ TMPDIR=/var/tmp fuzz/run.sh frame 60
 - **The first inputs** come from a small database with every kind of object ([seeds.rs](../fuzz/src/seeds.rs)). After a new kind of object or record, add it to `OBJECTS`.
 - **If a target fails,** it writes the input to `fuzz/artifacts/<target>/`. Fix the cause, and copy the input to `tests/data/fuzz/<target>-<what>`. [fuzz_findings_tests.rs](../tests/fuzz_findings_tests.rs) then runs it with every `cargo test`.
 - **Resources:** a target uses one processor and up to 2 GiB of memory. Run at most three at a time. What it has learned stays in `fuzz/corpus/`, which git ignores, and its other files go to a directory in `TMPDIR`, which is removed at the end. It must not be in memory or on NFS.
+
+---
+
+## Tests with real file systems
+
+`failed_sync_tests.rs` and `full_disk_tests.rs` simulate a disk that fails, and so only know the rules that they were given. [device-tests/](../device-tests/) lets Linux decide what is left on an ext4 file system. It is a program and a workspace of its own, needs Linux with `sudo`, and is no part of `cargo test`:
+
+```bash
+device-tests/run.sh power 100
+```
+
+| Kind | What happens |
+| --- | --- |
+| `power` | Random statements on a disk that records every write (`dm-log-writes`). A mark follows each statement that the database reported as done. The recording is then replayed up to 16 moments, half of them right after the disk wrote its cache. Each time, the file system is mounted and the database opened. Every third run uses ext4 without a journal: with one, a sync of any file also saves all earlier changes of directories, which hides that a sync of a directory is missing. Without one, ext4 itself loses a whole file now and then. The run says how many of its moments it skipped because of that |
+| `full` | A file system of 64 to 256 MiB is full now and then, because of a file next to the database. ext4 often notices that only during a sync. Before each check, it is made larger if there is too little room to open the database |
+| `errors` | All writes fail for a few statements (`dm-flakey`). ext4 then usually refuses everything until it is mounted again, after `e2fsck` |
+
+Afterwards, every reported commit has to be there and no failed one, the table has to agree with its indexes and views, the database has to be usable, and `pax-inspect verify` must find nothing.
+
+- **Arguments:** the kind, the number of runs (100), and the first seed (1). Three runs go on at the same time.
+- **What it does as root:** it only starts `modprobe` for the two modules, `losetup`, `dmsetup`, `mount` and `umount`, with `sudo -n` and their full paths. Everything else runs as the user, including the database.
+- **What it touches:** only files in a new directory `fdbtest-<pid>` in `$TMPDIR` (`/var/tmp`), and loop devices, mounts and mapped devices for them. All are removed at the end, also after an error. The kernel modules stay loaded.
+- **After `kill -9`,** `device-tests/run.sh clean` removes what is left of programs that do not run any more. It also deletes the files of failed runs.
+- **If a run fails,** its directory stays, and the message names it. `device-tests/run.sh replay <directory>` checks a recording of `power` again. The other kinds are repeated with their seed. Turn the cause into an ordinary test where it can be simulated.
 
 ---
 

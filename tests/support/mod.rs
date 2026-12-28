@@ -4,6 +4,7 @@
 pub mod crash_copy;
 pub mod local_views;
 pub mod source;
+pub mod statements;
 pub mod view_client;
 
 use std::ops::Deref;
@@ -19,6 +20,7 @@ use fdb::{
     OwnedTransaction, Result, RowConflict, RowTuple, SqlResult, SqlSession, Value, ZSet,
     values_to_tuple,
 };
+pub use statements::Rng;
 use view_client::{Change, Rows};
 
 pub struct TestDb {
@@ -192,22 +194,6 @@ pub fn rejection(result: Result<IngestCounts>) -> String {
 
 pub fn is_stale(result: Result<IngestCounts>) -> bool {
     matches!(result, Err(Error::IngestTargetInvalid(_)))
-}
-
-/// A small generator with a fixed sequence for each seed.
-pub struct Rng(pub u64);
-
-impl Rng {
-    pub fn below(&mut self, n: usize) -> usize {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        ((self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) % n as u64) as usize
-    }
-
-    pub fn pick<T: Clone>(&mut self, values: &[T]) -> T {
-        values[self.below(values.len())].clone()
-    }
 }
 
 pub fn query(db: &Arc<Database>, sql: &str) -> Vec<Vec<Value>> {

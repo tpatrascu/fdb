@@ -11,7 +11,7 @@
 
 mod support;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_int, c_uint, c_void};
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, RwLock};
 
-use fdb::{CdcSubscription, Database, DbConfig, Error, SqlResult, SqlSession, Value};
+use fdb::{CdcSubscription, Database, DbConfig, Error, SqlSession};
 use support::Rng;
+use support::statements::{Rows, change, read};
 
 /// Of the page cache. A page of `data.pax` consists of several, so only some of them may be written.
 const PAGE: u64 = 4096;
@@ -279,8 +280,6 @@ pub unsafe extern "C" fn pwrite64(fd: c_int, buf: *const c_void, len: usize, at:
     })
 }
 
-type Rows = BTreeMap<i64, i64>;
-
 struct Test {
     base: PathBuf,
     dir: PathBuf,
@@ -401,19 +400,6 @@ impl Test {
         let mut session = SqlSession::new(Arc::new(db));
         read(&mut session, "SELECT id, n FROM t").unwrap()
     }
-}
-
-fn read(session: &mut SqlSession, sql: &str) -> Result<Rows, Error> {
-    let SqlResult::Query { rows, .. } = session.execute(sql)? else {
-        panic!("{sql}");
-    };
-    Ok(rows
-        .into_iter()
-        .map(|row| match row[..] {
-            [Value::Int64(id), Value::Int64(n)] => (id, n),
-            _ => panic!("{row:?}"),
-        })
-        .collect())
 }
 
 fn insert(session: &mut SqlSession, id: i64, len: usize) -> fdb::Result<()> {
@@ -854,29 +840,6 @@ fn free_pages_can_be_used_after_a_failed_sync() {
     assert_eq!(session.db().stats().total_pages_allocated, pages);
 }
 
-/// Change `rows` like the statement that is returned.
-fn change(rng: &mut Rng, step: i64, rows: &mut Rows) -> String {
-    match rng.below(8) {
-        0..=4 => {
-            let ids = step * 100..step * 100 + 1 + rng.below(40) as i64;
-            rows.extend(ids.clone().map(|id| (id, id)));
-            let pad = "p".repeat(rng.below(3000));
-            let values: Vec<_> = ids.map(|id| format!("({id}, {id}, '{pad}')")).collect();
-            format!("INSERT INTO t VALUES {}", values.join(", "))
-        }
-        5 | 6 => {
-            let m = 2 + rng.below(9) as i64;
-            (rows.iter_mut().filter(|(id, _)| *id % m == 0)).for_each(|(_, n)| *n += 1);
-            format!("UPDATE t SET n = n + 1 WHERE id % {m} = 0")
-        }
-        _ => {
-            let m = 3 + rng.below(9) as i64;
-            rows.retain(|id, _| id % m != 0);
-            format!("DELETE FROM t WHERE id % {m} = 0")
-        }
-    }
-}
-
 /// One database with random statements, failed syncs and power failures. Returns how many syncs
 /// failed.
 fn run(seed: u64) -> usize {
@@ -936,12 +899,12 @@ fn run(seed: u64) -> usize {
                 let commits = rng.below(3) > 0;
                 let end = if commits { "COMMIT" } else { "ROLLBACK" };
                 let sql = (0..2 + rng.below(3) as i64)
-                    .map(|i| change(&mut rng, step * 10 + 2000 + i, &mut next))
+                    .map(|i| change(&mut rng, step * 10 + 2000 + i, &mut next, 40, 3000))
                     .collect::<Vec<_>>()
                     .join("; ");
                 (commits, format!("BEGIN; {sql}; {end}"))
             }
-            _ => (true, change(&mut rng, step, &mut next)),
+            _ => (true, change(&mut rng, step, &mut next, 40, 3000)),
         };
         let result = session.execute_batch(&sql).map(|_| ());
         if session.in_transaction() {

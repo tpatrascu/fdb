@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "fdb-device-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "device-tests"
+path = "src/main.rs"
+
+[dependencies]
+fdb = { path = ".." }
+libc = "0.2"
+
+[profile.dev]
+debug = 0
+opt-level = 2
+debug-assertions = true
+overflow-checks = true

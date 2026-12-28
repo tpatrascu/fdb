@@ -122,8 +122,10 @@ pub fn init_empty_index_root(
     table_id: TableId,
     index_id: IndexId,
 ) -> Result<PageId> {
-    let root_id = bp.disk().allocate_page()?;
+    let mut allocations = bp.disk().split_pages();
+    let root_id = allocations.allocate()?;
     init_empty_index_root_at(bp, table_id, index_id, root_id)?;
+    allocations.publish();
     Ok(root_id)
 }
 
@@ -148,7 +150,7 @@ fn init_empty_index_root_at(
         stamp_page_checksum(b);
         Ok(())
     })?;
-    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::PageImage {
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
         page_id: root_id,
         image: buf.as_slice().to_vec(),
     })?;
@@ -164,15 +166,15 @@ fn init_empty_index_root_at(
 /// never inherit this incarnation's split records), and to reclaim the pages of a build that
 /// never reached the durable catalog.
 pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) -> Result<PageId> {
-    // Otherwise an error would lose the page.
-    bp.make_log_room()?;
-    let root_id = bp.disk().allocate_page()?;
-    bp.append_wal_buffered(TxnId::NONE, || WalRecord::IndexBuildBegin {
+    let mut allocations = bp.disk().split_pages();
+    let root_id = allocations.allocate()?;
+    bp.append_wal(TxnId::NONE, || WalRecord::IndexBuildBegin {
         table_id,
         index_id,
         root_page_id: root_id,
     })?;
     init_empty_index_root_at(bp, table_id, index_id, root_id)?;
+    allocations.publish();
     Ok(root_id)
 }
 

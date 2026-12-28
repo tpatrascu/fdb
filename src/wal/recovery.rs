@@ -1103,8 +1103,20 @@ pub fn recover(
     }
     wal.set_next_lsn(Lsn(max_lsn + 1));
     wal.set_log_start(log_start.unwrap_or(Lsn(max_lsn + 1)));
-    if !retired_pages.is_empty() || (!meta.free_list_head.is_none() && max_lsn > meta.lsn.0) {
-        recover_free_list(disk, wal, final_next_page_id, &meta, retired_pages)?;
+    let is_known = |page_id| page_cache.contains_key(&page_id);
+    let unwritten = disk.find_unwritten_pages(meta.next_page_id, is_known)?;
+    if !retired_pages.is_empty()
+        || !unwritten.is_empty()
+        || (!meta.free_list_head.is_none() && max_lsn > meta.lsn.0)
+    {
+        recover_free_list(
+            disk,
+            wal,
+            final_next_page_id,
+            &meta,
+            retired_pages,
+            &unwritten,
+        )?;
     } else {
         disk.set_alloc_state(final_next_page_id, meta.free_list_head, meta.free_pages);
     }
@@ -1159,6 +1171,7 @@ fn recover_free_list(
     next_page_id: u32,
     checkpoint: &MetaPageData,
     retired_pages: HashMap<PageId, (TableId, Lsn)>,
+    unwritten: &[PageId],
 ) -> Result<()> {
     // Redo may have overwritten the checkpoint's head (and its next link)
     // with an image for a later owner. Rebuild from surviving pages and WAL
@@ -1168,6 +1181,10 @@ fn recover_free_list(
     } else {
         Vec::new()
     };
+    let unwritten = unwritten
+        .iter()
+        .filter(|id| !retired_pages.contains_key(id));
+    free_pages.extend(unwritten.map(|&page_id| (page_id, Lsn::ZERO)));
     for (&page_id, &(table_id, drop_lsn)) in &retired_pages {
         let free_lsn = match disk.read_page(page_id) {
             Ok(page) => {

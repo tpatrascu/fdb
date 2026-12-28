@@ -965,7 +965,9 @@ impl WalRecord {
     }
 }
 
+/// `pages` have to be in ascending order.
 fn encode_drop_page_list(pages: &[PageId], out: &mut Vec<u8>) {
+    debug_assert!(pages.is_sorted());
     // A bitmap bounds the frame size for dense drops even when a
     // fixed-width page list would exceed the u32 WAL payload length.
     let max_page = pages.last().map_or(0, |id| id.0 as usize);

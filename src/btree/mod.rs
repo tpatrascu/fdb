@@ -300,9 +300,8 @@ pub fn init_empty_table_root(
     avg_varlen_budget: u32,
 ) -> Result<PageId> {
     let layout = PaxLayout::compute(bp.page_size(), schema, avg_varlen_budget)?;
-    // Otherwise an error would lose the page.
-    bp.make_log_room()?;
-    let root_id = bp.disk().allocate_page()?;
+    let mut allocations = bp.disk().split_pages();
+    let root_id = allocations.allocate()?;
     let mut buf = PageBuf::new(bp.page_size());
     buf.with_mut(|b| {
         PaxLeafMut::init(
@@ -318,7 +317,7 @@ pub fn init_empty_table_root(
         );
         stamp_page_checksum(b);
     });
-    let lsn = bp.append_wal_buffered(TxnId::NONE, || WalRecord::PageImage {
+    let lsn = bp.append_wal(TxnId::NONE, || WalRecord::PageImage {
         page_id: root_id,
         image: buf.as_slice().to_vec(),
     })?;
@@ -327,6 +326,7 @@ pub fn init_empty_table_root(
         stamp_page_checksum(b);
     });
     bp.replace_page(root_id, buf, lsn)?;
+    allocations.publish();
     Ok(root_id)
 }
 
