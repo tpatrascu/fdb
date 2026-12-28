@@ -41,7 +41,7 @@ use crate::page::pax_leaf::{
     NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get,
 };
 use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
-use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
+use crate::page::{Descent, PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::sql::opt::stats::TableSample;
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
 use crate::storage::usage::Room;
@@ -353,6 +353,7 @@ pub(crate) fn descend_to_leaf(
     table.ensure_structure_ready()?;
     let mut cur = table.root_page();
     let mut path = Vec::new();
+    let mut descent = Descent::default();
     loop {
         let guard = bp.fetch_read(cur)?;
         let hdr = PageHeader::read_from(&guard, Some(cur))?;
@@ -360,6 +361,7 @@ pub(crate) fn descend_to_leaf(
             PageType::PaxLeaf => return Ok((cur, path)),
             PageType::BTreeInternal => {
                 let internal = BTreeInternalRef::new(&guard)?;
+                descent.enter(cur, internal.level())?;
                 let next = internal.find_child(row_id);
                 path.push(cur);
                 drop(guard);
@@ -415,10 +417,7 @@ fn collect_leaf_chain_locked(
             break;
         }
         // An unbounded structural walk includes the terminal sentinel leaf.
-        if !(leaf.min_key() == RowId(u64::MAX)
-            && leaf.max_key() == RowId(u64::MAX)
-            && leaf.next_leaf().is_none())
-        {
+        if !leaf.is_terminal_sentinel() {
             leaf.validate_scan_fence(boundary, leaves.is_empty())?;
         }
         leaves.push(cur);
@@ -830,6 +829,8 @@ pub(crate) fn leaf_index_entries(
     let (leaf_id, _) = descend_to_leaf(bp, table, from)?;
     let guard = bp.fetch_read(leaf_id)?;
     let leaf = PaxLeafRef::new(&guard)?;
+    // The caller goes on behind this leaf, so that has to be after `from`.
+    leaf.validate_scan_fence(from, true)?;
     let dead = txn_mgr.classify_vacuum_slots(&leaf).dead_slots;
     for slot in 0..leaf.slot_capacity() {
         let row_id = RowId(leaf.row_ids()[slot]);
@@ -1743,6 +1744,7 @@ pub(crate) fn vacuum_leaves(
         let schema = table.schema_snapshot();
         let (mut cur, _) = descend_to_leaf(bp, table, from)?;
         let mut empty = Vec::new();
+        let mut boundary = from;
         for cleaned in 1.. {
             stop::check()?;
             let guard = match vacuum_leaf(bp, txn_mgr, table, &schema, cur, stats) {
@@ -1751,6 +1753,10 @@ pub(crate) fn vacuum_leaves(
                 result => result?,
             };
             let leaf = PaxLeafRef::new(&guard)?;
+            if !leaf.is_terminal_sentinel() {
+                leaf.validate_scan_fence(boundary, cleaned == 1)?;
+            }
+            boundary = leaf.max_key();
             progress.leaves += 1;
             progress.live_rows += leaf.estimated_live_rows() as u64;
             if leaf.occupied_count() == 0 {
@@ -1988,12 +1994,15 @@ fn unlink_run(
 
     // Everything on the right edge below `before` now reaches up to the end of the gap.
     let mut left_id = before;
+    let mut descent = Descent::default();
     loop {
         let guard = bp.fetch_read(left_id)?;
         if PageHeader::read_from(&guard, Some(left_id))?.page_type == PageType::PaxLeaf {
             break;
         }
-        let next = BTreeInternalRef::new(&guard)?.find_child(RowId(u64::MAX));
+        let node = BTreeInternalRef::new(&guard)?;
+        descent.enter(left_id, node.level())?;
+        let next = node.find_child(RowId(u64::MAX));
         let mut node = PageBuf::from_bytes(&guard);
         node.with_mut(|buf| -> Result<()> {
             BTreeInternalMut::open(buf)?.set_max_key(last.max);

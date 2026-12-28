@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use crate::error::{Error, Result};
-use crate::page::index_page::{IndexLeafMut, index_page_owner};
+use crate::page::index_page::{IndexLeafMut, index_page_owner, validate_tree_page};
 use crate::page::meta::{CatalogData, MetaPageData};
 use crate::page::pax_leaf::{NoOverflowWriter, PaxLeafMut};
 use crate::page::{
@@ -46,6 +46,10 @@ impl RecoveredCdcFrame {
         }
     }
 }
+
+/// No LSN, transaction, timestamp or row is ever counted this far. A larger one in a file is damage,
+/// and going on from there would overflow.
+pub(crate) const MAX_COUNTER: u64 = u64::MAX / 2;
 
 #[derive(Debug)]
 pub struct RecoveryResult {
@@ -159,7 +163,7 @@ pub fn recover(
                     ..
                 } | WalRecord::DropTable { .. }
             ) {
-                next_commit_ts = next_commit_ts.max(commit_ts + 1);
+                next_commit_ts = next_commit_ts.max(commit_ts.saturating_add(1));
                 recovered_ddls.push((commit_ts, offset));
             }
         }
@@ -170,7 +174,7 @@ pub fn recover(
         if !frame.txn_id.is_none() {
             seen_txns.insert(frame.txn_id);
             if frame.txn_id.0 >= next_txn_id {
-                next_txn_id = frame.txn_id.0 + 1;
+                next_txn_id = frame.txn_id.0.saturating_add(1);
             }
         }
         match frame.record {
@@ -224,12 +228,12 @@ pub fn recover(
             }
             WalRecord::TxnCommit { txn_id, commit_ts } => {
                 txn_statuses.insert(txn_id, RecoveredTxnStatus::Committed(commit_ts));
-                next_txn_id = next_txn_id.max(txn_id.0 + 1);
-                next_commit_ts = next_commit_ts.max(commit_ts + 1);
+                next_txn_id = next_txn_id.max(txn_id.0.saturating_add(1));
+                next_commit_ts = next_commit_ts.max(commit_ts.saturating_add(1));
             }
             WalRecord::TxnAbort { txn_id } => {
                 txn_statuses.insert(txn_id, RecoveredTxnStatus::Aborted);
-                next_txn_id = next_txn_id.max(txn_id.0 + 1);
+                next_txn_id = next_txn_id.max(txn_id.0.saturating_add(1));
             }
             _ => {}
         }
@@ -259,8 +263,6 @@ pub fn recover(
     };
     let has_checkpoint = last_meta_image.is_some();
     drop(last_meta_image);
-    // Before any page that has a change of these records, and without a damaged tail.
-    wal.renew(valid_len)?;
     let next_txn_id = next_txn_id.max(meta.next_txn_id.0);
     let next_commit_ts = next_commit_ts.max(meta.next_commit_ts);
     let mut next_table_id = meta.next_table_id;
@@ -268,6 +270,23 @@ pub fn recover(
     let mut next_view_id = meta.next_view_id;
     let cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(meta.cdc_flushed_commit_ts);
     let max_lsn = max_lsn.max(meta.lsn.0.max(meta.checkpoint_lsn.0));
+    for (name, number) in [
+        ("LSN", max_lsn),
+        ("transaction", next_txn_id),
+        (
+            "commit timestamp",
+            next_commit_ts.max(cdc_flushed_commit_ts),
+        ),
+    ] {
+        if number > MAX_COUNTER {
+            return Err(Error::CorruptPage {
+                page_id: PageId::META,
+                reason: format!("this page or the log has {name} {number}, which nothing reaches"),
+            });
+        }
+    }
+    // Before any page that has a change of these records, and without a damaged tail.
+    wal.renew(valid_len)?;
 
     // Any transaction that wrote WAL records without a Commit/Abort record crashed in-flight.
     let mut uncommitted_txns: HashSet<TxnId> = HashSet::new();
@@ -1271,6 +1290,7 @@ fn apply_page_image(
         });
     }
     PageHeader::read_from(image, Some(page_id))?;
+    validate_tree_page(image)?;
     dirty.insert(page_id);
     if let Ok(existing) = load_page(disk, cache, page_id)
         && PageHeader::read_lsn(existing) >= lsn

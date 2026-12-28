@@ -69,6 +69,7 @@ const FDB: &[&str] = &[
     "exec/database_tests/",
     "exec/mod.rs",
     "exec/storage/",
+    "fuzz.rs",
     "index/mod.rs",
     "ingest/",
     "lib.rs",

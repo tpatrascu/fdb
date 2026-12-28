@@ -38,6 +38,7 @@ Direct runtime dependencies are intentionally small. `fdb-query` is part of apps
 | [crates/fdb-query/src/exec/](../crates/fdb-query/src/exec/), [src/exec/](../src/exec/) for what reads pages | `ExecBatch`, `ArrowPaxBatch`, `PaxRangeCursor`, `VecExpr`, morsel-driven push pipelines (`pipeline/`), bounded-memory spill layer (`spill/`) | [EXECUTION.md](EXECUTION.md), [CONFIGURATION.md](CONFIGURATION.md) |
 | [crates/fdb-query/src/sql/](../crates/fdb-query/src/sql/) for queries, [src/sql/](../src/sql/) for sessions and all other statements | Queries and HIR (`binder/`), other statements (`statement/`), `PlanGraph` logical IR (`ir/`), 4-phase stratified optimizer (`opt/`), physical planner, `SqlSession`, `SqlBatchStream`, SQL views | [SQL.md](SQL.md), [SQL_INTERNALS.md](SQL_INTERNALS.md) |
 | [src/bin/](../src/bin/) | `fdb-sql` REPL/script CLI, `pax-inspect` on-disk verifier/inspector, `pax-bench` benchmark suite, `view-cdc-bench` for durable view subscriptions, `ingest-bench` for Z-set ingestion and replication, `rights-bench` for users and rights, `live-view-bench` for commits with in-memory views and during maintenance | [SQL.md](SQL.md), [OPERATIONS.md](OPERATIONS.md) |
+| [fuzz/](../fuzz/) | Fuzz targets, in a workspace of their own | [Fuzzing](#fuzzing) |
 | [tests/](../tests/) | End-to-end integration, recovery, concurrency, optimizer, spill, CDC, and docs-gate test suites | See [Integration test suites](#integration-test-suites) |
 
 ---
@@ -384,6 +385,33 @@ Run concurrency suites in release mode before opening a PR:
 ```bash
 cargo test --locked --release --test concurrency_tests
 ```
+
+---
+
+## Fuzzing
+
+Whatever decodes bytes from a file, a connection or a user has a fuzz target in [fuzz/](../fuzz/). A fuzzer changes inputs, sees which code each one reaches, and keeps those that reach something new. `fuzz/` is a workspace of its own, so a normal build neither downloads nor builds its dependency `libfuzzer-sys`. Neither `cargo fuzz` nor a nightly compiler is needed:
+
+```bash
+TMPDIR=/var/tmp fuzz/run.sh frame 60
+```
+
+| Target | Input | Also checked |
+| --- | --- | --- |
+| `frame` | Frames of a connection, one after the other | What was decoded is the same after encoding and decoding it |
+| `sql` | A statement of a user who sees a part of the database, up to the finished plan | Names of hidden tables do not appear, and guessing one gives the same answer as a name that does not exist |
+| `wal` | The type and payload of a record | The same as for `frame` |
+| `catalog` | The catalog or meta page | The same after writing and reading it |
+| `leaf` | A leaf or internal page of a table or an index, then what scans read from it | |
+| `cdc` | A segment or the manifest of the CDC log | The same for the manifest |
+| `view` | The manifest or a run of a view checkpoint | The same for the manifest |
+| `open` | One change of a page or a log record of a small database, which is then opened, read and changed, twice | |
+
+- **What is a failure:** a panic, more than 60 seconds for an input, or an allocation of more than 512 MiB at once. An error is fine. An input that takes 5 seconds is only reported, because a stall of the disk also counts.
+- **Checksums** are put in by the targets ([targets.rs](../fuzz/src/targets.rs)). Otherwise nearly every input would end at the first one.
+- **The first inputs** come from a small database with every kind of object ([seeds.rs](../fuzz/src/seeds.rs)). After a new kind of object or record, add it to `OBJECTS`.
+- **If a target fails,** it writes the input to `fuzz/artifacts/<target>/`. Fix the cause, and copy the input to `tests/data/fuzz/<target>-<what>`. [fuzz_findings_tests.rs](../tests/fuzz_findings_tests.rs) then runs it with every `cargo test`.
+- **Resources:** a target uses one processor and up to 2 GiB of memory. Run at most three at a time. What it has learned stays in `fuzz/corpus/`, which git ignores, and its other files go to a directory in `TMPDIR`, which is removed at the end. It must not be in memory or on NFS.
 
 ---
 

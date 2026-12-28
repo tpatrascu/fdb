@@ -954,3 +954,39 @@ fn a_vacuum_frees_the_empty_leaves_of_an_index() {
         fx.close();
     }
 }
+
+/// Going on from such numbers would overflow, and new changes would then look older than the log.
+#[test]
+fn numbers_that_nothing_reaches_are_refused_on_opening() {
+    use crate::wal::recovery::MAX_COUNTER;
+    type Damage = fn(&Database, TableId);
+    let damage: [(&str, Damage); 2] = [
+        ("LSN", |db, _| db.wal.set_next_lsn(Lsn(MAX_COUNTER + 1))),
+        ("row", |db, table| {
+            let table = db.get_table_handle(table).unwrap();
+            table
+                .next_row_id
+                .store(MAX_COUNTER + 1, AtomicOrdering::Release);
+        }),
+    ];
+    for (name, damage) in damage {
+        let fx = Fixture::new(&format!("impossible_{name}"));
+        let table = fx.table("t");
+        damage(&fx.db, table);
+        fx.insert(table, &mut Rows::new(), 1, 1);
+        let Fixture { dir, db } = fx;
+        drop(db);
+        let log = std::fs::read(dir.join("wal.log")).unwrap();
+        for _ in 0..2 {
+            let error = Database::open(&dir, config(false)).err().unwrap();
+            assert!(
+                matches!(&error, Error::CorruptPage { reason, .. } if reason.contains(name)),
+                "{error}"
+            );
+        }
+        if name == "LSN" {
+            assert_eq!(std::fs::read(dir.join("wal.log")).unwrap(), log);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

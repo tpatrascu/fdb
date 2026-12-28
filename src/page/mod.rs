@@ -201,6 +201,27 @@ impl std::fmt::Debug for PageBuf {
     }
 }
 
+/// The way from the root of a tree to a leaf. Without this, a damaged page could lead around in
+/// circles forever.
+#[derive(Default)]
+pub(crate) struct Descent {
+    above: Option<u16>,
+}
+
+impl Descent {
+    /// Every internal page on the way has to be below the last one.
+    pub(crate) fn enter(&mut self, page_id: PageId, level: u16) -> Result<()> {
+        if self.above.is_some_and(|above| level >= above) {
+            return Err(Error::CorruptPage {
+                page_id,
+                reason: "a page is not below its parent".into(),
+            });
+        }
+        self.above = Some(level);
+        Ok(())
+    }
+}
+
 /// Marker trait for plain-old-data types safely viewable from aligned little-endian page bytes.
 ///
 /// # Safety

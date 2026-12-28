@@ -76,7 +76,8 @@ use crate::page::meta::{
 };
 use crate::page::pax_leaf::{DEFAULT_AVG_VARLEN_BUDGET, PaxLeafRef};
 use crate::page::{
-    DEFAULT_PAGE_SIZE, PageBuf, PageHeader, PageType, stamp_page_checksum, validate_page_size,
+    DEFAULT_PAGE_SIZE, Descent, PageBuf, PageHeader, PageType, stamp_page_checksum,
+    validate_page_size,
 };
 use crate::private_fs;
 use crate::rights::RightsStore;
@@ -96,7 +97,9 @@ use crate::types::{
 use crate::udf::{FunctionStore, UdfConfig, UdfRuntime, UdfStats};
 use crate::wal::manager::{GroupCommitConfig, WalManager, WalStats};
 use crate::wal::record::WalRecord;
-use crate::wal::recovery::{RecoveredCdcFrame, RecoveryResult, checkpoint_meta, recover};
+use crate::wal::recovery::{
+    MAX_COUNTER, RecoveredCdcFrame, RecoveryResult, checkpoint_meta, recover,
+};
 
 /// Database open settings.
 ///
@@ -763,6 +766,13 @@ impl Database {
         }
         cdc.count_in(&usage);
         let cdc_last_ts = cdc.last_commit_ts();
+        if cdc_last_ts > MAX_COUNTER {
+            return Err(Error::CdcCorrupt {
+                path: dir.join("cdc"),
+                offset: 0,
+                reason: format!("commit timestamp {cdc_last_ts}, which nothing reaches"),
+            });
+        }
 
         let (disk_raw, created) = DiskManager::open_or_create(&data_path, config.page_size)?;
         let disk = Arc::new(disk_raw.with_syncs(Arc::clone(&syncs)));
@@ -933,11 +943,18 @@ impl Database {
         for entry in catalog_data.tables {
             let tid = entry.schema.table_id;
             if !tid.is_system() {
-                max_tid = max_tid.max(tid.0 + 1);
+                max_tid = max_tid.max(tid.0.saturating_add(1));
             }
             // Recover exact max RowId from the rightmost leaf so RowIds never collide after crash.
             let max_existing = find_max_row_id_in_tree(&bp, entry.root_page_id).unwrap_or(0);
-            let next_row_id = RowId(entry.next_row_id.0.max(max_existing + 1).max(1));
+            let last_row_id = max_existing.max(entry.next_row_id.0.saturating_sub(1));
+            if last_row_id > MAX_COUNTER {
+                return Err(Error::CorruptPage {
+                    page_id: entry.root_page_id,
+                    reason: format!("the table has row {last_row_id}, which nothing reaches"),
+                });
+            }
+            let next_row_id = RowId(last_row_id + 1);
             let name = entry.schema.name.clone();
             let handle = Arc::new(TableHandle::new(
                 entry.schema,
@@ -960,7 +977,7 @@ impl Database {
         for entry in catalog_data.indexes {
             let iid = entry.def.index_id;
             let tid = entry.def.table_id;
-            max_iid = max_iid.max(iid.0 + 1);
+            max_iid = max_iid.max(iid.0.saturating_add(1));
             let name = entry.def.name.clone();
             let handle = Arc::new(IndexHandle::new(entry.def, entry.root_page_id));
             indexes_by_id.insert(iid, handle);
@@ -977,18 +994,18 @@ impl Database {
                 match &entry.kind {
                     PendingDropKind::Index { table_id, index_id } => {
                         if !table_id.is_system() {
-                            max_tid = max_tid.max(table_id.0 + 1);
+                            max_tid = max_tid.max(table_id.0.saturating_add(1));
                         }
-                        max_iid = max_iid.max(index_id.0 + 1);
+                        max_iid = max_iid.max(index_id.0.saturating_add(1));
                     }
                     PendingDropKind::Table {
                         table_id, indexes, ..
                     } => {
                         if !table_id.is_system() {
-                            max_tid = max_tid.max(table_id.0 + 1);
+                            max_tid = max_tid.max(table_id.0.saturating_add(1));
                         }
                         for &(iid, _) in indexes {
-                            max_iid = max_iid.max(iid.0 + 1);
+                            max_iid = max_iid.max(iid.0.saturating_add(1));
                         }
                     }
                 }
@@ -1642,6 +1659,7 @@ fn transitive_catalog_source_tables(entries: &[ViewCatalogEntry], view_id: ViewI
 /// Descend to the rightmost leaf of a B+ tree to recover the highest existing `RowId`.
 fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
     let mut cur = root;
+    let mut descent = Descent::default();
     loop {
         let guard = bp.fetch_read(cur)?;
         let hdr = PageHeader::read_from(&guard, Some(cur))?;
@@ -1669,6 +1687,7 @@ fn find_max_row_id_in_tree(bp: &BufferPool, root: PageId) -> Result<u64> {
             }
             PageType::BTreeInternal => {
                 let internal = BTreeInternalRef::new(&guard)?;
+                descent.enter(cur, internal.level())?;
                 let next = internal.find_child(RowId(u64::MAX));
                 drop(guard);
                 cur = next;

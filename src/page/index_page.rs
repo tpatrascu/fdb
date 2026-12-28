@@ -20,6 +20,7 @@
 use std::cmp::Ordering;
 
 use crate::error::{Error, Result};
+use crate::page::btree_internal::{BTreeInternalRef, internal_max_keys};
 use crate::page::{
     PageBuf, PageHeader, PageType, Pod, aligned_slice, aligned_slice_mut, stamp_page_checksum,
 };
@@ -130,6 +131,54 @@ pub fn index_page_owner(buf: &[u8]) -> Option<(TableId, IndexId)> {
         )),
         _ => None,
     }
+}
+
+/// Check that all entries of an index page and its high key, or the entries of an internal page of a
+/// table, lie within it. Everything that reads them relies on that. Leaves of tables have
+/// [`PaxLeafRef::new`](crate::page::pax_leaf::PaxLeafRef::new) for this, and other pages pass.
+///
+/// Whoever gets a page from a file calls this once, because the checksum of a damaged page can be
+/// right, for example after a defect in the program that wrote it.
+pub(crate) fn validate_tree_page(buf: &[u8]) -> Result<()> {
+    let hdr = PageHeader::read_from(buf, None)?;
+    let corrupt = |reason: &str| Error::CorruptPage {
+        page_id: hdr.page_id,
+        reason: reason.into(),
+    };
+    let slot_len = match hdr.page_type {
+        PageType::IndexLeaf => size_of::<IndexLeafSlot>(),
+        PageType::IndexInternal => size_of::<IndexInternalSlot>(),
+        PageType::BTreeInternal => {
+            let node = BTreeInternalRef::new(buf)?;
+            if node.key_count() > internal_max_keys(buf.len()) || node.level() == 0 {
+                return Err(corrupt("an internal page has too many keys or no level"));
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let field = |at: usize| usize::from(u16::from_le_bytes([buf[at], buf[at + 1]]));
+    let slots_end = INDEX_SLOTS_OFFSET + field(36) * slot_len;
+    let free_end = u32::from_le_bytes(buf[48..52].try_into().unwrap()) as usize;
+    if slots_end > free_end || free_end > buf.len() {
+        return Err(corrupt("index entries overlap or exceed the page"));
+    }
+    if (field(38) == 0) != (hdr.page_type == PageType::IndexLeaf) {
+        return Err(corrupt("an index page has the wrong level"));
+    }
+    // An empty key takes no place, so its position only has to exist.
+    let is_inside = |at: usize, len: usize| (len == 0 || at >= free_end) && at + len <= buf.len();
+    let entries = buf[INDEX_SLOTS_OFFSET..slots_end].chunks_exact(slot_len);
+    let len_at = |slot: &[u8], at: usize| usize::from(u16::from_le_bytes([slot[at], slot[at + 1]]));
+    if field(60) > HIGH_KEY_PRESENT as usize
+        || !is_inside(field(56), field(58))
+        || !entries.fold(true, |all, slot| {
+            all & is_inside(len_at(slot, 0), len_at(slot, 2))
+        })
+    {
+        return Err(corrupt("an index key is outside of its page"));
+    }
+    Ok(())
 }
 
 // ============================================================================

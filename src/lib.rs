@@ -14,6 +14,9 @@ pub mod cdc;
 pub mod db;
 pub mod dbsp;
 pub mod exec;
+#[cfg(any(fuzzing, test))]
+#[doc(hidden)]
+pub mod fuzz;
 pub mod index;
 pub mod ingest;
 pub mod mvcc;

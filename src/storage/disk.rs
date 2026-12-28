@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::page::{
-    PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, init_free_page, read_free_page_next,
-    stamp_page_checksum, verify_page_checksum,
+    PAGE_HEADER_SIZE, PageBuf, PageHeader, PageType, index_page::validate_tree_page,
+    init_free_page, read_free_page_next, stamp_page_checksum, verify_page_checksum,
 };
 use crate::storage::syncs::Syncs;
 use crate::storage::usage::{DiskUsage, Need, Room};
@@ -288,6 +288,7 @@ impl DiskManager {
                 reason: format!("disk read failed at offset {offset}: {e}"),
             })?;
         verify_page_checksum(&buf, Some(page_id))?;
+        validate_tree_page(&buf)?;
         Ok(buf)
     }
 

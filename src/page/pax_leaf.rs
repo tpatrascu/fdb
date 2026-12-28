@@ -374,6 +374,12 @@ impl<'a> PaxLeafRef<'a> {
         RowId(u64::from_le_bytes(self.buf[48..56].try_into().unwrap()))
     }
 
+    /// The last leaf if all row IDs before it are used up. No row fits between its fences.
+    pub(crate) fn is_terminal_sentinel(&self) -> bool {
+        let last = RowId(u64::MAX);
+        self.min_key() == last && self.max_key() == last && self.next_leaf().is_none()
+    }
+
     /// Check the half-open fence at a scan continuation. Descent may land
     /// inside the first leaf. A sibling must start exactly at the prior fence.
     pub(crate) fn validate_scan_fence(&self, cursor: RowId, descended: bool) -> Result<()> {

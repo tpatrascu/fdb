@@ -16,7 +16,7 @@ use crate::error::{Error, Result};
 use crate::exec::stop;
 use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor};
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
-use crate::page::{PageBuf, PageHeader, PageType, stamp_page_checksum};
+use crate::page::{Descent, PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::storage::buffer_pool::BufferPool;
 use crate::types::{DataType, IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
 use crate::wal::record::WalRecord;
@@ -185,6 +185,7 @@ fn descend_to_leaf(
     index.ensure_structure_ready()?;
     let mut cur = index.root_page();
     let mut path = Vec::new();
+    let mut descent = Descent::default();
     loop {
         let guard = bp.fetch_read(cur)?;
         let hdr = PageHeader::read_from(&guard, Some(cur))?;
@@ -192,6 +193,7 @@ fn descend_to_leaf(
             PageType::IndexLeaf => return Ok((cur, path)),
             PageType::IndexInternal => {
                 let internal = IndexInternalRef::new(&guard)?;
+                descent.enter(cur, internal.level())?;
                 let next = internal.find_child(target);
                 path.push(cur);
                 drop(guard);
@@ -658,6 +660,7 @@ fn locate(
     index.ensure_structure_ready()?;
     let mut position = KeyPosition::new();
     let mut page_id = index.root_page();
+    let mut descent = Descent::default();
     loop {
         let guard = bp.fetch_read(page_id)?;
         if PageHeader::read_from(&guard, Some(page_id))?.page_type == PageType::IndexLeaf {
@@ -666,6 +669,7 @@ fn locate(
             return Ok(position);
         }
         let node = IndexInternalRef::new(&guard)?;
+        descent.enter(page_id, node.level())?;
         let children = node.entry_count() + 1;
         let chosen = child(&node);
         position.push((chosen, children));

@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "fdb-fuzz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+fdb = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[profile.dev]
+debug = 0
+# Without this, `open` manages two inputs per second.
+opt-level = 2
+overflow-checks = true

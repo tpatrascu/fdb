@@ -77,3 +77,41 @@ and the pool keeps its default size.
 tests check that the thread only starts after evictions, that the log is durable after an early
 sync, that the next one who writes gets `RecoveryRequired` after a failed one, and that a
 checkpoint can replace the log during an early sync.
+
+## P5. Fuzzing
+
+All eight targets are in `fuzz/`. They have found three defects, all older than this branch:
+
+1. **A panic:** an empty key of an index page could have a position outside of the page. Now every
+   page of an index, and every internal page of a table, is checked once when it is read from a file
+   or the log.
+2. **`CREATE INDEX` never ended** on a table leaf whose upper bound was not after the row that was
+   looked for. The bounds are checked now, there and in `VACUUM`. Every descent in a tree also
+   checks that a page is below its parent, so damaged pages cannot lead around in circles.
+
+3. **Numbers near the largest possible one,** such as an LSN in the meta page of a checkpoint, were
+   accepted on opening. The next one overflowed: a panic in debug, and in release a new start at 0,
+   after which recovery would ignore newer changes. LSNs, transactions, commit timestamps and rows
+   above half of the range are refused now, before anything is written.
+
+The inputs are in `tests/data/fuzz/`, and `fuzz_findings_tests` runs them.
+
+| Target | Longest run | Result |
+| --- | --- | --- |
+| `sql`, `frame`, `catalog` | 60 minutes | no finding |
+| `leaf`, `view` | about 50 minutes | no finding |
+| `wal` | 46 minutes | no finding |
+| `cdc` | about 30 minutes | no finding |
+| `open` | 20 minutes | the third defect |
+
+So five targets have not run for the full hour that the plan asks for, and `open` not again after its
+fix. Its input passes now. Without the fix of FI-48, `wal` finds that defect again.
+
+Differences from the plan:
+
+- **`open`** reads and changes the database instead of calling `verify`, which is part of a program
+  and not of the library.
+- **The limit of 512 MiB** for one allocation is in the allocator of the targets.
+- **Time limit:** an input fails after 60 s and is reported after 5 s. With 5 s as the limit, four
+  runs ended when the disk of this virtual machine stalled. Alone, these inputs took 0 to 139 ms.
+- Syncs do nothing in these programs, because most of the time of `open` was spent with them.
