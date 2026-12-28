@@ -63,7 +63,13 @@ fn benchmarks_do_not_start_if_their_arguments_need_too_much_room() {
     ] {
         let program = BENCHMARKS.iter().find(|b| b.0 == name).unwrap().1;
         let output = run(program, &args, &tmp);
-        assert_refused(name, &output, "exceeds half of the", &tmp);
+        // The directory for temporary files can be in memory, which is refused before its size.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let reason = match stderr.contains("set TMPDIR to a local disk") {
+            true => "set TMPDIR to a local disk",
+            false => "exceeds half of the",
+        };
+        assert_refused(name, &output, reason, &tmp);
     }
     std::fs::remove_dir(&tmp).unwrap();
 }

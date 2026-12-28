@@ -125,7 +125,7 @@ Implemented by `MetaPageData` in [`page/meta.rs`](../src/page/meta.rs). Starts i
 
 | Offset | Size | Field                   | Description |
 |-------:|-----:|-------------------------|-------------|
-| 32     | 8    | `file_magic`            | ASCII `"PAXDB003"` (`50 41 58 44 42 30 30 33`) |
+| 32     | 8    | `file_magic`            | ASCII `"PAXDB004"` (`50 41 58 44 42 30 30 34`) |
 | 40     | 4    | `format_version`        | `1` (see [§9 Format versions](#9-format-versions-and-compatibility)) |
 | 44     | 4    | `page_size`             | Page size in bytes (`8192`, `16384`, `32768`, or `65536`) |
 | 48     | 4    | `next_page_id`          | Total allocated page count (high-water mark) |
@@ -151,7 +151,7 @@ Captured with `xxd -l 128 data.pax` after the checkpoint.
 ```text
 00000000: 5000 0000 bca3 7f13 0000 0000 0000 0000  P...............
 00000010: 1f00 0000 0000 0000 0100 0000 0000 0000  ................
-00000020: 5041 5844 4230 3033 0100 0000 0020 0000  PAXDB003..... ..
+00000020: 5041 5844 4230 3034 0100 0000 0020 0000  PAXDB004..... ..
 00000030: 0500 0000 0000 0000 0100 0000 0200 0000  ................
 00000040: 1e00 0000 0000 0000 0300 0000 0000 0000  ................
 00000050: 0400 0000 0000 0000 0300 0000 0100 0000  ................
@@ -169,7 +169,7 @@ Captured with `xxd -l 128 data.pax` after the checkpoint.
 | `16..24` | `1f 00 00 00 00 00 00 00` | `lsn` | `Lsn(31)` (LSN of checkpoint's `PageImage(META)` frame) |
 | `24..28` | `01 00 00 00` | `schema_version` | `1` (`FORMAT_VERSION`) |
 | `28..32` | `00 00 00 00` | `reserved` | `0` |
-| `32..40` | `50 41 58 44 42 30 30 33` | `file_magic` | `"PAXDB003"` |
+| `32..40` | `50 41 58 44 42 30 30 34` | `file_magic` | `"PAXDB004"` |
 | `40..44` | `01 00 00 00` | `format_version` | `1` |
 | `44..48` | `00 20 00 00` | `page_size` | `8192` (`0x2000`) |
 | `48..52` | `05 00 00 00` | `next_page_id` | `5` (pages `0..=4` allocated) |
@@ -217,7 +217,7 @@ and `IndexDef::encode` in [`types.rs`](../crates/fdb-query/src/types.rs):
      - `state: u8`: `0` while the initial copy is incomplete, `1` after that, `2` while its tables are being dropped one by one. The generation is `0` in the first state, not `0` in the second, and either in the third.
      - `ddl_applied_ts: u64`, the source commit of the last applied DDL, or the cut of the initial copy.
      - A `u32` count of relations, ascending by source. Each holds the source as `kind: u8` (`0` table, `1` view) and `id: u32`, the `u32` schema version of the source and the `u32` ID of the local table. The kind has to fit the scope. Every local table exists, is the copy of only one relation and has this subscription as its `owner`.
-  11. Pending drop count (`u32`), then `PendingDropEntry` records awaiting deferred physical page reclamation after a `drop_index` or `drop_table` performed while read snapshots were active. Each entry starts with `tag: u8`, `root_page_id: u32` (`>= 2`), and `table_id: u32`:
+  11. Pending drop count (`u32`), then `PendingDropEntry` records awaiting deferred physical page reclamation after a `drop_index` or `drop_table` performed while read snapshots were active. They also stand for every index that is being built or was given up, with its current root, so that a crash loses none of its pages. Each entry starts with `tag: u8`, `root_page_id: u32` (`>= 2`), and `table_id: u32`:
       - `tag = 0` (`Index`): followed by `index_id: u32`.
       - `tag = 1` (`Table`): followed by a `u16` count of zero-based `u16` variable-length column indices (used to locate overflow page chains on leaves), then a `u16` count of `(index_id: u32, root_page_id: u32)` pairs for indexes dropped with the table.
       Pending entries must not duplicate `root_page_id` or reference live tables/indexes. Reclaimed once all pre-drop readers end (during `checkpoint()`, subsequent drops, or immediately on `Database::open`).
@@ -506,7 +506,7 @@ Sequential stream of CRC32C-checksummed frames:
 | 28     | 4    | `payload_len` | Length of serialized record payload |
 | 32     | `payload_len` | `payload` | Record-specific binary payload |
 
-> **Byte-order note on `WAL_MAGIC`:** Unlike `FILE_MAGIC` (`b"PAXDB003"`) and the CDC/Run byte-array
+> **Byte-order note on `WAL_MAGIC`:** Unlike `FILE_MAGIC` (`b"PAXDB004"`) and the CDC/Run byte-array
 > magics (`b"FDBC"`, `b"CFRM"`, `b"FDBB"`, `b"FDSM"`, `b"FDBR"`), `WAL_MAGIC` is defined as the
 > `u32` constant `0x5741_4C32` and written with `.to_le_bytes()`. In a hex dump, every WAL frame
 > therefore starts with `32 4c 41 57` (`"2LAW"`).
@@ -533,8 +533,9 @@ Sequential stream of CRC32C-checksummed frames:
 | 18 | `Checkpoint` | `checkpoint_lsn: u64`, `next_txn_id: u64`, `next_commit_ts: u64`, `committed_head: u64`, `cdc_flushed_commit_ts: u64`, `settled_before: u64`, `committed_count: u32`, `[(txn_id: u64, commit_ts: u64); committed_count]`, `aborted_count: u32`, `[txn_id: u64; aborted_count]` |
 | 19 | `TruncateTable` | `table_id: u32`, `catalog_image_len: u32`, catalog image (with fresh empty root pages and `next_row_id = 1`), and a retired-page list (`page_encoding: u8`, `0` = list, `1` = bitmap) of retired pre-truncate table, overflow, and index pages |
 | 20 | `TreeUnlink` | `table_id: u32`, `page_count: u32` (at least 2), then `(page_id: u32, image_len: u32, image)` for each changed page, and a retired-page list of the empty leaves and internal pages that left the tree |
-| 21 | `FreePages` | A retired-page list of pages that were free at the last checkpoint and still are. Recovery writes it before it links them anew, so that a torn one is known to be free |
+| 21 | `FreePages` | `table_id: u32`, then a retired-page list. With table `0`, these are pages that were free at the last checkpoint and still are. Recovery writes it before it links them anew, so that a torn one is known to be free. A checkpoint on a full disk writes it for new pages that could not be put on the free list. Otherwise they are leaves of an index of this table whose build was given up |
 | 22 | `IndexTreeUnlink` | `table_id: u32`, `index_id: u32`, and the rest as in `TreeUnlink`, for empty leaves of an index |
+| 23 | `IndexInsertMany` | `table_id: u32`, `index_id: u32`, `page_id: u32`, `key_count: u32`, then for each key, in strictly ascending order, `key_len: u16` and its bytes, and [`old_bytes`](#old-bytes) |
 
 Catalog, WAL and CDC type descriptors use two bytes for a list, `[9 + depth, scalar_tag]`. WAL row values and catalog defaults use the tagged `Value` format. A list value starts with that descriptor, followed by a little-endian `u32` element count and recursively tagged values including `0` for NULL. Page images retain the packed slot payload in section 3.7.
 
@@ -846,7 +847,7 @@ left alone.
 | `36..` | var | `definition_len: u64` + the view's `ViewCatalogEntry` record from the [catalog page](#catalog-page-pageid1-pagetypecatalog) |
 | | var | `layout_len: u64` + a canonical description of the optimized plan, its operators and the state format of each |
 | | 4 | `slot_count: u32` |
-| | var | per slot, in ascending order: `op: u32`, `role: u8`, `has_agg: u8`, `agg: u32` (`0` without one), `run_count: u32` (`0` for an empty spine, else `1`), then per run `run_id: u64`, `file_len: u64`, `row_count: u64` |
+| | var | per slot, in ascending order: `op: u32`, `role: u8`, `has_agg: u8`, `agg: u32` (`0` without one), `run_count: u32` (`0` for an empty spine, else `1`), `partial: u8` (`1` if a `LIMIT` keeps only the first rows of its input, which only role `9` allows), then per run `run_id: u64`, `file_len: u64`, `row_count: u64` |
 | last 4 | 4 | `crc32c: u32` over everything before it |
 
 Roles: `0` output, `1` distinct input, `2` join left, `3` join right, `4` join right match count,
@@ -987,8 +988,9 @@ version other than `1` with `Error::UnsupportedFormatVersion`.
 
 Because `format_version` numbers have been reused across mutually incompatible layouts, file
 identity -- not the version number -- is what separates this format from its predecessors. The
-historical MetaPage magics `"PAXDB001"` and `"PAXDB002"` (the hints of a leaf came after its column
-directory, until 2026-12-27) are rejected with
+historical MetaPage magics `"PAXDB001"`, `"PAXDB002"` (the hints of a leaf came after its column
+directory, until 2026-12-27) and `"PAXDB003"` (an unfinished index was only in the log, until
+2026-12-28) are rejected with
 `Error::UnsupportedFileFormat { found, expected }` instead of being reinterpreted, and the
 historical WAL frame magic `"WAL1"` no longer decodes. There is no migration path: the data must
 be exported with a build that reads that format. Because `MetaPage` identity rejection happens

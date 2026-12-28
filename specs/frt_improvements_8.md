@@ -1,6 +1,6 @@
 # Improvements for FRT, part 8: `LIMIT` views, the log of index builds, and tests with real failures
 
-**Status:** proposed on 2026-12-28. Only the defect in [FI-48](#fi-48-fuzz-everything-that-decodes-bytes) is fixed. The numbers continue those of [part 7](frt_improvements_7.md). Corrected on the same day after reading the code for the [implementation plan](../plans/frt_improvements_8_plan.md), mainly FI-45, FI-46 and FI-49.
+**Status:** implemented on 2026-12-28 in fdb. The changes in FRT follow after the merge. The [results](../plans/frt_improvements_8_results.md) have measurements and differences from the plan. The numbers continue those of [part 7](frt_improvements_7.md). Corrected on the same day after reading the code for the [implementation plan](../plans/frt_improvements_8_plan.md), mainly FI-45, FI-46 and FI-49.
 **Based on:** fdb `ceda72d`, plus trials with a changed copy of it ([appendix A](#appendix-a-trials)). Nothing in this repository has been changed for them.
 
 With part 7, everything that was planned is implemented. This part has what earlier parts put off or only noticed, now measured and with a proposal for each.
@@ -23,6 +23,8 @@ With part 7, everything that was planned is implemented. This part has what earl
 ## 2. Proposals
 
 ### FI-45: `LIMIT` views that keep only the rows they need
+
+**Status:** implemented on 2026-12-28. See [LIMIT views](../docs/DBSP_ZSETS.md#limit-views-that-keep-only-the-first-rows).
 
 **Problem.** `SpineTopKOp` keeps every row of its input in order, not only those in the window. It needs them when a row in the window is deleted, because the next one then moves up. With a million rows in `tasks` and an index on `(list, votes)`:
 
@@ -81,6 +83,8 @@ The queries themselves take about 30 ms for the whole table and 17 ms for one li
 
 ### FI-46: Start a new log during an index build
 
+**Status:** implemented on 2026-12-28, with the root of the unfinished index as a pending drop in the catalog.
+
 **Problem.** `keeps_log` returns `true` as long as `unfinished_index_builds` is not zero. The reason is that only the log knows which pages belong to an unfinished index, and recovery has to free them. So a checkpoint during a build appends to the log, and the log keeps everything until the index is finished: [2.5 GB for 10 million rows](frt_improvements_7.md#3-seen-but-not-proposed), while the data file grew by 0.4 GB. That includes all commits of others. A cancelled build whose pages are not free yet has the same effect.
 
 A device with little space can fail because of this although the index itself would fit. Opening after a crash also takes longer, because the whole log has to be read.
@@ -111,6 +115,8 @@ fdb never makes a checkpoint by itself, so the host has to do it during the buil
 - [STORAGE_FORMAT.md](../docs/STORAGE_FORMAT.md) describes the new use of the entry and the changed `FreePages` record.
 
 ### FI-47: Sync the log before evictions need it
+
+**Status:** implemented on 2026-12-28 with a second thread. The default size of the buffer pool stays.
 
 **Problem.** Since [FI-41](../plans/frt_improvements_7_results.md#p1-writeback-of-evicted-pages-fi-41), the disk begins early with pages that were evicted. This keeps commits of others fast, but with a buffer pool of 8 MiB, large changes got slower by up to 20 %. The limit was 10 %, and the cause was only a guess.
 
@@ -145,6 +151,8 @@ An error reaches the next one who writes or syncs through `syncs`, as for the wr
 **If the first point fails,** leave it as it is. But the case is not as rare as it looks: the default buffer pool has only 16 MiB, and FRT does not change that. A larger default might be the better answer, and should be measured with it.
 
 ### FI-48: Fuzz everything that decodes bytes
+
+**Status:** implemented on 2026-12-28 with eight targets. See [Fuzzing](../docs/CONTRIBUTING.md#fuzzing).
 
 **Problem.** `random_sql_tests.rs` sends broken and valid SQL to fdb, and `ingest_frame_tests.rs` damages frames. Both change their input blindly. A fuzzer that sees which code was reached finds more, and there is none.
 
@@ -185,6 +193,8 @@ The trial worked with the installed stable Rust and `RUSTC_BOOTSTRAP=1`, but wit
 
 ### FI-49: Write less to the log during an index build
 
+**Status:** implemented on 2026-12-28. Three million random keys now take 166 MiB in the log instead of 526.
+
 **Problem.** An index with random keys on 3 million rows, with a buffer pool and portions of 30 % of the usual size, to resemble 10 million rows. The index has 86 MiB of pages and wrote 580 MiB of log:
 
 | What | MiB | Why |
@@ -215,6 +225,8 @@ Building the whole tree from the bottom would need even less log. But writers ad
 - random builds with concurrent writers, crashes and partly written leaves give the same index as before, checked by the existing tests in `src/db/tests/index_build.rs` with the new record.
 
 ### FI-50: Test with a real file system that fails
+
+**Status:** implemented on 2026-12-28. See [Tests with real file systems](../docs/CONTRIBUTING.md#tests-with-real-file-systems).
 
 **Problem.** `failed_sync_tests.rs` and `full_disk_tests.rs` replace functions of the C library. They are fast and can be repeated exactly, but they only know the rules that we have given them. These cases are missing:
 

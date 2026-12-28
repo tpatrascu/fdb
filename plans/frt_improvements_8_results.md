@@ -198,3 +198,81 @@ Two runs were killed with `kill -9` while devices were mounted. `clean` removed 
 devices, loop devices and files, and left other running programs alone.
 
 Differences from the plan: `mkfs.ext4` needs no root, and `chown` is not used at all.
+
+## P8. Documentation and verification
+
+### Checks
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt`, both runs of `cargo clippy` with `-D warnings` | clean |
+| `cargo test --locked --all-targets`, in parallel parts | 94 programs, 2,105 passed, 0 failed, 14 ignored |
+| In release: `concurrency_tests`, `recovery_tests`, `failed_sync_tests` | passed, except for the test described below. Before the third fix of P5 |
+| `limit_views_equal_their_queries_after_every_commit` in release, 1,000 seeds | passed |
+
+The first full run, before the last commits, found four problems that the tests of single phases had not:
+
+- **`LIMIT` views did not use indexes any more,** see P2.
+- **`src/fuzz.rs` created a file without `private_fs`,** so others could have read it.
+- **`a_clean_restore_decodes_no_saved_rows`** expected no reads at all, see P2.
+- **`benchmarks_do_not_start_in_memory`:** since P0, `ingest-bench` needs more room than `/dev/shm` has
+  here, and that was its reason to refuse. Now the type of the file system comes first.
+
+Clippy also found one leftover of P2 and two older ones, which are fixed.
+
+**Known, not changed:** if the computer is very busy, `Database::open` right after closing can fail with
+`WouldBlock`, when another thread starts processes all the time. A new process holds the lock of the
+database for a moment, and the retries end after 500 ms. In the release run of `recovery_tests`, one
+test failed like that next to one that does just this. Together they failed in 1 of 60 more runs, and
+the first alone in none of 85. Eight more runs of the whole suite passed. Both tests and the limit are
+older than this branch.
+
+### Benchmarks
+
+Binaries from before P1 and after P6, in turns, three rounds, medians. Four instead of ten million
+rows, because the guard of the benchmarks refuses more. A sync of the disk alone took 1.1 to 1.3 ms.
+The correction of P2 and the changes of P7 to how pages are given back came later. The first table was
+measured again with them for one million rows and has not changed.
+
+| `LIMIT 20` view in memory | Rows | Before | After |
+| --- | --- | --- | --- |
+| Whole table: create | 1 million | refused after 1.2 s | 20 ms, the query alone takes 21 |
+| Whole table: create | 4 million | refused after 5.4 s | 101 ms, the query alone takes 93 |
+| One list: create | 1 million | 67 ms | 12 ms |
+| One list: create | 4 million | 431 ms | 64 ms |
+| Memory of a view | 4 million | 3.4 MiB for one list | 97 KiB |
+
+| Commits next to a `LIMIT` view, median ms | Before | After |
+| --- | --- | --- |
+| `LIMIT 10`, change outside / inside | 0.038 / 0.112 | 0.030 / 0.113 |
+| `LIMIT 100`, change outside / inside | 0.031 / 0.320 | 0.027 / 0.166 |
+| `LIMIT 1000`, change outside / inside | 0.033 / 0.857 | 0.027 / 0.685 |
+| Delete the first row, 5,000 times | 0.013 | 0.131 |
+
+- **Goals reached:** a view over the whole table takes at most twice as long to create as its query,
+  one list takes less than 40 ms with a million rows, and today's cases are not slower.
+- **Deleting the first row again and again is slower.** The view no longer has all rows, so it reads
+  the table again after every 550 deletions or so. All nine refills came after a commit and none
+  within one. The commit that starts one waits for it: 17 to 42 ms with one million rows, 102 to
+  114 ms with four. Others go on, but one commit of a second app took 7 to 12 ms in three of six runs.
+- **A commit that deletes 5,000 rows of the window** reads the table itself. With one million rows,
+  it took 48 to 72 ms instead of 26 to 30. With four, the view was evicted, as the plan expected.
+
+Index builds are in P6. The longest commit next to a build did not get worse (FI-47).
+
+`ingest-bench apply pages=256`, one run, 10,000 rows: with early writeback, no operation takes more
+than 10 % longer than without it. The largest differences are +10 % and +9 %, for deletions.
+
+`view-cdc-bench` and `rights-bench` ran once without errors.
+
+**Checkpoints during a build** (P3), four million rows and `log=64`: the log never had more than 64 MiB.
+Cancelling a build of two million rows ended within 11 ms, before within 26.
+
+### Left for later
+
+- **Long commits next to checkpoints:** in one run with `log=64`, the longest commit during a build with
+  random keys took 197 ms, and the plan allows 100. It was not compared with the disk alone, which
+  stalls now and then here, so the cause is open.
+- **Fuzzing:** the missing hours, see P5.
+- **FRT:** update it after the merge to `main`, run its tests, and check a live query with `LIMIT 20`
+  over 10 million rows.

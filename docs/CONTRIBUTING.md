@@ -555,9 +555,9 @@ Before changing any persisted page, catalog, WAL, CDC, or spill run layout, read
 
 | Artifact | Magic / Identity | Version constant | Source |
 | --- | --- | --- | --- |
-| `data.pax` `MetaPage` | `FILE_MAGIC = b"PAXDB003"` (`LEGACY_FILE_MAGICS = &[b"PAXDB001", b"PAXDB002"]`) | `FORMAT_VERSION = 1` | [src/page/meta.rs](../src/page/meta.rs) |
+| `data.pax` `MetaPage` | `FILE_MAGIC = b"PAXDB004"` (`LEGACY_FILE_MAGICS` has `PAXDB001` to `PAXDB003`) | `FORMAT_VERSION = 1` | [src/page/meta.rs](../src/page/meta.rs) |
 | `data.pax` `PageHeader` | `PAGE_MAGIC_BYTE = 0x50` (`'P'`), `PageType` `0..=7` | `CatalogPage` checks `schema_version == FORMAT_VERSION` | [src/page/mod.rs](../src/page/mod.rs), [src/page/meta.rs](../src/page/meta.rs) |
-| `wal.log` frames | `WAL_MAGIC = 0x5741_4C32` (`"WAL2"`) | `WalRecordType` tags `1..=18` | [src/wal/record.rs](../src/wal/record.rs) |
+| `wal.log` frames | `WAL_MAGIC = 0x5741_4C32` (`"WAL2"`) | `WalRecordType` tags `1..=23` | [src/wal/record.rs](../src/wal/record.rs) |
 | `cdc/seg_*.clog` | `SEGMENT_MAGIC = b"FDBC"`, `FRAME_MAGIC = b"CFRM"`, `INDEX_MAGIC = b"CIDX"` | `SEGMENT_VERSION = 1` | [src/cdc/segment.rs](../src/cdc/segment.rs) |
 | `cdc/manifest.current` | `MANIFEST_MAGIC = b"FDSM"` | `MANIFEST_FORMAT_VERSION = 1` | [src/cdc/manifest.rs](../src/cdc/manifest.rs) |
 | `ColumnarBlock` (CDC & `.run`) | `BLOCK_MAGIC = b"FDBB"` | Flags bit 0 `FLAG_HAS_WEIGHTS`, bit 1 `FLAG_HAS_KEYS` | [crates/fdb-query/src/exec/block.rs](../crates/fdb-query/src/exec/block.rs) |

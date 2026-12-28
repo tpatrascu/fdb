@@ -167,6 +167,52 @@ impl OwnedTransaction {
     }
 }
 
+fn pax_source(scan: &TableScan, ctx: &ExecContext) -> Result<(BoxedSource, bool)> {
+    let mut source = PaxMorselSource::new(
+        scan.table_id,
+        scan.projection.to_vec(),
+        scan.include_row_id,
+        scan.batch_col_types,
+        scan.row_id_bounds,
+        scan.filters,
+        scan.limit_hint,
+        ctx,
+    )?;
+    let projected =
+        (scan.output).is_some_and(|(columns, schema)| source.project_output(columns, schema));
+    Ok((BoxedSource::new(source), projected))
+}
+/// A single base table pinned by the caller's snapshot. A view can be maintained
+/// through a borrowed transaction, so it cannot require an Arc<Database>.
+pub(crate) struct SnapshotTable {
+    pub table: Arc<crate::btree::TableHandle>,
+    pub bp: Arc<crate::storage::buffer_pool::BufferPool>,
+    pub manager: Arc<crate::mvcc::txn::TxnManager>,
+    pub snapshot: crate::mvcc::txn::Snapshot,
+}
+
+impl TableStatsProvider for SnapshotTable {
+    fn table_stats(&self, _: TableId) -> Option<TableStats> {
+        None
+    }
+}
+impl TableAccess for SnapshotTable {
+    fn scan(&self, scan: &TableScan<'_>, ctx: &ExecContext<'_>) -> Result<(BoxedSource, bool)> {
+        if scan.table_id != self.table.table_id {
+            return Err(Error::SqlPlan("unexpected table in LIMIT input".into()));
+        }
+        pax_source(scan, ctx)
+    }
+    fn view(&self, _: &str, _: u64) -> Result<SpineSnapshot> {
+        Err(Error::SqlPlan("unexpected view in LIMIT input".into()))
+    }
+}
+
+fn snapshot<'a>(ctx: &ExecContext<'a>) -> Result<Option<&'a SnapshotTable>> {
+    let tables: &dyn Any = ctx.tables()?;
+    Ok(tables.downcast_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicBool;
@@ -296,50 +342,4 @@ mod tests {
         let refused = MemoryTables::default().index_scan(&scan, &ctx).map(drop);
         assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
     }
-}
-
-fn pax_source(scan: &TableScan, ctx: &ExecContext) -> Result<(BoxedSource, bool)> {
-    let mut source = PaxMorselSource::new(
-        scan.table_id,
-        scan.projection.to_vec(),
-        scan.include_row_id,
-        scan.batch_col_types,
-        scan.row_id_bounds,
-        scan.filters,
-        scan.limit_hint,
-        ctx,
-    )?;
-    let projected =
-        (scan.output).is_some_and(|(columns, schema)| source.project_output(columns, schema));
-    Ok((BoxedSource::new(source), projected))
-}
-/// A single base table pinned by the caller's snapshot. A view can be maintained
-/// through a borrowed transaction, so it cannot require an Arc<Database>.
-pub(crate) struct SnapshotTable {
-    pub table: Arc<crate::btree::TableHandle>,
-    pub bp: Arc<crate::storage::buffer_pool::BufferPool>,
-    pub manager: Arc<crate::mvcc::txn::TxnManager>,
-    pub snapshot: crate::mvcc::txn::Snapshot,
-}
-
-impl TableStatsProvider for SnapshotTable {
-    fn table_stats(&self, _: TableId) -> Option<TableStats> {
-        None
-    }
-}
-impl TableAccess for SnapshotTable {
-    fn scan(&self, scan: &TableScan<'_>, ctx: &ExecContext<'_>) -> Result<(BoxedSource, bool)> {
-        if scan.table_id != self.table.table_id {
-            return Err(Error::SqlPlan("unexpected table in LIMIT input".into()));
-        }
-        pax_source(scan, ctx)
-    }
-    fn view(&self, _: &str, _: u64) -> Result<SpineSnapshot> {
-        Err(Error::SqlPlan("unexpected view in LIMIT input".into()))
-    }
-}
-
-fn snapshot<'a>(ctx: &ExecContext<'a>) -> Result<Option<&'a SnapshotTable>> {
-    let tables: &dyn Any = ctx.tables()?;
-    Ok(tables.downcast_ref())
 }

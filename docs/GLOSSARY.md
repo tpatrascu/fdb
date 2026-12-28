@@ -226,7 +226,7 @@ Reusable streaming k-way heap merge over any mix of in-memory sorted `ExecBatch`
 - **Docs:** [EXECUTION.md](EXECUTION.md), [STORAGE_FORMAT.md](STORAGE_FORMAT.md)
 
 ### `MetaPage`
-Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGIC = b"PAXDB003"`), `FORMAT_VERSION = 1`, `page_size`, `next_page_id`, `free_list_head`, `free_pages`, `checkpoint_lsn`, `cdc_flushed_commit_ts`, and catalog page pointer. `Database::open` validates `FILE_MAGIC` (rejecting legacy `PAXDB001` with `Error::UnsupportedFileFormat`) and `FORMAT_VERSION` (rejecting mismatches with `Error::UnsupportedFormatVersion`) before reading or truncating `wal.log`.
+Bootstrap page at `PageId::META` (`PageId(0)`) storing file identity (`FILE_MAGIC = b"PAXDB004"`), `FORMAT_VERSION = 1`, `page_size`, `next_page_id`, `free_list_head`, `free_pages`, `checkpoint_lsn`, `cdc_flushed_commit_ts`, and catalog page pointer. `Database::open` validates `FILE_MAGIC` (rejecting older ones such as `PAXDB003` with `Error::UnsupportedFileFormat`) and `FORMAT_VERSION` (rejecting mismatches with `Error::UnsupportedFormatVersion`) before reading or truncating `wal.log`.
 - **Code:** [src/page/meta.rs](../src/page/meta.rs) (`MetaPageData`, `FILE_MAGIC`, `FORMAT_VERSION`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [OPERATIONS.md](OPERATIONS.md)
 

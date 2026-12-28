@@ -36,6 +36,14 @@ fn check(dir: &Path, disk: u64, ram: u64) -> Result<(), String> {
             free_ram / MIB
         ));
     }
+    if let Some(kind) = fs_type(dir)
+        && matches!(kind.as_str(), "tmpfs" | "ramfs" | "nfs" | "nfs4")
+    {
+        return Err(format!(
+            "{} is on {kind}; set TMPDIR to a local disk, such as TMPDIR=/var/tmp",
+            dir.display()
+        ));
+    }
     if disk > free_disk / 2 {
         return Err(format!(
             "estimated disk {} MiB exceeds half of the free {} MiB under {}",
@@ -44,13 +52,7 @@ fn check(dir: &Path, disk: u64, ram: u64) -> Result<(), String> {
             dir.display()
         ));
     }
-    match fs_type(dir) {
-        Some(kind) if matches!(kind.as_str(), "tmpfs" | "ramfs" | "nfs" | "nfs4") => Err(format!(
-            "{} is on {kind}; set TMPDIR to a local disk, such as TMPDIR=/var/tmp",
-            dir.display()
-        )),
-        _ => Ok(()),
-    }
+    Ok(())
 }
 
 /// `MemAvailable` from `/proc/meminfo`, in bytes. `None` on systems other than Linux.

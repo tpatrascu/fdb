@@ -216,13 +216,13 @@ fn encode_right((user, target, action): RightKey, right: &Right) -> Vec<Value> {
         let bytes = columns.iter().flat_map(|c| c.to_le_bytes()).collect();
         Value::VarBytes(bytes)
     });
-    let (name, sql) = right.condition.as_ref().map_or_else(
-        || (Value::Null, Value::Null),
-        |c| {
+    let (name, sql) = right
+        .condition
+        .as_ref()
+        .map_or((Value::Null, Value::Null), |c| {
             let name = Value::VarChar(c.relation_name.clone());
             (name, Value::VarChar(c.sql.clone()))
-        },
-    );
+        });
     vec![
         Value::Int64(RIGHT),
         Value::Int64(user.0.into()),

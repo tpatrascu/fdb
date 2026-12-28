@@ -1339,7 +1339,7 @@ fn array_operators_functions_casts_and_quantified_3vl_scalar_vector_parity() {
         depth: NonZeroU8::new(2).unwrap(),
         values: rows
             .into_iter()
-            .map(|r| r.map_or(Value::Null, &mk_i64))
+            .map(|r| r.map_or(Value::Null, mk_i64))
             .collect(),
     };
 

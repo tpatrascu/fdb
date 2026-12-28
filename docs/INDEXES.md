@@ -108,18 +108,18 @@ Example output from `SHOW INDEXES` on the schema above:
 `Database::create_index` ([`src/db/index_build.rs`](../src/db/index_build.rs)) works in steps:
 
 1. **Register.** Reserve the `IndexId`, log `IndexBuildBegin`, and add the index to `CatalogState::building`. From now on, writers and `VACUUM` maintain it. The planner, `SHOW INDEXES`, and the stored catalog do not know it.
-2. **Fill.** Read the table leaf by leaf and collect an entry for every row version that a snapshot can see, also for those of open transactions. When the entries need 64 MiB of memory, sort them, add them in their order, and go on with the next portion. Adding takes `checkpoint_gate.read()` for at most 256 entries at a time, and reading and sorting do not take it.
+2. **Fill.** Read the table leaf by leaf and collect an entry for every row version that a snapshot can see, also for those of open transactions. When the entries need 64 MiB of memory, sort them, add them in their order, and go on with the next portion. Entries for the same leaf are added together, with one record in the log. Adding takes `checkpoint_gate.read()` for at most 16 changed pages or 256 KiB of entries at a time, and reading and sorting do not take it.
 3. **Check, only for a unique index.** Writers begin to check the index. Then go through it once and look for two rows with the same key. Where that depends on a transaction that wrote before writers began to check, wait for it to end, without a lock. Other open transactions do not matter.
 4. **Publish.** Log the catalog with the index and install it.
 
-After an error or a cancel, the index is first taken from the writers, and then its pages are freed. If it was cancelled and has more than 256 leaves, the statement ends first, and the next `CHECKPOINT` or `CREATE INDEX` frees the pages. Until then, `wal.log` is not truncated. After a crash or a reopen, recovery frees them.
+After an error or a cancel, the index is first taken from the writers, and then its pages are freed. If it was cancelled and has more than 256 leaves, the statement ends first, and the next `CHECKPOINT` or `CREATE INDEX` frees the pages. After a crash or a reopen, recovery frees them.
 
 - **Do not call `create_index(.., unique = true)` on the thread that has to end an open transaction** which wrote to the table. If it has written a duplicate, the build waits for it forever, or until it is cancelled.
 - **Writers can fail because of an unfinished index:** with `IndexKeyTooLarge` from the start, and with `UniqueViolation` or `WriteConflict` from step 3 on.
 - **Older transactions:** a transaction that began before a unique index was published can still see two rows with the same key. For it, the planner treats the index as not unique. A prepared statement that relies on the index fails with `StatementInvalidated` in such a transaction.
 - **Why entries are sorted:** the keys of neighbouring rows usually lie anywhere in the index. Without sorting, nearly every entry belongs to another page, and once the index is larger than the buffer pool, its pages are written again and again. Each portion goes through the whole index once, so what is written still grows faster than the table.
 - **Entries without a row:** rows can be deleted and vacuumed after they were read and before their entries are added. Queries check every row that an index finds, and the next `VACUUM` removes these entries.
-- **The log grows during a build:** a checkpoint still writes the changed pages, but it does not truncate `wal.log`. Only the log knows the pages of the unfinished index.
+- **Checkpoints during a build** start a new `wal.log` as usual. The stored catalog has the root of the unfinished index as a [pending drop](STORAGE_FORMAT.md#catalog-page-pageid1-pagetypecatalog), so recovery finds its pages without the older log. Only a split that was logged, but whose pages could not be installed, keeps the log.
 
 ### 1.5 Rust API
 
@@ -773,10 +773,12 @@ Every secondary index WAL record is logged under **`TxnId::NONE`** (structural /
 | `IndexBuildBegin` | `13` | `begin_index_build` allocates root page (before root `PageImage`) | Advances `next_index_id` watermark; starts `IndexBuildTrace` for orphan cleanup |
 | `PageImage` | `5` | New index root page (`begin_index_build`), leaf compaction (`insert_under_smo_write`, `prune_index_entries`), catalog publication | Installed in pass 1 if `page.lsn < frame.lsn`; attributed to owning `(TableId, IndexId)` via `index_page_owner` |
 | `IndexInsert` | `9` | Non-splitting `index_insert` on a leaf | Replayed idempotently via `IndexLeafMut::insert_key` in pass 2 if `page.lsn < frame.lsn`. Its [old bytes](TRANSACTIONS.md#a-partly-written-leaf) repair a partly written leaf in pass 1 |
+| `IndexInsertMany` | `23` | `index_insert_sorted` during `CREATE INDEX`, for all new entries of a leaf that has room for them | Like `IndexInsert`, for one key after the other |
 | `IndexDelete` | `10` | `index_delete` (rollback of inserted row) or `prune_index_entries` (`VACUUM`) | Replayed idempotently via `IndexLeafMut::delete_key` in pass 2 if `page.lsn < frame.lsn`. Its old bytes are used in the same way |
 | `IndexTreeUnlink` | `22` | `free_empty_index_leaves` (`VACUUM`) | Page images are replayed in pass 1, and the freed pages go to the free list |
-| `IndexTreeSplit` | `11` | Multi-level split in `insert_under_smo_write` | Installs all page images atomically in pass 1; records `(TableId, IndexId) -> new_root` |
-| `DropIndex` | `12` | `Database::drop_index` | Installs post-drop `CATALOG` image; retires all index pages; skips pre-drop leaf deltas |
+| `FreePages` | `21` | A batch of leaves of a build that was given up | The pages go to the free list |
+| `IndexTreeSplit` | `11` | Multi-level split in `insert_under_smo_write`, or splits of several neighbouring leaves in `index_insert_sorted` | Installs all page images atomically in pass 1; records `(TableId, IndexId) -> new_root` |
+| `DropIndex` | `12` | `Database::drop_index`, and the end of a build that was given up | Installs post-drop `CATALOG` image; retires all index pages; skips pre-drop leaf deltas |
 | `DropTable` | `8` | `Database::drop_table` | Installs post-drop `CATALOG` image; retires all table + overflow + index pages atomically |
 
 ### 9.2 Crash recovery protocol (`src/wal/recovery.rs`)
@@ -785,15 +787,15 @@ Every secondary index WAL record is logged under **`TxnId::NONE`** (structural /
 flowchart TD
     A["Phase 1: Analysis\nScan WAL frames; classify Committed vs Aborted/Uncommitted txns"] --> P1
     P1["Pass 1 (Full Images & Metadata)\nApply PageImage, IndexTreeSplit, DropIndex, DropTable\nTrack IndexBuildTrace(index_id -> pages, max_lsn) and next_index_id"] --> CAT
-    CAT["Catalog Reconciliation\nApply index_root_changes to surviving catalog.indexes\nONLY if index_page_owner(root) == (table_id, index_id)"] --> P2
-    P2["Pass 2 (Leaf Deltas)\nReplay IndexInsert / IndexDelete when page.lsn < frame.lsn\nSkip frames older than DropTable / DropIndex LSN"] --> ORPHAN
+    CAT["Catalog Reconciliation\nApply index_root_changes to surviving catalog.indexes and pending drops\nONLY if index_page_owner(root) == (table_id, index_id)"] --> P2
+    P2["Pass 2 (Leaf Deltas)\nReplay IndexInsert / IndexInsertMany / IndexDelete when page.lsn < frame.lsn\nSkip frames older than DropTable / DropIndex LSN"] --> ORPHAN
     ORPHAN["Interrupted Build Cleanup\nFor any index_id in IndexBuildTrace NOT in surviving_indexes:\nadd all traced pages to retired_pages"] --> FLUSH
     FLUSH["Flush dirty pages to data.pax + recover_free_list\n(skip pages rewritten at a newer LSN)"]
 ```
 
 Key crash-safety invariants:
-1. **Never-reused `IndexId` identities:** `create_index` and `create_table_with_indexes` reserve monotonic `IndexId`s and log `IndexBuildBegin` **before** any index page image is written, and never roll back the reservation on failure. Recovery raises `next_index_id` past every `IndexBuildBegin`, `IndexTreeSplit`, `IndexInsert`, `IndexDelete`, `DropIndex`, and surviving catalog entry. Combined with verifying `index_page_owner(root) == (table_id, index_id)` before applying `index_root_changes`, a split record from an abandoned build or dropped index can never redirect a newer index's root pointer.
-2. **Automatic reclamation of interrupted builds:** If a crash occurs mid-backfill during `CREATE INDEX` (before the new `CATALOG` page image is logged), `IndexBuildTrace` has attributed every page touched by that build via `IndexBuildBegin`, `PageImage` (`index_page_owner`), `IndexTreeSplit`, and `IndexInsert`/`IndexDelete`. Because that `IndexId` is absent from `surviving_indexes`, recovery retires every page in the trace through `recover_free_list` — preventing permanent page leaks. This needs all records of the build, so checkpoints do not truncate the log while `CatalogState::unfinished_index_builds` is above zero.
+1. **Never-reused `IndexId` identities:** `create_index` and `create_table_with_indexes` reserve monotonic `IndexId`s and log `IndexBuildBegin` **before** any index page image is written, and never roll back the reservation on failure. Recovery raises `next_index_id` past every `IndexBuildBegin`, `IndexTreeSplit`, `IndexInsert`, `IndexInsertMany`, `IndexDelete`, `DropIndex`, and surviving catalog entry. Combined with verifying `index_page_owner(root) == (table_id, index_id)` before applying `index_root_changes`, a split record from an abandoned build or dropped index can never redirect a newer index's root pointer.
+2. **Automatic reclamation of interrupted builds:** If a crash occurs mid-backfill during `CREATE INDEX` (before the new `CATALOG` page image is logged), `IndexBuildTrace` has attributed every page touched by that build via `IndexBuildBegin`, `PageImage` (`index_page_owner`), `IndexTreeSplit`, and `IndexInsert`/`IndexInsertMany`/`IndexDelete`. Because that `IndexId` is absent from `surviving_indexes`, recovery retires every page in the trace through `recover_free_list` — preventing permanent page leaks. If a checkpoint has started a new log since the build began, the catalog has its root as a pending drop, with later roots from the log. `Database::open` then follows the tree and frees all pages in it.
 3. **Logical undo (no physical index undo on crash):** Uncommitted transactions that crashed in flight are marked `Aborted` in `txn_statuses`. Their `IndexInsert` records are still redone physically during Pass 2 (keeping page LSNs consistent), while their PAX rows are invisible to every reader because `xmin` is aborted. Subsequent `VACUUM` prunes those dead index entries cleanly.
 4. **Prospective catalog validation:** Before allocating or backfilling pages in `create_index` or `create_table_with_indexes`, `Database` calls `prospective_catalog_page` to verify the serialized `CatalogData` fits within `PageId::CATALOG` (`page_size`), failing deterministically with `Error::PageFull` without publishing partial state.
 5. **Failed drop guard (`incomplete_drop`):** If `drop_index` (or `drop_table`) fails after removing the entry from the in-memory catalog and appending the WAL drop record, `catalog.incomplete_drop` remains set and blocks further DDL with `Error::RecoveryRequired` until the database is reopened and recovery finishes free-list reconstruction.
