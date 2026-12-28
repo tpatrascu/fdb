@@ -26,12 +26,13 @@ use super::index_entries::IndexEntries;
 use super::*;
 use crate::btree::{leaf_index_entries, row_key_claim};
 use crate::index::key::encoded_key_has_null;
+use crate::index::{MAX_CHANGED_PAGES, index_insert_sorted};
 use crate::mvcc::txn::KeyClaim;
 use crate::page::index_page::IndexInternalRef;
 
-/// How many entries are added at a time. Whoever waits for `checkpoint_gate` to write keeps out all
-/// commits, so this must be over quickly.
-const FILL_BATCH: usize = 256;
+/// How many bytes of entries are added at a time, and at most [`MAX_CHANGED_PAGES`] pages are changed.
+/// Whoever waits for `checkpoint_gate` to write keeps out all commits, so this must be over quickly.
+const FILL_BYTES: usize = 256 << 10;
 /// Memory for the entries that are sorted together. Every portion goes through the whole index, so
 /// with half as much, twice as much is written to `data.pax`.
 const PORTION_BYTES: usize = 64 << 20;
@@ -396,24 +397,26 @@ impl<'a> IndexBuild<'a> {
 
     fn add_portion(&self, entries: &IndexEntries) -> Result<()> {
         let db = self.db;
-        for batch in entries.batches(FILL_BATCH) {
+        let (mut batch, mut added) = (Vec::new(), 0);
+        while added < entries.len() {
+            entries.batch(added, FILL_BYTES, &mut batch);
             db.sync_backlog()?;
-            let bytes = batch.clone().map(|entry| entry.len() as u64 + RECORD_BYTES);
-            let _room = db.bp.admit(0, 0, bytes.sum())?;
             {
                 // Like every change of a page. A checkpoint must not miss one.
                 let _checkpoint = db.checkpoint_gate.read().unwrap();
-                let mut last: &[u8] = &[];
-                for entry in batch {
-                    // Versions of a row often have the same key.
-                    if entry == last {
-                        continue;
-                    }
+                let (mut taken, mut pages) = (0, 0);
+                while taken < batch.len() && pages < MAX_CHANGED_PAGES {
                     stop::check()?;
-                    let _room = db.bp.admit(0, 1, 0)?;
-                    index_insert(&db.bp, &self.index, entry)?;
-                    last = entry;
+                    let left = MAX_CHANGED_PAGES - pages;
+                    let done = index_insert_sorted(&db.bp, &self.index, &batch[taken..], left)?;
+                    if done.taken == 0 {
+                        // The next leaves need more pages than are left.
+                        break;
+                    }
+                    taken += done.taken;
+                    pages += done.changed_pages;
                 }
+                added += taken;
             }
             #[cfg(test)]
             db.index_build_step(BuildStep::BatchFilled);

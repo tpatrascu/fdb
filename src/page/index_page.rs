@@ -274,6 +274,12 @@ impl<'a> IndexLeafRef<'a> {
         &self.buf[off..off + len]
     }
 
+    /// How much of [`Self::free_bytes`] an entry takes.
+    #[inline]
+    pub(crate) fn entry_bytes(key: &[u8]) -> usize {
+        std::mem::size_of::<IndexLeafSlot>() + key.len()
+    }
+
     /// Binary search for `target` in this leaf.
     pub fn search(&self, target: &[u8]) -> std::result::Result<usize, usize> {
         let count = self.entry_count();

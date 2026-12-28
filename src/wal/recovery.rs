@@ -425,6 +425,7 @@ pub fn recover(
             | WalRecord::UpdateColumns { page_id, old, .. }
             | WalRecord::MarkDeleted { page_id, old, .. }
             | WalRecord::IndexInsert { page_id, old, .. }
+            | WalRecord::IndexInsertMany { page_id, old, .. }
             | WalRecord::IndexDelete { page_id, old, .. } => {
                 if let Entry::Vacant(entry) = damaged.entry(*page_id) {
                     // Whether anything needs the leaf is only known at the end. So this is no error
@@ -857,14 +858,18 @@ pub fn recover(
                 table_id,
                 index_id,
                 page_id,
-                key,
+                ..
+            }
+            | WalRecord::IndexInsertMany {
+                table_id,
+                index_id,
+                page_id,
                 ..
             }
             | WalRecord::IndexDelete {
                 table_id,
                 index_id,
                 page_id,
-                key,
                 ..
             } => {
                 if dropped_tables
@@ -895,7 +900,6 @@ pub fn recover(
                 if PageHeader::read_lsn(buf) >= frame.lsn {
                     continue;
                 }
-                let is_insert = matches!(&frame.record, WalRecord::IndexInsert { .. });
                 buf.with_mut(|b| -> Result<()> {
                     let mut leaf = IndexLeafMut::open(b)?;
                     let page = leaf.as_ref();
@@ -905,10 +909,20 @@ pub fn recover(
                             reason: "WAL index record does not match index leaf owner".into(),
                         });
                     }
-                    if is_insert {
-                        leaf.insert_key(key)?;
-                    } else {
-                        leaf.delete_key(key)?;
+                    match &frame.record {
+                        WalRecord::IndexInsert { key, .. } => {
+                            leaf.insert_key(key)?;
+                        }
+                        // One after the other, so this changes the same bytes as the first time.
+                        WalRecord::IndexInsertMany { keys, .. } => {
+                            for key in keys {
+                                leaf.insert_key(key)?;
+                            }
+                        }
+                        WalRecord::IndexDelete { key, .. } => {
+                            leaf.delete_key(key)?;
+                        }
+                        _ => unreachable!(),
                     }
                     leaf.set_lsn(frame.lsn);
                     stamp_page_checksum(b);
@@ -1043,9 +1057,9 @@ pub fn recover(
     // That attribution has to be *complete*, or `recover_free_list` skips a page the build
     // really does own and strands it permanently. It is complete because an index page is only
     // ever written by the following record types, and all of them are attributed above:
-    // `IndexTreeSplit`, `IndexTreeUnlink`, `IndexInsert` and `IndexDelete` name their index, and a
-    // bare `PageImage` (a build root or a leaf compaction) is attributed from the owner stored
-    // in the image itself.
+    // `IndexTreeSplit`, `IndexTreeUnlink`, `IndexInsert`, `IndexInsertMany` and `IndexDelete` name
+    // their index, and a bare `PageImage` (a build root or a leaf compaction) is attributed from the
+    // owner stored in the image itself.
     for (index_id, trace) in index_builds {
         // A live index owns its pages; nothing else may retire them. A *dropped* index is not
         // skipped: its drop record retires only the pages the catalog knew about, so a build

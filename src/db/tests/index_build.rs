@@ -7,7 +7,8 @@ use super::crash_copy::crash_copy;
 use super::maintenance::{Fixture, Recorder, Rng, Rows, check_index, check_pages, config, read};
 use super::*;
 use crate::db::index_build::BuildStep::{self, *};
-use crate::index::index_lookup_prefix;
+use crate::index::{index_insert_sorted, index_lookup_prefix};
+use crate::page::index_page::{IndexInternalRef, IndexLeafRef};
 use crate::{CancelToken, SqlResult, SqlSession};
 
 /// Memory for the entries of a leaf or a few, so that small tables need several portions.
@@ -1076,5 +1077,274 @@ fn a_logged_but_uninstalled_split_keeps_the_log_even_after_cancellation() {
     }
     assert_eq!(db.catalog.read().unwrap().abandoned.len(), 1);
     assert!(!db.checkpoint_with_outcome().unwrap().wal_truncated);
+    fx.close();
+}
+
+/// The entries of every leaf from left to right, and how many pages the index has.
+fn leaves(db: &Database, index: &IndexHandle) -> (Vec<Vec<Vec<u8>>>, usize) {
+    let pages = collect_index_pages(&db.bp, index).unwrap().len();
+    let mut page_id = index.root_page();
+    loop {
+        let guard = db.bp.fetch_read(page_id).unwrap();
+        let Ok(node) = IndexInternalRef::new(&guard) else {
+            break;
+        };
+        page_id = node.leftmost_child();
+    }
+    let (mut leaves, mut previous) = (Vec::new(), PageId::NONE);
+    while !page_id.is_none() {
+        let guard = db.bp.fetch_read(page_id).unwrap();
+        let leaf = IndexLeafRef::new(&guard).unwrap();
+        assert_eq!(leaf.prev_leaf(), previous);
+        let keys = (0..leaf.entry_count()).map(|slot| leaf.key_at(slot).to_vec());
+        leaves.push(keys.collect());
+        (previous, page_id) = (page_id, leaf.next_leaf());
+    }
+    (leaves, pages)
+}
+
+/// Sorted entries for one index one by one and for the other together, with deletions in between.
+#[test]
+fn entries_that_are_added_together_get_the_same_leaves_as_one_by_one() {
+    let mut roots = 0;
+    for seed in 1..=40 {
+        let fx = Fixture::new(&format!("index_together_{seed}"));
+        let (db, t) = (&fx.db, fx.table("t"));
+        let mut rng = Rng(seed);
+        let [single, together] = ["single", "together"].map(|name| {
+            let id = db.create_index(name, t, vec![1], false).unwrap();
+            db.get_index_handle(id).unwrap()
+        });
+        // Up to the longest key, of which a page has only a few.
+        let longest = [20, 300, 2_000][seed as usize % 3];
+        let mut all: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let space = [1 << 14, u64::MAX][seed as usize % 2];
+        for round in 0..12 {
+            let count = [3, 40, 700][rng.below(3) as usize] * 20 / longest.min(100);
+            let start = rng.below(space);
+            let mut entries: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    // In every third round next to each other, as rows in the order of the index.
+                    let key = match round % 3 {
+                        0 => start.wrapping_add(i),
+                        _ => rng.below(space),
+                    };
+                    let mut entry = key.to_be_bytes().to_vec();
+                    let len = 8 + key % longest;
+                    entry.resize(len as usize, 7);
+                    entry
+                })
+                .collect();
+            // Some are there already, and some come twice.
+            entries.extend(all.iter().step_by(17).cloned());
+            entries.extend_from_within(..entries.len() / 10);
+            entries.sort();
+            for entry in &entries {
+                index_insert(&db.bp, &single, entry).unwrap();
+            }
+            let refs: Vec<&[u8]> = entries.iter().map(Vec::as_slice).collect();
+            let (mut taken, mut max_pages) = (0, 1 + rng.below(16) as usize);
+            while taken < refs.len() {
+                let root = together.root_page();
+                let done =
+                    index_insert_sorted(&db.bp, &together, &refs[taken..], max_pages).unwrap();
+                assert!(done.taken > 0 || max_pages < 16);
+                assert!(done.changed_pages <= max_pages, "{done:?} {max_pages}");
+                roots += usize::from(root != together.root_page());
+                taken += done.taken;
+                max_pages = if done.taken == 0 {
+                    16
+                } else {
+                    1 + rng.below(16) as usize
+                };
+            }
+            all.extend(entries);
+            assert!(leaves(db, &single) == leaves(db, &together), "seed {seed}");
+            assert!(leaves(db, &together).0.concat().iter().eq(&all));
+            // Leaves with room only after they are compacted.
+            let gone: Vec<_> = all.iter().filter(|_| rng.below(4) == 0).cloned().collect();
+            for entry in gone {
+                for index in [&single, &together] {
+                    assert!(index_delete(&db.bp, index, &entry).unwrap());
+                }
+                all.remove(&entry);
+            }
+        }
+        assert_eq!(check_pages(db).1, 0);
+        fx.close();
+    }
+    assert!(roots > 40, "{roots} new roots");
+}
+
+/// One build stands still in its middle while the other one goes on, with checkpoints and other DDL in
+/// between. The root that the last checkpoint knows is often not the root any more.
+#[test]
+fn a_crash_after_checkpoints_at_random_steps_of_two_builds_loses_no_page() {
+    let mut crashes = [0, 0];
+    for seed in 1..=16 {
+        let fx = Fixture::with(&format!("index_two_builds_{seed}"), config(true));
+        let (db, t, u) = (&fx.db, fx.table("t"), fx.table("u"));
+        let mut rng = Rng(seed);
+        let mut rows = [Rows::new(), Rows::new()];
+        for (table, rows) in [t, u].into_iter().zip(&mut rows) {
+            fx.insert(table, rows, 500, 200);
+        }
+        db.checkpoint().unwrap();
+        *db.test_index_build_memory.lock().unwrap() = Some(SMALL);
+        let checkpoints: Vec<u64> = (0..seed % 4).map(|_| rng.below(30)).collect();
+        let crash_at = 2 + rng.below(40);
+        let copy = fx.dir.with_extension("crash");
+        let mut steps = 0;
+        let mut step = |_| {
+            if checkpoints.contains(&steps) {
+                assert!(db.checkpoint_with_outcome().unwrap().wal_truncated);
+            }
+            if steps == crash_at / 2 {
+                // Writes the whole catalog, which has to keep the unfinished indexes.
+                let columns = vec![ColumnDef::new("k", DataType::Int64, false)];
+                db.create_table("more", columns).unwrap();
+            }
+            if steps == crash_at {
+                db.wal.flush_sync().unwrap();
+                crash_copy(&fx.dir, &copy);
+            }
+            steps += 1;
+        };
+        std::thread::scope(|scope| {
+            let _hook = hook(db, &mut step);
+            let steps_of_new = db.test_index_build_hook.lock().unwrap().take().unwrap();
+            let (began, has_begun) = std::sync::mpsc::channel();
+            let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            let may_go_on = Mutex::new(may_go_on);
+            let stop_at = AtomicU64::new(rng.below(6));
+            *db.test_index_build_hook.lock().unwrap() = Some(Arc::new(move |at| {
+                if std::thread::current().name() != Some("other") {
+                    steps_of_new(at);
+                } else if at == BatchFilled && stop_at.fetch_sub(1, AtomicOrdering::Relaxed) == 0 {
+                    began.send(()).unwrap();
+                    // Until the sender is dropped.
+                    let _ = may_go_on.lock().unwrap().recv();
+                }
+            }));
+            let other = std::thread::Builder::new()
+                .name("other".into())
+                .spawn_scoped(scope, || db.create_index("other", u, vec![1], false))
+                .unwrap();
+            has_begun.recv().unwrap();
+            db.create_index("new", t, vec![1, 0], seed % 2 == 0)
+                .unwrap();
+            drop(go_on);
+            check_entries(db, u, other.join().unwrap().unwrap());
+        });
+        assert_eq!(check_pages(db).1, 0);
+        let is_after = steps <= crash_at;
+        crashes[usize::from(is_after)] += 1;
+        if !is_after {
+            let crashed = Database::open(&copy, config(false)).unwrap();
+            for ((table, name), rows) in [(t, "new"), (u, "other")].into_iter().zip(&rows) {
+                assert!(crashed.index_by_name(name).is_err());
+                assert_eq!(read(&crashed, table), *rows);
+                assert_eq!(check_pages(&crashed).1, 0, "seed {seed}: lost pages");
+                let index = crashed.create_index(name, table, vec![1], false).unwrap();
+                check_entries(&crashed, table, index);
+            }
+            assert_eq!(check_pages(&crashed).1, 0, "seed {seed}: lost pages");
+            drop(crashed);
+            std::fs::remove_dir_all(&copy).unwrap();
+        }
+        fx.close();
+    }
+    println!("{crashes:?} during and after the build");
+    assert!(crashes[0] > 10, "{crashes:?}");
+}
+
+/// Other DDL can fill the catalog. The root of the unfinished index already has its place there.
+#[test]
+fn checkpoints_go_on_while_the_catalog_is_full_during_a_build() {
+    let fx = Fixture::new("index_full_catalog");
+    let (db, t) = (&fx.db, fx.table("t"));
+    fx.insert(t, &mut Rows::new(), 300, 60);
+    let mut refused = 0;
+    let name = "n".repeat(200);
+    let built = build(db, &name, t, &[1], false, &mut |step| {
+        if step != Registered && step != BatchFilled {
+            return;
+        }
+        for n in 0.. {
+            let columns = vec![ColumnDef::new("k", DataType::Int64, false)];
+            // Smaller and smaller, so that not one byte too many is left.
+            let name = format!("{refused}_{n}_{}", "x".repeat(60 / (refused + 1)));
+            match db.create_table(name, columns) {
+                Ok(_) => {}
+                Err(err) => {
+                    assert!(matches!(err, Error::PageFull { .. }), "{err}");
+                    break;
+                }
+            }
+        }
+        refused += 1;
+        assert!(db.checkpoint_with_outcome().unwrap().wal_truncated);
+    });
+    assert!(refused > 1);
+    // The name of the index does not fit any more.
+    assert!(matches!(built, Err(Error::PageFull { .. })), "{built:?}");
+    no_trace(db, &name);
+    db.checkpoint().unwrap();
+    fx.close();
+}
+
+/// A power failure while a leaf is written whose entries came in one record.
+#[test]
+fn a_partly_written_leaf_with_many_new_entries_is_repaired() {
+    const BLOCK: usize = 1024;
+    let fx = Fixture::with("index_torn_many", config(true));
+    let (db, t) = (&fx.db, fx.table("t"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 300, 40);
+    let id = db.create_index("new", t, vec![1], false).unwrap();
+    let index = db.get_index_handle(id).unwrap();
+    db.checkpoint().unwrap();
+    // Entries without a row, as after a row was removed. `VACUUM` finds them.
+    let extra: Vec<_> = (0..20u64)
+        .map(|n| {
+            let row = row(0, format!("{n:040}+"));
+            encode_row_index_entry(&row, &[1], RowId(9_000 + n), 8192).unwrap()
+        })
+        .collect();
+    let refs: Vec<&[u8]> = extra.iter().map(Vec::as_slice).collect();
+    let done = index_insert_sorted(&db.bp, &index, &refs, 16).unwrap();
+    assert_eq!((done.taken, done.changed_pages), (refs.len(), 1));
+    let expected = entries(db, id);
+    db.wal.flush_sync().unwrap();
+    let (frames, _) = WalManager::inspect_file(fx.dir.join("wal.log")).unwrap();
+    assert!((frames.iter()).any(|f| matches!(f.record, WalRecord::IndexInsertMany { .. })));
+    let before = fx.dir.with_extension("before");
+    crash_copy(&fx.dir, &before);
+    db.checkpoint().unwrap();
+    let old = std::fs::read(before.join("data.pax")).unwrap();
+    let new = std::fs::read(fx.dir.join("data.pax")).unwrap();
+    let size = db.disk.page_size();
+    let changed: Vec<_> = (2..old.len() / size)
+        .filter(|no| old[no * size..][..size] != new[no * size..][..size])
+        .collect();
+    assert_eq!(changed.len(), 1);
+    let at = changed[0] * size;
+    let after = fx.dir.with_extension("after");
+    for blocks in 0..=size / BLOCK {
+        let mut data = old.clone();
+        // From the front, and then from the back.
+        for torn in [at..at + blocks * BLOCK, at + blocks * BLOCK..at + size] {
+            data[at..at + size].copy_from_slice(&old[at..at + size]);
+            data[torn.clone()].copy_from_slice(&new[torn]);
+            crash_copy(&before, &after);
+            std::fs::write(after.join("data.pax"), &data).unwrap();
+            let crashed = Database::open(&after, config(false)).unwrap();
+            assert!(entries(&crashed, id) == expected, "{blocks} blocks");
+            assert_eq!(read(&crashed, t), rows);
+            drop(crashed);
+            std::fs::remove_dir_all(&after).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(before).unwrap();
     fx.close();
 }

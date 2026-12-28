@@ -115,3 +115,36 @@ Differences from the plan:
 - **Time limit:** an input fails after 60 s and is reported after 5 s. With 5 s as the limit, four
   runs ended when the disk of this virtual machine stalled. Alone, these inputs took 0 to 139 ms.
 - Syncs do nothing in these programs, because most of the time of `open` was spent with them.
+
+## P6. Less log during index builds
+
+Entries come sorted, so all for one leaf are added at once and get one record,
+`IndexInsertMany`. If they do not fit, `index_insert_sorted` splits as many neighbouring leaves as
+one call may change (16 pages), and logs all of them as one `IndexTreeSplit`. Before, each page was
+logged again for every split.
+
+`live-view-bench index`, three rounds before and after in turn, medians:
+
+| Rows | Keys | Log before, MiB | Log after, MiB | Build before, s | Build after, s | Longest commit before, ms | Longest commit after, ms |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3 million | Random | 526 | 166 | 8.3 | 2.8 | 27 | 18 |
+| 3 million | Ascending | 414 | 87 | 5.5 | 1.2 | 20 | 5 |
+| 4 million | Random | 799 | 263 | 11.2 | 4.0 | 20 | 19 |
+| 4 million | Ascending | 553 | 116 | 14.0 | 1.6 | 146 | 10 |
+
+- **Goal reached:** at most 290 MiB for three million random keys were allowed.
+- **Stalls of the disk:** the disk of this virtual machine is much slower now and then. That hit three
+  of the twelve builds before (14 to 29 s, longest commits 146 to 624 ms) and two of the twelve after
+  (13 and 24 s, 543 and 457 ms), with the same processor time as the others. The medians for four
+  million ascending keys before are from such a build; the one without a stall took 7.6 s. How long
+  commits wait on a slow disk has not become better or worse as far as this shows.
+
+Differences from the plan:
+
+- The room in the log and in the pool is reserved inside of the insert functions, for the pages that
+  a call really changes, and not for a whole portion before it.
+- No new file magic. `PAXDB004` is from this branch and was never released.
+
+Tests: the same leaves as with single entries, for random and ascending keys of several lengths. A
+torn leaf with many new entries is repaired. Crashes at random steps of two builds with checkpoints
+lose no page. Counts and the order of keys in the record are checked.

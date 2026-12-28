@@ -176,28 +176,41 @@ pub fn begin_index_build(bp: &BufferPool, table_id: TableId, index_id: IndexId) 
     Ok(root_id)
 }
 
-/// Descend from `root` to the `IndexLeaf` responsible for `target`, recording internal path pages.
+/// Descend from the root to the `IndexLeaf` responsible for `target`, recording internal path pages.
 fn descend_to_leaf(
     bp: &BufferPool,
     index: &IndexHandle,
     target: &[u8],
 ) -> Result<(PageId, Vec<PageId>)> {
     index.ensure_structure_ready()?;
-    let mut cur = index.root_page();
+    descend_staged(bp, &StagedPages::new(index.root_page()), target)
+}
+
+/// Like [`descend_to_leaf`], in the tree as it will be with the `staged` pages.
+fn descend_staged(
+    bp: &BufferPool,
+    staged: &StagedPages,
+    target: &[u8],
+) -> Result<(PageId, Vec<PageId>)> {
+    let mut cur = staged.root;
     let mut path = Vec::new();
     let mut descent = Descent::default();
     loop {
-        let guard = bp.fetch_read(cur)?;
-        let hdr = PageHeader::read_from(&guard, Some(cur))?;
-        match hdr.page_type {
+        let guard;
+        let page: &[u8] = match staged.get(cur) {
+            Some(page) => page,
+            None => {
+                guard = bp.fetch_read(cur)?;
+                &guard
+            }
+        };
+        match PageHeader::read_from(page, Some(cur))?.page_type {
             PageType::IndexLeaf => return Ok((cur, path)),
             PageType::IndexInternal => {
-                let internal = IndexInternalRef::new(&guard)?;
-                descent.enter(cur, internal.level())?;
-                let next = internal.find_child(target);
+                let node = IndexInternalRef::new(page)?;
+                descent.enter(cur, node.level())?;
                 path.push(cur);
-                drop(guard);
-                cur = next;
+                cur = node.find_child(target);
             }
             other => {
                 return Err(Error::CorruptPage {
@@ -212,19 +225,92 @@ fn descend_to_leaf(
     }
 }
 
+/// Changed copies of the pages of an index, before anything of the change is logged. Only the holder
+/// of `smo_lock` for writing has them, so nobody changes the originals meanwhile.
+struct StagedPages {
+    /// The root with these pages.
+    root: PageId,
+    /// Each page once. There are never many.
+    pages: Vec<(PageId, PageBuf)>,
+}
+
+impl StagedPages {
+    fn new(root: PageId) -> Self {
+        Self {
+            root,
+            pages: Vec::new(),
+        }
+    }
+
+    fn get(&self, page_id: PageId) -> Option<&PageBuf> {
+        let page = self.pages.iter().find(|(id, _)| *id == page_id);
+        page.map(|(_, page)| page)
+    }
+
+    /// The page as it is with the changes so far, to change it further and [`Self::put`] it.
+    fn copy(&self, bp: &BufferPool, page_id: PageId) -> Result<PageBuf> {
+        Ok(match self.get(page_id) {
+            Some(page) => PageBuf::from_bytes(page),
+            None => PageBuf::from_bytes(&bp.fetch_read(page_id)?),
+        })
+    }
+
+    fn put(&mut self, page_id: PageId, page: PageBuf) {
+        match self.pages.iter_mut().find(|(id, _)| *id == page_id) {
+            Some((_, old)) => *old = page,
+            None => self.pages.push((page_id, page)),
+        }
+    }
+
+    /// Log all pages in one record, and install them.
+    fn publish(
+        self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        allocations: crate::storage::disk::SplitPages<'_>,
+    ) -> Result<()> {
+        let new_root = match self.root == index.root_page() {
+            true => PageId::NONE,
+            false => self.root,
+        };
+        let lsn = bp.append_wal(TxnId::NONE, || match self.pages.as_slice() {
+            // It was compacted, and then there was room.
+            [(page_id, page)] => WalRecord::PageImage {
+                page_id: *page_id,
+                image: page.to_vec(),
+            },
+            pages => WalRecord::IndexTreeSplit {
+                table_id: index.table_id(),
+                index_id: index.index_id(),
+                new_root,
+                pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
+            },
+        })?;
+        allocations.publish();
+        for (page_id, mut buf) in self.pages {
+            buf.with_mut(|bytes| {
+                PageHeader::write_lsn(bytes, lsn);
+                stamp_page_checksum(bytes);
+            });
+            if let Err(err) = bp.replace_page(page_id, buf, lsn) {
+                index.structure_failed.store(true, Ordering::Release);
+                return Err(err);
+            }
+        }
+        if !new_root.is_none() {
+            index.root_page_id.store(new_root.0, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
 /// Insert an encoded entry `(indexed_cols || row_id_be)` into `index` (idempotent).
 pub fn index_insert(
     bp: &BufferPool,
     index: &IndexHandle,
     entry_key: &[u8],
 ) -> Result<IndexInsertOutcome> {
-    let max = max_index_key_len(bp.page_size());
-    if entry_key.len() > max {
-        return Err(Error::IndexKeyTooLarge {
-            len: entry_key.len(),
-            max,
-        });
-    }
+    check_key_len(bp, entry_key)?;
 
     // The entry is written before its record.
     bp.make_log_room()?;
@@ -273,7 +359,6 @@ fn insert_under_smo_write(
     index: &IndexHandle,
     entry_key: &[u8],
 ) -> Result<IndexInsertOutcome> {
-    let mut root_changed = false;
     let (leaf_id, path) = descend_to_leaf(bp, index, entry_key)?;
 
     // Try direct insert or compaction first.
@@ -284,7 +369,7 @@ fn insert_under_smo_write(
             Ok((false, _)) => {
                 return Ok(IndexInsertOutcome {
                     inserted: false,
-                    root_changed,
+                    root_changed: false,
                 });
             }
             Ok((true, old)) => {
@@ -298,7 +383,7 @@ fn insert_under_smo_write(
                 guard.log_change(TxnId::NONE, record)?;
                 return Ok(IndexInsertOutcome {
                     inserted: true,
-                    root_changed,
+                    root_changed: false,
                 });
             }
             Err(Error::PageFull { .. }) => {}
@@ -324,7 +409,7 @@ fn insert_under_smo_write(
                 Ok((false, _)) => {
                     return Ok(IndexInsertOutcome {
                         inserted: false,
-                        root_changed,
+                        root_changed: false,
                     });
                 }
                 Ok((true, old)) => {
@@ -338,7 +423,7 @@ fn insert_under_smo_write(
                     guard.log_change(TxnId::NONE, record)?;
                     return Ok(IndexInsertOutcome {
                         inserted: true,
-                        root_changed,
+                        root_changed: false,
                     });
                 }
                 Err(Error::PageFull { .. }) => {}
@@ -350,62 +435,295 @@ fn insert_under_smo_write(
     // Leaf is still full after compaction -> split the leaf (including `entry_key` directly!).
     let _room = admit_split(bp, path.len())?;
     let mut allocations = bp.disk().split_pages();
-    let right_page_id = allocations.allocate()?;
-    let (split_key, left_buf, right_buf, old_next_leaf) = {
-        let guard = bp.fetch_read(leaf_id)?;
-        let leaf = IndexLeafRef::new(&guard)?;
-        let old_next = leaf.next_leaf();
-        let (sk, lb, rb) = leaf.split_with_insert(right_page_id, entry_key, Lsn::ZERO)?;
-        (sk, lb, rb, old_next)
-    };
-
-    let mut pages = vec![(leaf_id, left_buf), (right_page_id, right_buf)];
-    if !old_next_leaf.is_none() {
-        let guard = bp.fetch_read(old_next_leaf)?;
-        let mut next = PageBuf::from_bytes(&guard);
-        next.with_mut(|buf| -> Result<()> {
-            IndexLeafMut::open(buf)?.set_prev_leaf(right_page_id);
-            Ok(())
-        })?;
-        pages.push((old_next_leaf, next));
-    }
-
-    let new_root = plan_parent_insert(
+    let mut staged = StagedPages::new(index.root_page());
+    split_staged_leaf(
         bp,
         index,
-        &path,
-        leaf_id,
-        split_key,
-        right_page_id,
-        &mut pages,
+        &mut staged,
         &mut allocations,
+        leaf_id,
+        &path,
+        entry_key,
     )?;
-    let split_lsn = bp.append_wal(TxnId::NONE, || WalRecord::IndexTreeSplit {
-        table_id: index.table_id(),
-        index_id: index.index_id(),
-        new_root,
-        pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
-    })?;
-    allocations.publish();
-    for (page_id, mut buf) in pages {
-        buf.with_mut(|bytes| {
-            PageHeader::write_lsn(bytes, split_lsn);
-            stamp_page_checksum(bytes);
-        });
-        if let Err(err) = bp.replace_page(page_id, buf, split_lsn) {
-            index.structure_failed.store(true, Ordering::Release);
-            return Err(err);
-        }
-    }
-    if !new_root.is_none() {
-        index.root_page_id.store(new_root.0, Ordering::Release);
-        root_changed = true;
-    }
+    let root_changed = staged.root != index.root_page();
+    staged.publish(bp, index, allocations)?;
     // `split_with_insert` already placed `entry_key` into left or right leaf.
     Ok(IndexInsertOutcome {
         inserted: true,
         root_changed,
     })
+}
+
+/// Split a full leaf while adding `entry_key` to it, in `staged`.
+fn split_staged_leaf(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    staged: &mut StagedPages,
+    allocations: &mut crate::storage::disk::SplitPages<'_>,
+    leaf_id: PageId,
+    path: &[PageId],
+    entry_key: &[u8],
+) -> Result<()> {
+    let right_page_id = allocations.allocate()?;
+    let leaf = staged.copy(bp, leaf_id)?;
+    let leaf = IndexLeafRef::new(&leaf)?;
+    let next_leaf = leaf.next_leaf();
+    let (split_key, left, right) = leaf.split_with_insert(right_page_id, entry_key, Lsn::ZERO)?;
+    staged.put(leaf_id, left);
+    staged.put(right_page_id, right);
+    if !next_leaf.is_none() {
+        let mut next = staged.copy(bp, next_leaf)?;
+        next.with_mut(|buf| -> Result<()> {
+            IndexLeafMut::open(buf)?.set_prev_leaf(right_page_id);
+            Ok(())
+        })?;
+        staged.put(next_leaf, next);
+    }
+    plan_parent_insert(
+        bp,
+        index,
+        path,
+        leaf_id,
+        split_key,
+        right_page_id,
+        staged,
+        allocations,
+    )
+}
+
+/// How many pages [`index_insert_sorted`] changes at most, unless a single split needs more.
+pub(crate) const MAX_CHANGED_PAGES: usize = 16;
+
+/// What [`index_insert_sorted`] has done.
+#[derive(Debug, Default)]
+pub(crate) struct SortedInsert {
+    /// This many of the first entries are in the index now.
+    pub(crate) taken: usize,
+    pub(crate) changed_pages: usize,
+}
+
+/// Add the first of `entries`, which are sorted. The tree is the same as after an [`index_insert`]
+/// for each, but every page that changes is logged once:
+/// - If the entries that belong to the first leaf fit, one record has them.
+/// - Otherwise, that leaf and the full ones after it are split, and one record has all pages.
+///
+/// Changes at most `max_pages` pages, which is at most [`MAX_CHANGED_PAGES`]. Takes nothing if that
+/// is less and not enough for a split.
+pub(crate) fn index_insert_sorted(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    entries: &[&[u8]],
+    max_pages: usize,
+) -> Result<SortedInsert> {
+    let Some(&first) = entries.first() else {
+        return Ok(SortedInsert::default());
+    };
+    debug_assert!(entries.is_sorted());
+    // The entries are written before their record.
+    bp.make_log_room()?;
+    {
+        let _smo = index.smo_lock.read().unwrap();
+        let (leaf_id, _) = descend_to_leaf(bp, index, first)?;
+        let mut guard = bp.fetch_write(leaf_id)?;
+        let leaf = IndexLeafRef::new(&guard)?;
+        let taken = entries_of_leaf(entries, leaf.high_key());
+        let mut keys = Vec::new();
+        let (mut room, mut log) = (leaf.free_bytes(), 0);
+        let mut fits = true;
+        for &key in &entries[..taken] {
+            check_key_len(bp, key)?;
+            // Versions of a row often have the same key, and writers may have added it before.
+            if keys.last().is_some_and(|last| last == key) || leaf.search(key).is_ok() {
+                continue;
+            }
+            match room.checked_sub(IndexLeafRef::entry_bytes(key)) {
+                Some(left) => room = left,
+                None => {
+                    fits = false;
+                    break;
+                }
+            }
+            log += (size_of::<u16>() + key.len()) as u64;
+            keys.push(key.to_vec());
+        }
+        if fits && keys.is_empty() {
+            return Ok(SortedInsert {
+                taken,
+                changed_pages: 0,
+            });
+        }
+        if fits {
+            let _room = bp.admit(0, 1, log)?;
+            let ((), old) = guard.change(|b| {
+                let mut leaf = IndexLeafMut::open(b)?;
+                for key in &keys {
+                    leaf.insert_key(key)?;
+                }
+                Ok(())
+            })?;
+            let record = WalRecord::IndexInsertMany {
+                table_id: index.table_id(),
+                index_id: index.index_id(),
+                page_id: leaf_id,
+                keys,
+                old,
+            };
+            guard.log_change(TxnId::NONE, record)?;
+            return Ok(SortedInsert {
+                taken,
+                changed_pages: 1,
+            });
+        }
+    }
+    let _smo = index.smo_lock.write().unwrap();
+    insert_sorted_under_smo_write(bp, index, entries, max_pages)
+}
+
+/// How many of the first entries belong to the leaf with this high key. The descent led there for
+/// the first one, whatever the high key is.
+fn entries_of_leaf(entries: &[&[u8]], high_key: Option<&[u8]>) -> usize {
+    match high_key {
+        Some(end) => entries.partition_point(|key| *key < end).max(1),
+        None => entries.len(),
+    }
+}
+
+fn check_key_len(bp: &BufferPool, key: &[u8]) -> Result<()> {
+    let max = max_index_key_len(bp.page_size());
+    if key.len() > max {
+        return Err(Error::IndexKeyTooLarge {
+            len: key.len(),
+            max,
+        });
+    }
+    Ok(())
+}
+
+/// Do on copies what [`insert_under_smo_write`] does for each entry, as long as the leaves are full.
+fn insert_sorted_under_smo_write(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    entries: &[&[u8]],
+    max_pages: usize,
+) -> Result<SortedInsert> {
+    index.ensure_structure_ready()?;
+    let mut staged = StagedPages::new(index.root_page());
+    let mut allocations = bp.disk().split_pages();
+    // Set aside for what is staged.
+    let mut rooms = Vec::new();
+    let mut taken = 0;
+    while taken < entries.len() {
+        let (leaf_id, path) = descend_staged(bp, &staged, entries[taken])?;
+        let mut page = staged.copy(bp, leaf_id)?;
+        let end = taken + entries_of_leaf(&entries[taken..], IndexLeafRef::new(&page)?.high_key());
+        let added = add_until_full(bp, &mut page, &entries[taken..end])?;
+        if taken + added == end {
+            // Without a split, a record with only the entries is smaller. But the first leaf was full
+            // a moment ago.
+            let is_first = staged.pages.is_empty();
+            if is_first {
+                rooms.push(bp.admit(0, 1, 0)?);
+            }
+            if is_first || staged.get(leaf_id).is_some() {
+                staged.put(leaf_id, page);
+                taken = end;
+                continue;
+            }
+            break;
+        }
+        let key = entries[taken + added];
+        let (new_pages, images) = split_need(bp, &staged, leaf_id, &page, &path, key)?;
+        if staged.pages.len() + images > max_pages {
+            if !staged.pages.is_empty() {
+                // What fits into a leaf that is logged anyway is done.
+                if staged.get(leaf_id).is_some() {
+                    staged.put(leaf_id, page);
+                    taken += added;
+                }
+                break;
+            }
+            if max_pages < MAX_CHANGED_PAGES {
+                return Ok(SortedInsert::default());
+            }
+        }
+        rooms.push(bp.admit(new_pages, images, 0)?);
+        staged.put(leaf_id, page);
+        split_staged_leaf(
+            bp,
+            index,
+            &mut staged,
+            &mut allocations,
+            leaf_id,
+            &path,
+            key,
+        )?;
+        taken += added + 1;
+    }
+    let changed_pages = staged.pages.len();
+    staged.publish(bp, index, allocations)?;
+    Ok(SortedInsert {
+        taken,
+        changed_pages,
+    })
+}
+
+/// Add entries to the copy of a leaf, which is compacted if that is necessary. Returns how many of
+/// the first ones are in it.
+fn add_until_full(bp: &BufferPool, page: &mut PageBuf, entries: &[&[u8]]) -> Result<usize> {
+    let mut added = 0;
+    loop {
+        let full = page.with_mut(|b| -> Result<bool> {
+            let mut leaf = IndexLeafMut::open(b)?;
+            while let Some(key) = entries.get(added) {
+                check_key_len(bp, key)?;
+                match leaf.insert_key(key) {
+                    Ok(_) => added += 1,
+                    Err(Error::PageFull { .. }) => return Ok(true),
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(false)
+        })?;
+        let leaf = IndexLeafRef::new(page)?;
+        if !full || leaf.dead_bytes() == 0 {
+            return Ok(added);
+        }
+        *page = leaf.build_compacted(Lsn::ZERO)?;
+    }
+}
+
+/// How many pages the split of a leaf for `key` adds to the index, and how many to `staged`. At most,
+/// because the key that goes to the parent is not known yet.
+fn split_need(
+    bp: &BufferPool,
+    staged: &StagedPages,
+    leaf_id: PageId,
+    page: &PageBuf,
+    path: &[PageId],
+    key: &[u8],
+) -> Result<(usize, usize)> {
+    let is_new = |page_id| usize::from(staged.get(page_id).is_none());
+    let leaf = IndexLeafRef::new(page)?;
+    let mut new_pages = 1;
+    let mut changed = is_new(leaf_id);
+    if !leaf.next_leaf().is_none() {
+        changed += is_new(leaf.next_leaf());
+    }
+    let lens = leaf.slots().iter().map(|slot| usize::from(slot.len));
+    let mut key_len = lens.fold(key.len(), usize::max);
+    for &parent_id in path.iter().rev() {
+        changed += is_new(parent_id);
+        let parent = staged.copy(bp, parent_id)?;
+        let parent = IndexInternalRef::new(&parent)?;
+        if parent.can_insert(key_len) {
+            return Ok((new_pages, new_pages + changed));
+        }
+        new_pages += 1;
+        key_len = max_index_key_len(bp.page_size());
+    }
+    // A new root.
+    new_pages += 1;
+    Ok((new_pages, new_pages + changed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -416,25 +734,28 @@ fn plan_parent_insert(
     mut left_child: PageId,
     mut key: Vec<u8>,
     mut right_child: PageId,
-    pages: &mut Vec<(PageId, PageBuf)>,
+    staged: &mut StagedPages,
     allocations: &mut crate::storage::disk::SplitPages<'_>,
-) -> Result<PageId> {
+) -> Result<()> {
     let mut level = 1u16;
     for &parent_id in path.iter().rev() {
-        let guard = bp.fetch_read(parent_id)?;
-        let internal = IndexInternalRef::new(&guard)?;
-        if internal.can_insert(key.len()) {
-            let mut parent = PageBuf::from_bytes(&guard);
+        let mut parent = staged.copy(bp, parent_id)?;
+        if IndexInternalRef::new(&parent)?.can_insert(key.len()) {
             parent
                 .with_mut(|buf| IndexInternalMut::open(buf)?.insert_separator(&key, right_child))?;
-            pages.push((parent_id, parent));
-            return Ok(PageId::NONE);
+            staged.put(parent_id, parent);
+            return Ok(());
         }
 
         let new_right_id = allocations.allocate()?;
-        let (promoted, left, right) =
-            internal.split_with_insert(new_right_id, &key, right_child, Lsn::ZERO)?;
-        pages.extend([(parent_id, left), (new_right_id, right)]);
+        let (promoted, left, right) = IndexInternalRef::new(&parent)?.split_with_insert(
+            new_right_id,
+            &key,
+            right_child,
+            Lsn::ZERO,
+        )?;
+        staged.put(parent_id, left);
+        staged.put(new_right_id, right);
         left_child = parent_id;
         key = promoted;
         right_child = new_right_id;
@@ -457,8 +778,9 @@ fn plan_parent_insert(
         r.insert_separator(&key, right_child)?;
         Ok(())
     })?;
-    pages.push((new_root_id, root));
-    Ok(new_root_id)
+    staged.put(new_root_id, root);
+    staged.root = new_root_id;
+    Ok(())
 }
 
 /// Delete an exact physical entry `(indexed_cols || row_id_be)` from `index` (idempotent).

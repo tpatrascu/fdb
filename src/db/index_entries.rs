@@ -110,14 +110,19 @@ impl IndexEntries {
         })
     }
 
-    /// The entries in their order, `size` at a time.
-    pub(super) fn batches(
-        &self,
-        size: usize,
-    ) -> impl Iterator<Item = impl Iterator<Item = &[u8]> + Clone> {
-        self.refs
-            .chunks(size)
-            .map(|batch| batch.iter().map(|entry| entry.bytes(&self.blocks)))
+    /// Put the entries from number `from` on into `batch`, in their order: as many as have at most
+    /// `bytes` bytes together, but one at least. None if there are no more.
+    pub(super) fn batch<'a>(&'a self, from: usize, bytes: usize, batch: &mut Vec<&'a [u8]>) {
+        batch.clear();
+        let mut left = bytes;
+        for entry in &self.refs[from..] {
+            let len = usize::from(entry.len);
+            if len > left && !batch.is_empty() {
+                break;
+            }
+            left = left.saturating_sub(len);
+            batch.push(entry.bytes(&self.blocks));
+        }
     }
 }
 
@@ -171,12 +176,17 @@ mod tests {
                     assert!(used > limit / 10 * 7, "case {case}: {used} of {limit}");
                     expected.sort();
                     entries.sort().unwrap();
-                    let mut left = expected.iter();
-                    for batch in entries.batches(256) {
-                        assert!(batch.clone().count() <= 256);
-                        assert!(batch.into_iter().all(|entry| entry == left.next().unwrap()));
+                    let (mut batch, mut at) = (Vec::new(), 0);
+                    loop {
+                        entries.batch(at, 20_000, &mut batch);
+                        if batch.is_empty() {
+                            break;
+                        }
+                        assert!(batch.iter().map(|entry| entry.len()).sum::<usize>() <= 20_000);
+                        assert!(batch == expected[at..at + batch.len()]);
+                        at += batch.len();
                     }
-                    assert!(left.next().is_none());
+                    assert_eq!(at, expected.len());
                     entries.clear();
                 }
             }
@@ -191,8 +201,12 @@ mod tests {
         entries.truncate(1);
         entries.push(b"", true);
         entries.sort().unwrap();
-        let all: Vec<_> = entries.batches(9).flatten().collect();
-        assert_eq!(all, [b"".as_slice(), b"b"]);
+        let mut batch = Vec::new();
+        entries.batch(0, 9, &mut batch);
+        assert_eq!(batch, [b"".as_slice(), b"b"]);
+        // One is there even if it is too long.
+        entries.batch(1, 0, &mut batch);
+        assert_eq!(batch, [b"b"]);
     }
 
     #[test]

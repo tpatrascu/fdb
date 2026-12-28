@@ -36,6 +36,7 @@ pub enum WalRecordType {
     TreeUnlink = 20,
     FreePages = 21,
     IndexTreeUnlink = 22,
+    IndexInsertMany = 23,
 }
 
 impl WalRecordType {
@@ -63,6 +64,7 @@ impl WalRecordType {
             20 => Ok(WalRecordType::TreeUnlink),
             21 => Ok(WalRecordType::FreePages),
             22 => Ok(WalRecordType::IndexTreeUnlink),
+            23 => Ok(WalRecordType::IndexInsertMany),
             _ => Err(Error::CorruptWal {
                 offset,
                 reason: format!("unknown WAL record type {v}"),
@@ -161,6 +163,16 @@ pub enum WalRecord {
         index_id: IndexId,
         page_id: PageId,
         key: Vec<u8>,
+        old: OldBytes,
+    },
+    /// Entries that were added to one leaf at once, by `CREATE INDEX`.
+    IndexInsertMany {
+        table_id: TableId,
+        index_id: IndexId,
+        page_id: PageId,
+        /// Those that the leaf did not have, in the order in which they were added: ascending and
+        /// unique. At least one.
+        keys: Vec<Vec<u8>>,
         old: OldBytes,
     },
     IndexDelete {
@@ -263,6 +275,7 @@ impl WalRecord {
             WalRecord::DropTable { .. } => WalRecordType::DropTable,
             WalRecord::TruncateTable { .. } => WalRecordType::TruncateTable,
             WalRecord::IndexInsert { .. } => WalRecordType::IndexInsert,
+            WalRecord::IndexInsertMany { .. } => WalRecordType::IndexInsertMany,
             WalRecord::IndexDelete { .. } => WalRecordType::IndexDelete,
             WalRecord::IndexTreeSplit { .. } => WalRecordType::IndexTreeSplit,
             WalRecord::IndexTreeUnlink { .. } => WalRecordType::IndexTreeUnlink,
@@ -290,6 +303,7 @@ impl WalRecord {
             WalRecord::DropTable { .. } => "DropTable",
             WalRecord::TruncateTable { .. } => "TruncateTable",
             WalRecord::IndexInsert { .. } => "IndexInsert",
+            WalRecord::IndexInsertMany { .. } => "IndexInsertMany",
             WalRecord::IndexDelete { .. } => "IndexDelete",
             WalRecord::IndexTreeSplit { .. } => "IndexTreeSplit",
             WalRecord::IndexTreeUnlink { .. } => "IndexTreeUnlink",
@@ -436,6 +450,24 @@ impl WalRecord {
                 out.extend_from_slice(&index_id.0.to_le_bytes());
                 out.extend_from_slice(&page_id.0.to_le_bytes());
                 encode_bytes(key, out);
+                old.encode(out);
+            }
+            WalRecord::IndexInsertMany {
+                table_id,
+                index_id,
+                page_id,
+                keys,
+                old,
+            } => {
+                out.extend_from_slice(&table_id.0.to_le_bytes());
+                out.extend_from_slice(&index_id.0.to_le_bytes());
+                out.extend_from_slice(&page_id.0.to_le_bytes());
+                out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
+                for key in keys {
+                    // An entry is shorter than a page, which has at most 64 KiB.
+                    out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                    out.extend_from_slice(key);
+                }
                 old.encode(out);
             }
             WalRecord::IndexTreeSplit {
@@ -724,6 +756,40 @@ impl WalRecord {
                     index_id,
                     page_id,
                     key,
+                    old,
+                })
+            }
+            WalRecordType::IndexInsertMany => {
+                let table_id = TableId(read_u32(&mut input).map_err(map_err)?);
+                let index_id = IndexId(read_u32(&mut input).map_err(map_err)?);
+                let page_id = PageId(read_u32(&mut input).map_err(map_err)?);
+                let count = read_u32(&mut input).map_err(map_err)? as usize;
+                let invalid = |reason: &str| Error::CorruptWal {
+                    offset,
+                    reason: reason.into(),
+                };
+                // Each key has a length.
+                if count == 0 || count > input.len() / size_of::<u16>() {
+                    return Err(invalid("invalid number of index entries"));
+                }
+                let mut keys: Vec<Vec<u8>> = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let len = read_u16(&mut input).map_err(map_err)? as usize;
+                    let Some((key, rest)) = input.split_at_checked(len) else {
+                        return Err(invalid("an index entry is cut off"));
+                    };
+                    if keys.last().is_some_and(|last| last.as_slice() >= key) {
+                        return Err(invalid("index entries are not in order"));
+                    }
+                    keys.push(key.to_vec());
+                    input = rest;
+                }
+                let old = OldBytes::decode(&mut input).map_err(map_err)?;
+                Ok(WalRecord::IndexInsertMany {
+                    table_id,
+                    index_id,
+                    page_id,
+                    keys,
                     old,
                 })
             }
@@ -1353,8 +1419,47 @@ mod tests {
     }
 
     #[test]
+    fn counts_and_order_of_index_entries_are_checked() {
+        let record = |keys: &[&[u8]]| WalRecord::IndexInsertMany {
+            table_id: TableId(2),
+            index_id: IndexId(5),
+            page_id: PageId(11),
+            keys: keys.iter().map(|key| key.to_vec()).collect(),
+            old: OldBytes::default(),
+        };
+        let decode =
+            |bytes: &[u8]| WalRecord::decode_payload(WalRecordType::IndexInsertMany, bytes, 0);
+        let mut bytes = Vec::new();
+        record(&[b"", b"a", b"bc"]).encode_payload(&mut bytes);
+        assert_eq!(decode(&bytes).unwrap(), record(&[b"", b"a", b"bc"]));
+        assert_eq!(bytes[12..16], 3u32.to_le_bytes());
+        for count in [0, 4, 5, 1 << 20, u32::MAX] {
+            bytes[12..16].copy_from_slice(&count.to_le_bytes());
+            assert!(
+                matches!(decode(&bytes), Err(Error::CorruptWal { .. })),
+                "{count}"
+            );
+        }
+        for keys in [[&b"b"[..], b"a"], [b"a", b"a"]] {
+            bytes.clear();
+            record(&keys).encode_payload(&mut bytes);
+            assert!(matches!(decode(&bytes), Err(Error::CorruptWal { .. })));
+        }
+        for len in 0..bytes.len() {
+            assert!(decode(&bytes[..len]).is_err());
+        }
+    }
+
+    #[test]
     fn index_wal_records_round_trip() {
         let records = vec![
+            WalRecord::IndexInsertMany {
+                table_id: TableId(2),
+                index_id: IndexId(5),
+                page_id: PageId(11),
+                keys: vec![vec![1, 2, 3], vec![1, 2, 4, 5], vec![9; 300]],
+                old: OldBytes::default(),
+            },
             WalRecord::IndexInsert {
                 table_id: TableId(2),
                 index_id: IndexId(5),
