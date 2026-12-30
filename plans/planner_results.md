@@ -156,3 +156,19 @@ Three tests have another expectation, as the spec says: `sql_index_nested_loop_j
 **Deviation:** the filters do not become a plan with a `Scan`. The function that finds the indexes gets them directly, so no plan has to be built and taken apart.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,133 tests pass.
+
+## B6: commit `Record what the first steps of the planner reached`
+
+Only documentation. Each step already came with its own, and with the entries for new files.
+
+| Goal of part B | State |
+| --- | --- |
+| At most 1.9 times the best plan on average | 1.4 times |
+| No query takes more than twice as long, unless it is less than 1 ms | **Missed** by two queries, waits for ST-12 |
+| No query of `graph-bench` is more than 1.2 times slower | **Missed** by one, 1.8 → 2.3 ms because of planning |
+| 3 steps over nodes of some kinds take at most 2.5 ms | 0.3 ms |
+| Tests with `EXPLAIN`, except for ST-12 and ST-13 | They exist |
+| The same circuits | Yes |
+| Preparing a join takes at most 0.3 ms longer | 0.26 ms for the median query, up to 0.9 ms with 4 tables |
+
+**Checks:** no code differs from B5, so only `docs_tests` ran again, and passes.

@@ -186,12 +186,12 @@ Measure the constants with `plan-bench` before fixing them. Three tests get anot
 
 **Done when**
 
-- [ ] In `plan-bench` with 100,000 orders, the average is at most 1.9 times the best plan. It was 6.2 before and about 1.7 in the trial. The rest needs the samples of ST-12
-- [ ] No query takes more than twice as long as before, unless it is less than 1 ms
-- [ ] No query of `graph-bench` is more than 1.2 times slower, and 3 steps over nodes of some kinds take at most 2.5 ms
-- [ ] The tests with `EXPLAIN` that the [spec](../specs/statistics.md#6-implementation-and-tests) lists for the planner exist, except those that need ST-12 or ST-13
-- [ ] The circuits of all views are the same as before
-- [ ] Preparing a read by key takes no longer than before, and a join at most 0.3 ms longer
+- [x] In `plan-bench` with 100,000 orders, the average is at most 1.9 times the best plan. It was 6.2 before and about 1.7 in the trial. The rest needs the samples of ST-12
+- [ ] No query takes more than twice as long as before, unless it is less than 1 ms. Two still do, and wait for ST-12
+- [ ] No query of `graph-bench` is more than 1.2 times slower, and 3 steps over nodes of some kinds take at most 2.5 ms. One query takes 2.3 instead of 1.8 ms, because planning takes longer
+- [x] The tests with `EXPLAIN` that the [spec](../specs/statistics.md#6-implementation-and-tests) lists for the planner exist, except those that need ST-12 or ST-13
+- [x] The circuits of all views are the same as before
+- [ ] Preparing a read by key takes no longer than before, and a join at most 0.3 ms longer. This is so for the median query, but a join of 4 tables takes up to 0.9 ms longer
 
 ## 4. Checks after each step
 

@@ -1,6 +1,6 @@
 # Specification for a new physical planner
 
-**Status:** proposed on 2026-12-30. PL-18 is implemented, except for `USING KEY`, see the [results](../plans/planner_results.md). Nothing else is.
+**Status:** proposed on 2026-12-30. PL-18 is implemented, except for `USING KEY`, and so are PL-19 and the part of PL-1 that chooses the methods of joins, see the [results](../plans/planner_results.md). Nothing else is.
 **Based on:** fdb `11bd956`. It is built together with [step 1 of the statistics spec](statistics.md#6-implementation-and-tests), and later steps use the rest of that spec and [FI-52](frt_improvements_9.md#fi-52-compute-the-plan-of-a-prepared-statement-again-when-it-has-to-change).
 **Scope:** a review of how fdb plans a query, and what to change so that queries in general get faster. Most of it is about ordinary queries on tables and views. Graph queries have [their own part](#34-graph-queries), and so have [materialized views](#36-materialized-views).
 **About the numbers:** there is no prototype of the new planner. "By hand" means that the query was rewritten to do what the new planner should do, and both versions returned the same rows. So these are possible gains and not results of the new planner, see [appendix A](#appendix-a-trials).
