@@ -7,9 +7,10 @@ use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicU32, Ordering},
 };
+use std::time::Instant;
 
 use super::binder::{AllowedKinds, BoundTableIndexSpec};
-use super::prepared::{IndexesNow, TableRead};
+use super::prepared::{TableNow, TableRead};
 use super::stats::PlanAnswers;
 use crate::btree::{self, TableHandle, TableMorselPlan, collect_leaves_in_range};
 use crate::db::{Database, TablePages, TableStatistics};
@@ -235,14 +236,15 @@ impl SessionTempStore {
             .map(|t| t.indexes.clone())
             .ok_or(Error::TableIdNotFound(id))
     }
-    /// Whether the table has the indexes that a plan was made with.
-    pub fn indexes_since(&self, read: &TableRead) -> IndexesNow {
-        let catalog = self.catalog.read().unwrap();
-        let Some(table) = catalog.tables.get(&read.table_id) else {
-            return IndexesNow::Missing;
+    /// What became of the table since a plan was made. This may check its statistics.
+    pub fn table_since(&self, read: &TableRead) -> TableNow {
+        let Ok(handle) = self.table(read.table_id) else {
+            return TableNow::IndexMissing;
         };
-        read.compare(table.handle.statistics.index_epoch(), |id| {
-            table.indexes.iter().any(|index| index.index_id() == id)
+        let pages = TablePages::temporary(read.table_id, self);
+        let edition = || handle.statistics.edition(&pages, Instant::now());
+        read.compare(handle.statistics.index_epoch(), edition, |id| {
+            self.index(id).is_ok()
         })
     }
     fn find_index(&self, predicate: impl Fn(&IndexDef) -> bool) -> Option<Arc<IndexHandle>> {

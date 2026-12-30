@@ -262,7 +262,7 @@ Raised by [`udf/`](../src/udf/mod.rs), [`sql/statement/`](../src/sql/statement/m
 
 - **`prepare(sql)`**: Returns `SqlParse`, `SqlPlan`, or `TableNotFound` without touching `active_txn`.
 - **`execute` / `execute_params` / `execute_prepared`**:
-  - First validates `PreparedStatement` handle identity and catalog stamps (`validate_prepared` → `StatementInvalidated` if a referenced table or view changed or disappeared). If an index of its tables came or went, the statement is planned again.
+  - First validates `PreparedStatement` handle identity and catalog stamps (`validate_prepared` → `StatementInvalidated` if a referenced table or view changed or disappeared). If an index of its tables came or went, or a table has new statistics, the statement is planned again.
   - Resets `last_exec_stats` at the start of `execute_plan`.
   - Runs `txn.ensure_active()?` for any statement except `ROLLBACK` when an explicit transaction is open.
   - On autocommit DML, errors automatically invoke `txn.abort()?` before returning `Err(err)`.

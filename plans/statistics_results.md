@@ -124,3 +124,32 @@ The longest of these reads took 0.6 to 7 ms in both versions, for other reasons:
 
 **A test that fails now and then,** also without these changes: `view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix` sometimes cannot open its database again, because the lock of the directory is still held after more than half a second. It failed in one of 24 runs with B6, one of 24 with A2, and in the first full check of A3, but not in the second one. Alone it passed 40 times. What holds the lock is not known.
 
+
+## B3: commit `Plan a prepared statement again when its table has changed (FI-52)`
+
+A plan remembers the edition of each table whose size the planner asked for. Statements with a join or a recursion ignore it for now.
+
+| Test | What it shows |
+| --- | --- |
+| `statements_follow_a_table_that_grows` | Three queries, an `UPDATE` and a `DELETE` from an empty table to 100,000 rows. After each step, plan, rows and `rows_scanned` are those of a new statement. Also for a temporary table, which nobody has to refresh |
+| `a_statement_follows_an_update_of_all_rows` | An index becomes useful without growth |
+| `a_growing_table_gives_one_plan_for_each_doubling_at_most` | 5,000 rows, one by one. `INSERT ... VALUES`, a join and a recursion keep their plan |
+| `errors_for_other_changes_stay` | Now with a new edition as well |
+
+**Measured** in the same way:
+
+| | Before A2 | With B3 |
+| --- | --- | --- |
+| `state = $1 AND list = $2`, prepared while the table was empty, with 100,000 rows | 35 ms | 0.06 ms |
+| Prepared read by key, with loading the page | 18.7 µs | 19.4 µs |
+| 200,000 inserts in one transaction | 820 ms | 808 ms |
+
+**The read by key is not measured exactly enough.** The versions differ by 0.2 to 0.7 µs, and each of them by up to 1 µs from run to run. A3 changed nothing in these reads and has 18.9 µs, and C3 has 18.9 µs as well. So the goal of 0.2 µs is plausible, but not shown.
+
+**Deviations**
+
+- **`follows_data` comes from the stamps of a plan,** as `PlanStamps::ignores_data`. So a statement with several queries, such as a write through a view, only follows the data if all of them do.
+- **A transaction that is older than a unique index does not plan again because of data.** It could not share the plan, and would make a new one for each execution.
+
+**Checks:** formatting, `clippy` with and without tests, and 2,153 of 2,154 tests. The [test that fails now and then](#a3-commit-check-and-sample-tables-in-a-thread-st-7-st-14) failed again. All 43 tests of `recovery_tests` then passed three times in a row.
+

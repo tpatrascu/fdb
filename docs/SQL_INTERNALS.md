@@ -571,7 +571,7 @@ Costs are in microseconds of a resident read. `matches` comes from `TableStatsPr
 
 `missing` is the share of the table's leaves that the buffer pool has no room for. `row_id_share` is 1, 1/3 or 0.1 for zero, one or two `_row_id` bounds. An index that loses stays visible: `EXPLAIN` prints `rejected_index=<name>(rows~.., index_cost=.., scan_cost=..)` on the `PaxMorselSource`, and a chosen index prints the same numbers on its `IndexScan`. The printed numbers are the real estimates, so an index over an empty table shows `rows~0`.
 
-Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned once with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans.
+Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans.
 
 ### 5.6 Methods of Joins (`crates/fdb-query/src/sql/opt/physical/`)
 
@@ -660,17 +660,17 @@ A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `P
 | `view_stamps: Vec<(String, u64)>` | `PlanStamps::add_graph` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
 | `function_stamps: Vec<(String, FunctionId)>` | Binder lookup on every referenced native scalar function (including calls later eliminated by optimization) | Referenced native function is dropped or recreated with a new `FunctionId`. |
 
-**When an index comes or goes, the statement is planned again** instead. [`SqlSession::current_plan`](../src/sql/prepared.rs) decides that before each execution:
+**When an index comes or goes, or a table has a new [edition](#column-statistics-eng-6), the statement is planned again** instead. [`SqlSession::current_plan`](../src/sql/prepared.rs) decides that before each execution:
 
 1. `validate_prepared` checks the table above.
-2. It compares `index_epoch` for each table in `PlannedStatement::reads`, which are all tables that the binder or the optimizer asked about. This number is in the [`TableStatistics`](../src/db/statistics.rs) of the table, and goes up under the same lock as the list of its indexes. `TRUNCATE` makes a new `TableHandle`, which takes the `TableStatistics` over. So the number never goes down. Plans that read one row by its `RowId` have no `reads`.
-3. If a number differs, one thread plans again with `prepare_inner`, from the text of the statement. The others use the old plan meanwhile. Only if one of its indexes is gone, they wait.
+2. It compares `index_epoch` for each table in `PlannedStatement::reads`, which are all tables that the binder or the optimizer asked about. This number is in the [`TableStatistics`](../src/db/statistics.rs) of the table, and goes up under the same lock as the list of its indexes. `TRUNCATE` makes a new `TableHandle`, which takes the `TableStatistics` over. So the number never goes down. If the planner asked for the size of the table, it also compares the edition of the statistics. Plans that read one row by its `RowId` have no `reads`, and plans with a join or a recursion do not look at editions (`PlanStamps::ignores_data`), because another plan could be a worse one.
+3. Both numbers were read before planning. If one differs, one thread plans again with `prepare_inner`, from the text of the statement. The others use the old plan meanwhile. Only if one of its indexes is gone, they wait.
 4. The new plan has to depend on the same objects and return the same columns. Then it replaces the `Arc`.
 5. If planning fails, the old plan stays, and is not planned again before the next change. If one of its indexes is gone, the error is `StatementInvalidated`, for example for an `ON CONFLICT` without its unique index.
 
 - **It is not enough to look at the indexes that a plan reads.** A plan can leave out a `DISTINCT` because of a unique index, and scan the table. After `DROP INDEX`, it would return duplicates.
 - **`begin_session_txn` compares once more after it has taken the snapshot.** An index can be dropped in between, and the snapshot can contain a duplicate. `DROP INDEX` takes `checkpoint_gate` for writing and a snapshot takes it for reading, so a later drop does no harm. If an index is gone, nothing has been executed, and the statement starts again.
-- **A transaction that is older than a unique index** (`Database::unique_from`) plans for itself at each execution if the current plan may rely on that index. The others keep theirs.
+- **A transaction that is older than a unique index** (`Database::unique_from`) plans for itself at each execution if the current plan may rely on that index. The others keep theirs. A new edition alone does not make such a transaction plan again, because it could not share the plan.
 
 - **Materialized execution (`SqlSession::execute_prepared`):** `validate_prepared` calls [`validate_stamps`](../src/sql/executor.rs) in place (zero allocations on the fast path) before invoking `execute_plan`.
 - **Streaming execution (`SqlSession::execute_prepared_stream`):** Chooses the plan once when it opens the stream, and clones the stamps, here with the indexes that the plan reads, into `PreparedStamps` inside [`SqlBatchStream`](../src/sql/executor.rs), which re-runs `self.stamps.validate(&self.db)` before **every** `Pipeline` batch in `SqlBatchStream::next_batch`. This per-batch check is required because `drop_index`, `alter_table_add_column` and `drop_view` are not blocked by a read snapshot and can occur while a stream is open.

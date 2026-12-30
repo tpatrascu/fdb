@@ -10,7 +10,7 @@
 use super::*;
 use crate::btree::sample_leaf;
 use crate::sql::opt::stats::{STATS_SAMPLE_LEAVES, SampleSummary, TableSample};
-use crate::sql::prepared::{IndexesNow, TableRead};
+use crate::sql::prepared::{TableNow, TableRead};
 use crate::sql::temp_store::SessionTempStore;
 
 /// Any plan is fast for a table with fewer rows, so it counts as one with this many.
@@ -499,6 +499,10 @@ pub struct StatisticsStats {
     /// Checks that failed. The table keeps its sample and edition.
     pub failures: u64,
     pub last_error: Option<String>,
+    /// How often a prepared statement got a new plan because of an index that came or went.
+    pub plans_renewed_for_indexes: u64,
+    /// The same because a table had a new edition.
+    pub plans_renewed_for_data: u64,
 }
 
 #[derive(Debug, Default)]
@@ -510,6 +514,8 @@ struct Counters {
     editions: AtomicU64,
     failures: AtomicU64,
     last_error: Mutex<Option<String>>,
+    plans_renewed_for_indexes: AtomicU64,
+    plans_renewed_for_data: AtomicU64,
 }
 
 #[derive(Default)]
@@ -621,6 +627,14 @@ impl StatisticsThread {
         }
     }
 
+    pub(super) fn plan_renewed(&self, for_data: bool) {
+        let plans = match for_data {
+            true => &self.counters.plans_renewed_for_data,
+            false => &self.counters.plans_renewed_for_indexes,
+        };
+        plans.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+
     fn run(&self) {
         while let Some((id, now)) = self.next() {
             // A panic must not end the thread. The locks of a table are only held for reading.
@@ -706,6 +720,8 @@ impl StatisticsThread {
             sampled_bytes: bytes.sum(),
             failures: get(&self.counters.failures),
             last_error: lock(&self.counters.last_error).clone(),
+            plans_renewed_for_indexes: get(&self.counters.plans_renewed_for_indexes),
+            plans_renewed_for_data: get(&self.counters.plans_renewed_for_data),
         }
     }
 }
@@ -749,20 +765,26 @@ impl Database {
         Ok(())
     }
 
+    /// Count a prepared statement that got a new plan.
+    pub(crate) fn plan_renewed(&self, for_data: bool) {
+        self.statistics.plan_renewed(for_data);
+    }
+
     /// Statements work without the thread too, but with old estimates.
     #[doc(hidden)]
     pub fn stop_statistics_thread(&self) {
         self.statistics.stop();
     }
 
-    /// Whether the table has the indexes that a plan was made with.
-    pub(crate) fn indexes_since(&self, read: &TableRead) -> IndexesNow {
+    /// What became of the table since a plan was made.
+    pub(crate) fn table_since(&self, read: &TableRead) -> TableNow {
         let catalog = self.catalog.read().unwrap();
         let Some(table) = catalog.tables_by_id.get(&read.table_id) else {
-            return IndexesNow::Missing;
+            return TableNow::IndexMissing;
         };
         let ids = catalog.table_indexes.get(&read.table_id);
-        read.compare(table.statistics.index_epoch(), |id| {
+        let edition = || table.statistics.edition.load(AtomicOrdering::Acquire);
+        read.compare(table.statistics.index_epoch(), edition, |id| {
             ids.is_some_and(|ids| ids.contains(&id))
         })
     }

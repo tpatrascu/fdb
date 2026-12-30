@@ -1,4 +1,4 @@
-//! Prepared statements while indexes and other objects come and go.
+//! Prepared statements while indexes and other objects come and go, and while tables change.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -238,6 +238,8 @@ fn errors_for_other_changes_stay() {
             host.execute(index).unwrap();
             host.execute_batch(&change.replace('#', &format!("{n}{m}")))
                 .unwrap();
+            let table = db.db.table_id("t").unwrap();
+            db.db.refresh_statistics(table).unwrap();
             let error = s.execute_prepared(&stmt, &[]).unwrap_err();
             let expected = match user {
                 Some(_) => matches!(error, Error::RightsChanged(_)),
@@ -272,6 +274,159 @@ fn clones_and_sessions_share_the_new_plan() {
         .unwrap();
     assert_eq!(run(&mut s, &stmt, &[7]), [[7]]);
     assert!(Arc::ptr_eq(&plan, &stmt.plan()));
+    drop(s);
+    db.close();
+}
+
+/// `tasks` with the given rows added. Nine of ten have the state 1, and a list has 20.
+fn add_tasks(s: &mut SqlSession, from: i64, to: i64) {
+    s.execute(&format!(
+        "INSERT INTO tasks SELECT g % 10, g, CASE WHEN g % 10 = 3 THEN 2 ELSE 1 END, g / 20, g % 1000
+         FROM generate_series({from}, {to}) AS g"
+    ))
+    .unwrap();
+}
+
+/// FI-52: the plan is always that of a statement prepared at that moment. Without a new plan, these
+/// would go on reading most of the table.
+#[test]
+fn statements_follow_a_table_that_grows() {
+    for temp in ["", "TEMP "] {
+        let db = TestDb::new(&format!("grows{}", temp.len()));
+        let mut s = db.session();
+        s.execute_batch(&format!(
+            "CREATE {temp}TABLE tasks (space BIGINT, id BIGINT, state BIGINT, list BIGINT, votes BIGINT,
+                                       PRIMARY KEY (space, id));
+             CREATE INDEX tasks_state ON tasks (state);
+             CREATE INDEX tasks_list ON tasks (list);"
+        ))
+        .unwrap();
+        let cases = [
+            ("SELECT id FROM tasks WHERE state = $1 AND list = $2", 1, 3),
+            (
+                "SELECT id FROM tasks WHERE state = $1 AND votes > $2",
+                2,
+                990,
+            ),
+            (
+                "SELECT SUM(votes) FROM tasks WHERE state = $1 AND votes >= $2",
+                2,
+                0,
+            ),
+            (
+                "UPDATE tasks SET votes = votes WHERE state = $1 AND list = $2",
+                1,
+                3,
+            ),
+            (
+                "DELETE FROM tasks WHERE state = $1 AND list = $2 AND votes < 0",
+                1,
+                3,
+            ),
+        ];
+        let early = cases.map(|(sql, a, b)| (sql, s.prepare(sql).unwrap(), [a, b]));
+        let mut rows = 0;
+        // Nobody refreshes a temporary table, and up to 128 rows count as few.
+        let sizes = [100, 400, 1600, 6400, 25_600, 100_000];
+        for &size in &sizes[usize::from(!temp.is_empty())..] {
+            add_tasks(&mut s, rows + 1, size);
+            rows = size;
+            if temp.is_empty() {
+                let table = db.db.table_id("tasks").unwrap();
+                db.db.refresh_statistics(table).unwrap();
+            }
+            for (sql, early, params) in &early {
+                let expected = {
+                    let new = s.prepare(sql).unwrap();
+                    let rows = run(&mut s, &new, params);
+                    (new.plan().explain(), rows, s.last_exec_stats().rows_scanned)
+                };
+                let found = run(&mut s, early, params);
+                let scanned = s.last_exec_stats().rows_scanned;
+                let found = (early.plan().explain(), found, scanned);
+                assert_eq!(found, expected, "{size} rows: {sql}");
+            }
+        }
+        let plan = early[0].1.plan().explain();
+        assert!(plan.contains("tasks_list"), "{plan}");
+        let renewed = db.db.stats().statistics;
+        assert_eq!(renewed.plans_renewed_for_indexes, 0);
+        assert!(
+            (5..=60).contains(&renewed.plans_renewed_for_data),
+            "{renewed:?}"
+        );
+        drop(s);
+        db.close();
+    }
+}
+
+/// An index is useless while all rows have the same value.
+#[test]
+fn a_statement_follows_an_update_of_all_rows() {
+    let db = TestDb::new("other_values");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT, w BIGINT);
+         INSERT INTO t SELECT g, 5, g FROM generate_series(1, 20000) AS g;
+         CREATE INDEX t_v ON t (v);",
+    )
+    .unwrap();
+    let by_v = s.prepare("SELECT w FROM t WHERE v = $1").unwrap();
+    let plan = by_v.plan().explain();
+    assert!(!plan.contains("IndexScan"), "{plan}");
+    s.execute("UPDATE t SET v = id").unwrap();
+    s.execute("VACUUM t").unwrap();
+    db.db
+        .refresh_statistics(db.db.table_id("t").unwrap())
+        .unwrap();
+    assert_eq!(run(&mut s, &by_v, &[77]), [[77]]);
+    let plan = by_v.plan().explain();
+    assert!(plan.contains("IndexScan"), "{plan}");
+    assert!(s.last_exec_stats().rows_scanned <= 2);
+    drop(s);
+    db.close();
+}
+
+#[test]
+fn a_growing_table_gives_one_plan_for_each_doubling_at_most() {
+    let db = TestDb::new("doublings");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT);
+         CREATE TABLE u (v BIGINT); INSERT INTO u VALUES (1), (2);",
+    )
+    .unwrap();
+    let insert = s.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
+    let read = s.prepare("SELECT v FROM t WHERE id = $1").unwrap();
+    // These keep their plan for now.
+    let others = [
+        "SELECT t.id FROM t JOIN u ON u.v = t.v WHERE t.id = $1",
+        "WITH RECURSIVE r(n) AS (SELECT CAST($1 AS BIGINT) UNION SELECT t.v FROM t JOIN r ON t.id = r.n) SELECT n FROM r",
+    ]
+    .map(|sql| s.prepare(sql).unwrap());
+    let first = [&insert, &others[0], &others[1]].map(|statement| statement.plan());
+    let mut plans = 0;
+    let mut last = read.plan();
+    s.execute("BEGIN").unwrap();
+    for id in 0..5000 {
+        run(&mut s, &insert, &[id, id % 7]);
+        assert_eq!(run(&mut s, &read, &[id]), [[id % 7]]);
+        if !Arc::ptr_eq(&last, &read.plan()) {
+            last = read.plan();
+            plans += 1;
+        }
+        if id % 100 == 0 {
+            run(&mut s, &others[0], &[id]);
+            run(&mut s, &others[1], &[id]);
+        }
+    }
+    s.execute("COMMIT").unwrap();
+    // The thread can be late, but does not give two editions for one doubling.
+    assert!((1..=8).contains(&plans), "{plans}");
+    for (statement, first) in [&insert, &others[0], &others[1]].iter().zip(&first) {
+        assert!(Arc::ptr_eq(&statement.plan(), first));
+    }
+    assert_eq!(db.db.stats().statistics.plans_renewed_for_data, plans);
     drop(s);
     db.close();
 }

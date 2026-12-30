@@ -1193,7 +1193,7 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 
 For a costed parameterized index range, `EXPLAIN` marks the provisional choice with `recheck_at_bind`. After stamp validation, execution estimates the concrete index bounds against current table statistics and chooses between the index and a PAX scan. Both retain the residual filters. If estimates are unavailable, execution keeps the planned choice.
 
-A plan is not chosen again when a table grows. A statement that knows a complete unique key of its table reads a single row whatever the size. For other statements that were prepared while a table was small or empty, prepare them again after it has grown a lot.
+The statement is also planned again when one of its tables has become a different one, for example because it has twice as many rows, or because about as many rows were changed as there were. The database notices that by itself, usually within milliseconds, but at most every 10 seconds for a table that does not grow. Call `Database::refresh_statistics` if the next execution must have the best plan. **Statements with a join or a recursive query do not follow the data yet.** If you prepared one while its tables were small or empty, prepare it again after they have grown a lot.
 
 ### Diagnosing prepared statement invalidation
 

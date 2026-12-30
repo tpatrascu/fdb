@@ -67,6 +67,8 @@ pub struct PlanStamps {
     pub views: Vec<(String, u64)>,
     /// Indexes with their tables.
     pub indexes: Vec<(IndexId, TableId)>,
+    /// Another plan for other data could be a worse one, so the first one stays.
+    pub ignores_data: bool,
 }
 
 impl PlanStamps {
@@ -134,6 +136,7 @@ impl PlanStamps {
 
     #[doc(hidden)]
     pub fn add_all(&mut self, other: Self) {
+        self.ignores_data |= other.ignores_data;
         for id in other.functions {
             self.add_function(id);
         }
@@ -203,6 +206,17 @@ pub fn optimize_query(
         opt::decorrelate_only(raw)?
     };
     stamps.add_graph(&graph);
+    // The filters of a join and the steps of a recursion are not estimated well enough.
+    stamps.ignores_data = graph.topological_order()?.into_iter().any(|id| {
+        matches!(
+            graph.node(id),
+            RelNode::Join { .. }
+                | RelNode::MultiwayJoin { .. }
+                | RelNode::Apply { .. }
+                | RelNode::RecursiveGroup { .. }
+                | RelNode::RecursiveOutput { .. }
+        )
+    });
     if let Some(bindings) = &query.bindings {
         for id in bindings.all_function_ids() {
             stamps.add_function(id);

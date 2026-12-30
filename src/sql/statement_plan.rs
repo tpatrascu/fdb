@@ -56,8 +56,10 @@ pub(crate) struct PlannedStatement {
     /// Permanent indexes that the plan reads. Only a stream validates them, before each batch. Before
     /// an execution, `reads` decides.
     pub index_stamps: Vec<(IndexId, TableId)>,
-    /// The tables that the plan was made for. Another plan is made if their indexes change.
+    /// The tables that the plan was made for. Another plan is made if their indexes change, or their
+    /// data if the plan `follows_data`.
     pub reads: Vec<TableRead>,
+    pub follows_data: bool,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
     pub plan_settings_stamp: u64,
     pub session_id: Option<u64>,
@@ -610,6 +612,7 @@ pub(crate) fn plan_statement(
         view_stamps: stamps.views,
         index_stamps: stamps.indexes,
         reads: vec![],
+        follows_data: !stamps.ignores_data,
         plan_settings_stamp: 0,
         database: None,
         rights: None,

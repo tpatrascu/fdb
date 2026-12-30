@@ -1,4 +1,5 @@
-//! [`PreparedStatement`]: a statement with a plan that is made again when an index comes or goes.
+//! [`PreparedStatement`]: a statement with a plan that is made again when an index comes or goes, or
+//! when a table has become another one.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +16,9 @@ use crate::types::{IndexId, TableId};
 
 /// A statement that was planned by [`SqlSession::prepare`].
 ///
-/// If an index of its tables is created or dropped, the next execution plans the statement again.
+/// If an index of its tables is created or dropped, the next execution plans the statement again. So
+/// does one after a table has become much larger or smaller, or has other values, unless the statement
+/// has a join or a recursion.
 /// Clones share their plan, also between threads.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
@@ -66,47 +69,97 @@ impl PreparedStatement {
 }
 
 /// A table that a plan was made for, with the indexes that it had then.
+///
+/// The numbers of the [statistics](crate::db::TableStatistics) go up here too if the statement could
+/// not be planned again, and the plan can still be used.
 #[derive(Debug)]
 pub(crate) struct TableRead {
     pub table_id: TableId,
     pub indexes: Vec<IndexId>,
-    /// Goes up if the statement could not be planned again, and the plan can still be used.
     index_epoch: AtomicU64,
+    /// `None` if other data would not change the plan.
+    edition: Option<AtomicU64>,
 }
 
-/// What became of the indexes that a plan was made with.
+/// What became of a table since a plan was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IndexesNow {
+pub(crate) enum TableNow {
     Same,
-    /// There are others too. Contains the `index_epoch` of the table.
-    More(u64),
-    /// One was dropped. The plan may read it, or rely on it being unique.
-    Missing,
+    /// It has more indexes or other data, so another plan may be better. Contains the numbers of
+    /// its statistics.
+    Other {
+        index_epoch: u64,
+        edition: Option<u64>,
+    },
+    /// An index was dropped. The plan may read it, or rely on it being unique.
+    IndexMissing,
 }
 
 impl TableRead {
-    pub(crate) fn new(table_id: TableId, index_epoch: u64, indexes: Vec<IndexId>) -> Self {
+    pub(crate) fn new(
+        table_id: TableId,
+        index_epoch: u64,
+        edition: Option<u64>,
+        indexes: Vec<IndexId>,
+    ) -> Self {
         Self {
             table_id,
             indexes,
             index_epoch: AtomicU64::new(index_epoch),
+            edition: edition.map(AtomicU64::new),
         }
     }
 
-    pub(crate) fn compare(&self, index_epoch: u64, exists: impl Fn(IndexId) -> bool) -> IndexesNow {
-        if self.index_epoch.load(Ordering::Acquire) == index_epoch {
-            IndexesNow::Same
-        } else if self.indexes.iter().all(|&id| exists(id)) {
-            IndexesNow::More(index_epoch)
-        } else {
-            IndexesNow::Missing
+    pub(crate) fn compare(
+        &self,
+        index_epoch: u64,
+        edition: impl FnOnce() -> u64,
+        exists: impl Fn(IndexId) -> bool,
+    ) -> TableNow {
+        let has_same_indexes = self.index_epoch.load(Ordering::Acquire) == index_epoch;
+        if !has_same_indexes && !self.indexes.iter().all(|&id| exists(id)) {
+            return TableNow::IndexMissing;
+        }
+        let known = self.edition.as_ref().map(|e| e.load(Ordering::Acquire));
+        let edition = known.map(|_| edition());
+        if has_same_indexes && known == edition {
+            return TableNow::Same;
+        }
+        TableNow::Other {
+            index_epoch,
+            edition,
         }
     }
 
-    fn now(&self, db: &Database, temp: Option<&SessionTempStore>) -> IndexesNow {
+    fn now(&self, db: &Database, temp: Option<&SessionTempStore>) -> TableNow {
         match temp {
-            Some(temp) if self.table_id.is_temp() => temp.indexes_since(self),
-            _ => db.indexes_since(self),
+            Some(temp) if self.table_id.is_temp() => temp.table_since(self),
+            _ => db.table_since(self),
+        }
+    }
+
+    /// Whether only the data has changed.
+    fn has_same_indexes(&self, now: TableNow) -> bool {
+        match now {
+            TableNow::Same => true,
+            TableNow::Other { index_epoch, .. } => {
+                self.index_epoch.load(Ordering::Acquire) == index_epoch
+            }
+            TableNow::IndexMissing => false,
+        }
+    }
+
+    /// Go on with the plan until something else changes.
+    fn accept(&self, now: TableNow) {
+        if let TableNow::Other {
+            index_epoch,
+            edition,
+        } = now
+        {
+            self.index_epoch.store(index_epoch, Ordering::Release);
+            if let (Some(known), Some(edition)) = (&self.edition, edition) {
+                known.store(edition, Ordering::Release);
+            }
         }
     }
 }
@@ -118,12 +171,12 @@ pub(crate) fn has_lost_index(
     temp: Option<&SessionTempStore>,
     reads: &[TableRead],
 ) -> bool {
-    (reads.iter()).any(|read| read.now(db, temp) == IndexesNow::Missing)
+    (reads.iter()).any(|read| read.now(db, temp) == TableNow::IndexMissing)
 }
 
 impl SqlSession {
-    /// The plan to execute. If an index was created or dropped, the statement is planned again, and
-    /// everybody who shares it gets the new plan.
+    /// The plan to execute. If an index was created or dropped, or if a table has a new edition, the
+    /// statement is planned again, and everybody who shares it gets the new plan.
     ///
     /// Only one thread plans. Others go on with the old plan, unless one of its indexes is gone.
     /// Changes of anything but indexes are errors, as the columns of the result could be different.
@@ -142,7 +195,7 @@ impl SqlSession {
             }
             let is_current = |planned: &PlannedStatement| {
                 let mut reads = planned.reads.iter();
-                reads.all(|read| read.now(&self.db, temp) == IndexesNow::Same)
+                reads.all(|read| read.now(&self.db, temp) == TableNow::Same)
             };
             if is_current(&planned) {
                 return Ok(planned);
@@ -167,22 +220,28 @@ impl SqlSession {
             let now: Vec<_> = (planned.reads.iter())
                 .map(|read| read.now(&self.db, temp))
                 .collect();
+            let only_data =
+                (planned.reads.iter().zip(&now)).all(|(r, now)| r.has_same_indexes(*now));
+            // The plan of an older transaction is right for everybody, but may be a slow one.
+            let is_old = self.is_in_snapshot_before(self.db.unique_from());
+            if only_data && is_old {
+                // Others will plan again. This one would do it for each execution.
+                return Ok(planned);
+            }
             let new = match self.plan_again(stmt, &planned) {
                 Ok(new) => Arc::new(new),
-                Err(Error::StatementInvalidated(_)) if !now.contains(&IndexesNow::Missing) => {
+                Err(Error::StatementInvalidated(_)) if !now.contains(&TableNow::IndexMissing) => {
                     self.validate_now(&planned)?;
                     // Do not try it again before something else changes.
                     for (read, now) in planned.reads.iter().zip(now) {
-                        if let IndexesNow::More(index_epoch) = now {
-                            read.index_epoch.store(index_epoch, Ordering::Release);
-                        }
+                        read.accept(now);
                     }
                     return Ok(planned);
                 }
                 Err(err) => return Err(err),
             };
-            // The plan of an older transaction is right for everybody, but may be a slow one.
-            if !self.is_in_snapshot_before(self.db.unique_from()) {
+            self.db.plan_renewed(only_data);
+            if !is_old {
                 let plan = stmt.current.plan.write();
                 *plan.unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new);
             }
@@ -197,7 +256,7 @@ impl SqlSession {
 
     /// Plan the statement in the current state of the database.
     ///
-    /// If that is not possible, or if something else than an index has changed, the error is the one
+    /// If that is not possible, or if something else than indexes and data has changed, the error is the one
     /// that executing the old plan would give. If there is none, it is `StatementInvalidated`.
     fn plan_again(
         &self,
@@ -208,7 +267,7 @@ impl SqlSession {
             Ok(new) if new.depends_on_same(old) => return Ok(new),
             Ok(_) => "something that it depends on was changed",
             Err(Error::Cancelled) => return Err(Error::Cancelled),
-            Err(_) => "indexes changed, and it cannot be planned again",
+            Err(_) => "a table changed, and it cannot be planned again",
         };
         self.validate_now(old)?;
         Err(Error::StatementInvalidated(reason.into()))

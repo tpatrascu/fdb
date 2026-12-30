@@ -55,6 +55,8 @@ pub(crate) struct PlanAnswers {
 struct TableAnswers {
     /// The indexes, and the [number](crate::db::TableStatistics) of this list.
     indexes: Option<(Vec<IndexDef>, u64)>,
+    /// The number of the statistics, if somebody asked for the size. Read before that.
+    edition: Option<u64>,
     /// `None` inside if there is no answer, which is remembered too.
     stats: Option<Option<TableStats>>,
     columns: Option<Option<Arc<Vec<ColumnStats>>>>,
@@ -79,13 +81,15 @@ impl PlanAnswers {
         Ok(indexes)
     }
 
-    /// The tables whose indexes the plan may depend on.
-    pub(crate) fn reads(&self) -> Vec<TableRead> {
+    /// The tables whose indexes the plan may depend on. If it `follows_data`, with the editions of
+    /// those whose sizes were asked for.
+    pub(crate) fn reads(&self, follows_data: bool) -> Vec<TableRead> {
         let tables = self.tables.borrow();
         let reads = tables.iter().filter_map(|(&id, table)| {
             let (indexes, epoch) = table.indexes.as_ref()?;
             let ids = indexes.iter().map(|index| index.index_id).collect();
-            Some(TableRead::new(id, *epoch, ids))
+            let edition = table.edition.filter(|_| follows_data);
+            Some(TableRead::new(id, *epoch, edition, ids))
         });
         reads.collect()
     }
@@ -227,7 +231,15 @@ impl TableStatsProvider for SessionCatalog<'_> {
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
         let ask = || self.read_table_stats(table_id);
         match self.answers {
-            Some(answers) => answers.of_table(table_id, |table| &mut table.stats, ask),
+            Some(answers) => answers.of_table(
+                table_id,
+                |table| &mut table.stats,
+                || {
+                    let edition = self.edition(table_id);
+                    (answers.tables.borrow_mut().entry(table_id).or_default()).edition = edition;
+                    ask()
+                },
+            ),
             None => ask(),
         }
     }
