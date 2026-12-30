@@ -5114,3 +5114,114 @@ fn a_full_database_stays_within_its_limit_under_concurrent_work() {
     assert!(output.status.success(), "{output:?}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Threads with sessions of their own share statements whose plans depend on indexes, while another
+/// one creates and drops these. Every result has to be right, and nobody may get an error.
+#[test]
+fn threads_share_a_statement_while_indexes_change() {
+    use fdb::{SqlResult, SqlSession};
+
+    let dir = test_dir("shared_statement");
+    let cfg = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE t (id BIGINT, k BIGINT NOT NULL, v BIGINT);
+         CREATE TABLE d (k BIGINT);
+         INSERT INTO t SELECT g, g, g % 100 FROM generate_series(1, 2000) AS g;
+         INSERT INTO d SELECT g FROM generate_series(1, 20) AS g;
+         CREATE UNIQUE INDEX t_k ON t (k);
+         CREATE INDEX t_v ON t (v);",
+    )
+    .unwrap();
+    // Each finds the 20 rows with `v = $1`, also while a `k` is there twice.
+    let statements = [
+        "SELECT DISTINCT k FROM t WHERE v = $1",
+        "SELECT id FROM t WHERE v = $1 AND id <= 2000",
+        "SELECT DISTINCT t.k FROM t JOIN t AS other ON other.k = t.k WHERE t.v = $1",
+        "UPDATE t SET v = v WHERE v = $1 AND id <= 2000",
+    ]
+    .map(|sql| host.prepare(sql).unwrap());
+    let stop = AtomicBool::new(false);
+    let executed = AtomicUsize::new(0);
+    let mut rounds = 0;
+    thread::scope(|scope| {
+        for n in 0..8 {
+            let (db, stop, executed, statements) = (&db, &stop, &executed, &statements);
+            scope.spawn(move || {
+                let mut s = SqlSession::new(Arc::clone(db));
+                let mut round = n;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    // Two threads write, to rows of their own.
+                    let kind = if n < 2 { 3 } else { round % 3 };
+                    let v = if n < 2 { n } else { 2 + round % 98 };
+                    let params = [Value::Int64(v as i64)];
+                    let explicit = n >= 2 && round % 5 == 0;
+                    if explicit {
+                        s.execute("BEGIN").unwrap();
+                    }
+                    let rows = if n >= 2 && round % 2 == 0 {
+                        let stream = s.execute_prepared_stream(&statements[kind], &params);
+                        // A drop ends an open stream that reads the index.
+                        let batches: fdb::Result<Vec<_>> = stream.unwrap().collect();
+                        match batches {
+                            Ok(batches) => batches.iter().map(|b| b.num_rows()).sum(),
+                            Err(fdb::Error::StatementInvalidated(_)) => 20,
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    } else {
+                        match s.execute_prepared(&statements[kind], &params).unwrap() {
+                            SqlResult::Query { rows, .. } => rows.len(),
+                            SqlResult::Mutation { rows_affected } => rows_affected as usize,
+                            other => panic!("{other:?}"),
+                        }
+                    };
+                    assert_eq!(rows, 20, "statement {kind}, thread {n}, round {round}");
+                    if explicit {
+                        s.execute("COMMIT").unwrap();
+                    }
+                    executed.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        let _stop = StopOnDrop(&stop);
+        let mut retry = |sql: &str| {
+            loop {
+                match host.execute(sql) {
+                    Ok(_) => return,
+                    // A writer is active.
+                    Err(fdb::Error::TransactionsActive(_)) => thread::yield_now(),
+                    Err(error) => panic!("{sql}: {error:?}"),
+                }
+            }
+        };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < end {
+            retry("DROP INDEX t_k");
+            // Twice the same `k`, until the index is created again.
+            retry("INSERT INTO t SELECT 3000 + k, k, k % 100 FROM d");
+            retry("DROP INDEX t_v");
+            retry("DELETE FROM t WHERE id > 3000");
+            retry("CREATE UNIQUE INDEX t_k ON t (k)");
+            retry("CREATE INDEX t_v ON t (v)");
+            rounds += 1;
+        }
+    });
+    assert!(rounds > 3, "{rounds} rounds");
+    assert!(executed.load(Ordering::Relaxed) > 100);
+    drop((host, statements));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}

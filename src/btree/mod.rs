@@ -27,10 +27,10 @@
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::db::VacuumPosition;
+use crate::db::{TableStatistics, VacuumPosition};
 use crate::error::{Error, Result};
 use crate::exec::stop;
 use crate::index::key::{encode_index_entry, encode_key_prefix};
@@ -92,6 +92,7 @@ pub struct TableHandle {
     vacuumed: AtomicU64,
     /// Where `Database::vacuum_step` goes on. Taken before `Database::checkpoint_gate`.
     pub(crate) vacuum_position: Mutex<VacuumPosition>,
+    pub(crate) statistics: Arc<TableStatistics>,
     #[cfg(test)]
     pub(crate) test_split_snapshot_hook: Mutex<Option<SplitSnapshotHook>>,
 }
@@ -129,9 +130,16 @@ impl TableHandle {
             structure_failed: AtomicBool::new(false),
             vacuumed: AtomicU64::new(0),
             vacuum_position: Mutex::default(),
+            statistics: Arc::default(),
             #[cfg(test)]
             test_split_snapshot_hook: Mutex::new(None),
         }
+    }
+
+    /// For the empty table that replaces `old` in `TRUNCATE`.
+    pub(crate) fn with_statistics_of(mut self, old: &TableHandle) -> Self {
+        self.statistics = Arc::clone(&old.statistics);
+        self
     }
 
     /// The subscription that fills this table, `None` for any other table.

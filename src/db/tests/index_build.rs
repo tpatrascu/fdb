@@ -666,15 +666,71 @@ fn a_transaction_that_began_before_the_index_still_sees_all_duplicates() {
     let session = SqlSession::new(Arc::clone(db));
     let own = session.prepare(text).unwrap();
     assert!(own.planned().unique_from > 0 && prepared.planned().unique_from > 0);
-    let result = old.execute_prepared(&prepared, &[]);
-    assert!(
-        matches!(result, Err(Error::StatementInvalidated(_))),
-        "{result:?}"
-    );
+    // The transaction plans for itself, and the others keep the plan that relies on the index.
+    let all = "SELECT DISTINCT k FROM t WHERE v <> $1";
+    let shared = new.prepare(all).unwrap();
+    let distinct = |s: &mut SqlSession| {
+        let result = s.execute_prepared(&shared, &[Value::VarChar("none".into())]);
+        let SqlResult::Query { rows, .. } = result.unwrap() else {
+            panic!("not a query");
+        };
+        rows.len()
+    };
+    let plan = shared.planned();
+    assert_eq!(distinct(&mut old), 300);
+    let stream = old.execute_prepared_stream(&shared, &[Value::VarChar("none".into())]);
+    let rows_of_stream: usize = stream.unwrap().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows_of_stream, 300);
+    assert!(Arc::ptr_eq(&plan, &shared.planned()));
+    assert_eq!(distinct(&mut new), 300);
+    assert!(Arc::ptr_eq(&plan, &shared.planned()));
     old.execute("COMMIT").unwrap();
     old.execute_prepared(&prepared, &[]).unwrap();
     assert_eq!(run(&mut old), [300, 0, 1, 300]);
     drop((old, new, session));
+    fx.close();
+}
+
+/// The plan was chosen before the index was dropped, and the snapshot is taken after that.
+#[test]
+fn a_unique_index_that_is_dropped_just_before_the_snapshot_is_noticed() {
+    let fx = Fixture::new("index_drop_before_snapshot");
+    let db = &fx.db;
+    let mut sql = SqlSession::new(Arc::clone(db));
+    sql.execute_batch(
+        "CREATE TABLE d (k BIGINT NOT NULL, v BIGINT); CREATE TABLE copy (k BIGINT);
+         INSERT INTO d VALUES (1, 7), (2, 7)",
+    )
+    .unwrap();
+    let query = "SELECT DISTINCT k FROM d WHERE v = $1";
+    let statements = [query.to_string(), format!("INSERT INTO copy {query}")];
+    for (round, text) in statements.iter().chain([&statements[0]]).enumerate() {
+        sql.execute("DELETE FROM d WHERE _row_id > 2").unwrap();
+        sql.execute("CREATE UNIQUE INDEX d_k ON d (k)").unwrap();
+        let prepared = sql.prepare(text).unwrap();
+        assert!(!prepared.plan().explain().contains("Distinct"));
+        let other = Arc::clone(db);
+        *db.test_before_snapshot_hook.lock().unwrap() = Some(Box::new(move || {
+            let mut other = SqlSession::new(other);
+            other
+                .execute_batch("DROP INDEX d_k; INSERT INTO d VALUES (1, 7)")
+                .unwrap();
+        }));
+        let params = [Value::Int64(7)];
+        let rows = if round == 2 {
+            let stream = sql.execute_prepared_stream(&prepared, &params).unwrap();
+            stream.map(|batch| batch.unwrap().num_rows()).sum::<usize>()
+        } else {
+            match sql.execute_prepared(&prepared, &params).unwrap() {
+                SqlResult::Query { rows, .. } => rows.len(),
+                SqlResult::Mutation { rows_affected } => rows_affected as usize,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(rows, 2, "{text}");
+        assert!(db.test_before_snapshot_hook.lock().unwrap().is_none());
+    }
+    drop(sql);
     fx.close();
 }
 

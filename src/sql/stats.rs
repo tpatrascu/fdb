@@ -14,6 +14,7 @@ use crate::sql::opt::stats::{
     estimate_type_bytes,
 };
 use crate::sql::planner::PlanCatalog;
+use crate::sql::prepared::TableRead;
 use crate::sql::temp_store::SessionCatalog;
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::view_columns;
@@ -47,7 +48,8 @@ pub(crate) struct PlanAnswers {
 
 #[derive(Default)]
 struct TableAnswers {
-    indexes: Option<Vec<IndexDef>>,
+    /// The indexes, and the [number](crate::db::TableStatistics) of this list.
+    indexes: Option<(Vec<IndexDef>, u64)>,
     /// `None` inside if there is no answer, which is remembered too.
     stats: Option<Option<TableStats>>,
     columns: Option<Option<Arc<Vec<ColumnStats>>>>,
@@ -58,16 +60,29 @@ impl PlanAnswers {
     pub(crate) fn indexes(
         &self,
         table_id: TableId,
-        ask: impl FnOnce() -> Result<Vec<IndexDef>>,
+        ask: impl FnOnce() -> Result<(Vec<IndexDef>, u64)>,
     ) -> Result<Vec<IndexDef>> {
-        let known = (self.tables.borrow().get(&table_id)).and_then(|table| table.indexes.clone());
+        let known = (self.tables.borrow().get(&table_id))
+            .and_then(|table| Some(table.indexes.as_ref()?.0.clone()));
         if let Some(indexes) = known {
             return Ok(indexes);
         }
-        let indexes = ask()?;
+        let answer = ask()?;
+        let indexes = answer.0.clone();
         let mut tables = self.tables.borrow_mut();
-        tables.entry(table_id).or_default().indexes = Some(indexes.clone());
+        tables.entry(table_id).or_default().indexes = Some(answer);
         Ok(indexes)
+    }
+
+    /// The tables whose indexes the plan may depend on.
+    pub(crate) fn reads(&self) -> Vec<TableRead> {
+        let tables = self.tables.borrow();
+        let reads = tables.iter().filter_map(|(&id, table)| {
+            let (indexes, epoch) = table.indexes.as_ref()?;
+            let ids = indexes.iter().map(|index| index.index_id).collect();
+            Some(TableRead::new(id, *epoch, ids))
+        });
+        reads.collect()
     }
 
     /// One of the answers about a table, which `field` finds.

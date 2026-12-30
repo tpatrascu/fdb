@@ -581,9 +581,7 @@ impl Database {
                     cat.incomplete_drop = Some(table_id);
                     cat.index_ids_by_name.remove(name);
                     cat.indexes_by_id.remove(&index_id);
-                    if let Some(list) = cat.table_indexes.get_mut(&table_id) {
-                        list.retain(|&id| id != index_id);
-                    }
+                    cat.change_indexes(table_id).retain(|&id| id != index_id);
                 }
                 self.wal.append_buffered(
                     TxnId::NONE,
@@ -619,9 +617,7 @@ impl Database {
             let mut cat = self.catalog.write().unwrap();
             cat.index_ids_by_name.remove(name);
             cat.indexes_by_id.remove(&index_id);
-            if let Some(list) = cat.table_indexes.get_mut(&table_id) {
-                list.retain(|&id| id != index_id);
-            }
+            cat.change_indexes(table_id).retain(|&id| id != index_id);
             cat.pending_drops.push(PendingDrop {
                 until_txn_id,
                 entry: pending_entry,
@@ -659,10 +655,20 @@ impl Database {
     /// The indexes for a transaction that reads the state at `read_ts`. One that was built later is
     /// not `unique` for it: it finds the rows, but two of them may have the same key.
     pub(crate) fn list_indexes_at(&self, table_id: TableId, read_ts: u64) -> Result<Vec<IndexDef>> {
+        Ok(self.indexes_and_epoch(table_id, read_ts)?.0)
+    }
+
+    /// Like [`Self::list_indexes_at`], with the [number](TableStatistics) of this list.
+    pub(crate) fn indexes_and_epoch(
+        &self,
+        table_id: TableId,
+        read_ts: u64,
+    ) -> Result<(Vec<IndexDef>, u64)> {
         let cat = self.catalog.read().unwrap();
         if !cat.has_table(table_id) {
             return Err(Error::TableIdNotFound(table_id));
         }
+        let epoch = cat.tables_by_id[&table_id].statistics.index_epoch();
         let mut out = Vec::new();
         if let Some(ids) = cat.table_indexes.get(&table_id) {
             for id in ids {
@@ -673,7 +679,7 @@ impl Database {
                 }
             }
         }
-        Ok(out)
+        Ok((out, epoch))
     }
 
     pub fn all_indexes(&self) -> Vec<IndexDef> {
@@ -1306,14 +1312,15 @@ impl Database {
         // Stage fresh empty roots for the table and all its secondary/PK/unique indexes.
         let _room = self.admit_ddl(1 + index_handles.len(), page_list_bytes(&old_pages))?;
         let new_root = init_empty_table_root(&self.bp, &schema, handle.avg_varlen_budget)?;
-        let new_table_handle = Arc::new(TableHandle::new(
+        let new_table_handle = TableHandle::new(
             schema,
             new_root,
             RowId(1),
             handle.avg_varlen_budget,
             None,
             handle.creator(),
-        ));
+        );
+        let new_table_handle = Arc::new(new_table_handle.with_statistics_of(&handle));
         new_table_handle.set_vacuumed(self.txn_mgr.begin_vacuum());
         let mut staged = vec![new_root];
         let mut new_index_handles = Vec::with_capacity(index_handles.len());

@@ -269,7 +269,7 @@ fn sql_index_scan_planner_explain_cross_numeric_and_invalidation() {
     s.execute("DELETE FROM items WHERE id = 6").unwrap();
     assert!(query_rows(s.execute("SELECT id FROM items WHERE id = 6").unwrap()).is_empty());
 
-    // 6. PreparedStatement with parameters + invalidation on DROP INDEX
+    // 6. PreparedStatement with parameters, which goes on without its index
     let prep = s
         .prepare("SELECT id FROM items WHERE category = $1 AND price >= $2 ORDER BY id")
         .unwrap();
@@ -281,10 +281,10 @@ fn sql_index_scan_planner_explain_cross_numeric_and_invalidation() {
     assert_eq!(res, vec![vec![Value::Int32(2)], vec![Value::Int32(3)]]);
 
     s.execute("DROP INDEX idx_cat_price").unwrap();
-    assert!(matches!(
-        s.execute_prepared(&prep, &[Value::VarChar("book".into()), Value::Int64(20)]),
-        Err(Error::StatementInvalidated(_))
-    ));
+    let params = [Value::VarChar("book".into()), Value::Int64(20)];
+    let without = query_rows(s.execute_prepared(&prep, &params).unwrap());
+    assert_eq!(without, res);
+    assert!(!prep.plan().explain().contains("idx_cat_price"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1192,7 +1192,7 @@ fn sql_rejects_deferred_constraints_and_non_btree_index_methods() {
 /// here, together with the documented difference for a *targetless* `ON CONFLICT`, which
 /// resolves the current unique index set at execution time and therefore carries no stamp.
 #[test]
-fn prepared_plans_are_invalidated_for_every_index_consumer() {
+fn prepared_plans_go_on_without_an_index_unless_on_conflict_needs_it() {
     let dir = temp_dir("prepared_consumers");
     let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
     let mut s = SqlSession::new(Arc::clone(&db));
@@ -1215,7 +1215,7 @@ fn prepared_plans_are_invalidated_for_every_index_consumer() {
         other => panic!("{what} should have been invalidated, got {other:?}"),
     };
 
-    // 1. An indexed nested-loop join stamps the right-side index it probes.
+    // 1. A join that probed the index of its right side is planned again.
     let join = s
         .prepare(
             "SELECT u.name, o.total FROM users u JOIN orders o ON o.uid = u.id WHERE u.id = $1",
@@ -1231,10 +1231,11 @@ fn prepared_plans_are_invalidated_for_every_index_consumer() {
         vec![vec![Value::VarChar("ada".into()), Value::Int64(100)]]
     );
     s.execute("DROP INDEX idx_orders_uid").unwrap();
-    invalidated(
-        s.execute_prepared(&join, &[Value::Int64(1)]),
-        "an IndexNestedLoopJoin over a dropped index",
+    assert_eq!(
+        query_rows(s.execute_prepared(&join, &[Value::Int64(1)]).unwrap()),
+        vec![vec![Value::VarChar("ada".into()), Value::Int64(100)]]
     );
+    assert!(!join.plan().explain().contains("idx_orders_uid"));
 
     // 2. A targeted `ON CONFLICT (col)` stamps the unique index that backs its target.
     s.execute("CREATE TABLE inv (sku VARCHAR, qty BIGINT NOT NULL)")
@@ -1258,6 +1259,15 @@ fn prepared_plans_are_invalidated_for_every_index_consumer() {
     invalidated(
         s.execute_prepared(&upsert, &[Value::VarChar("b".into()), Value::Int64(1)]),
         "a targeted ON CONFLICT over a dropped index",
+    );
+    // It works again as soon as there is such an index.
+    s.execute("CREATE UNIQUE INDEX inv_sku_2 ON inv (sku)")
+        .unwrap();
+    s.execute_prepared(&upsert, &[Value::VarChar("a".into()), Value::Int64(9)])
+        .unwrap();
+    assert_eq!(
+        query_rows(s.execute("SELECT qty FROM inv WHERE sku = 'a'").unwrap()),
+        vec![vec![Value::Int64(9)]]
     );
 
     // 3. A targetless `ON CONFLICT DO NOTHING` resolves unique indexes at execution time, so it

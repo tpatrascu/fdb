@@ -1183,12 +1183,13 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 
 - a session stamp for changes to `multiway_join`,
 - `(TableId, schema_version)` for every referenced base table,
-- `(IndexId, TableId)` for every referenced secondary index (`IndexScan`, `IndexNestedLoopJoin`, `ON CONFLICT`),
 - catalog identity for ordinary views and registration identity for materialized views,
 - for a write to an ordinary view, whether each view on its path has a trigger for that event, and
 - a weak pointer to the `Database` handle.
 
-`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), a referenced index is dropped (`DROP INDEX`), or a referenced view is dropped or recreated, `execute_prepared` returns `Error::StatementInvalidated` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
+`execute_prepared(&stmt, params)` validates these stamps in place and executes with zero re-parsing or re-planning. If a referenced table is altered (`ALTER TABLE`) or dropped (`DROP TABLE`), or a referenced view is dropped or recreated, `execute_prepared` returns `Error::StatementInvalidated` instead of reading stale metadata. Incremental row changes to tables or views preserve the binding.
+
+**If an index of one of its tables is created or dropped, the statement is planned again** the next time that it is executed. So it uses a new index and goes on without a dropped one, and all clones and sessions that share the statement get the new plan. It only fails with `StatementInvalidated` if it cannot do without the dropped index, like an `ON CONFLICT (sku)` without another unique index on `sku`. A stream that is already open and reads the index fails too.
 
 For a costed parameterized index range, `EXPLAIN` marks the provisional choice with `recheck_at_bind`. After stamp validation, execution estimates the concrete index bounds against current table statistics and chooses between the index and a PAX scan. Both retain the residual filters. If estimates are unavailable, execution keeps the planned choice.
 
@@ -1196,7 +1197,7 @@ A plan is not chosen again when a table grows. A statement that knows a complete
 
 ### Diagnosing prepared statement invalidation
 
-`execute_prepared` returns `Error::StatementInvalidated` for a stale table, index, or view binding, `Error::RightsChanged` if the statement was prepared for another user or before a change of the rights that it depends on, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
+`execute_prepared` returns `Error::StatementInvalidated` for a stale table or view binding, or if `ON CONFLICT` has lost its unique index, `Error::RightsChanged` if the statement was prepared for another user or before a change of the rights that it depends on, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.
 
 ```rust
 use fdb::{Error, SqlSession, Value};

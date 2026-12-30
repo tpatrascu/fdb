@@ -931,7 +931,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `execute_params` | `(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult>` | Execute one SQL statement with positional parameters (`$1`, `$2`, ...). |
 | `execute_batch` | `(&mut self, sql: &str) -> Result<Vec<SqlResult>>` | Split and execute one or more semicolon-separated SQL statements sequentially. |
 | `prepare` | `(&self, sql: &str) -> Result<PreparedStatement>` | Parse, bind, optimize, and plan once for zero-replan repeated execution. Remembers what the plan depends on, and binds to the originating `Database` handle. |
-| `execute_prepared` | `(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<SqlResult>` | Re-validates database handle and catalog stamps, then executes `stmt` with `params`. |
+| `execute_prepared` | `(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<SqlResult>` | Re-validates database handle and catalog stamps, then executes `stmt` with `params`. Plans it again first if an index of its tables was created or dropped. |
 | `execute_stream` | `(&self, sql: &str) -> Result<SqlBatchStream<'_>>` | Lazy vectorized stream for a read-only query (`SELECT`, `EXPLAIN`, `SHOW`, `DESCRIBE`). Rejects DML/DDL with `Error::SqlExec`. |
 | `execute_stream_params` | `(&self, sql: &str, params: &[Value]) -> Result<SqlBatchStream<'_>>` | Parameterized lazy vectorized stream. |
 | `execute_stream_params_with_token` | `(&self, sql: &str, params: &[Value], cancel: CancelToken) -> Result<SqlBatchStream<'_>>` | Like `execute_stream_params`, with a caller-supplied `CancelToken` active during eager upstream pipeline breakers (sorts, hash builds, CTE spools) as well as subsequent batch pulls. |

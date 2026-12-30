@@ -36,6 +36,7 @@ use crate::sql::binder::{
     BoundReturning, BoundSetValue, MergeWhen,
 };
 use crate::sql::expr::{BoundExpr, eval_expr, eval_predicate};
+use crate::sql::prepared::{TableRead, has_lost_index};
 use crate::sql::settings::{SessionExecSettings, SessionSettings, SettingKey};
 use crate::sql::statement_plan::PhysicalPlan;
 use crate::sql::types::{ColumnMeta, coerce_value, format_value, row_id_comparison_pivot};
@@ -482,6 +483,11 @@ impl<'a> SqlBatchStream<'a> {
                     {
                         self.finish(None)
                     }
+                    // The index was dropped after the check above.
+                    Err(e @ Error::IndexIdNotFound(_)) => {
+                        let reason = self.stamps.validate(&self.db).err();
+                        self.finish(Some(reason.unwrap_or(e)))
+                    }
                     Err(e) => self.finish(Some(e)),
                 }
             }
@@ -564,10 +570,49 @@ fn align_batch_schema(batch: ExecBatch, target_schema: &SchemaRef) -> Result<Exe
     ))
 }
 
-fn begin_session_txn(db: &Arc<Database>, temp: Option<&Arc<SessionTempStore>>) -> OwnedTransaction {
+/// What an execution of a plan needs from its statement, and tells it.
+#[derive(Clone, Copy)]
+pub(crate) struct Execution<'a> {
+    /// The tables that the plan was made for.
+    pub reads: &'a [TableRead],
+    /// Set before a transaction is committed.
+    pub committing: &'a Cell<bool>,
+    /// Set if the plan is out of date, and nothing has been executed.
+    pub outdated: &'a Cell<bool>,
+}
+
+impl Execution<'_> {
+    /// Execute a plan that nobody keeps.
+    fn once<T>(run: impl FnOnce(Execution<'_>) -> T) -> T {
+        run(Execution {
+            reads: &[],
+            committing: &Cell::new(false),
+            outdated: &Cell::new(false),
+        })
+    }
+}
+
+/// Begin a transaction for one statement, or for `BEGIN`.
+///
+/// An index can be dropped between the choice of the plan and the snapshot. If it was unique, the
+/// snapshot may contain duplicates that the plan does not expect. So this looks at the indexes once
+/// more. An index that is dropped after that does no harm, because a drop and a snapshot exclude each
+/// other.
+fn begin_session_txn(
+    db: &Arc<Database>,
+    temp: Option<&Arc<SessionTempStore>>,
+    execution: Execution<'_>,
+) -> Result<OwnedTransaction> {
+    #[cfg(test)]
+    db.before_snapshot();
     let mut txn = db.begin_owned_txn();
+    if has_lost_index(db, temp.map(Arc::as_ref), execution.reads) {
+        execution.outdated.set(true);
+        txn.finish_readonly()?;
+        return Err(Error::StatementInvalidated("an index was dropped".into()));
+    }
     txn.attach_temp(temp);
-    txn
+    Ok(txn)
 }
 
 fn temp_statement(
@@ -575,12 +620,13 @@ fn temp_statement(
     store: &Arc<SessionTempStore>,
     active: &mut Option<OwnedTransaction>,
     tag: &str,
+    execution: Execution<'_>,
     run: impl FnOnce(&mut OwnedTransaction) -> Result<()>,
 ) -> Result<SqlResult> {
     if let Some(txn) = active {
         txn.write_statement(run)?;
     } else {
-        let mut txn = begin_session_txn(db, Some(store));
+        let mut txn = begin_session_txn(db, Some(store), execution)?;
         run(&mut txn)?;
         txn.commit()?;
     }
@@ -595,17 +641,11 @@ pub fn execute_plan(
     params: &[Value],
     last_stats: &mut ExecutionStats,
 ) -> Result<SqlResult> {
-    execute_session_plan(
-        db,
-        None,
-        None,
-        active_txn,
-        settings,
-        plan,
-        params,
-        last_stats,
-        &Cell::new(false),
-    )
+    Execution::once(|execution| {
+        execute_session_plan(
+            db, None, None, active_txn, settings, plan, params, last_stats, execution,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -618,7 +658,7 @@ pub(crate) fn execute_session_plan(
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
-    committing: &Cell<bool>,
+    execution: Execution<'_>,
 ) -> Result<SqlResult> {
     let stmt_state = Arc::new(crate::exec::xxh3::StatementExecState::new(
         settings.random_seed(),
@@ -626,7 +666,7 @@ pub(crate) fn execute_session_plan(
     let res = {
         let _stmt_guard = crate::exec::xxh3::StatementExecGuard::enter(&stmt_state);
         execute_plan_inner(
-            db, temp, caller, active_txn, settings, plan, params, last_stats, committing,
+            db, temp, caller, active_txn, settings, plan, params, last_stats, execution,
         )
     };
     // A user cannot change settings, so its `setseed` ends with the statement.
@@ -649,7 +689,7 @@ fn execute_plan_inner(
     plan: &PhysicalPlan,
     params: &[Value],
     last_stats: &mut ExecutionStats,
-    committing: &Cell<bool>,
+    execution: Execution<'_>,
 ) -> Result<SqlResult> {
     // Users cannot name the temporary tables of the host. Its transactions still serve them.
     let visible_temp = temp.filter(|_| caller.is_none());
@@ -677,7 +717,7 @@ fn execute_plan_inner(
                     "transaction is already active (nested transactions are not supported)".into(),
                 ));
             }
-            *active_txn = Some(begin_session_txn(db, temp));
+            *active_txn = Some(begin_session_txn(db, temp, execution)?);
             settings.enter_txn();
             Ok(SqlResult::CommandOk {
                 tag: "BEGIN".into(),
@@ -689,7 +729,7 @@ fn execute_plan_inner(
             };
             settings.leave_txn();
             let commit_stats = AtomicExecutionStats::default();
-            committing.set(true);
+            execution.committing.set(true);
             let ts = txn.commit_with_stats(&commit_stats)?;
             *last_stats = commit_stats.snapshot();
             // The timestamp counts the commits of everybody.
@@ -753,7 +793,7 @@ fn execute_plan_inner(
             let text = match active_txn.as_ref() {
                 Some(txn) => explain_analyze(db, txn, settings, pipe, params, last_stats)?,
                 None => {
-                    let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
+                    let guard = ReadOnlyGuard::new(begin_session_txn(db, temp, execution)?);
                     let text = explain_analyze(
                         db,
                         guard.require_txn()?,
@@ -906,7 +946,7 @@ fn execute_plan_inner(
                 }
                 return Err(Error::TableAlreadyExists(name.clone()));
             }
-            temp_statement(db, store, active_txn, "CREATE TABLE", |txn| {
+            temp_statement(db, store, active_txn, "CREATE TABLE", execution, |txn| {
                 let indexes = match plan {
                     PhysicalPlan::CreateTable { indexes, .. } => indexes.as_slice(),
                     _ => &[],
@@ -968,7 +1008,7 @@ fn execute_plan_inner(
         PhysicalPlan::RenameTable { table_id, new_name } => {
             if table_id.is_temp() {
                 let store = temp.ok_or(Error::TableIdNotFound(*table_id))?;
-                return temp_statement(db, store, active_txn, "ALTER TABLE", |txn| {
+                return temp_statement(db, store, active_txn, "ALTER TABLE", execution, |txn| {
                     txn.temp_ddl().0.rename(store, *table_id, new_name)
                 });
             }
@@ -1057,7 +1097,7 @@ fn execute_plan_inner(
             // Materialize the query first under a read-only snapshot so query errors leave no
             // partial table and no read transaction overlaps with table creation DDL.
             let (raw_rows, stats) = {
-                let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
+                let guard = ReadOnlyGuard::new(begin_session_txn(db, temp, execution)?);
                 let res =
                     run_pipeline_to_rows(db, guard.require_txn()?, settings, plan, params, None);
                 let pair = res?;
@@ -1088,7 +1128,7 @@ fn execute_plan_inner(
 
             let tid = create_permanent_table(db, caller, name, columns, Vec::new())?;
             if !coerced_rows.is_empty() {
-                let mut txn = begin_session_txn(db, temp);
+                let mut txn = begin_session_txn(db, temp, execution)?;
                 let own = txn.txn_id();
                 // The table exists by now, and it can only be dropped again while no other
                 // transaction is active. As long as one is, the statement is not cancelled.
@@ -1142,9 +1182,14 @@ fn execute_plan_inner(
                         Ok(())
                     };
                     if permanent.is_empty() {
-                        return temp_statement(db, store, active_txn, "TRUNCATE TABLE", |txn| {
-                            stage(txn.temp_ddl().0)
-                        });
+                        return temp_statement(
+                            db,
+                            store,
+                            active_txn,
+                            "TRUNCATE TABLE",
+                            execution,
+                            |txn| stage(txn.temp_ddl().0),
+                        );
                     }
                     // Permanent truncate requires quiescence. Stage reversible local changes
                     // without opening a permanent snapshot that would block our own DDL.
@@ -1169,7 +1214,7 @@ fn execute_plan_inner(
                 };
                 let own = tables.iter().map(own).collect::<Result<_>>()?;
                 // This can commit the deletion of all rows, which somebody's view can refuse.
-                committing.set(true);
+                execution.committing.set(true);
                 db.truncate_found(own)?;
             } else {
                 db.truncate_tables(tables)?;
@@ -1196,7 +1241,7 @@ fn execute_plan_inner(
                     }
                     return Err(Error::IndexAlreadyExists(name.clone()));
                 }
-                return temp_statement(db, store, active_txn, "CREATE INDEX", |txn| {
+                return temp_statement(db, store, active_txn, "CREATE INDEX", execution, |txn| {
                     let (ddl, snap) = txn.temp_ddl();
                     ddl.create_index(store, snap, *table_id, name, column_indices, *unique)
                 });
@@ -1219,7 +1264,7 @@ fn execute_plan_inner(
             if let Some(store) = temp
                 && let Some(idx) = store.named_index(name)
             {
-                return temp_statement(db, store, active_txn, "DROP INDEX", |txn| {
+                return temp_statement(db, store, active_txn, "DROP INDEX", execution, |txn| {
                     txn.temp_ddl().0.drop_index(store, idx)
                 });
             }
@@ -1797,7 +1842,7 @@ fn execute_plan_inner(
             if let Some(store) = temp
                 && let Some(id) = store.id(name)
             {
-                return temp_statement(db, store, active_txn, "DROP TABLE", |txn| {
+                return temp_statement(db, store, active_txn, "DROP TABLE", execution, |txn| {
                     txn.temp_ddl().0.drop_table(store, id);
                     Ok(())
                 });
@@ -2004,7 +2049,7 @@ fn execute_plan_inner(
             if let Some(txn) = active_txn.as_ref() {
                 execute_read_plan(db, txn, settings, plan, params, last_stats)
             } else {
-                let guard = ReadOnlyGuard::new(begin_session_txn(db, temp));
+                let guard = ReadOnlyGuard::new(begin_session_txn(db, temp, execution)?);
                 let res =
                     execute_read_plan(db, guard.require_txn()?, settings, plan, params, last_stats);
                 if res.is_ok() {
@@ -2035,12 +2080,12 @@ fn execute_plan_inner(
             if let Some(txn) = active_txn.as_mut() {
                 txn.write_statement(write)
             } else {
-                let mut txn = begin_session_txn(db, temp);
+                let mut txn = begin_session_txn(db, temp, execution)?;
                 let res = write(&mut txn);
                 match res {
                     Ok(result) => {
                         let commit_stats = AtomicExecutionStats::default();
-                        committing.set(true);
+                        execution.committing.set(true);
                         txn.commit_with_stats(&commit_stats)?;
                         last_stats.spine_compactions = last_stats
                             .spine_compactions
@@ -2113,9 +2158,11 @@ pub fn execute_plan_stream<'a>(
     params: &[Value],
     cancel: CancelToken,
 ) -> Result<SqlBatchStream<'a>> {
-    execute_session_stream(
-        db, None, None, active_txn, settings, plan, stamps, params, cancel,
-    )
+    Execution::once(|execution| {
+        execute_session_stream(
+            db, None, None, active_txn, settings, plan, stamps, params, cancel, execution,
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2129,6 +2176,7 @@ pub(crate) fn execute_session_stream<'a>(
     stamps: PreparedStamps,
     params: &[Value],
     cancel: CancelToken,
+    execution: Execution<'_>,
 ) -> Result<SqlBatchStream<'a>> {
     if let Some(txn) = active_txn.as_ref() {
         txn.ensure_active()?;
@@ -2149,7 +2197,9 @@ pub(crate) fn execute_session_stream<'a>(
         } => {
             let txn = match active_txn.as_ref() {
                 Some(t) => StreamTxn::Borrowed(t),
-                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(db, temp)))),
+                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(
+                    db, temp, execution,
+                )?))),
             };
             let stats =
                 AtomicExecutionStats::default().with_progress(Arc::clone(&cancel.own.0.progress));
@@ -2193,7 +2243,9 @@ pub(crate) fn execute_session_stream<'a>(
         PhysicalPlan::PointGet { .. } => {
             let mut txn = match active_txn.as_ref() {
                 Some(t) => StreamTxn::Borrowed(t),
-                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(db, temp)))),
+                None => StreamTxn::Owned(Box::new(ReadOnlyGuard::new(begin_session_txn(
+                    db, temp, execution,
+                )?))),
             };
             let mut stats_val = ExecutionStats::default();
             let SqlResult::Query { columns, rows } = execute_read_plan(
@@ -2290,7 +2342,7 @@ pub(crate) fn execute_session_stream<'a>(
                 plan,
                 params,
                 &mut ignored_stats,
-                &Cell::new(false),
+                execution,
             )?
             else {
                 unreachable!();

@@ -53,7 +53,7 @@ pub use crate::sql::binder::StatementKind;
 use crate::sql::binder::{AllowedKinds, BoundStatement};
 pub use crate::sql::executor::{CancelToken, ReadOnlyGuard, SqlBatchStream};
 use crate::sql::executor::{
-    PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
+    Execution, PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
 use crate::sql::expr::eval_predicate;
 use crate::sql::prepared::PreparedStatement;
@@ -363,7 +363,8 @@ impl SqlSession {
             true => Call::StatementWithViews,
             false => Call::Binding,
         };
-        self.returned(statement.map(PreparedStatement::new), call)
+        let statement = statement.map(|planned| PreparedStatement::new(sql, optimize, planned));
+        self.returned(statement, call)
     }
 
     /// The temporary tables that a statement can name. Users have none.
@@ -414,10 +415,10 @@ impl SqlSession {
             .schema_stamps
             .extract_if(.., |(id, _)| id.is_temp())
             .collect();
-        statement.temp_index_stamps = statement
-            .index_stamps
-            .extract_if(.., |(id, _)| id.is_temp())
-            .collect();
+        statement.index_stamps.retain(|(id, _)| !id.is_temp());
+        if statement.plan.depends_on_indexes() {
+            statement.reads = answers.reads();
+        }
         statement.name_stamps = statement
             .plan
             .resolved_names()
@@ -428,9 +429,7 @@ impl SqlSession {
                 temp: self.resolves_to_temp(name, index),
             })
             .collect();
-        if !statement.temp_schema_stamps.is_empty()
-            || !statement.temp_index_stamps.is_empty()
-            || statement.name_stamps.iter().any(|n| n.temp)
+        if !statement.temp_schema_stamps.is_empty() || statement.name_stamps.iter().any(|n| n.temp)
         {
             statement.session_id = Some(self.session_id);
         }
@@ -467,6 +466,7 @@ impl SqlSession {
         stamps
     }
 
+    /// Everything except the indexes, which [`Self::current_plan`] looks at.
     fn validate_prepared(&self, stmt: &PlannedStatement, caller: Option<Caller<'_>>) -> Result<()> {
         // First, because the plan may contain what somebody else must not see.
         if stmt.rights != caller.map(|caller| caller.stamp()) {
@@ -484,11 +484,6 @@ impl SqlSession {
         {
             return Err(Error::SqlExec(
                 "prepared statement belongs to a different database handle".into(),
-            ));
-        }
-        if (self.active_txn.as_ref()).is_some_and(|txn| txn.read_ts() < stmt.unique_from) {
-            return Err(Error::StatementInvalidated(
-                "a unique index was created after the transaction began".into(),
             ));
         }
         if stmt.plan_settings_stamp != self.settings.plan_settings_stamp() {
@@ -513,11 +508,6 @@ impl SqlSession {
                     .version
                     != version
                 {
-                    return Err(invalid());
-                }
-            }
-            for &(idx, id) in &stmt.temp_index_stamps {
-                if t.index(idx).map_err(|_| invalid())?.table_id() != id {
                     return Err(invalid());
                 }
             }
@@ -567,7 +557,7 @@ impl SqlSession {
             &stmt.schema_stamps,
             &stmt.view_stamps,
             &stmt.ordinary_stamps,
-            &stmt.index_stamps,
+            &[],
             &stmt.function_stamps,
         )
     }
@@ -580,23 +570,23 @@ impl SqlSession {
         params: &[Value],
     ) -> Result<SqlResult> {
         self.clear_last_original_error();
-        let stmt = stmt.planned();
+        let planned = stmt.planned();
         let committing = Cell::new(false);
         let token = self.cancel.clone();
         let result = Self::cancellable(token.as_ref(), || {
             if !matches!(
-                *stmt.plan,
+                *planned.plan,
                 PhysicalPlan::CommitTxn | PhysicalPlan::RollbackTxn
             ) {
                 stop::check()?;
             }
-            self.execute_prepared_inner(&stmt, params, &committing)
+            self.execute_prepared_inner(stmt, params, &committing)
         });
         // A commit updates the views of everybody, so its errors can come from any of them.
-        let call = Call::statement(stmt.reads_ordinary_views() || committing.get());
+        let call = Call::statement(planned.reads_ordinary_views() || committing.get());
         match self.errors(call) {
             Some(errors) if result.is_err() => {
-                let written = stmt.plan.written().cloned();
+                let written = planned.plan.written().cloned();
                 UserErrors { written, ..errors }.convert(&self.db, result)
             }
             _ => result,
@@ -605,14 +595,32 @@ impl SqlSession {
 
     fn execute_prepared_inner(
         &mut self,
-        stmt: &PlannedStatement,
+        stmt: &PreparedStatement,
         params: &[Value],
         committing: &Cell<bool>,
     ) -> Result<SqlResult> {
-        self.allowed.check(stmt.kind)?;
+        loop {
+            let outdated = Cell::new(false);
+            let result = self.execute_current_plan(stmt, params, committing, &outdated);
+            if !outdated.get() {
+                return result;
+            }
+        }
+    }
+
+    /// Sets `outdated` if an index was created or dropped after the plan was chosen, and nothing has
+    /// been executed because of that.
+    fn execute_current_plan(
+        &mut self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+        committing: &Cell<bool>,
+        outdated: &Cell<bool>,
+    ) -> Result<SqlResult> {
+        self.allowed.check(stmt.kind())?;
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        self.validate_prepared(stmt, caller)?;
+        let stmt = &*self.current_plan(stmt, caller)?;
         let _calls = stmt.start_functions(&self.db);
         let memory = self
             .settings
@@ -649,11 +657,16 @@ impl SqlSession {
                 &stmt.plan,
                 params,
                 &mut self.last_exec_stats,
-                committing,
+                Execution {
+                    reads: &stmt.reads,
+                    committing,
+                    outdated,
+                },
             )
         });
-        if result.is_err() {
+        if let Err(err) = &result {
             uses.discard();
+            self.note_dropped_index(err, stmt, outdated);
         }
         if self.active_txn.is_none() && self.temp.as_ref().is_some_and(|s| s.is_empty()) {
             self.temp = None;
@@ -664,6 +677,20 @@ impl SqlSession {
             self.check_still_readable(stmt)?;
         }
         result
+    }
+
+    /// An index can also be dropped after the snapshot was taken. A statement that has not opened the
+    /// index by then cannot do so, and has to be planned again. An autocommit write that failed was
+    /// undone, but one in a transaction may have changed rows.
+    fn note_dropped_index(&self, err: &Error, stmt: &PlannedStatement, outdated: &Cell<bool>) {
+        let can_repeat =
+            stmt.plan.is_query() || stmt.kind == StatementKind::Write && self.active_txn.is_none();
+        if matches!(err, Error::IndexIdNotFound(_))
+            && can_repeat
+            && prepared::has_lost_index(&self.db, self.temp.as_deref(), &stmt.reads)
+        {
+            outdated.set(true);
+        }
     }
 
     fn check_still_readable(&self, stmt: &PlannedStatement) -> Result<()> {
@@ -697,24 +724,32 @@ impl SqlSession {
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
         self.clear_last_original_error();
-        let stmt = stmt.planned();
         let stream = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
-            self.open_stream(&stmt, params, cancel)
+            loop {
+                let outdated = Cell::new(false);
+                let stream = self.open_stream(stmt, params, cancel.clone(), &outdated);
+                if !outdated.get() {
+                    return stream;
+                }
+            }
         });
-        self.returned(stream, Call::statement(stmt.reads_ordinary_views()))
+        let reads_views = stmt.planned().reads_ordinary_views();
+        self.returned(stream, Call::statement(reads_views))
     }
 
+    /// Sets `outdated` like [`Self::execute_current_plan`].
     fn open_stream(
         &self,
-        stmt: &PlannedStatement,
+        stmt: &PreparedStatement,
         params: &[Value],
         cancel: CancelToken,
+        outdated: &Cell<bool>,
     ) -> Result<SqlBatchStream<'_>> {
-        self.allowed.check(stmt.kind)?;
+        self.allowed.check(stmt.kind())?;
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        self.validate_prepared(stmt, caller)?;
+        let stmt = &*self.current_plan(stmt, caller)?;
         let _calls = stmt.start_functions(&self.db);
         let memory = self
             .settings
@@ -731,6 +766,11 @@ impl SqlSession {
                 Self::stamps_of(stmt),
                 params,
                 cancel,
+                Execution {
+                    reads: &stmt.reads,
+                    committing: &Cell::new(false),
+                    outdated,
+                },
             )
         });
         match stream {
@@ -741,6 +781,7 @@ impl SqlSession {
             }
             Err(err) => {
                 uses.discard();
+                self.note_dropped_index(&err, stmt, outdated);
                 Err(err)
             }
         }

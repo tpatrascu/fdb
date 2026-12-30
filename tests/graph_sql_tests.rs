@@ -2138,7 +2138,7 @@ fn eng4_adaptive_frontier_expansion_switches_from_index_to_lazy_hash() {
 }
 
 #[test]
-fn eng4_index_probes_respect_snapshots_and_plan_invalidation() {
+fn eng4_index_probes_respect_snapshots_and_dropped_indexes() {
     let graph = gen_binary_tree(6);
     let n = graph.nodes.len() as i64;
     let (_dir, db) = open_graph_db(&graph, "eng4_mvcc");
@@ -2181,9 +2181,6 @@ fn eng4_index_probes_respect_snapshots_and_plan_invalidation() {
     s.execute("SET recursive_lazy_build_threshold = 1.0")
         .unwrap();
     s.execute("DROP INDEX edges_src").unwrap();
-    let err = s.execute_prepared(&stmt, &[]).unwrap_err().to_string();
-    assert!(err.contains("invalidated"), "{err}");
-    let stmt = s.prepare(reach).unwrap();
     assert_eq!(
         query_rows(s.execute_prepared(&stmt, &[]).unwrap()),
         vec![ints(&[n])]

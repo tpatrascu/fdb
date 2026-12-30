@@ -530,6 +530,9 @@ pub struct Database {
     /// window lives in this module's `tests` submodule, and compiled out of release builds.
     #[cfg(test)]
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
+    /// Runs once before a statement takes a snapshot, after its plan was validated.
+    #[cfg(test)]
+    test_before_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Indexes whose pages have to be given back, see [`index_build`].
     abandoned_index_builds: Mutex<Vec<index_build::AbandonedBuild>>,
     /// Runs at every step of `CREATE INDEX`.
@@ -1148,6 +1151,8 @@ impl Database {
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_snapshot_hook: Mutex::new(None),
             abandoned_index_builds: Mutex::default(),
             #[cfg(test)]
             test_index_build_hook: Mutex::new(None),
@@ -1733,6 +1738,8 @@ mod index_build;
 mod index_entries;
 pub(crate) use checkpoint::VacuumPosition;
 pub use checkpoint::{CheckpointOutcome, VacuumStep};
+mod statistics;
+pub(crate) use statistics::TableStatistics;
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

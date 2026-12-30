@@ -9,6 +9,7 @@ use std::sync::{
 };
 
 use super::binder::{AllowedKinds, BoundTableIndexSpec};
+use super::prepared::{IndexesNow, TableRead};
 use super::stats::PlanAnswers;
 use crate::btree::{self, TableHandle, TableMorselPlan, collect_leaves_in_range};
 use crate::db::Database;
@@ -87,10 +88,23 @@ struct TempCatalog {
 }
 
 impl TempCatalog {
+    /// The indexes of a table, to add or remove some. Every plan for the table is then out of date.
+    fn change_indexes(&mut self, id: TableId) -> Option<&mut Vec<Arc<IndexHandle>>> {
+        let table = self.tables.get_mut(&id)?;
+        table.handle.statistics.indexes_change();
+        Some(&mut table.indexes)
+    }
+
     fn replace(&mut self, id: TableId, new: Option<TempTable>) -> Option<TempTable> {
         let old = self.tables.remove(&id);
         if let Some(t) = &old {
             self.names.remove(&t.handle.schema.read().unwrap().name);
+        }
+        if let (Some(old), Some(new)) = (&old, &new) {
+            let ids = |t: &TempTable| t.indexes.iter().map(|i| i.index_id()).collect::<Vec<_>>();
+            if ids(old) != ids(new) {
+                new.handle.statistics.indexes_change();
+            }
         }
         if let Some(t) = new {
             self.names
@@ -213,6 +227,16 @@ impl SessionTempStore {
             .map(|t| t.indexes.clone())
             .ok_or(Error::TableIdNotFound(id))
     }
+    /// Whether the table has the indexes that a plan was made with.
+    pub fn indexes_since(&self, read: &TableRead) -> IndexesNow {
+        let catalog = self.catalog.read().unwrap();
+        let Some(table) = catalog.tables.get(&read.table_id) else {
+            return IndexesNow::Missing;
+        };
+        read.compare(table.handle.statistics.index_epoch(), |id| {
+            table.indexes.iter().any(|index| index.index_id() == id)
+        })
+    }
     fn find_index(&self, predicate: impl Fn(&IndexDef) -> bool) -> Option<Arc<IndexHandle>> {
         self.catalog
             .read()
@@ -236,6 +260,7 @@ impl SessionTempStore {
         schema: TableSchema,
         defs: Vec<IndexDef>,
         action: OnCommit,
+        replaced: Option<&TableHandle>,
     ) -> Result<TempTable> {
         let id = schema.table_id;
         schema.validate()?;
@@ -243,15 +268,12 @@ impl SessionTempStore {
             def.validate(&schema)?;
         }
         let root = btree::init_empty_table_root(&self.bp, &schema, self.budget)?;
+        let mut handle = TableHandle::new(schema, root, RowId(1), self.budget, None, None);
+        if let Some(old) = replaced {
+            handle = handle.with_statistics_of(old);
+        }
         let mut table = TempTable {
-            handle: Arc::new(TableHandle::new(
-                schema,
-                root,
-                RowId(1),
-                self.budget,
-                None,
-                None,
-            )),
+            handle: Arc::new(handle),
             indexes: vec![],
             action,
         };
@@ -343,7 +365,7 @@ impl TempTxnJournal {
                 is_primary: spec.is_primary,
             });
         }
-        let table = store.empty(schema, defs, action)?;
+        let table = store.empty(schema, defs, action, None)?;
         self.replace(store, id, Some(table));
         Ok(id)
     }
@@ -360,6 +382,7 @@ impl TempTxnJournal {
                 t.handle.schema_snapshot(),
                 t.indexes.iter().map(|i| i.def.clone()).collect(),
                 t.action,
+                Some(&t.handle),
             )?
         };
         self.replace(store, id, Some(table));
@@ -415,15 +438,9 @@ impl TempTxnJournal {
                 .free_pages(&index::collect_index_pages(&store.bp, &idx)?, Lsn::ZERO)?;
             return Err(e);
         }
-        store
-            .catalog
-            .write()
-            .unwrap()
-            .tables
-            .get_mut(&id)
-            .unwrap()
-            .indexes
-            .push(idx);
+        let mut catalog = store.catalog.write().unwrap();
+        catalog.change_indexes(id).unwrap().push(idx);
+        drop(catalog);
         self.changes += 1;
         self.undo.push(TempDdlUndo::CreateIndex(index_id, id));
         Ok(())
@@ -432,15 +449,10 @@ impl TempTxnJournal {
         if index.def.is_primary {
             return Err(Error::SqlExec("cannot drop a primary key index".into()));
         }
-        store
-            .catalog
-            .write()
-            .unwrap()
-            .tables
-            .get_mut(&index.table_id())
-            .unwrap()
-            .indexes
-            .retain(|i| i.index_id() != index.index_id());
+        let mut catalog = store.catalog.write().unwrap();
+        let indexes = catalog.change_indexes(index.table_id()).unwrap();
+        indexes.retain(|i| i.index_id() != index.index_id());
+        drop(catalog);
         self.changes += 1;
         self.undo.push(TempDdlUndo::DropIndex(index));
         Ok(())
@@ -493,17 +505,17 @@ impl TempTxnJournal {
                 }
                 TempDdlUndo::CreateIndex(iid, tid) if !commit => {
                     // Without the table, the index was freed with the table's tree.
-                    if let Some(t) = cat.tables.get_mut(&tid)
-                        && let Some(pos) = t.indexes.iter().position(|i| i.index_id() == iid)
+                    if let Some(indexes) = cat.change_indexes(tid)
+                        && let Some(pos) = indexes.iter().position(|i| i.index_id() == iid)
                     {
-                        retired.push(Retired::Index(t.indexes.remove(pos)));
+                        retired.push(Retired::Index(indexes.remove(pos)));
                     }
                 }
                 TempDdlUndo::DropIndex(idx) if commit => retired.push(Retired::Index(idx)),
-                TempDdlUndo::DropIndex(idx) => match cat.tables.get_mut(&idx.table_id()) {
-                    Some(t) => {
-                        t.indexes.push(idx);
-                        t.indexes.sort_by_key(|i| i.index_id());
+                TempDdlUndo::DropIndex(idx) => match cat.change_indexes(idx.table_id()) {
+                    Some(indexes) => {
+                        indexes.push(idx);
+                        indexes.sort_by_key(|i| i.index_id());
                     }
                     None => retired.push(Retired::Index(idx)),
                 },
@@ -641,17 +653,20 @@ impl<'a> SessionCatalog<'a> {
     pub fn list_indexes(&self, id: TableId) -> Result<Vec<IndexDef>> {
         match self.answers {
             Some(answers) => answers.indexes(id, || self.read_indexes(id)),
-            None => self.read_indexes(id),
+            None => Ok(self.read_indexes(id)?.0),
         }
     }
-    fn read_indexes(&self, id: TableId) -> Result<Vec<IndexDef>> {
+    /// The indexes, and the [number](crate::db::TableStatistics) of this list.
+    fn read_indexes(&self, id: TableId) -> Result<(Vec<IndexDef>, u64)> {
         if id.is_temp()
             && let Some(t) = self.temp
         {
-            return Ok(t.indexes(id)?.iter().map(|i| i.def.clone()).collect());
+            let indexes = t.indexes(id)?.iter().map(|i| i.def.clone()).collect();
+            // Only this session changes them.
+            return Ok((indexes, t.table(id)?.statistics.index_epoch()));
         }
         self.db
-            .list_indexes_at(id, self.read_ts.unwrap_or(u64::MAX))
+            .indexes_and_epoch(id, self.read_ts.unwrap_or(u64::MAX))
     }
     pub fn all_indexes(&self) -> Vec<IndexDef> {
         let mut defs = self.db.all_indexes();

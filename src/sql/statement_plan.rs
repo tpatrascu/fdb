@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 
 use arrow_schema::{Field, Schema};
 
+use super::prepared::TableRead;
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -53,13 +54,15 @@ pub(crate) struct PlannedStatement {
     pub trigger_stamps: Vec<TriggerStamp>,
     /// When a query expands a view, only its own names can be shadowed.
     pub direct_tables: Vec<TableId>,
-    /// `(index_id, table_id)` pairs validated before execution.
+    /// Permanent indexes that the plan reads. Only a stream validates them, before each batch. Before
+    /// an execution, `reads` decides.
     pub index_stamps: Vec<(IndexId, TableId)>,
+    /// The tables that the plan was made for. Another plan is made if their indexes change.
+    pub reads: Vec<TableRead>,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
     pub plan_settings_stamp: u64,
     pub session_id: Option<u64>,
     pub temp_schema_stamps: Vec<(TableId, u32)>,
-    pub temp_index_stamps: Vec<(IndexId, TableId)>,
     /// Names that DDL resolves again on every run. See [`NameStamp`].
     pub name_stamps: Vec<NameStamp>,
     pub database: Option<Weak<Database>>,
@@ -125,6 +128,25 @@ impl PlannedStatement {
             }
     }
 
+    /// Whether a plan of the same statement depends on the same objects, apart from indexes, and
+    /// returns the same columns. The order of the stamps can differ with the plan.
+    pub fn depends_on_same(&self, other: &Self) -> bool {
+        fn same<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+            a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+        }
+        same(&self.schema_stamps, &other.schema_stamps)
+            && same(&self.temp_schema_stamps, &other.temp_schema_stamps)
+            && same(&self.view_stamps, &other.view_stamps)
+            && same(&self.ordinary_stamps, &other.ordinary_stamps)
+            && same(&self.trigger_stamps, &other.trigger_stamps)
+            && same(&self.function_stamps, &other.function_stamps)
+            && same(&self.name_stamps, &other.name_stamps)
+            && same(&self.creators, &other.creators)
+            && self.rights == other.rights
+            && self.plan_settings_stamp == other.plan_settings_stamp
+            && self.plan.query_columns() == other.plan.query_columns()
+    }
+
     /// Whether the definition of an ordinary view is part of the statement.
     pub(crate) fn reads_ordinary_views(&self) -> bool {
         !self.ordinary_stamps.is_empty()
@@ -165,6 +187,41 @@ impl PhysicalPlan {
     /// Whether this only reads tables and views.
     pub(crate) fn is_query(&self) -> bool {
         matches!(self, Self::PointGet { .. } | Self::Query { .. })
+    }
+
+    /// The columns of a query. Those of `RETURNING` do not depend on the plan.
+    fn query_columns(&self) -> Option<&[ColumnMeta]> {
+        match self {
+            Self::PointGet { output_columns, .. } | Self::Query { output_columns, .. } => {
+                Some(output_columns)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the plan could be another one with other indexes. It cannot if it only needs one row
+    /// by its `RowId`, or if it changes the schema.
+    pub(crate) fn depends_on_indexes(&self) -> bool {
+        match self {
+            Self::Query { .. }
+            | Self::InsertSelect { .. }
+            | Self::ScanUpdate { .. }
+            | Self::JoinUpdate { .. }
+            | Self::ScanDelete { .. }
+            | Self::JoinDelete { .. }
+            | Self::Merge { .. }
+            | Self::CreateTableAs { .. }
+            | Self::ExplainText(_) => true,
+            Self::ValuesInsert { on_conflict, .. } => on_conflict.is_some(),
+            Self::ViewWrite(write) => match &write.route {
+                ViewRoutePlan::Table(plan) | ViewRoutePlan::Automatic { plan, .. } => {
+                    plan.depends_on_indexes()
+                }
+                ViewRoutePlan::Trigger(_) => true,
+            },
+            Self::Explain(plan) | Self::ExplainAnalyze(plan) => plan.depends_on_indexes(),
+            _ => false,
+        }
     }
 
     /// The `(name, is_index)` pairs this plan resolves at execution time.
@@ -553,6 +610,7 @@ pub(crate) fn plan_statement(
         direct_tables,
         view_stamps: stamps.views,
         index_stamps: stamps.indexes,
+        reads: vec![],
         plan_settings_stamp: 0,
         database: None,
         rights: None,
@@ -561,7 +619,6 @@ pub(crate) fn plan_statement(
         kind,
         session_id: None,
         temp_schema_stamps: vec![],
-        temp_index_stamps: vec![],
         name_stamps: vec![],
     })
 }

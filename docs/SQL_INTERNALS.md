@@ -604,7 +604,7 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
 
 `SqlSession` does **not** maintain an implicit SQL-string cache: `execute` and `execute_params` call `self.prepare(sql)?` on every invocation. Callers reuse compiled plans explicitly via `SqlSession::prepare` -> `PreparedStatement` + `SqlSession::execute_prepared` (or `execute_prepared_stream` / `execute_prepared_stream_with_token`).
 
-A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `PlannedStatement` ([`statement_plan.rs`](../src/sql/statement_plan.rs)), and its clones share it. An execution takes that `Arc` once and uses it to the end. The `PlannedStatement` records the following invalidation guards.
+A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `PlannedStatement` ([`statement_plan.rs`](../src/sql/statement_plan.rs)), and its clones share it. An execution takes that `Arc` once and uses it to the end. The `PlannedStatement` records what must not change. If it does, the statement fails with an error:
 
 | Field | Populated By | Invalidated When |
 | :--- | :--- | :--- |
@@ -614,11 +614,22 @@ A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `P
 | `ordinary_stamps: Vec<(String, ViewId)>` | Direct ordinary view references captured during binding | Dropping or recreating a named view invalidates the plan. Dependency checks prevent replacing a nested view while its parent exists. |
 | `trigger_stamps: Vec<TriggerStamp>` | A write to an ordinary view: every view on an automatic path, or the view whose trigger runs | A trigger for the same event was created or dropped on one of those views, even if the state is the same again. The catalog counts these changes per view and event in memory. |
 | `view_stamps: Vec<(String, u64)>` | `PlanStamps::add_graph` (`RelNode::ViewScan`) | Referenced materialized view is dropped or replaced with a new `registration_id`. |
-| `index_stamps: Vec<(IndexId, TableId)>` | `IndexScan`, `IndexNestedLoopJoin`, `dml_index_candidates`, `ON CONFLICT` index target | Referenced secondary index is dropped (or its `table_id` mismatches). |
 | `function_stamps: Vec<(String, FunctionId)>` | Binder lookup on every referenced native scalar function (including calls later eliminated by optimization) | Referenced native function is dropped or recreated with a new `FunctionId`. |
 
-- **Materialized execution (`SqlSession::execute_prepared`):** Calls [`validate_prepared`](../src/sql/mod.rs) -> [`validate_stamps`](../src/sql/executor.rs) in place (zero allocations on the fast path) before invoking `execute_plan`.
-- **Streaming execution (`SqlSession::execute_prepared_stream`):** Validates once before opening the stream and clones the stamps into `PreparedStamps` inside [`SqlBatchStream`](../src/sql/executor.rs), which re-runs `self.stamps.validate(&self.db)` before **every** `Pipeline` batch in `SqlBatchStream::next_batch`. This per-batch check is required because while `drop_table` and `drop_index` refuse while a read transaction is active, `alter_table_add_column` and `drop_view` are not blocked by a read snapshot and can occur while a stream is open.
+**When an index comes or goes, the statement is planned again** instead. [`SqlSession::current_plan`](../src/sql/prepared.rs) decides that before each execution:
+
+1. `validate_prepared` checks the table above.
+2. It compares `index_epoch` for each table in `PlannedStatement::reads`, which are all tables that the binder or the optimizer asked about. This number is in the [`TableStatistics`](../src/db/statistics.rs) of the table, and goes up under the same lock as the list of its indexes. `TRUNCATE` makes a new `TableHandle`, which takes the `TableStatistics` over. So the number never goes down. Plans that read one row by its `RowId` have no `reads`.
+3. If a number differs, one thread plans again with `prepare_inner`, from the text of the statement. The others use the old plan meanwhile. Only if one of its indexes is gone, they wait.
+4. The new plan has to depend on the same objects and return the same columns. Then it replaces the `Arc`.
+5. If planning fails, the old plan stays, and is not planned again before the next change. If one of its indexes is gone, the error is `StatementInvalidated`, for example for an `ON CONFLICT` without its unique index.
+
+- **It is not enough to look at the indexes that a plan reads.** A plan can leave out a `DISTINCT` because of a unique index, and scan the table. After `DROP INDEX`, it would return duplicates.
+- **`begin_session_txn` compares once more after it has taken the snapshot.** An index can be dropped in between, and the snapshot can contain a duplicate. `DROP INDEX` takes `checkpoint_gate` for writing and a snapshot takes it for reading, so a later drop does no harm. If an index is gone, nothing has been executed, and the statement starts again.
+- **A transaction that is older than a unique index** (`Database::unique_from`) plans for itself at each execution if the current plan may rely on that index. The others keep theirs.
+
+- **Materialized execution (`SqlSession::execute_prepared`):** `validate_prepared` calls [`validate_stamps`](../src/sql/executor.rs) in place (zero allocations on the fast path) before invoking `execute_plan`.
+- **Streaming execution (`SqlSession::execute_prepared_stream`):** Chooses the plan once when it opens the stream, and clones the stamps, here with the indexes that the plan reads, into `PreparedStamps` inside [`SqlBatchStream`](../src/sql/executor.rs), which re-runs `self.stamps.validate(&self.db)` before **every** `Pipeline` batch in `SqlBatchStream::next_batch`. This per-batch check is required because `drop_index`, `alter_table_add_column` and `drop_view` are not blocked by a read snapshot and can occur while a stream is open.
 
 ```rust
 use std::sync::Arc;

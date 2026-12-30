@@ -33,3 +33,29 @@
 - **`plan_statement_unoptimized` is gone,** and `plan_statement` is no longer public. Nobody used them outside of the crate.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,108 tests pass.
+
+## B2: commit `Plan a prepared statement again when an index comes or goes (FI-52)`
+
+**The wrong result is gone.** `SELECT DISTINCT k FROM d WHERE v = $1` no longer returns a value twice after the unique index on `k` was dropped.
+
+| Test | Without the change |
+| --- | --- |
+| `distinct_is_correct_after_its_unique_index_is_dropped` | Returned three rows instead of two |
+| `a_unique_index_that_is_dropped_just_before_the_snapshot_is_noticed` | The same, with a hook between the choice of the plan and the snapshot |
+| `a_statement_uses_a_new_index_and_goes_on_without_a_dropped_one` | Scanned the table, or failed with `StatementInvalidated`. Also with a temporary table and `ROLLBACK` |
+| `a_transaction_goes_on_without_an_index_that_others_dropped` | Failed with `StatementInvalidated` |
+| `prepared_plans_go_on_without_an_index_unless_on_conflict_needs_it` | `ON CONFLICT` still fails, and works again with a new index |
+| `a_transaction_that_began_before_the_index_still_sees_all_duplicates` | Failed with `StatementInvalidated`. Now the transaction plans for itself, and the plan of the others stays |
+| `errors_for_other_changes_stay` | The same errors as before |
+| `a_cancelled_planning_leaves_a_usable_statement` | |
+| `a_thread_uses_the_old_plan_while_another_one_plans` | Found an endless loop in the first version, see below |
+| `threads_share_a_statement_while_indexes_change` | Eight threads for 5 seconds. Failed with `StatementInvalidated` |
+
+**Deviations**
+
+- **After the snapshot, only a missing index counts,** and not every other `index_epoch`. With the rule of the plan, a statement that goes on with its old plan because another thread is planning started again until that thread was done, without a pause.
+- **An index can also be dropped after the snapshot,** before the statement opens it. This was so before. Now a query, or a write outside of a transaction, starts again instead of failing with `IndexIdNotFound`. An open stream fails with `StatementInvalidated` in this case too.
+- **Plans that read or write one row by its `RowId` and `INSERT ... VALUES` without `ON CONFLICT` do not compare anything.** No index can change them.
+- **If the new plan has other columns but nothing that it depends on has changed, the old plan stays.** The plan document returned an error there. It cannot happen as far as known.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, all 2,117 tests, and the 37 of `concurrency_tests` in release mode pass.

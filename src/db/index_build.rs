@@ -559,7 +559,7 @@ impl<'a> IndexBuild<'a> {
             let mut catalog = db.catalog.write().unwrap();
             let index = catalog.building.remove(&index_id).expect("registered");
             (catalog.index_ids_by_name).insert(index.def.name.clone(), index_id);
-            let ids = catalog.table_indexes.entry(index.table_id()).or_default();
+            let ids = catalog.change_indexes(index.table_id());
             ids.push(index_id);
             ids.sort_unstable();
             catalog.indexes_by_id.insert(index_id, index);
