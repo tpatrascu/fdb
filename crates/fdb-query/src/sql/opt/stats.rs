@@ -75,9 +75,9 @@ impl TableSample {
         }
     }
 
-    /// Sampled rows.
-    pub fn rows(&self) -> usize {
-        self.rows
+    /// The number of columns that are counted.
+    pub fn columns(&self) -> usize {
+        self.columns.len()
     }
 
     /// Begin a row. A column that gets no value in it counts as NULL.
@@ -101,42 +101,101 @@ impl TableSample {
         }
     }
 
-    /// Column distributions of a table of `est_rows` rows.
-    ///
+    /// What is worth keeping. The values themselves are not.
+    pub fn summary(&self) -> SampleSummary {
+        let summary = |column: &ColumnSample| ColumnSummary {
+            non_null: column.non_null as u64,
+            distinct: column.counts.len() as u64,
+            once: column.counts.values().filter(|&&count| count == 1).count() as u64,
+            most: column.counts.values().copied().max().unwrap_or(0),
+            in_index: None,
+        };
+        SampleSummary {
+            rows: self.rows as u64,
+            columns: self.columns.iter().map(summary).collect(),
+        }
+    }
+}
+
+/// A sample of a table that is kept (ST-3): a few numbers for each column. The estimates are worked
+/// out for the rows that the table has now, so a sample stays useful while the table grows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleSummary {
+    rows: u64,
+    columns: Vec<ColumnSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ColumnSummary {
+    /// Rows with a value.
+    non_null: u64,
+    /// Different values, and those that were seen only once.
+    distinct: u64,
+    once: u64,
+    /// How often the most frequent value was seen.
+    most: u64,
+    /// The distinct values that an index has, and what the sample alone said at that time.
+    in_index: Option<(f64, f64)>,
+}
+
+impl SampleSummary {
+    /// Sampled rows.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The number of columns that the table had.
+    pub fn columns(&self) -> usize {
+        self.columns.len()
+    }
+
+    /// An index has `distinct` values of `column` while the table has `rows` rows. That is better than
+    /// the estimate of the sample, whose leaves hold rows from the same time.
+    pub fn use_index(&mut self, column: usize, distinct: f64, rows: f64) {
+        let sampled = self.rows;
+        if let Some(column) = self.columns.get_mut(column)
+            && let Some(estimate) = column.stats(sampled, rows).ndv
+        {
+            column.in_index = Some((distinct, estimate));
+        }
+    }
+
+    /// Column distributions of a table of `rows` rows.
+    pub fn column_stats(&self, rows: f64) -> Vec<ColumnStats> {
+        let columns = self.columns.iter();
+        columns
+            .map(|column| column.stats(self.rows, rows))
+            .collect()
+    }
+}
+
+impl ColumnSummary {
     /// Distinct values scale with the Guaranteed-Error Estimator of Charikar et al.:
     /// `sqrt(N / n) · f1 + (d − f1)`, where `d` values were seen and `f1` of them once. A sample
     /// covering the whole table is exact.
-    pub fn column_stats(&self, est_rows: f64) -> Vec<ColumnStats> {
-        let n = self.rows;
-        let stats = |column: &ColumnSample| {
-            if n == 0 {
-                return ColumnStats::default();
-            }
-            let non_null = column.non_null;
-            let null_frac = (n - non_null) as f64 / n as f64;
-            if non_null == 0 {
-                return ColumnStats {
-                    ndv: Some(0.0),
-                    max_freq: None,
-                    null_frac,
-                };
-            }
-            let d = column.counts.len() as f64;
-            let f1 = column.counts.values().filter(|&&k| k == 1).count() as f64;
-            let max_count = column.counts.values().copied().max().unwrap_or(0) as f64;
-            let total = (est_rows * (1.0 - null_frac)).max(non_null as f64);
-            let ndv = if total <= non_null as f64 {
-                d
-            } else {
-                ((total / non_null as f64).sqrt() * f1 + (d - f1)).clamp(d, total)
-            };
-            ColumnStats {
-                ndv: Some(ndv),
-                max_freq: Some(max_count / n as f64),
-                null_frac,
-            }
+    fn stats(&self, sampled: u64, rows: f64) -> ColumnStats {
+        if sampled == 0 {
+            return ColumnStats::default();
+        }
+        let non_null = self.non_null as f64;
+        let null_frac = (sampled - self.non_null) as f64 / sampled as f64;
+        let (d, f1) = (self.distinct as f64, self.once as f64);
+        let total = (rows * (1.0 - null_frac)).max(non_null);
+        let mut ndv = if self.non_null == 0 || total <= non_null {
+            d
+        } else {
+            ((total / non_null).sqrt() * f1 + (d - f1)).clamp(d, total)
         };
-        self.columns.iter().map(stats).collect()
+        if let Some((distinct, estimate)) = self.in_index {
+            // The index had more values as the table grew, by as much as the sample says.
+            let growth = if estimate > 0.0 { ndv / estimate } else { 1.0 };
+            ndv = (distinct * growth).clamp(1.0, rows.max(1.0));
+        }
+        ColumnStats {
+            ndv: Some(ndv),
+            max_freq: (self.non_null > 0).then_some(self.most as f64 / sampled as f64),
+            null_frac,
+        }
     }
 }
 
@@ -1600,7 +1659,59 @@ mod tests {
                 sample.add_value(column, value);
             }
         }
-        sample.column_stats(est_rows)
+        sample.summary().column_stats(est_rows)
+    }
+
+    #[test]
+    fn a_scaled_sample_gives_the_numbers_of_the_estimator() {
+        // The formula as it was when the counted values were still there.
+        let old = |counts: &[u64], n: f64, rows: f64| {
+            let non_null = counts.iter().sum::<u64>() as f64;
+            let (d, once) = (
+                counts.len() as f64,
+                counts.iter().filter(|&&c| c == 1).count() as f64,
+            );
+            let total = (rows * (non_null / n)).max(non_null);
+            if total <= non_null {
+                return d;
+            }
+            ((total / non_null).sqrt() * once + (d - once)).clamp(d, total)
+        };
+        for counts in [vec![1; 40], vec![7, 1, 1, 3], vec![40], vec![2; 25]] {
+            let mut rows = Vec::new();
+            for (value, &count) in counts.iter().enumerate() {
+                rows.extend((0..count).map(|_| vec![Value::Int64(value as i64)]));
+            }
+            rows.extend((0..10).map(|_| vec![Value::Null]));
+            let n = rows.len() as f64;
+            for size in [1.0, n, 100.0, 1234.0, 1e6] {
+                let stats = column_stats_from_sample(&rows, 1, size)[0];
+                let expected = old(&counts, n, size);
+                assert!((stats.ndv.unwrap() - expected).abs() < 1e-6 * expected);
+                let most = *counts.iter().max().unwrap() as f64;
+                assert_eq!(stats.max_freq, Some(most / n));
+            }
+        }
+    }
+
+    #[test]
+    fn distinct_values_of_an_index_grow_like_those_of_the_sample() {
+        let mut sample = TableSample::new(2);
+        for value in 0..100 {
+            sample.add_row();
+            sample.add_value(0, &Value::Int64(value));
+        }
+        let mut summary = sample.summary();
+        // From the sample alone: sqrt(10,000 / 100) * 100.
+        assert_eq!(summary.column_stats(10_000.0)[0].ndv, Some(1000.0));
+        summary.use_index(0, 5000.0, 10_000.0);
+        assert_eq!(summary.column_stats(10_000.0)[0].ndv, Some(5000.0));
+        assert_eq!(summary.column_stats(40_000.0)[0].ndv, Some(10_000.0));
+        assert_eq!(summary.column_stats(2000.0)[0].ndv, Some(2000.0));
+        // No leaf of the sample had a value, but the index knows some.
+        summary.use_index(1, 300.0, 10_000.0);
+        let empty = summary.column_stats(10_000.0)[1];
+        assert_eq!((empty.ndv, empty.max_freq), (Some(300.0), None));
     }
 
     #[test]

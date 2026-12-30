@@ -445,19 +445,6 @@ impl CatalogState {
     }
 }
 
-/// Tables whose sampled column statistics [`Database`] keeps at once.
-const COLUMN_STATS_CACHE_TABLES: usize = 1024;
-
-type ColumnStatsCache = Mutex<
-    std::collections::HashMap<
-        TableId,
-        (
-            (u32, u64, u64),
-            Arc<Vec<crate::sql::opt::stats::ColumnStats>>,
-        ),
-    >,
->;
-
 pub struct Database {
     // Dropped first so the background sweeper thread exits before storage handles close.
     hint_sweeper: HintSweeper,
@@ -517,9 +504,6 @@ pub struct Database {
     functions: FunctionStore,
     attachments: Attachments,
     spine_compactions: Arc<AtomicU64>,
-    /// Sampled column statistics per table (ENG-6), keyed by schema version, structure
-    /// epoch and estimated rows. Temporary tables share it: their IDs are never reused.
-    column_stats_cache: ColumnStatsCache,
     /// The latest commit from which on an index is unique that was built since the database was
     /// opened. A plan that relies on it must not run in an older snapshot.
     unique_from: AtomicU64,
@@ -1148,7 +1132,6 @@ impl Database {
             functions: FunctionStore::default(),
             attachments: Attachments::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
-            column_stats_cache: Mutex::default(),
             unique_from: AtomicU64::new(0),
             last_recovery: recovery_opt,
             #[cfg(test)]
@@ -1430,51 +1413,6 @@ impl Database {
         estimate_range_entries(&self.bp, &index, lower, upper)
     }
 
-    /// Sample a table for column statistics. See [`crate::btree::sample_table`].
-    pub(crate) fn sample_table(
-        &self,
-        table_id: TableId,
-        max_leaves: usize,
-    ) -> Result<crate::sql::opt::stats::TableSample> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
-        let handle = self.get_table_handle(table_id)?;
-        crate::btree::sample_table(&self.bp, &handle, max_leaves)
-    }
-
-    /// `(schema version, structure epoch)` of a table: column statistics sampled under an
-    /// equal pair (and an equal row estimate) are reused.
-    pub(crate) fn table_stats_epoch(&self, table_id: TableId) -> Result<(u32, u64)> {
-        let handle = self.get_table_handle(table_id)?;
-        Ok((handle.schema_snapshot().version, handle.smo_epoch()))
-    }
-
-    /// Cached column statistics of `table_id`, if they were computed under `key`.
-    pub(crate) fn cached_column_stats(
-        &self,
-        table_id: TableId,
-        key: (u32, u64, u64),
-    ) -> Option<Arc<Vec<crate::sql::opt::stats::ColumnStats>>> {
-        let cache = self.column_stats_cache.lock().unwrap();
-        cache
-            .get(&table_id)
-            .filter(|(k, _)| *k == key)
-            .map(|(_, v)| Arc::clone(v))
-    }
-
-    pub(crate) fn cache_column_stats(
-        &self,
-        table_id: TableId,
-        key: (u32, u64, u64),
-        stats: Arc<Vec<crate::sql::opt::stats::ColumnStats>>,
-    ) {
-        let mut cache = self.column_stats_cache.lock().unwrap();
-        // Entries of dropped tables are never looked up again: bound the map instead.
-        if cache.len() >= COLUMN_STATS_CACHE_TABLES && !cache.contains_key(&table_id) {
-            cache.clear();
-        }
-        cache.insert(table_id, (key, stats));
-    }
-
     /// Estimate an index's entries and the distinct values of its leading key columns, whose
     /// types are `types`. See [`estimate_prefix_ndv`].
     pub(crate) fn estimate_index_ndv(
@@ -1753,7 +1691,7 @@ mod index_entries;
 pub(crate) use checkpoint::VacuumPosition;
 pub use checkpoint::{CheckpointOutcome, VacuumStep};
 mod statistics;
-pub(crate) use statistics::TableStatistics;
+pub(crate) use statistics::{TablePages, TableStatistics};
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

@@ -12,7 +12,7 @@ use super::binder::{AllowedKinds, BoundTableIndexSpec};
 use super::prepared::{IndexesNow, TableRead};
 use super::stats::PlanAnswers;
 use crate::btree::{self, TableHandle, TableMorselPlan, collect_leaves_in_range};
-use crate::db::Database;
+use crate::db::{Database, TablePages, TableStatistics};
 use crate::error::{Error, Result};
 use crate::exec::stop;
 use crate::index::key::{encode_index_entry, strip_row_id};
@@ -106,10 +106,18 @@ impl TempCatalog {
                 new.handle.statistics.indexes_change();
             }
         }
+        // `TRUNCATE`, or its rollback.
+        let replaced = old.as_ref().zip(new.as_ref()).map(|(old, new)| {
+            let statistics = Arc::clone(&new.handle.statistics);
+            (statistics, old.handle.written_rows())
+        });
         if let Some(t) = new {
             self.names
                 .insert(t.handle.schema.read().unwrap().name.clone(), id);
             self.tables.insert(id, t);
+        }
+        if let Some((statistics, rows)) = replaced {
+            statistics.tree_replaced(rows);
         }
         old
     }
@@ -709,26 +717,16 @@ impl<'a> SessionCatalog<'a> {
         }
         self.db.estimate_index_range(id, lower, upper)
     }
-    pub fn sample_table(
-        &self,
-        id: TableId,
-        max_leaves: usize,
-    ) -> Result<crate::sql::opt::stats::TableSample> {
+    /// The statistics of a table, and where to find it.
+    pub(super) fn statistics(&self, id: TableId) -> Result<(Arc<TableStatistics>, TablePages<'_>)> {
         if id.is_temp()
             && let Some(t) = self.temp
         {
-            return btree::sample_table(&t.bp, t.table(id)?.as_ref(), max_leaves);
+            let statistics = Arc::clone(&t.table(id)?.statistics);
+            return Ok((statistics, TablePages::temporary(id, t)));
         }
-        self.db.sample_table(id, max_leaves)
-    }
-    pub fn table_stats_epoch(&self, id: TableId) -> Result<(u32, u64)> {
-        if id.is_temp()
-            && let Some(t) = self.temp
-        {
-            let handle = t.table(id)?;
-            return Ok((handle.schema_snapshot().version, handle.smo_epoch()));
-        }
-        self.db.table_stats_epoch(id)
+        let statistics = Arc::clone(&self.db.get_table_handle(id)?.statistics);
+        Ok((statistics, self.db.table_pages(id)))
     }
     pub fn estimate_index_ndv(&self, id: IndexId, types: &[DataType]) -> Result<(f64, f64)> {
         if id.is_temp()

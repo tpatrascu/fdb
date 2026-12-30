@@ -773,6 +773,7 @@ impl Database {
         if let Err(err) = self.install_logged_catalog_image(image, lsn) {
             return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }
+        handle.statistics.remove_sample();
         self.append_ddl_cdc_frame(pending_ddl)?;
         Ok(new_version)
     }
@@ -1363,6 +1364,7 @@ impl Database {
         })?;
         self.install_logged_catalog_image(catalog_page, lsn)?;
         self.catalog.write().unwrap().incomplete_drop = None;
+        handle.statistics.tree_replaced(handle.written_rows());
         Ok(true)
     }
 }

@@ -436,7 +436,24 @@ While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanA
 
 `TableStatsProvider::column_stats` returns one `ColumnStats { ndv, max_freq, null_frac }` per column. It is separate from `table_stats` because it can read leaves. `compute_meta` only asks for it if the plan contains more than scans, filters, projections, `ORDER BY ... LIMIT` and boundaries. The choice of an index never asks, and neither do `UPDATE` and `DELETE` of one table.
 
-`SessionCatalog::column_stats` ([`sql/stats.rs`](../src/sql/stats.rs)) counts the values of every live row on up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels (`btree::sample_table`, under the checkpoint gate and the SMO read lock). [`TableSample`](../crates/fdb-query/src/sql/opt/stats.rs) compares values by their canonical join-key encoding, so `3` and `3.0` are one value. Overflow pages are never read: the number of its first page stands for a long value, so planning needs little memory however long the values are. A long value that repeats therefore counts as several, and NDV is too high for such a column. That affects estimates only. When the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. A secondary index whose first key column is the column replaces a sampled NDV through `estimate_index_ndv` when the sample is partial. Results are cached in `Database` per table, keyed by schema version, SMO epoch and the estimated row count, so a split, merge, `ALTER TABLE` or growth past the estimate resamples. Temporary tables sample their session store. `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
+`SessionCatalog::column_stats` ([`sql/stats.rs`](../src/sql/stats.rs)) uses the sample that is kept with the table:
+
+- **Taking it** reads up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels, and counts the values of every live row on them (`btree::sample_leaf`). The checkpoint gate and the SMO lock are taken for each leaf anew, so writers wait for one leaf at most. The table is looked up again each time, and the sample ends if it was dropped or truncated meanwhile.
+- **Values are compared** by their canonical join-key encoding, so `3` and `3.0` are one value. Overflow pages are never read: the number of its first page stands for a long value, so planning needs little memory however long the values are. A long value that repeats therefore counts as several, and NDV is too high for such a column. That affects estimates only.
+- **What is kept** is a [`SampleSummary`](../crates/fdb-query/src/sql/opt/stats.rs) with a few numbers for each column. The statistics are worked out from them for the current number of rows, so a sample stays useful while the table grows.
+- **The estimates:** when the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. If the column is the first one of an index, the NDV comes from that index instead. It is read together with the sample, and grows with the table like the estimate of the sample.
+
+`CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
+
+**Editions.** [`TableStatistics`](../src/db/statistics.rs) decides when a sample is out of date. It counts each row that is inserted, updated or deleted, also before its commit. After changes to a quarter of the rows, and at least 64, the next statement that asks checks the table. It compares it with the last *edition*:
+
+| Compared with the last edition | New edition |
+| --- | --- |
+| At least twice as many rows | At once |
+| At most half as many rows, or as many changes as there were rows | At most every 10 seconds |
+| Anything else | No |
+
+Fewer than 64 rows count as 64. If a new edition comes too early, the next statement after the 10 seconds makes it. With a new edition, a sample that somebody has used since the last one is replaced, and any other is removed. `TRUNCATE` and `ALTER TABLE` remove it too, and `TRUNCATE` and `VACUUM` lead to a check. An error never makes the statement fail: it is planned without a sample. The session that owns a temporary table keeps its statistics in the same way.
 
 `compute_meta` propagates a `ColumnEstimate { ndv, max_freq, origin, recursive }` per `ColId` in `PlanMeta::col_stats`:
 

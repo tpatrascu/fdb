@@ -59,3 +59,29 @@
 - **If the new plan has other columns but nothing that it depends on has changed, the old plan stays.** The plan document returned an error there. It cannot happen as far as known.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, all 2,117 tests, and the 37 of `concurrency_tests` in release mode pass.
+
+## A2: commit `Keep the samples of tables, and number their statistics (ST-1 to ST-3, ST-5, ST-8)`
+
+- `TableStatistics` counts changes, keeps the sample, and knows when a table has become another one.
+- `TablePages` takes the gate and looks up the table for each page. `column_stats_cache` and its limit of 1,024 tables are gone.
+
+| Test | What it shows |
+| --- | --- |
+| `a_doubling_gives_a_new_edition_and_nothing_less_does` | 6 to 9 editions on the way to 10,000 rows |
+| `a_table_that_shrinks_and_grows_gets_one_edition_in_ten_seconds` | 5 to 8 editions in a minute of deleting and filling the table |
+| `an_early_change_is_not_forgotten` | The edition comes when the 10 seconds end, and only once |
+| `a_sample_that_nobody_used_is_removed` | And one that is in use is replaced |
+| `an_empty_sample_is_not_kept`, `a_new_column_has_statistics_after_a_sample_was_taken` | |
+| `numbers_never_go_down` | Also with `TRUNCATE`, `ROLLBACK`, indexes, a new column and `VACUUM` |
+| `two_sessions_keep_their_temporary_tables_apart` | Same ID, other values. Also `TRUNCATE` and its rollback |
+| `a_damaged_page_leads_to_a_plan_without_a_sample` | `prepare` succeeds, and the next check is not due at once |
+| `a_scaled_sample_gives_the_numbers_of_the_estimator`, `distinct_values_of_an_index_grow_like_those_of_the_sample` | Unit tests of `SampleSummary` |
+
+**Deviations**
+
+- **Sizes are estimates.** `split_table_morsels` counts leaves, so a doubling is noticed at 1.7 to 3 times the rows. The test allows that.
+- **`queued` comes with the thread.** Instead there is `early`, so that statements check again after a change that came too early.
+- **The distinct values of an index are kept as they are,** with the number of rows for which they were read, and not as a factor.
+
+**Checks:** formatting, `clippy` with and without tests, 2,144 tests, and `concurrency_tests` in release mode (37 tests).
+

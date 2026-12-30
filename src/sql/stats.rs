@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::db::Database;
 use crate::dbsp::view_plan::view_table_stats;
@@ -10,8 +11,7 @@ use crate::error::Result;
 use crate::exec::storage::index_key_bounds;
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::stats::{
-    ColumnStats, ForcedJoin, IndexProbe, STATS_SAMPLE_LEAVES, TableStats, TableStatsProvider,
-    estimate_type_bytes,
+    ColumnStats, ForcedJoin, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
 };
 use crate::sql::planner::PlanCatalog;
 use crate::sql::prepared::TableRead;
@@ -122,42 +122,21 @@ impl PlanAnswers {
 }
 
 impl SessionCatalog<'_> {
-    /// Sampled column distributions of a table, cached per schema version, structure epoch
-    /// and estimated rows, so repeated planning reads no leaves. A secondary index whose
-    /// first key column is `c` supplies the NDV of `c` from its sorted entries, which is more
-    /// accurate than scaling a leaf sample clustered by `RowId`.
-    fn read_column_stats(&self, table_id: TableId, est_rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
-        let schema = self.table_schema(table_id).ok()?;
-        let (version, epoch) = self.table_stats_epoch(table_id).ok()?;
-        let key = (version, epoch, est_rows as u64);
-        if let Some(cached) = self.db.cached_column_stats(table_id, key) {
-            return Some(cached);
-        }
+    /// The [number](crate::db::TableStatistics) of the statistics of a table. It goes up when another plan may
+    /// have become better.
+    pub(crate) fn edition(&self, table_id: TableId) -> Option<u64> {
+        let (statistics, pages) = self.statistics(table_id).ok()?;
+        Some(statistics.edition(&pages, Instant::now()))
+    }
+
+    /// Column distributions of a table of `rows` rows, from the sample that is kept with the table.
+    fn read_column_stats(&self, table_id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
         asked(|| format!("sample {}", table_id.0));
-        let sample = self.sample_table(table_id, STATS_SAMPLE_LEAVES).ok()?;
-        let mut stats = sample.column_stats(est_rows);
-        // `ALTER TABLE` may have added a column since `schema` was read, but never removes one.
-        stats.truncate(schema.columns.len());
-        if (sample.rows() as f64) < est_rows {
-            for index in self.list_indexes(table_id).unwrap_or_default() {
-                let Some(&c) = index.column_indices.first() else {
-                    continue;
-                };
-                let Some(col) = schema.columns.get(c) else {
-                    continue;
-                };
-                if let Ok((_, distinct)) = self.estimate_index_ndv(index.index_id, &[col.data_type])
-                    && let Some(st) = stats.get_mut(c)
-                    && st.ndv.is_some()
-                {
-                    st.ndv = Some(distinct.clamp(1.0, est_rows.max(1.0)));
-                }
-            }
-        }
-        let stats = Arc::new(stats);
-        self.db
-            .cache_column_stats(table_id, key, Arc::clone(&stats));
-        Some(stats)
+        // May replace the sample.
+        self.edition(table_id)?;
+        let (statistics, pages) = self.statistics(table_id).ok()?;
+        let sample = statistics.sample(&pages)?;
+        Some(Arc::new(sample.column_stats(rows)))
     }
 
     fn read_table_stats(&self, table_id: TableId) -> Option<TableStats> {
@@ -530,6 +509,52 @@ mod tests {
 
             assert!(db.table_stats(TableId(999_999)).is_none());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Temporary tables are checked by their session, and both sessions give theirs the same ID.
+    #[test]
+    fn two_sessions_keep_their_temporary_tables_apart() {
+        let dir = std::env::temp_dir().join(format!("fdb_temp_editions_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let session = |values: &str| {
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute_batch(&format!(
+                "CREATE TEMP TABLE t (id BIGINT PRIMARY KEY, n BIGINT);
+                 INSERT INTO t SELECT i, {values} FROM generate_series(1, 200) AS g(i)"
+            ))
+            .unwrap();
+            s
+        };
+        let ask = |s: &SqlSession| {
+            let catalog = SessionCatalog {
+                temp: s.temp.as_deref(),
+                ..SessionCatalog::permanent(&db)
+            };
+            let id = catalog.table_id("t").unwrap();
+            let rows = catalog.table_stats(id).unwrap().est_rows;
+            let distinct = catalog.column_stats(id, rows).unwrap()[1].ndv.unwrap();
+            (id, catalog.edition(id).unwrap(), distinct)
+        };
+        let (mut a, b) = (session("7"), session("i"));
+        let first = ask(&a);
+        assert_eq!((first.1, first.2), (1, 1.0));
+        assert_eq!(ask(&b), (first.0, 1, 200.0));
+        // Growth, `TRUNCATE` and its rollback count for the own table only.
+        a.execute("INSERT INTO t SELECT i, i FROM generate_series(201, 1000) AS g(i)")
+            .unwrap();
+        let grown = ask(&a);
+        assert_eq!(grown.1, 2);
+        assert!(grown.2 > 100.0, "{grown:?}");
+        a.execute_batch("BEGIN; TRUNCATE t; INSERT INTO t VALUES (1, 1)")
+            .unwrap();
+        assert_eq!(ask(&a).2, 1.0);
+        a.execute("ROLLBACK").unwrap();
+        let back = ask(&a);
+        assert!(back.1 >= 2 && back.2 > 100.0, "{back:?}");
+        assert_eq!(ask(&b), (first.0, 1, 200.0));
+        drop((a, b, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

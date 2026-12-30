@@ -130,7 +130,7 @@ impl TableHandle {
             structure_failed: AtomicBool::new(false),
             vacuumed: AtomicU64::new(0),
             vacuum_position: Mutex::default(),
-            statistics: Arc::default(),
+            statistics: Arc::new(TableStatistics::new(table_id)),
             #[cfg(test)]
             test_split_snapshot_hook: Mutex::new(None),
         }
@@ -140,6 +140,11 @@ impl TableHandle {
     pub(crate) fn with_statistics_of(mut self, old: &TableHandle) -> Self {
         self.statistics = Arc::clone(&old.statistics);
         self
+    }
+
+    /// Rows that were inserted into this tree, however many are left.
+    pub(crate) fn written_rows(&self) -> u64 {
+        self.next_row_id.load(Ordering::Relaxed) - 1
     }
 
     /// The subscription that fills this table, `None` for any other table.
@@ -586,40 +591,38 @@ pub fn split_table_morsels(
     }
 }
 
-/// Count the values on up to `max_leaves` PAX leaves spread over the table's `RowId` range, for
-/// optimizer statistics (ENG-6). Slots whose version was deleted or superseded are skipped. The
-/// rows are not checked against any snapshot, so they may include uncommitted inserts: statistics
-/// are estimates, never results.
+/// Count the values on the PAX leaf that holds `at`, for optimizer statistics (ENG-6), unless `leaves`
+/// has it already. Slots whose version was deleted or superseded are skipped. The rows are not checked
+/// against any snapshot, so they may include uncommitted inserts: statistics are estimates, never
+/// results.
 ///
 /// Reads no overflow pages, however long the values are. See [`PaxLeafRef::sample_value`].
-pub(crate) fn sample_table(
+pub(crate) fn sample_leaf(
     bp: &BufferPool,
     table: &TableHandle,
-    max_leaves: usize,
-) -> Result<TableSample> {
-    let plan = split_table_morsels(bp, table, RowId(0)..RowId(u64::MAX), max_leaves)?;
+    at: RowId,
+    leaves: &mut HashSet<PageId>,
+    sample: &mut TableSample,
+) -> Result<()> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let mut leaves = HashSet::new();
-    let mut sample = TableSample::new(schema.columns.len());
-    for morsel in plan.morsels.iter().take(max_leaves.max(1)) {
-        let (leaf_id, _) = descend_to_leaf(bp, table, morsel.start)?;
-        if !leaves.insert(leaf_id) {
-            continue;
-        }
-        let guard = bp.fetch_read(leaf_id)?;
-        let leaf = PaxLeafRef::new(&guard)?;
-        let xmaxs = leaf.xmaxs();
-        for slot in 0..leaf.slot_capacity() {
-            if leaf.is_occupied(slot) && xmaxs.get(slot).is_some_and(|&x| x == 0) {
-                sample.add_row();
-                for column in 0..schema.columns.len() {
-                    sample.add_value(column, &*leaf.sample_value(&schema, column, slot)?);
-                }
+    let (leaf_id, _) = descend_to_leaf(bp, table, at)?;
+    if !leaves.insert(leaf_id) {
+        return Ok(());
+    }
+    let guard = bp.fetch_read(leaf_id)?;
+    let leaf = PaxLeafRef::new(&guard)?;
+    let xmaxs = leaf.xmaxs();
+    for slot in 0..leaf.slot_capacity() {
+        if leaf.is_occupied(slot) && xmaxs.get(slot).is_some_and(|&x| x == 0) {
+            sample.add_row();
+            // A column can be added between two leaves.
+            for column in 0..sample.columns().min(schema.columns.len()) {
+                sample.add_value(column, &*leaf.sample_value(&schema, column, slot)?);
             }
         }
     }
-    Ok(sample)
+    Ok(())
 }
 
 /// Point read by `RowId` with optional column projection.

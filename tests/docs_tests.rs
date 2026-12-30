@@ -74,11 +74,27 @@ const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     ),
     (
         "column_stats_from_sample",
-        "TableSample::column_stats, the sample keeps no rows",
+        "SampleSummary::column_stats, the sample keeps no rows",
     ),
     (
         "sample_table_rows",
-        "btree::sample_table, which reads no overflow pages",
+        "btree::sample_leaf, which reads no overflow pages",
+    ),
+    (
+        "column_stats_cache",
+        "TableStatistics, which keeps the sample with the table",
+    ),
+    (
+        "table_stats_epoch",
+        "TableStatistics::edition, which goes up when the table has become another one",
+    ),
+    (
+        "COLUMN_STATS_CACHE_TABLES",
+        "TableStatistics, which keeps the sample with the table",
+    ),
+    (
+        "btree::sample_table",
+        "btree::sample_leaf, which holds the locks for one leaf",
     ),
     (
         "full_view",

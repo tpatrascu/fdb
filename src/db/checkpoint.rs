@@ -144,6 +144,11 @@ impl Database {
             };
             checkpointed = false;
             left = left.saturating_sub(visited);
+            if matches!(position, VacuumPosition::Done)
+                && let Ok(table) = self.any_table_handle(table_id)
+            {
+                table.statistics.check_soon();
+            }
             if left == 0 || matches!(position, VacuumPosition::Done) {
                 return Ok(());
             }
