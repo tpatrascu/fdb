@@ -4,11 +4,12 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-const BENCHMARKS: [(&str, &str); 7] = [
+const BENCHMARKS: [(&str, &str); 8] = [
     ("graph-bench", env!("CARGO_BIN_EXE_graph-bench")),
     ("ingest-bench", env!("CARGO_BIN_EXE_ingest-bench")),
     ("live-view-bench", env!("CARGO_BIN_EXE_live-view-bench")),
     ("pax-bench", env!("CARGO_BIN_EXE_pax-bench")),
+    ("plan-bench", env!("CARGO_BIN_EXE_plan-bench")),
     ("rights-bench", env!("CARGO_BIN_EXE_rights-bench")),
     ("udf-bench", env!("CARGO_BIN_EXE_udf-bench")),
     ("view-cdc-bench", env!("CARGO_BIN_EXE_view-cdc-bench")),
@@ -60,6 +61,7 @@ fn benchmarks_do_not_start_if_their_arguments_need_too_much_room() {
         ("graph-bench", ["--mem-mb", "1000000000"]),
         ("ingest-bench", ["catchup", "commits=1000000000000"]),
         ("live-view-bench", ["maintenance", "rows=4000000000"]),
+        ("plan-bench", ["--orders", "1000000000000"]),
     ] {
         let program = BENCHMARKS.iter().find(|b| b.0 == name).unwrap().1;
         let output = run(program, &args, &tmp);

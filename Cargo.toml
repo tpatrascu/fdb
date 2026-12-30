@@ -73,6 +73,10 @@ name = "graph-bench"
 path = "src/bin/graph-bench.rs"
 
 [[bin]]
+name = "plan-bench"
+path = "src/bin/plan-bench.rs"
+
+[[bin]]
 name = "udf-bench"
 path = "src/bin/udf-bench.rs"
 

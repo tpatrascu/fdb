@@ -31,7 +31,7 @@ use crate::sql::ir::{
     RecursiveSelfRole, RecursiveStepBranchSplit, RelNode, TableColRef,
 };
 use crate::sql::opt;
-use crate::sql::opt::stats::TableStatsProvider;
+use crate::sql::opt::stats::{ForcedJoin, TableStatsProvider};
 use crate::sql::types::ColumnMeta;
 use crate::types::{DataType, IndexDef, IndexId, TableId, TableSchema, Value};
 
@@ -2260,7 +2260,12 @@ impl<'a> PhysicalLowerer<'a> {
                 .collect::<Vec<_>>();
             return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
         }
+        let forced = match self.adaptive_mode {
+            AdaptiveLowering::Off => self.catalog.forced_join(),
+            _ => ForcedJoin::No,
+        };
         let can_try_inlj = self.optimize_enabled
+            && forced != ForcedJoin::Hash
             && range_pred.is_none()
             && !eq_keys.is_empty()
             && eq_keys.iter().all(|k| !k.null_safe)
@@ -2320,10 +2325,14 @@ impl<'a> PhysicalLowerer<'a> {
 
         // For Inner joins where `right` is already selective while `left` is an unfiltered
         // indexed scan, prefer probing `left`'s index from the selective `right` outer.
-        if can_try_inlj && kind == JoinKind::Inner && left_is_scan {
+        if can_try_inlj
+            && kind == JoinKind::Inner
+            && left_is_scan
+            && forced != ForcedJoin::LookUpRight
+        {
             let right_selective = self.node_is_filtered_or_selective(right);
             let left_selective = self.node_is_filtered_or_selective(left);
-            if right_selective && !left_selective {
+            if forced == ForcedJoin::LookUpLeft || right_selective && !left_selective {
                 // Lowering `right` stamps its `index_hint` index (if any) into
                 // `self.index_stamps`. This attempt is speculative, so those stamps are
                 // only valid if `r_stage` survives; the drain below parks them until then.
@@ -2363,11 +2372,12 @@ impl<'a> PhysicalLowerer<'a> {
         }
 
         // Try IndexNestedLoopJoin with `right` as the indexed inner side.
-        if can_try_inlj && right_is_scan {
+        if can_try_inlj && right_is_scan && forced != ForcedJoin::LookUpLeft {
             // Same predicate as the flipped branch above: a descriptor-level test would
             // call every pipeline-breaker outer side (aggregate, distinct, sort) unselective
             // because breakers lower to an op-less `SourceDesc::Spool`.
-            let outer_selective = self.node_is_filtered_or_selective(left);
+            let outer_selective =
+                forced == ForcedJoin::LookUpRight || self.node_is_filtered_or_selective(left);
             let (mut l_stage, l_cols) = self.lower_node(left, None)?;
             if let Some(out_cols) = self.try_build_inlj(
                 &mut l_stage,

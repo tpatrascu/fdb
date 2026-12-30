@@ -82,7 +82,7 @@ use crate::page::{
 use crate::private_fs;
 use crate::rights::RightsStore;
 use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
-use crate::sql::opt::stats::{CatalogStats, compute_meta};
+use crate::sql::opt::stats::{CatalogStats, ForcedJoin, compute_meta};
 use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats, image_log_bytes};
 use crate::storage::disk::DiskManager;
@@ -530,6 +530,8 @@ pub struct Database {
     /// window lives in this module's `tests` submodule, and compiled out of release builds.
     #[cfg(test)]
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
+    /// See [`Self::set_join_method_for_tests`].
+    forced_join: Mutex<ForcedJoin>,
     /// Runs once before a statement takes a snapshot, after its plan was validated.
     #[cfg(test)]
     test_before_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1151,6 +1153,7 @@ impl Database {
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
+            forced_join: Mutex::default(),
             #[cfg(test)]
             test_before_snapshot_hook: Mutex::new(None),
             abandoned_index_builds: Mutex::default(),
@@ -1495,6 +1498,17 @@ impl Database {
     /// Number of frames in the buffer pool. The planner asks for it for every statement.
     pub(crate) fn buffer_pool_pages(&self) -> usize {
         self.bp.capacity_pages()
+    }
+
+    /// Use the same method for all joins of statements that are prepared from now on, for tests and
+    /// `plan-bench`. Joins inside of recursive steps still decide in each round.
+    #[doc(hidden)]
+    pub fn set_join_method_for_tests(&self, method: ForcedJoin) {
+        *self.forced_join.lock().unwrap() = method;
+    }
+
+    pub(crate) fn forced_join(&self) -> ForcedJoin {
+        *self.forced_join.lock().unwrap()
     }
 
     /// Statistics of all parts of the database. This looks at its files, so it can take much longer

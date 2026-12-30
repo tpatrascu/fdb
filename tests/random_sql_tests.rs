@@ -2,8 +2,9 @@
 //!
 //! - **Broken text:** statements from the other tests with some words changed, as a user with few
 //!   rights. Most fail in the parser or the binder.
-//! - **Valid queries:** built from the types of the columns. Each one runs with and without the
-//!   optimizer and as a view in memory, which then follows some commits. All must give the same rows.
+//! - **Valid queries:** built from the types of the columns. Each one runs without the optimizer, with
+//!   it and each method for its joins, and as a view in memory, which then follows some commits. All
+//!   must give the same rows.
 //!
 //! `FDB_SQL_STEPS` is the number of statements of each kind, `FDB_SQL_SEED` the first seed, and
 //! `FDB_SQL_THREADS` the number of threads. Each thread has a seed and a database of its own. With
@@ -19,7 +20,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fdb::{CancelToken, Error, SqlResult, SqlSession};
+use fdb::sql::opt::stats::ForcedJoin;
+use fdb::{CancelToken, Database, Error, SqlResult, SqlSession};
 use support::{Rng, TestDb, config};
 
 fn number(name: &str, default: u64) -> u64 {
@@ -1242,7 +1244,7 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 let types = builder.types();
                 let sql = builder.query(&types, &[], 2);
                 seen.ran += 1;
-                match both_plans(runner, &mut session, &sql, LIMIT) {
+                match all_plans(runner, &db, &mut session, &sql, LIMIT) {
                     Ok(Ok(_)) => seen.succeeded += 1,
                     Ok(Err(error)) if error.to_string().contains("PlanGraph") => {
                         seen.wrong.push((sql, error.to_string()));
@@ -1333,28 +1335,46 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
     seen
 }
 
-/// The rows of `sql`, or how the two plans disagree. If only one of them fails, that is allowed: the
+/// The rows of `sql`, or how two of its plans disagree: without the optimizer, and with it and each
+/// method for the joins. If only one of them fails, that is allowed: the
 /// optimizer may change the order in which conditions are evaluated.
-fn both_plans(
+fn all_plans(
     runner: &mut Runner<'_>,
+    db: &Database,
     session: &mut SqlSession,
     sql: &str,
     limit: Duration,
 ) -> Result<Result<Bag, Error>, String> {
-    let mut run = |optimized: bool| {
-        runner.run(session, sql, limit, |session| {
-            let plan = match optimized {
-                true => session.prepare(sql)?,
-                false => session.prepare_unoptimized(sql)?,
+    let mut run = |method: Option<ForcedJoin>| {
+        db.set_join_method_for_tests(method.unwrap_or_default());
+        let result = runner.run(session, sql, limit, |session| {
+            let plan = match method {
+                Some(_) => session.prepare(sql)?,
+                None => session.prepare_unoptimized(sql)?,
             };
             bag(session.execute_prepared(&plan, &[]))
-        })
+        });
+        db.set_join_method_for_tests(ForcedJoin::No);
+        result
     };
-    let optimized = run(true).map_err(|panic| format!("PANIC {panic}"))?;
-    let plain = run(false).map_err(|panic| format!("PANIC without the optimizer {panic}"))?;
-    match (optimized, plain) {
-        (Ok(a), Ok(b)) if a != b => Err(format!("\n    optimized {a:?}\n    plain {b:?}")),
-        (Ok(a), Ok(_)) => Ok(Ok(a)),
+    let plain = run(None).map_err(|panic| format!("PANIC without the optimizer {panic}"))?;
+    let mut chosen = None;
+    for method in [
+        ForcedJoin::No,
+        ForcedJoin::Hash,
+        ForcedJoin::LookUpLeft,
+        ForcedJoin::LookUpRight,
+    ] {
+        let optimized = run(Some(method)).map_err(|panic| format!("PANIC {method:?} {panic}"))?;
+        if let (Ok(a), Ok(b)) = (&optimized, &plain)
+            && a != b
+        {
+            return Err(format!("\n    {method:?} {a:?}\n    plain {b:?}"));
+        }
+        chosen.get_or_insert(optimized);
+    }
+    match (chosen.unwrap(), plain) {
+        (Ok(rows), Ok(_)) => Ok(Ok(rows)),
         (Err(error), _) | (_, Err(error)) => Ok(Err(error)),
     }
 }

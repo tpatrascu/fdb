@@ -10,7 +10,7 @@ use crate::error::Result;
 use crate::exec::storage::index_key_bounds;
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::stats::{
-    ColumnStats, IndexProbe, STATS_SAMPLE_LEAVES, TableStats, TableStatsProvider,
+    ColumnStats, ForcedJoin, IndexProbe, STATS_SAMPLE_LEAVES, TableStats, TableStatsProvider,
     estimate_type_bytes,
 };
 use crate::sql::planner::PlanCatalog;
@@ -234,6 +234,10 @@ impl SessionCatalog<'_> {
 impl TableStatsProvider for SessionCatalog<'_> {
     fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
         self.multiway_join
+    }
+
+    fn forced_join(&self) -> ForcedJoin {
+        self.db.forced_join()
     }
 
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {

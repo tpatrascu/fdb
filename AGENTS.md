@@ -8,7 +8,7 @@
 
 `crates/fdb-udf/` contains the dependency-free `no_std` author library, C header and [source fixtures](crates/fdb-udf/README.md). `crates/fdb-udf-worker/` contains the host library and a separate worker executable. Keep code loading and confinement in the executable only.
 
-Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`, `live-view-bench`, `udf-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, `docs/CDC.md` for the logical Z-set CDC log, and `docs/STORAGE_FORMAT.md` before changing persisted page, WAL, or CDC layouts.
+Integration tests live in `tests/`. The `pax-inspect`, `pax-bench`, `view-cdc-bench`, `ingest-bench`, `rights-bench`, `live-view-bench`, `udf-bench`, `plan-bench`, and `fdb-sql` binaries are in `src/bin/`. See `docs/ARCHITECTURE.md` for design context, `docs/SQL.md` for the SQL engine and CLI reference, `docs/CDC.md` for the logical Z-set CDC log, and `docs/STORAGE_FORMAT.md` before changing persisted page, WAL, or CDC layouts.
 
 `tests/docs_tests.rs` gates `README.md`, `AGENTS.md`, and `docs/*.md` against identifiers that have been deleted from the code, and against links that lead nowhere. When you remove a public name, add it to `FORBIDDEN_IDENTIFIERS` there and fix the prose the failure names.
 
@@ -29,6 +29,7 @@ This project is in the research and development state, do not preserve backwards
 - `cargo run --release --bin rights-bench` measures the cost of users and rights in the same way.
 - `cargo run --release --bin live-view-bench` measures commits with in-memory views and during maintenance, and large index builds, in the same way.
 - `cargo run --release --bin udf-bench` measures native scalar function call latency, batch throughput, view commits, CPU usage, and idle behavior (build `cargo build --locked --release --bin fdb-udf-worker` first and set `TMPDIR` to a local disk).
+- `cargo run --release --bin plan-bench` measures how good the plans of joins are, by running each query with each method of joining as well. Set `TMPDIR` to a local disk.
 
 No benchmark starts if `TMPDIR` is in memory or on NFS, or if it would need more than half of the free memory or disk space. A new benchmark must get its directory from `bench_tmp::local_tmp` in `src/bin/bench_tmp/` and be listed in `tests/bench_tmp_tests.rs`.
 

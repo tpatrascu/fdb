@@ -51,3 +51,19 @@
 - **All parts share one memory reservation,** instead of one for each part.
 - **The set grows in a `HashTable` of `hashbrown`,** which is now a direct dependency of `fdb-query`. It was in `Cargo.lock` already.
 - **`eng10_explain_analyze_reports_per_round_recursion_statistics` has a limit of 512 instead of 256 KiB.** With 256 KiB its second query, a closure of 4,095 nodes, failed after the change with `MemoryLimitExceeded`. The last merge on disk had no room, and most of the memory was the index of the runs on disk. Before the change it passed, but only just: with limits from 160 to 368 KiB and 8 sizes of the tree, 86 of 112 queries passed with the old store, and 91 with the set. In both cases there are limits that fail although a smaller one passes. So a query very close to its limit can now fail where it passed before, and the other way round. The test still shows bytes on disk.
+
+## B1: commit `Measure how good the plans of joins are`
+
+`plan-bench` runs the 38 queries of the [trial](../specs/statistics.md#appendix-a-trials) with the plan that was chosen, and with each method forced on all joins. It takes about two minutes. The state before, with 100,000 orders:
+
+| Chosen plan over the fastest one | |
+| --- | --- |
+| Average (geometric) | 6.2 times |
+| Worst | 1,730 times: "a customer and its orders with a status" takes 261 instead of 0.15 ms |
+| More than 1.5 times | 25 of 38 queries |
+
+The random queries in `random_sql_tests.rs` now also run with each method.
+
+**Deviation:** `Database::set_join_method_for_tests` is always there, and not only with `test-hooks`, because `plan-bench` needs it. It is hidden from the documentation.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,126 tests pass.

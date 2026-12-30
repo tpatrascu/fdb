@@ -158,6 +158,26 @@ pub trait TableStatsProvider {
     fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
         crate::sql::settings::MultiwayJoinMode::Auto
     }
+
+    /// How joins of two inputs are executed, if a test or `plan-bench` forces that.
+    #[doc(hidden)]
+    fn forced_join(&self) -> ForcedJoin {
+        ForcedJoin::No
+    }
+}
+
+/// A method for all joins outside of recursive steps. Joins that do not allow it become hash joins.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForcedJoin {
+    /// The planner chooses.
+    #[default]
+    No,
+    Hash,
+    /// Read the right side, and look up its rows in an index of the left one.
+    LookUpLeft,
+    /// Read the left side, and look up its rows in an index of the right one.
+    LookUpRight,
 }
 
 /// Key predicate of a candidate index scan.
