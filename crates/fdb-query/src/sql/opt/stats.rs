@@ -1792,6 +1792,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
 
         // Left Join on b_fk = p_pk (right_key_unique=false -> combined key [p_pk, b_pk]; Stateful)
@@ -1807,6 +1808,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
 
         // Semi & Anti joins preserve left unique keys and are Stateful.
@@ -1822,6 +1824,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         let j_anti = g.add_node(RelNode::Join {
             left: proj_a,
@@ -1835,6 +1838,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
 
         // Grouped Aggregate sets unique_keys = [group_by] and is Stateful.

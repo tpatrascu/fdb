@@ -666,6 +666,7 @@ pub(super) fn materialize_join_tree(
                     eq_keys,
                     residual,
                     range_pred: None,
+                    method: None,
                 });
                 built.push((id, both_cols));
             }
@@ -735,6 +736,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         let j2 = g.add_node(RelNode::Join {
             left: j1,
@@ -748,6 +750,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         g.root = j2;
         g.output_cols = vec![bk, mk, sk];
@@ -801,6 +804,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
         }
         g.root = cur;
@@ -845,6 +849,7 @@ mod tests {
                     }],
                     residual: vec![],
                     range_pred: None,
+                    method: None,
                 });
             }
             g.root = cur;
@@ -926,6 +931,7 @@ mod tests {
                     }],
                     residual: vec![],
                     range_pred: None,
+                    method: None,
                 });
             }
             g.root = cur;
@@ -983,6 +989,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             let top = g.add_node(RelNode::Join {
                 left: lj,
@@ -996,6 +1003,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             g.root = top;
             g.output_cols = vec![bk, mk, sk];
@@ -1049,6 +1057,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
 
             // Consumer 1 (fresh SSA ColIds)
@@ -1076,6 +1085,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             let j_outer2 = g.add_node(RelNode::Join {
                 left: j_outer1,
@@ -1089,6 +1099,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             g.root = j_outer2;
             g.output_cols = vec![c1_a, c2_b, sk];
@@ -1151,6 +1162,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         let j2 = g.add_node(RelNode::Join {
             left: j1,
@@ -1164,6 +1176,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         g.root = j2;
         g.output_cols = vec![fk, pk_k, nu_k];

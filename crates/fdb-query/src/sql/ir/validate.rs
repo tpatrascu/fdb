@@ -4,7 +4,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
 use crate::sql::binder::{CteId, JoinKind};
-use crate::sql::ir::{ApplyKind, ColId, NodeId, PlanGraph, RangeJoinMode, RelNode};
+use crate::sql::ir::{
+    ApplyKind, ColId, JoinMethod, JoinSide, NodeId, PlanGraph, RangeJoinMode, RelNode,
+};
+use crate::sql::opt::physical::join::{flipped, lookup_values};
 
 /// Validate all `PlanGraph` invariants:
 /// 1. Strictly acyclic (topologically sortable) and all node/column IDs in bounds.
@@ -130,6 +133,10 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                     "PlanGraph validation failed: Mark Join node {id} missing mark_col"
                 )));
             }
+            RelNode::Join {
+                method: Some(method),
+                ..
+            } => check_join_method(graph, id, method)?,
             RelNode::RecursiveGroup { members } => {
                 if members.is_empty() {
                     return Err(Error::SqlPlan(format!(
@@ -369,6 +376,53 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
 /// A node to check, the outer columns it may reference and the recursive CTEs whose step it is
 /// in. A step of a nested group is also in the step of the enclosing one.
 type ScopedNode = (NodeId, BTreeSet<ColId>, BTreeSet<CteId>);
+
+/// The planner follows a join method without another look, so it has to be possible.
+fn check_join_method(graph: &PlanGraph, id: NodeId, method: &JoinMethod) -> Result<()> {
+    let RelNode::Join {
+        left,
+        right,
+        kind,
+        eq_keys,
+        range_pred,
+        ..
+    } = graph.node(id)
+    else {
+        return Ok(());
+    };
+    let possible = match method {
+        JoinMethod::Hash => !eq_keys.is_empty(),
+        JoinMethod::NestedLoop => eq_keys.is_empty(),
+        JoinMethod::IndexLookup {
+            outer, key_columns, ..
+        } => {
+            let (inner, keys, allowed) = match outer {
+                JoinSide::Left => (
+                    *right,
+                    eq_keys.clone(),
+                    matches!(
+                        kind,
+                        JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+                    ),
+                ),
+                JoinSide::Right => (*left, flipped(eq_keys), *kind == JoinKind::Inner),
+            };
+            let values = lookup_values(graph, inner, &keys);
+            allowed
+                && matches!(graph.node(inner), RelNode::Scan { .. })
+                && graph.compute_ref_counts()[inner.0 as usize] == 1
+                && eq_keys.iter().all(|key| !key.null_safe)
+                && key_columns.iter().all(|c| values.contains_key(c))
+                && key_columns.iter().any(|c| values[c].1)
+        }
+    };
+    if possible && range_pred.is_none() {
+        return Ok(());
+    }
+    Err(Error::SqlPlan(format!(
+        "PlanGraph validation failed: Join node {id} cannot be executed as {method}"
+    )))
+}
 
 fn check_col_in_bounds(graph: &PlanGraph, c: ColId) -> Result<()> {
     if (c.0 as usize) >= graph.cols.len() {
@@ -716,8 +770,8 @@ fn validate_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::ir::{MirExpr, TableColRef};
-    use crate::types::{DataType, TableId, Value};
+    use crate::sql::ir::{JoinEqKey, MirExpr, TableColRef};
+    use crate::types::{DataType, IndexId, TableId, Value};
 
     #[test]
     fn validator_rejects_cycles() {
@@ -791,11 +845,67 @@ mod tests {
             eq_keys: vec![],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         g.root = join;
         g.output_cols = vec![c0];
         let err = validate(&g, false).unwrap_err();
         assert!(err.to_string().contains("defined by multiple"), "got {err}");
+    }
+
+    #[test]
+    fn a_join_method_has_to_be_possible() {
+        let mut g = PlanGraph::new();
+        let [a, b] = ["a", "b"].map(|name| g.mint_col(name, DataType::Int64, false));
+        let [left, right] = [(1, a), (2, b)].map(|(table, col)| {
+            g.add_node(RelNode::Scan {
+                table_id: TableId(table),
+                table_name: format!("t{table}"),
+                schema_version: 1,
+                cols: vec![(TableColRef::User(0), col)],
+                row_id_range: None,
+                pushed_filters: vec![],
+                index_hint: None,
+            })
+        });
+        let key = JoinEqKey {
+            left: MirExpr::Col(a),
+            right: MirExpr::Col(b),
+            null_safe: false,
+        };
+        let look_up = |outer, key_columns: &[usize]| JoinMethod::IndexLookup {
+            outer,
+            index: IndexId(1),
+            key_columns: key_columns.to_vec(),
+        };
+        g.root = g.add_node(RelNode::Join {
+            left,
+            right,
+            kind: JoinKind::Left,
+            mark_col: None,
+            eq_keys: vec![key],
+            residual: vec![],
+            range_pred: None,
+            method: None,
+        });
+        g.output_cols = vec![a, b];
+        let mut check = |join_kind: JoinKind, join_method: JoinMethod| {
+            let root = g.root;
+            if let RelNode::Join { kind, method, .. } = g.node_mut(root) {
+                *kind = join_kind;
+                *method = Some(Box::new(join_method));
+            }
+            validate(&g, false).is_ok()
+        };
+        assert!(check(JoinKind::Left, JoinMethod::Hash));
+        assert!(!check(JoinKind::Left, JoinMethod::NestedLoop));
+        assert!(check(JoinKind::Left, look_up(JoinSide::Left, &[0])));
+        // The rows of the left side without a match would be missing.
+        assert!(!check(JoinKind::Left, look_up(JoinSide::Right, &[0])));
+        assert!(check(JoinKind::Inner, look_up(JoinSide::Right, &[0])));
+        assert!(!check(JoinKind::Full, look_up(JoinSide::Left, &[0])));
+        // No value is known for the second column.
+        assert!(!check(JoinKind::Inner, look_up(JoinSide::Left, &[0, 1])));
     }
 
     #[test]
@@ -880,6 +990,7 @@ mod tests {
                 eq_keys: vec![],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             g.root = escaped;
             g.output_cols = vec![c_out];
@@ -1001,6 +1112,7 @@ mod tests {
                     eq_keys: vec![],
                     residual: vec![],
                     range_pred: None,
+                    method: None,
                 });
                 let step = g.add_node(RelNode::Project {
                     input: join,
@@ -1145,6 +1257,7 @@ mod tests {
                 eq_keys: vec![],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             combined.root = join;
             combined.output_cols = vec![c1[0], c2[0]];

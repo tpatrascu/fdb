@@ -95,6 +95,7 @@ fn unnest_apply(
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             }),
             ApplyKind::Semi => graph.add_node(RelNode::Join {
                 left: outer,
@@ -104,6 +105,7 @@ fn unnest_apply(
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             }),
             ApplyKind::Anti => graph.add_node(RelNode::Join {
                 left: outer,
@@ -113,6 +115,7 @@ fn unnest_apply(
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             }),
             ApplyKind::Left => graph.add_node(RelNode::Join {
                 left: outer,
@@ -122,6 +125,7 @@ fn unnest_apply(
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             }),
             ApplyKind::Single { out_col } => {
                 let inner_single = inner_cols[0];
@@ -137,6 +141,7 @@ fn unnest_apply(
                     eq_keys: Vec::new(),
                     residual: Vec::new(),
                     range_pred: None,
+                    method: None,
                 })
             }
             ApplyKind::Mark {
@@ -159,6 +164,7 @@ fn unnest_apply(
                     eq_keys,
                     residual,
                     range_pred: None,
+                    method: None,
                 })
             }
         });
@@ -269,6 +275,7 @@ fn unnest_apply(
                 eq_keys,
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             });
             // Strip domain columns `cur_d_cols` so output matches `outer_cols ++ inner_cols`.
             let mut exprs: Vec<(ColId, MirExpr)> =
@@ -287,6 +294,7 @@ fn unnest_apply(
             eq_keys,
             residual: Vec::new(),
             range_pred: None,
+            method: None,
         }),
         ApplyKind::Anti => graph.add_node(RelNode::Join {
             left: outer,
@@ -296,6 +304,7 @@ fn unnest_apply(
             eq_keys,
             residual: Vec::new(),
             range_pred: None,
+            method: None,
         }),
         ApplyKind::Left => {
             let joined = graph.add_node(RelNode::Join {
@@ -306,6 +315,7 @@ fn unnest_apply(
                 eq_keys,
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             });
             // Strip domain columns `cur_d_cols` so output matches `outer_cols ++ inner_cols`.
             let mut exprs: Vec<(ColId, MirExpr)> =
@@ -333,6 +343,7 @@ fn unnest_apply(
                 eq_keys,
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             });
             let mut out_exprs: Vec<(ColId, MirExpr)> =
                 outer_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
@@ -365,6 +376,7 @@ fn unnest_apply(
                 eq_keys,
                 residual,
                 range_pred: None,
+                method: None,
             })
         }
     };
@@ -441,6 +453,7 @@ fn try_direct_fast_unnest(
                 eq_keys,
                 residual,
                 range_pred: None,
+                method: None,
             })))
         }
         ApplyKind::Semi | ApplyKind::Anti | ApplyKind::Mark { is_in: false, .. } => {
@@ -487,6 +500,7 @@ fn try_direct_fast_unnest(
                 eq_keys,
                 residual,
                 range_pred: None,
+                method: None,
             })))
         }
         ApplyKind::Single { out_col } => {
@@ -535,6 +549,7 @@ fn try_direct_fast_unnest(
                 eq_keys,
                 residual,
                 range_pred: None,
+                method: None,
             });
             let mut final_exprs: Vec<(ColId, MirExpr)> =
                 outer_cols.iter().map(|&c| (c, MirExpr::Col(c))).collect();
@@ -699,6 +714,7 @@ fn push_dependent_join(
                         eq_keys: Vec::new(),
                         residual: Vec::new(),
                         range_pred: None,
+                        method: None,
                     });
                     memo.insert(node_id, (joined, d_fresh.clone(), orig_out_cols.clone()));
                     built.push((joined, d_fresh, orig_out_cols, BTreeMap::new()));
@@ -796,6 +812,7 @@ fn push_dependent_join(
                         eq_keys,
                         residual,
                         range_pred: None,
+                        method: None,
                     });
                     (joined, d_fresh, orig_out_cols, BTreeMap::new())
                 } else {
@@ -918,6 +935,7 @@ fn push_dependent_join(
                         eq_keys,
                         residual: Vec::new(),
                         range_pred: None,
+                        method: None,
                     });
                     let mut final_proj: Vec<(ColId, MirExpr)> = d_left_cols
                         .iter()
@@ -1002,6 +1020,7 @@ fn push_dependent_join(
                 eq_keys,
                 residual,
                 range_pred,
+                method: _,
             } => {
                 if side == Side::Left {
                     let (nl, dl, _, l_remap) = children.next().expect("scheduled dependent input");
@@ -1031,6 +1050,7 @@ fn push_dependent_join(
                         eq_keys: new_eq,
                         residual: new_res,
                         range_pred: new_rp,
+                        method: None,
                     });
                     (j, dl, out_cols, l_remap)
                 } else if side == Side::Right {
@@ -1061,6 +1081,7 @@ fn push_dependent_join(
                         eq_keys: new_eq,
                         residual: new_res,
                         range_pred: new_rp,
+                        method: None,
                     });
                     // Reorder output columns so domain columns `dr` are strictly at the front
                     // (`dr ++ out_cols`), preserving positional alignment under `UnionAll`.
@@ -1135,6 +1156,7 @@ fn push_dependent_join(
                         eq_keys: new_eq,
                         residual: new_res,
                         range_pred: new_rp,
+                        method: None,
                     });
                     if matches!(
                         eff_kind,
@@ -1452,6 +1474,7 @@ fn push_dependent_join(
                                 eq_keys,
                                 residual: Vec::new(),
                                 range_pred: None,
+                                method: None,
                             });
                         }
                         steps.push(step);
@@ -1763,6 +1786,7 @@ mod tests {
             ],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
 
         let app = g.add_node(RelNode::Apply {
@@ -1838,6 +1862,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
 
         // Branch 2: correlated Filter with matching [Int64, Int64, VarChar] output schema
@@ -1957,6 +1982,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         let app = g.add_node(RelNode::Apply {
             outer: oa,

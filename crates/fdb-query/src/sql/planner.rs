@@ -27,11 +27,13 @@ use crate::sql::binder::{AggKind, BoundQuery, CteId, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
-    ColId, JoinEqKey, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RangeJoinMode, RangeJoinPred,
-    RecursiveSelfRole, RecursiveStepBranchSplit, RelNode, TableColRef,
+    ColId, JoinEqKey, JoinMethod, JoinSide, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
+    RangeJoinMode, RangeJoinPred, RecursiveSelfRole, RecursiveStepBranchSplit, RelNode,
+    TableColRef,
 };
 use crate::sql::opt;
-use crate::sql::opt::stats::{ForcedJoin, TableStatsProvider};
+use crate::sql::opt::physical::join::{flipped, lookup_index, lookup_values};
+use crate::sql::opt::stats::TableStatsProvider;
 use crate::sql::types::ColumnMeta;
 use crate::types::{DataType, IndexDef, IndexId, TableId, TableSchema, Value};
 
@@ -424,8 +426,6 @@ struct PhysicalLowerer<'a> {
     adaptive_scans: BTreeSet<NodeId>,
     /// Tables probed by `IndexNestedLoopJoin`s emitted under [`AdaptiveLowering::Index`].
     index_join_tables: Vec<AdaptiveInnerTable>,
-    /// Table column ordinals of the index prefix bound by the last `try_build_inlj` success.
-    last_inlj_key_columns: Vec<usize>,
 }
 
 /// Lowering mode of a recursive step template (ENG-4 adaptive frontier expansion).
@@ -481,7 +481,6 @@ fn lower_graph_to_pipeline_plan(
         adaptive_mode: AdaptiveLowering::Off,
         adaptive_scans: BTreeSet::new(),
         index_join_tables: Vec::new(),
-        last_inlj_key_columns: Vec::new(),
     };
 
     // Materialize shared DAG nodes (`ref_count > 1`, excluding root, self-dependent step
@@ -934,7 +933,7 @@ impl<'a> PhysicalLowerer<'a> {
                 // `opt::access_path::extract_access_paths` *adds* without removing the
                 // conjunct they came from, so `filters` below still enforces the predicate.
                 // Any change to that contract in `opt::access_path` must revisit this branch
-                // and the inner-scan destructure in `try_build_inlj`.
+                // and the inner-scan destructure in `lower_index_join`.
                 let recheck = index_hint.as_ref().is_some_and(|idx| {
                     idx.cost.is_some()
                         && [&idx.range_lower, &idx.range_upper]
@@ -1191,6 +1190,7 @@ impl<'a> PhysicalLowerer<'a> {
                 eq_keys,
                 residual,
                 range_pred,
+                method,
             } => self.lower_join(
                 *left,
                 *right,
@@ -1199,6 +1199,7 @@ impl<'a> PhysicalLowerer<'a> {
                 eq_keys,
                 residual,
                 range_pred.as_ref(),
+                method.as_deref(),
             ),
             RelNode::Aggregate {
                 input,
@@ -1865,7 +1866,6 @@ impl<'a> PhysicalLowerer<'a> {
             adaptive_mode: mode,
             adaptive_scans: adaptive_scans.clone(),
             index_join_tables: Vec::new(),
-            last_inlj_key_columns: Vec::new(),
         };
         if m.mode.is_keyed() {
             // Evaluate a subplan with several consumers once per round, as outside recursion.
@@ -2017,79 +2017,6 @@ impl<'a> PhysicalLowerer<'a> {
         }
     }
 
-    /// The single selectivity notion behind every INLJ side choice in [`Self::lower_join`].
-    ///
-    /// "Selective" means "expected to emit substantially fewer rows than a plain scan of
-    /// its leaves", which is exactly what makes a subplan a good INLJ *outer* side (few
-    /// index probes) and a poor INLJ *inner* side. Both `lower_join` decisions consult this
-    /// one graph-level predicate, so the flipped branch and the normal branch can no longer
-    /// disagree. A descriptor-level equivalent cannot do this job: every pipeline breaker
-    /// (aggregate, distinct, sort) lowers to an op-less `SourceDesc::Spool`, which erases
-    /// the row-reducing shape that produced it.
-    ///
-    /// The match is exhaustive on purpose: a new `RelNode` variant must be classified
-    /// deliberately rather than silently defaulting to "not selective".
-    fn node_is_filtered_or_selective(&self, id: NodeId) -> bool {
-        match self.graph.node(id) {
-            // A filter that follows from the join itself says nothing about which side is the
-            // smaller one, because the other side has it as well.
-            RelNode::Scan {
-                pushed_filters: filters,
-                ..
-            } if self.graph.only_derived(filters) => false,
-            RelNode::Filter { input, predicates } if self.graph.only_derived(predicates) => {
-                self.node_is_filtered_or_selective(*input)
-            }
-            // Bounded, or already carrying a predicate.
-            RelNode::Empty { .. } | RelNode::Values { .. } | RelNode::Filter { .. } => true,
-            RelNode::Scan {
-                pushed_filters,
-                row_id_range,
-                index_hint,
-                ..
-            } => !pushed_filters.is_empty() || row_id_range.is_some() || index_hint.is_some(),
-            // `ViewScan` holds only a view name, a registration id and a projection: it
-            // carries no predicate of its own, so it is never selective by itself.
-            RelNode::ViewScan { .. } => false,
-            // Row-count preserving: inherit the input's selectivity.
-            RelNode::Project { input, .. }
-            | RelNode::Window { input, .. }
-            | RelNode::Boundary { input }
-            | RelNode::Negate { input } => self.node_is_filtered_or_selective(*input),
-            // Inherently row-reducing: one output row per group / per distinct key,
-            // however unselective the input was.
-            RelNode::Aggregate { .. } | RelNode::Distinct { .. } => true,
-            RelNode::TopK { input, limit, .. } => {
-                limit.is_some() || self.node_is_filtered_or_selective(*input)
-            }
-            // A semi/anti join can only filter its left input. Every other join kind can
-            // emit more rows than its left input, so it is not selective on its own.
-            RelNode::Join { kind, .. } => match kind {
-                JoinKind::Semi | JoinKind::Anti => true,
-                JoinKind::Inner
-                | JoinKind::Left
-                | JoinKind::Full
-                | JoinKind::Cross
-                | JoinKind::Single
-                | JoinKind::Mark { .. }
-                | JoinKind::Asof => false,
-            },
-            // An inner join of three or more inputs can emit more rows than any of them.
-            RelNode::MultiwayJoin { .. } => false,
-            // Only as selective as its least selective branch.
-            RelNode::UnionAll { inputs, .. } => inputs
-                .iter()
-                .all(|&i| self.node_is_filtered_or_selective(i)),
-            // Recursive CTEs and amplifying table functions can expand rows, so treat as non-selective.
-            RelNode::RecursiveGroup { .. }
-            | RelNode::RecursiveOutput { .. }
-            | RelNode::RecursiveSelfRef { .. }
-            | RelNode::TableFunc { .. } => false,
-            // Removed by decorrelation before lowering; `lower_node_uncached` rejects it.
-            RelNode::Apply { .. } => false,
-        }
-    }
-
     fn indexed_rec_leaf(&self, mut node: NodeId) -> Option<(NodeId, usize, RecursiveSelfRole)> {
         loop {
             match self.graph.node(node) {
@@ -2220,6 +2147,7 @@ impl<'a> PhysicalLowerer<'a> {
         eq_keys: &[JoinEqKey],
         residual: &[MirExpr],
         range_pred: Option<&RangeJoinPred>,
+        method: Option<&JoinMethod>,
     ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
         // An inner join may be oriented either way by the cost model.
         // Prefer probing a Mode I `State` or Mode F `Old`/`New` index over scanning it.
@@ -2229,15 +2157,8 @@ impl<'a> PhysicalLowerer<'a> {
             && self.indexed_rec_leaf(left).is_some()
             && self.indexed_rec_leaf(right).is_none()
         {
-            let flipped = eq_keys
-                .iter()
-                .map(|k| JoinEqKey {
-                    left: k.right.clone(),
-                    right: k.left.clone(),
-                    null_safe: k.null_safe,
-                })
-                .collect::<Vec<_>>();
-            return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
+            let keys = flipped(eq_keys);
+            return self.lower_join(right, left, kind, mark_col, &keys, residual, None, None);
         }
         // ENG-4: put an adaptive base-table scan on the inner side of an inner equi-join, so
         // it is either probed through its index or built once into a hoisted hash table
@@ -2250,72 +2171,54 @@ impl<'a> PhysicalLowerer<'a> {
             && !self.adaptive_scans.contains(&right)
             && self.indexed_rec_leaf(right).is_none()
         {
-            let flipped = eq_keys
-                .iter()
-                .map(|k| JoinEqKey {
-                    left: k.right.clone(),
-                    right: k.left.clone(),
-                    null_safe: k.null_safe,
-                })
-                .collect::<Vec<_>>();
-            return self.lower_join(right, left, kind, mark_col, &flipped, residual, None);
+            let keys = flipped(eq_keys);
+            return self.lower_join(right, left, kind, mark_col, &keys, residual, None, None);
         }
-        let forced = match self.adaptive_mode {
-            AdaptiveLowering::Off => self.catalog.forced_join(),
-            _ => ForcedJoin::No,
-        };
-        let can_try_inlj = self.optimize_enabled
-            && forced != ForcedJoin::Hash
+        // Cache a lowered side, so that a hash join after all does not duplicate its stages.
+        let mut lowered_left: Option<(StreamingStageDesc, Vec<ColId>)> = None;
+
+        // ENG-4 index template: the frontier-derived outer side probes the adaptive scan's
+        // index. The driver only runs this template while the cumulative frontier is small
+        // relative to the table, so any index will do.
+        if self.adaptive_mode == AdaptiveLowering::Index
+            && self.adaptive_scans.contains(&right)
+            && self.optimize_enabled
             && range_pred.is_none()
-            && !eq_keys.is_empty()
             && eq_keys.iter().all(|k| !k.null_safe)
             && matches!(
                 kind,
                 JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
-            );
-
-        // Adaptive scans only take the ENG-4 path below.
-        let left_is_scan = self.ref_counts[left.0 as usize] == 1
-            && !self.spool_ids.contains_key(&left)
-            && !self.adaptive_scans.contains(&left)
-            && matches!(self.graph.node(left), RelNode::Scan { .. });
-        let right_is_scan = self.ref_counts[right.0 as usize] == 1
-            && !self.spool_ids.contains_key(&right)
-            && !self.adaptive_scans.contains(&right)
-            && matches!(self.graph.node(right), RelNode::Scan { .. });
-
-        // Cache lowered sides so fallback to HashJoin/NLJ never duplicates upstream stages.
-        let mut lowered_left: Option<(StreamingStageDesc, Vec<ColId>)> = None;
-        let mut lowered_right: Option<(StreamingStageDesc, Vec<ColId>)> = None;
-        // Index stamps pushed while speculatively lowering `right` below, held back until
-        // that lowered stage is actually consumed. See the comment at the drain site.
-        let mut pending_right_stamps: Vec<(IndexId, TableId)> = Vec::new();
-
-        // ENG-4 index template: the frontier-derived outer side probes the adaptive scan's
-        // index. The driver only runs this template while the cumulative frontier is small
-        // relative to the table, so the outer side counts as selective.
-        if can_try_inlj
-            && self.adaptive_mode == AdaptiveLowering::Index
-            && self.adaptive_scans.contains(&right)
+            )
+            && let RelNode::Scan {
+                table_id,
+                table_name,
+                ..
+            } = self.graph.node(right)
+            && let Ok(indexes) = self.catalog.list_indexes(*table_id)
         {
             let (mut l_stage, l_cols) = self.lower_node(left, None)?;
-            if let Some(out_cols) =
-                self.try_build_inlj(&mut l_stage, &l_cols, right, kind, eq_keys, residual, true)?
+            if let Some((index, key_columns)) =
+                lookup_index(self.graph, right, eq_keys, &indexes, true)
             {
-                if let RelNode::Scan {
-                    table_id,
-                    table_name,
-                    ..
-                } = self.graph.node(right)
-                    && !self
-                        .index_join_tables
-                        .iter()
-                        .any(|t| t.table_id == *table_id)
+                let out_cols = self.lower_index_join(
+                    &mut l_stage,
+                    &l_cols,
+                    right,
+                    kind,
+                    eq_keys,
+                    residual,
+                    index,
+                    &key_columns,
+                )?;
+                if !self
+                    .index_join_tables
+                    .iter()
+                    .any(|t| t.table_id == *table_id)
                 {
                     self.index_join_tables.push(AdaptiveInnerTable {
                         table_id: *table_id,
                         name: table_name.clone(),
-                        key_columns: std::mem::take(&mut self.last_inlj_key_columns),
+                        key_columns,
                     });
                 }
                 return Ok((l_stage, out_cols));
@@ -2323,91 +2226,33 @@ impl<'a> PhysicalLowerer<'a> {
             lowered_left = Some((l_stage, l_cols));
         }
 
-        // For Inner joins where `right` is already selective while `left` is an unfiltered
-        // indexed scan, prefer probing `left`'s index from the selective `right` outer.
-        if can_try_inlj
-            && kind == JoinKind::Inner
-            && left_is_scan
-            && forced != ForcedJoin::LookUpRight
+        if let Some(JoinMethod::IndexLookup {
+            outer,
+            index,
+            key_columns,
+        }) = method
         {
-            let right_selective = self.node_is_filtered_or_selective(right);
-            let left_selective = self.node_is_filtered_or_selective(left);
-            if forced == ForcedJoin::LookUpLeft || right_selective && !left_selective {
-                // Lowering `right` stamps its `index_hint` index (if any) into
-                // `self.index_stamps`. This attempt is speculative, so those stamps are
-                // only valid if `r_stage` survives; the drain below parks them until then.
-                let stamp_mark = self.index_stamps.len();
-                let (mut r_stage, r_cols) = self.lower_node(right, None)?;
-                let flipped_eq: Vec<JoinEqKey> = eq_keys
-                    .iter()
-                    .map(|k| JoinEqKey {
-                        left: k.right.clone(),
-                        right: k.left.clone(),
-                        null_safe: k.null_safe,
-                    })
-                    .collect();
-                if let Some(out_cols) = self.try_build_inlj(
-                    &mut r_stage,
-                    &r_cols,
-                    left,
-                    JoinKind::Inner,
-                    &flipped_eq,
-                    residual,
-                    true,
-                )? {
-                    return Ok((r_stage, out_cols));
-                }
-                // This attempt failed, so nothing stamped by lowering `right` is justified
-                // yet. `try_build_inlj` only stamps on success, so everything added since
-                // `stamp_mark` came from lowering `right`; park it until `r_stage` is used.
-                // Draining here also keeps the second attempt's own stamps (from lowering
-                // `left`, and from the index it picks) out of this range.
-                pending_right_stamps = self.index_stamps.drain(stamp_mark..).collect();
-                // Discarding `r_stage` cannot orphan a pushed pipeline stage: the second
-                // attempt can only return early when `right_is_scan` holds, and lowering a
-                // `RelNode::Scan` produces a bare `StreamingStageDesc` without pushing
-                // anything into `self.stages`.
-                lowered_right = Some((r_stage, r_cols));
-            }
-        }
-
-        // Try IndexNestedLoopJoin with `right` as the indexed inner side.
-        if can_try_inlj && right_is_scan && forced != ForcedJoin::LookUpLeft {
-            // Same predicate as the flipped branch above: a descriptor-level test would
-            // call every pipeline-breaker outer side (aggregate, distinct, sort) unselective
-            // because breakers lower to an op-less `SourceDesc::Spool`.
-            let outer_selective =
-                forced == ForcedJoin::LookUpRight || self.node_is_filtered_or_selective(left);
-            let (mut l_stage, l_cols) = self.lower_node(left, None)?;
-            if let Some(out_cols) = self.try_build_inlj(
-                &mut l_stage,
-                &l_cols,
-                right,
+            let (outer, inner, keys) = match outer {
+                JoinSide::Left => (left, right, eq_keys.to_vec()),
+                JoinSide::Right => (right, left, flipped(eq_keys)),
+            };
+            let (mut stage, cols) = self.lower_node(outer, None)?;
+            let out_cols = self.lower_index_join(
+                &mut stage,
+                &cols,
+                inner,
                 kind,
-                eq_keys,
+                &keys,
                 residual,
-                outer_selective,
-            )? {
-                return Ok((l_stage, out_cols));
-            }
-            lowered_left = Some((l_stage, l_cols));
+                *index,
+                key_columns,
+            )?;
+            return Ok((stage, out_cols));
         }
 
         // Standard HashJoin or NestedLoopJoin: right side builds into an upstream breaker stage,
         // left side streams through the probe operator.
-        let (r_stage, r_cols) = match lowered_right {
-            Some(pair) => {
-                // The speculative lowering of `right` is now part of the final plan, so the
-                // stamps it pushed are justified. `push_index_stamp` de-duplicates by index
-                // id, so re-adding them cannot double-stamp an index the INLJ attempts
-                // already recorded.
-                for (iid, tid) in pending_right_stamps {
-                    push_index_stamp(self.index_stamps, iid, tid);
-                }
-                pair
-            }
-            None => self.lower_node(right, None)?,
-        };
+        let (r_stage, r_cols) = self.lower_node(right, None)?;
         let (mut l_stage, l_cols) = match lowered_left {
             Some(pair) => pair,
             None => self.lower_node(left, None)?,
@@ -2685,8 +2530,10 @@ impl<'a> PhysicalLowerer<'a> {
         }
     }
 
+    /// Look up the rows of `inner_scan_id` for each row of `outer_stage`, in the first columns of an
+    /// index. The scan becomes a part of the join.
     #[allow(clippy::too_many_arguments)]
-    fn try_build_inlj(
+    fn lower_index_join(
         &mut self,
         outer_stage: &mut StreamingStageDesc,
         outer_cols: &[ColId],
@@ -2694,26 +2541,15 @@ impl<'a> PhysicalLowerer<'a> {
         kind: JoinKind,
         eq_keys: &[JoinEqKey],
         residual: &[MirExpr],
-        outer_selective: bool,
-    ) -> Result<Option<Vec<ColId>>> {
-        // Caller invariants. Inlining the inner scan into the join op removes it as a
-        // standalone node, so a shared scan would lose a consumer; and the INLJ operator
-        // only implements these four join kinds.
+        index: IndexId,
+        key_columns: &[usize],
+    ) -> Result<Vec<ColId>> {
         // An ENG-4 adaptive scan is private to its step template, which lowers it per use.
         debug_assert!(
             self.ref_counts[inner_scan_id.0 as usize] == 1
                 || self.adaptive_scans.contains(&inner_scan_id),
-            "try_build_inlj invariant violated: ref_counts[inner_scan_id] == 1 (the inner \
-             scan must have exactly one consumer before it is inlined into the join)"
+            "a scan with several consumers cannot become a part of one join"
         );
-        debug_assert!(
-            matches!(
-                kind,
-                JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
-            ),
-            "try_build_inlj invariant violated: kind in {{Inner, Left, Semi, Anti}}, got {kind:?}"
-        );
-
         let RelNode::Scan {
             table_id: right_table_id,
             table_name: right_table_name,
@@ -2731,122 +2567,23 @@ impl<'a> PhysicalLowerer<'a> {
             ..
         } = self.graph.node(inner_scan_id)
         else {
-            return Ok(None);
+            return Err(Error::SqlPlan("an index join needs a table".into()));
         };
-
-        let Ok(indexes) = self.catalog.list_indexes(*right_table_id) else {
-            return Ok(None);
-        };
-        if indexes.is_empty() {
-            return Ok(None);
-        }
-        let Ok(schema) = self.catalog.table_schema(*right_table_id) else {
-            return Ok(None);
-        };
-
+        let schema = self.catalog.table_schema(*right_table_id)?;
+        let index = (self.catalog.list_indexes(*right_table_id)?.into_iter())
+            .find(|def| def.index_id == index)
+            .ok_or(Error::IndexIdNotFound(index))?;
         let outer_slots = cols_to_slot_map(outer_cols);
-        let mut right_cid_to_user: BTreeMap<ColId, usize> = BTreeMap::new();
-        for &(tcr, cid) in right_scan_cols {
-            if let TableColRef::User(u) = tcr {
-                right_cid_to_user.insert(cid, u);
-            }
+        let values = lookup_values(self.graph, inner_scan_id, eq_keys);
+        let mut probe_exprs = Vec::with_capacity(key_columns.len());
+        for column in key_columns {
+            let Some((value, _)) = values.get(column) else {
+                return Err(Error::SqlPlan("no value for a column of an index".into()));
+            };
+            let value = value.to_bound_expr(&outer_slots, &self.graph.cols)?;
+            probe_exprs.push(VecExpr::from_bound(&value));
         }
-
-        // Map right user col -> (probe BoundExpr on outer, from_join_key)
-        let mut probe_map: BTreeMap<usize, (BoundExpr, bool)> = BTreeMap::new();
-        for k in eq_keys {
-            if let MirExpr::Col(rc) = k.right
-                && let Some(&u) = right_cid_to_user.get(&rc)
-            {
-                let col_type = schema.columns[u].data_type;
-                let probe_b = k.left.to_bound_expr(&outer_slots, &self.graph.cols)?;
-                if expr_compatible_with_index_col(&probe_b, col_type) {
-                    probe_map.entry(u).or_insert((probe_b, true));
-                }
-            }
-        }
-        let empty_slots = BTreeMap::new();
-        for conj in right_pushed_filters {
-            if let MirExpr::Binary {
-                left,
-                op: BinaryOp::Eq,
-                right,
-            } = conj
-            {
-                let pair = match (left.as_ref(), right.as_ref()) {
-                    (MirExpr::Col(c), rhs) if !rhs.has_cols() && !rhs.has_udf() => {
-                        right_cid_to_user.get(c).map(|&u| (u, rhs))
-                    }
-                    (lhs, MirExpr::Col(c)) if !lhs.has_cols() && !lhs.has_udf() => {
-                        right_cid_to_user.get(c).map(|&u| (u, lhs))
-                    }
-                    _ => None,
-                };
-                if let Some((u, val_mir)) = pair {
-                    let col_type = schema.columns[u].data_type;
-                    let val_b = val_mir.to_bound_expr(&empty_slots, &self.graph.cols)?;
-                    if expr_compatible_with_index_col(&val_b, col_type) {
-                        probe_map.entry(u).or_insert((val_b, false));
-                    }
-                }
-            }
-        }
-
-        type JoinScore = (u8, usize, u8, usize, u32);
-        struct Cand {
-            score: JoinScore,
-            index_id: IndexId,
-            index_name: String,
-            key_col_types: Vec<DataType>,
-            key_columns: Vec<usize>,
-            probe_exprs: Vec<BoundExpr>,
-        }
-        let mut best: Option<Cand> = None;
-        for idx in &indexes {
-            let mut probe_exprs = Vec::new();
-            let mut key_col_types = Vec::new();
-            let mut uses_join_key = false;
-            for &col_idx in &idx.column_indices {
-                if let Some((expr, from_join)) = probe_map.get(&col_idx) {
-                    probe_exprs.push(expr.clone());
-                    key_col_types.push(schema.columns[col_idx].data_type);
-                    uses_join_key |= *from_join;
-                } else {
-                    break;
-                }
-            }
-            if probe_exprs.is_empty() || !uses_join_key {
-                continue;
-            }
-            let exact_unique = idx.unique && probe_exprs.len() == idx.column_indices.len();
-            if !exact_unique && !outer_selective {
-                continue;
-            }
-            let score = (
-                u8::from(exact_unique),
-                probe_exprs.len(),
-                u8::from(idx.unique),
-                usize::MAX - idx.column_indices.len(),
-                u32::MAX - idx.index_id.0,
-            );
-            if best.as_ref().is_none_or(|c| score > c.score) {
-                best = Some(Cand {
-                    score,
-                    index_id: idx.index_id,
-                    index_name: idx.name.clone(),
-                    key_columns: idx.column_indices[..probe_exprs.len()].to_vec(),
-                    key_col_types,
-                    probe_exprs,
-                });
-            }
-        }
-
-        let Some(cand) = best else {
-            return Ok(None);
-        };
-
-        push_index_stamp(self.index_stamps, cand.index_id, *right_table_id);
-        self.last_inlj_key_columns = cand.key_columns.clone();
+        push_index_stamp(self.index_stamps, index.index_id, *right_table_id);
 
         // Build compact right fetch layout `[_row_id?][right_projection...]`.
         let mut right_projection = Vec::new();
@@ -2884,8 +2621,6 @@ impl<'a> PhysicalLowerer<'a> {
                 }
             })
             .collect();
-
-        let probe_exprs: Vec<VecExpr> = cand.probe_exprs.iter().map(VecExpr::from_bound).collect();
 
         let right_filters = right_pushed_filters
             .iter()
@@ -2942,9 +2677,11 @@ impl<'a> PhysicalLowerer<'a> {
             kind,
             right_table_id: *right_table_id,
             right_table_name: right_table_name.clone(),
-            right_index_id: cand.index_id,
-            right_index_name: cand.index_name,
-            key_col_types: cand.key_col_types,
+            right_index_id: index.index_id,
+            right_index_name: index.name,
+            key_col_types: (key_columns.iter())
+                .map(|&column| schema.columns[column].data_type)
+                .collect(),
             probe_exprs,
             right_projection,
             right_include_row_id,
@@ -2958,7 +2695,7 @@ impl<'a> PhysicalLowerer<'a> {
             output_schema,
         });
 
-        Ok(Some(out_cols))
+        Ok(out_cols)
     }
 }
 

@@ -27,7 +27,8 @@ flowchart TB
     OPT3 --> OPT3C["Phase 3c: Cyclic core selection\nsrc/sql/opt/wcoj.rs"]
     OPT3C --> OPT3D["Phase 3d: Filters from join keys\nsrc/sql/opt/derive.rs"]
     OPT3D --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
-    OPT4 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
+    OPT4 --> OPT5["Phase 4b: Methods of joins\nsrc/sql/opt/physical/"]
+    OPT5 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
 
     PLAN -- "PreparedStatement\n(schema / view / index stamps)" --> EXEC["Synchronous Executor\nsrc/sql/executor.rs (execute_plan / execute_plan_stream)"]
     EXEC --> OLTP["OLTP Fast Paths\nPointGet / ValuesInsert / PointUpdate / PointDelete"]
@@ -201,7 +202,7 @@ pub struct PlanGraph {
 | Linear | `Negate { input }` | Same as `input` | Negates Z-set row weights (used to lower `EXCEPT`). |
 | Linear | `Boundary { input }` | Same as `input` | Marks a relation that hides rows. A condition from outside that can fail stays above it, so its error cannot reveal a hidden row. See [Boundaries](#boundaries). |
 | Multiway | `MultiwayJoin { inputs, vars, var_predicates, residual }` | Input schemas concatenated in input order | Each variable is an equivalence class of column IDs. The order of `vars` determines the order of the intersections. |
-| Bilinear | `Join { left, right, kind, mark_col, eq_keys, residual }` | `Semi`/`Anti`: `left`; `Mark`: `left ++ [mark_col]`; others: `left ++ right` | `kind` is `Inner`, `Left`, `Full`, `Semi`, `Anti`, `Cross`, `Single`, `Asof`, or `Mark { is_in }`. `RIGHT OUTER JOIN` lowers in `ir/lower.rs` to `Project(A.*, B.*)(B LEFT JOIN A)`. `JoinEqKey` carries `null_safe: bool` (`IS NOT DISTINCT FROM` when `true`). |
+| Bilinear | `Join { left, right, kind, mark_col, eq_keys, residual, range_pred, method }` | `Semi`/`Anti`: `left`; `Mark`: `left ++ [mark_col]`; others: `left ++ right` | `kind` is `Inner`, `Left`, `Full`, `Semi`, `Anti`, `Cross`, `Single`, `Asof`, or `Mark { is_in }`. `RIGHT OUTER JOIN` lowers in `ir/lower.rs` to `Project(A.*, B.*)(B LEFT JOIN A)`. `JoinEqKey` carries `null_safe: bool` (`IS NOT DISTINCT FROM` when `true`). `method` is `None` until Phase 4b, and in circuits and recursive steps. |
 | Source / Linear | `TableFunc { input, kind, args, output_cols }` | `input ++ output_cols` (or `output_cols` when `input.is_none()`) | Evaluates `TableFuncKind::{GenerateSeries, Unnest}` (with optional `WITH ORDINALITY`) either as a standalone pipeline source (`input: None`) or row-by-row over an upstream relation (`input: Some(...)`, produced by lateral decorrelation). |
 | Stateful | `Aggregate { input, group_by, aggs }` | `group_by ++ aggs` `ColId`s | `group_by` is strictly `Vec<ColId>`. Each `MirAggregate` carries `args: Vec<MirExpr>` (supporting 2-arg `ArgMin`/`ArgMax` and `StringAgg`), optional `filter: Option<MirExpr>` (`FILTER (WHERE ...)`), and `order_by: Vec<MirSortKey>` (`ARRAY_AGG`/`STRING_AGG` ordering). Ungrouped (`group_by.is_empty()`) emits 1 row on empty input. |
 | Stateful | `Distinct { input }` | Same as `input` | Deduplicates full input tuples (and converts positive Z-set weights to `1`, dropping `<= 0` weights after `Negate`). |
@@ -327,7 +328,8 @@ flowchart LR
     P3 --> P3C["Phase 3c\nselect_multiway_joins"]
     P3C --> P3D["Phase 3d\nderive_join_filters"]
     P3D --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
-    P4 --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
+    P4 --> P4B["Phase 4b\nchoose_join_methods"]
+    P4B --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
 ### 5.1 Subquery Decorrelation (`crates/fdb-query/src/sql/opt/decorrelate.rs`)
@@ -514,7 +516,7 @@ The optimizer greedily chooses the smallest prefix bound, breaking ties by varia
 The phase repeats until nothing is new, so a filter gets through a chain of joins. It runs after the join order was chosen, because the join returns as many rows as before, and the estimates would count the filter twice. `PlanGraph::derived_filters` remembers what was added:
 
 - `compute_meta` estimates joins without them, but scans with them.
-- `lower_join` does not call a side selective only because of them. An `IndexNestedLoopJoin` is chosen as if they did not exist.
+- Phase 4b does not call a side selective only because of them. An `IndexNestedLoopJoin` is chosen as if they did not exist.
 - `EXPLAIN LOGICAL` lists them as `derived=[...]` instead of `filters=[...]`.
 
 Incremental views use this phase too. Since the filters are part of a circuit, a stored view with such a join is [computed again](OPERATIONS.md#restore-or-rebuild-a-materialized-view) from its tables at the first open after an update from before this phase.
@@ -553,6 +555,22 @@ Costs are in microseconds of a resident read. `matches` comes from `TableStatsPr
 
 Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned once with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans.
 
+### 5.6 Methods of Joins (`crates/fdb-query/src/sql/opt/physical/`)
+
+Phase 4b ([`choose_join_methods`](../crates/fdb-query/src/sql/opt/physical/mod.rs)) writes a `JoinMethod` into each join, and the planner follows it. `EXPLAIN LOGICAL` shows it as `method=...`. Joins with the rows of a recursion get none, because they choose again in each round. Circuits do not run this phase.
+
+| Method | When |
+| :--- | :--- |
+| Look up the left side | For `Inner`, if the right side is selective and the left one is not |
+| Look up the right side | For `Inner`, `Left`, `Semi` and `Anti`, if the left side is selective, or if the lookup knows the complete key of a unique index |
+| Hash join | All other joins with a key |
+| Nested loop | Joins without a key |
+
+- **A lookup needs** a side that is a `Scan` with no other consumer, keys that are not null-safe, and an index whose first columns have a known value. At least one value has to come from the other side. The rest can be constants in filters of the scan.
+- **The best index** is a complete unique key, then the one with the most known columns, then a unique one, then one with fewer columns.
+- **Selective** is a side with a filter, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with a limit, a `Semi` or `Anti` join, or a `Project`, `Window` or `Negate` above one of these. A `UnionAll` is if all of its branches are.
+- **`validate` checks** that a method is possible for its join. That the index exists is checked when the planner builds the operator.
+
 ---
 
 ## 6. Target Lowering, OLTP Fast Paths, and `PipelinePlan` Construction (`crates/fdb-query/src/sql/planner.rs`, `src/sql/statement_plan.rs`)
@@ -587,13 +605,12 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
   - Empty `order_by` over the only reference to a single `UNION ALL` recursion, with at most `Project`s between -> also sets `row_stop_limit` on the recursion, which ends once it has returned `offset + limit` rows.
   - Empty `order_by` -> if `optimize_enabled && offset.is_none()` and `can_push_limit_hint` sees an unshared chain of `Project`s over `Scan`, passes `limit_hint` into the scan source for early leaf stopping AND still appends `OpDesc::LimitOffset`.
 - **`Aggregate`, `Distinct`, `Window`:** Each emits an upstream breaker stage (`SinkDesc::HashAggregate`, `SinkDesc::Distinct`, `SinkDesc::Window`) writing to a fresh `spool_id`, returning `SourceDesc::Spool { ordered: false }`.
-- **`Join` (`lower_join`):** Chooses among three physical operators:
-  1. **`OpDesc::IndexNestedLoopJoin` (INLJ):** Considered when `optimize_enabled`, `!eq_keys.is_empty()`, all `eq_keys` have `!null_safe`, and `kind` is `Inner | Left | Semi | Anti`:
-     - *Inner-join flip:* If `kind == Inner`, `left` is an unshared `RelNode::Scan`, and `node_is_filtered_or_selective(right) && !node_is_filtered_or_selective(left)`, speculatively tries probing `left`'s index using `right` as the outer stream (parking any index stamps pushed while lowering `right` until that stage is kept).
-     - *Standard direction:* If `right` is an unshared `RelNode::Scan`, tries probing `right`'s index using `left` as the outer stream.
-     - *Eligibility (`try_build_inlj`):* Maps right user columns to outer join-key expressions and constant equalities from `right_pushed_filters`, builds the longest leading index prefix that uses at least one join key, and requires **either** `exact_unique` (`idx.unique && probe_exprs.len() == idx.column_indices.len()`) **or** `outer_selective == true` (as classified by [`node_is_filtered_or_selective`](../crates/fdb-query/src/sql/planner.rs): `Empty`, `Values`, `Filter`, filtered/ranged/indexed `Scan`, `Aggregate`, `Distinct`, limited `TopK`, `Semi`/`Anti` join, or `Project`/`Window`/`Negate` over a selective input). Candidate indexes are ranked by the 5-tuple `JoinScore = (exact_unique, probe_prefix_len, idx.unique, usize::MAX - num_index_cols, u32::MAX - index_id.0)`. On success, records the index stamp and replays both `right_pushed_filters` (`right_filters`) and all `eq_keys` + `residual` (`residual_on`) for MVCC recheck.
-  2. **`HashJoin` (`SinkDesc::HashJoinBuild` + `OpDesc::HashJoinProbe`):** Chosen whenever `!eq_keys.is_empty()` and INLJ was not selected. Right side builds in an upstream breaker stage; left side streams through the probe operator.
-  3. **`NestedLoopJoin` (`SinkDesc::NestedLoopJoinBuild` + `OpDesc::NestedLoopJoinProbe`):** Chosen when `eq_keys.is_empty()` (cross joins, non-equi joins, or `Mark { is_in: true }`).
+- **`Join` (`lower_join`):** Builds what the `method` of the join says, see [Phase 4b](#56-methods-of-joins-cratesfdb-querysrcsqloptphysical):
+  1. **`OpDesc::IndexNestedLoopJoin` (INLJ):** The outer side streams, and the index is probed for each of its rows. The filters of the scan (`right_filters`) and all `eq_keys` with the `residual` (`residual_on`) are checked again on each row, because an index entry can belong to an old version.
+  2. **`HashJoin` (`SinkDesc::HashJoinBuild` + `OpDesc::HashJoinProbe`):** The right side builds in an upstream breaker stage, and the left side streams through the probe operator.
+  3. **`NestedLoopJoin` (`SinkDesc::NestedLoopJoinBuild` + `OpDesc::NestedLoopJoinProbe`):** For joins without a key (cross joins, other conditions, or `Mark { is_in: true }`).
+
+  Joins with a predicate over a time range, and joins with the rows of a recursion, have no `method`. The latter [choose again in each round](EXECUTION.md).
 - **Final column alignment:** If `root_cols != graph.output_cols`, appends a final `OpDesc::Project` to match the exact SQL output column order.
 
 ---
@@ -755,6 +772,7 @@ ORDER BY total_spend DESC;
 6. **Phase 4 — Access Path Selection ([`opt/access_path.rs`](../crates/fdb-query/src/sql/opt/access_path.rs)):**
    - On `orders`, `idx_orders_status_amt (status, amount)` matches `eq_prefix = ['paid']` (`eq=1`) and `range_lower = (200, true)` (`range=(true,false)`).
    - On `customers`, `region = 'eu'` has no matching index, so `index_hint = None`.
+   - Phase 4b examines `n2: Join(orders, customers)`: nothing else reads the scan of `customers`, and `customers_pkey (id)` is a unique index whose whole key is known from `customer_id`. So the join looks up each order in it, and needs no pipeline that builds a hash table.
 
 #### Captured `EXPLAIN LOGICAL` Output (`fdb-sql`)
 
@@ -767,7 +785,7 @@ ORDER BY total_spend DESC;
 |   n5: Project [exprs=[c2:=c2(tier), c11:=c9(__agg_0), c12:=c10(__agg_1)], est_rows=1.1]                                                                                                                                      |
 |     n4: Filter [predicates=[(c10(__agg_1) >= 1000)], est_rows=1.1]                                                                                                                                                           |
 |       n3: Aggregate [group_by=[c2(tier)], aggs=[c9:=CountStar(*), c10:=Sum(c7(amount))], est_rows=3.5]                                                                                                                       |
-|         n2: Join [kind=Inner, eq=[c5(customer_id) = c0(id)], est_rows=17.4]                                                                                                                                                  |
+|         n2: Join [kind=Inner, eq=[c5(customer_id) = c0(id)], method=look up right side in index #1, columns [0], est_rows=17.4]                                                                                              |
 |           n0: Scan [table=orders, cols=[u1->c5(customer_id), u2->c6(status), u3->c7(amount)], index=idx_orders_status_amt(eq=1, range=(true,false)), filters=[(c6(status) = 'paid') AND (c7(amount) >= 200)], est_rows=17.4] |
 |           n1: Scan [table=customers, cols=[u0->c0(id), u1->c1(region), u2->c2(tier)], filters=[(c1(region) = 'eu')], est_rows=2.0]                                                                                           |
 +------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
@@ -776,7 +794,7 @@ ORDER BY total_spend DESC;
 
 7. **Target Lowering ([`planner.rs`](../crates/fdb-query/src/sql/planner.rs)):**
    - Not a `PointGet` (root is `n6: TopK`).
-   - `lower_join` examines `n2: Join(orders, customers)`: `orders` is selective (`index_hint.is_some()`), `customers` is an unshared `RelNode::Scan`, and `customers_pkey (id)` gives an `exact_unique` probe on `customer_id`. `try_build_inlj` therefore selects **`IndexNestedLoopJoin`** instead of a `HashJoin`, eliminating an extra build pipeline stage and recording index stamps for both `idx_orders_status_amt` and `customers_pkey`.
+   - `lower_join` follows the method of `n2: Join(orders, customers)` and builds an **`IndexNestedLoopJoin`**. It records index stamps for both `idx_orders_status_amt` and `customers_pkey`.
    - `n3: Aggregate` closes `Pipeline #0 [hash_agg_0]` into `spool #0`.
    - `n4: Filter` -> `n5: Project` -> `n6: TopK` (no `LIMIT`, so `SinkDesc::Sort`) forms `Pipeline #1 [sort_1]` into ordered `spool #1`.
    - `FinalPipeline` streams directly from `SpoolSource [spool=#1, ordered=true]`.

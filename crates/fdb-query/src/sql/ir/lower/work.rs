@@ -548,6 +548,7 @@ mod tests {
             eq_keys: Vec::new(),
             residual: Vec::new(),
             range_pred: None,
+            method: None,
         })
     }
 

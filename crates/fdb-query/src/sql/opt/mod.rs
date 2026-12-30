@@ -4,6 +4,7 @@ pub mod access_path;
 pub mod decorrelate;
 pub mod derive;
 pub mod join_order;
+pub mod physical;
 pub mod rewrite;
 pub mod stats;
 pub mod wcoj;
@@ -43,7 +44,7 @@ impl Default for OptimizeConfig {
 /// 1. Expression simplification + Neumann & Kemper `Apply` decorrelation
 /// 2. Fixed-point logical rewrites (CNF predicate pushdown, `ColId` pruning, redundant elimination)
 /// 3. Cost-based DPccp/greedy join ordering + build-side orientation
-/// 4. Access-path extraction (`_row_id` bounds & secondary index hints)
+/// 4. Access-path extraction (`_row_id` bounds & secondary index hints), and the method of each join
 pub fn optimize(graph: PlanGraph, provider: &dyn TableStatsProvider) -> Result<PlanGraph> {
     optimize_with_config(graph, provider, &OptimizeConfig::default())
 }
@@ -146,6 +147,12 @@ pub fn optimize_with_config(
     // Phase 4a: Access-path extraction (`_row_id` bounds & secondary index hints)
     if cfg.enable_access_paths {
         access_path::extract_access_paths(&mut graph, provider);
+        if cfg.validate_each_pass {
+            validate(&graph, false)?;
+        }
+
+        // Phase 4b: The method of each join
+        physical::choose_join_methods(&mut graph, provider)?;
         if cfg.validate_each_pass {
             validate(&graph, false)?;
         }

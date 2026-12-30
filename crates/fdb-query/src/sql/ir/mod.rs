@@ -1287,6 +1287,54 @@ impl IndexAccessPath {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinSide {
+    Left,
+    Right,
+}
+
+/// How a join is executed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JoinMethod {
+    /// Build a hash table of the right side.
+    Hash,
+    /// For each row of the `outer` side, look up the rows of the other side in an index. That side
+    /// is a scan that nothing else reads.
+    IndexLookup {
+        outer: JoinSide,
+        index: IndexId,
+        /// The first columns of the index, by their number in the table. The other side of the join
+        /// has the value for at least one of them, and filters of the scan have the others.
+        key_columns: Vec<usize>,
+    },
+    /// Compare each row with all rows of the right side, because there is no key.
+    NestedLoop,
+}
+
+impl fmt::Display for JoinMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hash => write!(f, "hash"),
+            Self::NestedLoop => write!(f, "nested loop"),
+            Self::IndexLookup {
+                outer,
+                index,
+                key_columns,
+            } => {
+                let inner = match outer {
+                    JoinSide::Left => "right",
+                    JoinSide::Right => "left",
+                };
+                write!(
+                    f,
+                    "look up {inner} side in index #{}, columns {key_columns:?}",
+                    index.0
+                )
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyKind {
     /// Lateral inner/cross join: outputs `outer_cols ++ inner_cols`.
@@ -1387,6 +1435,10 @@ pub enum RelNode {
         residual: Vec<MirExpr>,
         /// Optional recognized temporal band or ASOF predecessor join predicate.
         range_pred: Option<RangeJoinPred>,
+        /// How the join is executed. `None` before `opt::physical` has run and in circuits, which
+        /// means a hash join or a nested loop. Also `None` with a `range_pred`, and in recursive
+        /// steps, which choose again in each round.
+        method: Option<Box<JoinMethod>>,
     },
     /// Worst-case optimal inner equi-join of three or more inputs over a cyclic core (ENG-8),
     /// evaluated by Generic Join over lazily built tries. Output is every input's columns,
@@ -2146,6 +2198,7 @@ impl PlanGraph {
                 eq_keys,
                 residual,
                 range_pred,
+                method,
             } => {
                 let keys: Vec<String> = eq_keys
                     .iter()
@@ -2202,6 +2255,9 @@ impl PlanGraph {
                         .map(|r| r.fmt_with_cols(&self.cols))
                         .collect();
                     let _ = write!(out, ", residual=[{}]", rs.join(" AND "));
+                }
+                if let Some(method) = method {
+                    let _ = write!(out, ", method={method}");
                 }
                 let _ = writeln!(out, "{rc_str}{est_str}]");
                 self.fmt_node(out, *left, indent + 1, meta, ref_counts, printed_shared);

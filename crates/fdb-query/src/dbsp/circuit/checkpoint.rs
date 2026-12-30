@@ -728,6 +728,8 @@ impl LayoutEncoder<'_> {
                 eq_keys,
                 residual,
                 range_pred,
+                // Circuits have none.
+                method: _,
             } => {
                 self.input(*left);
                 self.input(*right);
@@ -1064,6 +1066,7 @@ mod tests {
                 eq_keys: Vec::new(),
                 residual: Vec::new(),
                 range_pred: None,
+                method: None,
             },
             RelNode::Aggregate {
                 input: n,

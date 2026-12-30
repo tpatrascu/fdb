@@ -142,7 +142,8 @@ fn explain_logical_golden_tests() {
         );
         assert!(plan_left.contains("Output: [c1(name)]"), "{plan_left}");
         assert!(
-            plan_left.contains("Join [kind=Left, eq=[c0(id) = c6(uid)], est_rows=2.0]"),
+            plan_left
+                .contains("Join [kind=Left, eq=[c0(id) = c6(uid)], method=hash, est_rows=2.0]"),
             "{plan_left}"
         );
         assert!(
@@ -4417,5 +4418,35 @@ fn view_boundary_over_a_filtered_table_does_not_change_the_plan() {
             );
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explain_logical_shows_the_method_of_a_join() {
+    let dir = std::env::temp_dir().join(format!("fdb_join_methods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, k BIGINT NOT NULL);
+         CREATE TABLE b (id BIGINT PRIMARY KEY, k BIGINT NOT NULL);
+         CREATE INDEX a_k ON a (k)",
+    )
+    .unwrap();
+    for (join, method) in [
+        ("a JOIN b ON b.id = a.k", "look up right side"),
+        ("a LEFT JOIN b ON b.k = a.k", "hash"),
+        ("a LEFT JOIN b ON b.k < a.k", "nested loop"),
+        (
+            "a JOIN (SELECT k FROM b WHERE id = 1) b ON b.k = a.k",
+            "look up left side",
+        ),
+    ] {
+        let plan = explain_logical(&mut s, &format!("SELECT a.id, b.k FROM {join}"));
+        let found = plan.split("method=").nth(1).unwrap_or(&plan);
+        assert!(found.starts_with(method), "{join}\n{plan}");
+    }
+    drop(s);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1023,6 +1023,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                             eq_keys: swapped_eq,
                             residual: new_res,
                             range_pred: None,
+                            method: None,
                         });
                         let mut swapped_schema = schemas[new_right.0 as usize].clone();
                         swapped_schema.extend_from_slice(&schemas[new_left.0 as usize]);
@@ -2780,6 +2781,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         // Case A: IS NULL on right side is NOT null-rejecting -> must stay LeftJoin
         let f_keep = g.add_node(RelNode::Filter {
@@ -2814,6 +2816,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         let f_conv = g2.add_node(RelNode::Filter {
             input: j2,
@@ -2874,6 +2877,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         g.root = j;
         g.output_cols = vec![c1_0, c2_1];
@@ -2985,6 +2989,7 @@ mod tests {
                 right: Box::new(MirExpr::Literal(Value::Int64(100))),
             }],
             range_pred: None,
+            method: None,
         });
         let filt = g.add_node(RelNode::Filter {
             input: join,
@@ -3051,6 +3056,7 @@ mod tests {
             }],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         let f_is_null = g.add_node(RelNode::Filter {
             input: lj,
@@ -3177,6 +3183,7 @@ mod tests {
             eq_keys: vec![],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         g2.root = cross;
         g2.output_cols = vec![cnt2, p_other_c];
@@ -3328,6 +3335,7 @@ mod tests {
             eq_keys: vec![],
             residual: vec![],
             range_pred: None,
+            method: None,
         });
         g3.root = join3;
         g3.output_cols = vec![cnt3, pk3_b];
@@ -3491,6 +3499,7 @@ mod tests {
                 eq_keys,
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             g.root = j;
             g.output_cols = vec![lc[0]];
@@ -3520,6 +3529,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             g.root = j;
             g.output_cols = vec![lc[0], r_c];
@@ -3552,6 +3562,7 @@ mod tests {
                 }],
                 residual: vec![],
                 range_pred: None,
+                method: None,
             });
             g.root = j;
             g.output_cols = vec![lc[0]];

@@ -236,6 +236,7 @@ impl Lowerer<'_> {
                             eq_keys,
                             residual: Vec::new(),
                             range_pred: None,
+                            method: None,
                         });
                         let d = self.graph.add_node(RelNode::Distinct { input: semi });
                         // Rename output columns to match unified `output_columns` metadata.
@@ -626,6 +627,7 @@ impl Lowerer<'_> {
                             eq_keys,
                             residual: kept_residual,
                             range_pred: None,
+                            method: None,
                         });
                         // Apply subquery-containing ON conjuncts on top of the inner join,
                         // keeping `combined_cols` free of hidden mark/single columns so
@@ -740,6 +742,7 @@ impl Lowerer<'_> {
                     eq_keys: swapped_eq,
                     residual: kept_residual,
                     range_pred: None,
+                    method: None,
                 });
                 let reorder_exprs: Vec<(ColId, MirExpr)> = combined_cols
                     .iter()
@@ -783,6 +786,7 @@ impl Lowerer<'_> {
                 eq_keys,
                 residual: kept_residual,
                 range_pred,
+                method: None,
             });
         }
 

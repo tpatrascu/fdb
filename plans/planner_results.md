@@ -67,3 +67,16 @@ The random queries in `random_sql_tests.rs` now also run with each method.
 **Deviation:** `Database::set_join_method_for_tests` is always there, and not only with `test-hooks`, because `plan-bench` needs it. It is hidden from the documentation.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,126 tests pass.
+
+## B2: commit `Decide the method of a join before lowering it`
+
+**No plan changes.** `plan-bench --explain` prints the same 351 lines of plans before and after, and no test needed another expectation.
+
+| Test | What it shows |
+| --- | --- |
+| `a_join_method_has_to_be_possible` | `validate` refuses a method that the join does not allow |
+| `explain_logical_shows_the_method_of_a_join` | A lookup on either side, a hash join and a nested loop |
+
+**Deviation:** `validate` does not know the indexes of a table, so it cannot check that the index exists. The planner does when it builds the operator.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,128 tests pass.

@@ -422,7 +422,7 @@ The SQL engine enforces exact MVCC semantics in two ways:
    - The scan stops before a row whose long values no longer fit into the batch, and `IndexRangeCursor::resume_at` keeps the entries that are not used yet.
    - After truncating recheck-only columns, `IndexScanSource` still evaluates the full `filters` list vectorially on the resulting `ExecBatch`.
 2. **`IndexNestedLoopJoinOp`** ([`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):
-   - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `try_build_inlj` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).
+   - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `lower_index_join` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).
 
 ### 4.3 Rollback (`abort_internal`)
 
@@ -623,15 +623,15 @@ When lowered to `SourceDesc::IndexScan`, `IndexScanSource` ([`src/exec/storage/s
 
 ### 8.4 Index-Nested-Loop Join (`IndexNestedLoopJoin`)
 
-During join lowering (`lower_join` and `try_build_inlj` in [`crates/fdb-query/src/sql/planner.rs`](../crates/fdb-query/src/sql/planner.rs)), the planner can fuse an equi-join directly into an `OpDesc::IndexNestedLoopJoin` on the outer pipeline instead of building a hash table:
+Phase 4b of the optimizer ([`opt/physical/join.rs`](../crates/fdb-query/src/sql/opt/physical/join.rs)) can decide to look up the rows of one side of an equi-join in an index, instead of building a hash table. The planner then adds an `OpDesc::IndexNestedLoopJoin` to the pipeline of the other side:
 
 - **Eligibility:**
   - Optimizer enabled (`optimize_enabled`), at least one non-null-safe equality join key (`!eq_keys.is_empty()` and all `!k.null_safe`), and `kind` in `{Inner, Left, Semi, Anti}`.
   - The inner (probed) side must be a single-consumer `RelNode::Scan` (`ref_counts == 1`).
-  - For `Inner` joins where `left` is an unfiltered base scan and `right` is selective (`node_is_filtered_or_selective(right) && !node_is_filtered_or_selective(left)`), `lower_join` tries **flipping** the join to stream `right` as the outer input and probe `left`'s index.
-- **Probe prefix & gating:** `try_build_inlj` combines outer join keys (`eq_keys`) and constant equality predicates from the inner scan's `pushed_filters` into a leading equality prefix on an inner index (requiring at least one column from `eq_keys`).
-  - **Selectivity gate:** An index is accepted only if `exact_unique` (full equality match on a `PRIMARY KEY` or `UNIQUE` index) **or** `outer_selective` (`node_is_filtered_or_selective`: filtered scan, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with `LIMIT`, `Semi`/`Anti` join, or `UnionAll` where every branch is selective). Otherwise the planner falls back to `HashJoin`.
-  - **Scoring (`JoinScore`):** `(exact_unique, probe_exprs.len(), idx.unique, usize::MAX - idx.column_indices.len(), u32::MAX - idx.index_id.0)`.
+  - For `Inner` joins where `left` is an unfiltered base scan and `right` is selective (`is_filtered_or_selective`), the phase tries **flipping** the join to stream `right` as the outer input and probe `left`'s index.
+- **Probe prefix & gating:** `lookup_index` combines outer join keys (`eq_keys`) and constant equality predicates from the inner scan's `pushed_filters` into a leading equality prefix on an inner index (requiring at least one column from `eq_keys`).
+  - **Selectivity gate:** An index is accepted only if `exact_unique` (full equality match on a `PRIMARY KEY` or `UNIQUE` index) **or** `partial` (the outer side is selective: filtered scan, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with `LIMIT`, `Semi`/`Anti` join, or `UnionAll` where every branch is selective). Otherwise the join becomes a `HashJoin`.
+  - **Scoring:** `(exact_unique, known_columns, idx.unique, usize::MAX - idx.column_indices.len(), u32::MAX - idx.index_id.0)`.
 - **Execution (`IndexNestedLoopJoinOp` in [`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):**
   - Processes outer batches in tiles of `target_batch_size`, coerces each outer row's probe expressions with `coerce_index_eq_value`, probes `txn.index_scan_range` with exact prefix bounds, deduplicates candidate `RowId`s in `seen_rids`, fetches minimal projected right columns with `txn.get_projected`, and applies `right_filters` plus full `residual_on` (rechecking all `eq_keys` against the MVCC-visible right row).
   - Handles `Inner`, `Left` (NULL-padding unmatched outer rows), `Semi`, and `Anti` (and at the operator level also `Single` and `Mark { is_in: false }`, rejecting `Mark { is_in: true }` and weighted Z-set batches).

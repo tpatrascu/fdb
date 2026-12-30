@@ -287,6 +287,7 @@ fn clone_node(
             eq_keys,
             residual,
             range_pred,
+            method: _,
         } => RelNode::Join {
             left: node_map[left],
             right: node_map[right],
@@ -302,6 +303,7 @@ fn clone_node(
                 .collect(),
             residual: residual.iter().map(|r| r.remap_cols(col_map)).collect(),
             range_pred: range_pred.as_ref().map(|rp| rp.remap_cols(col_map)),
+            method: None,
         },
         RelNode::Aggregate {
             input,
