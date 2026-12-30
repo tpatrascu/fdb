@@ -523,11 +523,11 @@ Phase 4 ([`extract_access_paths`](../crates/fdb-query/src/sql/opt/access_path.rs
 
 1. **`_row_id` range bounds (`row_id_range: Option<Box<MirRowIdBounds>>`):** If `_row_id` is in `Scan::cols`, scans `pushed_filters` for `_row_id <op> <no-col-expr>` (or flipped `<no-col-expr> <op> _row_id`) for `=`, `>=`, `>`, `<=`, `<` (`=` sets both inclusive lower and inclusive upper bounds).
 2. **Exact `_row_id` suppression:** If `has_exact_row_id_lookup` finds `_row_id = <no-col-expr>`, secondary index selection is skipped (`index_hint = None`) so the clustered B+ tree lookup or `PointGet` fast path wins.
-3. **Secondary index selection (`choose_best_index_path`):**
+3. **Secondary index selection (`index_candidates`):**
    - Collects column-free equality (`=`) and range (`>=`, `>`, `<=`, `<`, non-negated `BETWEEN`) predicates on scanned user columns whose inferred expression type passes [`mir_expr_compatible_with_index_col`](../crates/fdb-query/src/sql/opt/access_path.rs) (untyped parameter, identical type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`). `IS NULL` is deliberately excluded because `IndexScan` uses non-null SQL equality semantics.
    - For each `IndexDef` on the table, matches the longest contiguous leading equality prefix (`eq_prefix`) across `idx.column_indices`, and if another key column follows, attaches any `range_lower` / `range_upper` on that next column.
-   - **Cost model (`AccessCost`):** [`pick_index`](../crates/fdb-query/src/sql/opt/access_path.rs) estimates the entries each candidate would visit and takes the cheapest index, then compares it with a PAX scan (see below).
-   - **Fixed ranking (`ScanScore`):** Breaks cost ties, and decides alone when any candidate has no estimate. Indexes compare lexicographically by the 7-tuple (higher wins):
+   - **Cost model (`AccessCost`):** [`pick_index`](../crates/fdb-query/src/sql/opt/access_path.rs) estimates the entries each candidate would visit and takes the cheapest index, where an estimate below one match counts as one. Then it compares it with a PAX scan (see below).
+   - **Fixed ranking (`ScanScore`):** Breaks cost ties, also between all indexes that seem to match at most one row, and decides alone when any candidate has no estimate. Indexes compare lexicographically by the 7-tuple (higher wins):
      1. `exact_unique` (`u8`: `1` if `idx.unique && eq_prefix.len() == idx.column_indices.len()`)
      2. `eq_prefix.len()` (`usize`: longer equality prefix preferred)
      3. `has_both` (`u8`: `1` if both lower and upper range bounds exist on the trailing column)
@@ -545,7 +545,7 @@ Costs are in microseconds of a resident read. `matches` comes from `TableStatsPr
 | Index | `matches * (1 + missing * 70)`: one tree descent, visibility check and key recheck per match |
 | PAX scan | `50 + leaves * row_id_share * (1 + projected_bytes / 100 + missing * 13)` |
 
-`missing` is the share of the table's leaves that the buffer pool has no room for. `row_id_share` is 1, 1/3 or 0.1 for zero, one or two `_row_id` bounds. An index that loses stays visible: `EXPLAIN` prints `rejected_index=<name>(rows~.., index_cost=.., scan_cost=..)` on the `PaxMorselSource`, and a chosen index prints the same numbers on its `IndexScan`.
+`missing` is the share of the table's leaves that the buffer pool has no room for. `row_id_share` is 1, 1/3 or 0.1 for zero, one or two `_row_id` bounds. An index that loses stays visible: `EXPLAIN` prints `rejected_index=<name>(rows~.., index_cost=.., scan_cost=..)` on the `PaxMorselSource`, and a chosen index prints the same numbers on its `IndexScan`. The printed numbers are the real estimates, so an index over an empty table shows `rows~0`.
 
 Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned once with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans.
 

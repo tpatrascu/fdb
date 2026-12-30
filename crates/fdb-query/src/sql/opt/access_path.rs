@@ -140,6 +140,8 @@ pub struct IndexCandidate<P> {
 /// The candidate to use, with the cost comparison that says whether it beats a PAX scan. If any
 /// candidate has no estimate, the fixed ranking decides alone and no cost is returned, so the
 /// same catalog always gives the same plan.
+///
+/// Between candidates, an estimate below one match counts as one.
 #[doc(hidden)]
 pub fn pick_index<P>(
     candidates: Vec<IndexCandidate<P>>,
@@ -161,11 +163,15 @@ pub fn pick_index<P>(
             .max_by_key(|(_, score, _)| *score)
             .map(|(path, _, _)| (path, None));
     }
+    // The table can grow while a prepared statement keeps its plan, so an estimate below one match
+    // is no better than one. The ranking then decides, and nothing beats a complete unique key.
+    // All candidates read the same table, so fewer matches also mean lower costs.
     ranked
         .into_iter()
         .min_by(|(_, a, cost_a), (_, b, cost_b)| {
-            let index = |cost: &Option<AccessCost>| cost.map_or(f64::INFINITY, |c| c.index);
-            (index(cost_a).total_cmp(&index(cost_b))).then_with(|| Reverse(a).cmp(&Reverse(b)))
+            let matches =
+                |cost: &Option<AccessCost>| cost.map_or(f64::INFINITY, |c| c.matches.max(1.0));
+            (matches(cost_a).total_cmp(&matches(cost_b))).then_with(|| Reverse(a).cmp(&Reverse(b)))
         })
         .map(|(path, _, cost)| (path, cost))
 }
@@ -1470,5 +1476,60 @@ mod tests {
             per_probe_matches: 500_000.0,
         };
         assert!(extract_seed_index_plans(&g, &unselective).is_empty());
+    }
+
+    fn index(id: u32, unique: bool, columns: usize) -> IndexDef {
+        IndexDef {
+            index_id: IndexId(id),
+            table_id: TableId(1),
+            name: format!("i{id}"),
+            column_indices: (0..columns).collect(),
+            unique,
+            is_primary: false,
+        }
+    }
+
+    /// FI-51: a table can grow while a prepared statement keeps its plan, so an estimate of no
+    /// match must not beat a complete unique key.
+    #[test]
+    fn estimates_below_one_match_leave_the_choice_to_the_ranking() {
+        let stats = TableStats {
+            est_rows: 1.0,
+            est_leaves: 1.0,
+            cached_share: 1.0,
+            avg_row_bytes: 16,
+            indexes: Vec::new(),
+            col_types: vec![DataType::Int64; 2],
+            col_nullable: vec![false; 2],
+            col_stats: Vec::new(),
+        };
+        // Index, known columns of its key, matches.
+        let pick = |candidates: &[(&IndexDef, usize, f64)]| {
+            let candidates = candidates
+                .iter()
+                .map(|&(index, eq, matches)| IndexCandidate {
+                    path: index.index_id.0,
+                    score: scan_score(index, eq, false, false),
+                    matches: Some(matches),
+                });
+            let (path, cost) = pick_index(candidates.collect(), &stats, 16, 0).unwrap();
+            (path, cost.unwrap().matches)
+        };
+        let unique = index(2, true, 2);
+        let (narrow, wide) = (index(1, false, 2), index(3, false, 3));
+        for (candidates, expected) in [
+            ([(&narrow, 1, 0.0), (&unique, 2, 1.0)], (2, 1.0)),
+            ([(&narrow, 1, 0.5), (&unique, 2, 1.0)], (2, 1.0)),
+            // Without a complete unique key, more known columns win.
+            ([(&narrow, 1, 0.0), (&wide, 2, 1.0)], (3, 1.0)),
+            // Above one match, the estimates decide.
+            ([(&narrow, 1, 2.0), (&wide, 2, 3.0)], (1, 2.0)),
+        ] {
+            let [a, b] = candidates;
+            assert_eq!(pick(&[a, b]), expected);
+            assert_eq!(pick(&[b, a]), expected);
+        }
+        // The estimate itself stays as it is.
+        assert_eq!(pick(&[(&narrow, 1, 0.0)]), (1, 0.0));
     }
 }

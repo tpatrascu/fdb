@@ -1576,6 +1576,82 @@ fn access_path_follows_selectivity_skew_and_table_growth() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// FI-51: statements that were prepared while their table was empty find rows by the complete
+/// unique key, and not by an index that had no match at that time.
+#[test]
+fn complete_unique_key_wins_although_the_table_is_still_empty() {
+    for unique in [true, false] {
+        let dir = temp_dir(&format!("empty_unique_{unique}"));
+        let config = DbConfig {
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let kind = if unique { "UNIQUE" } else { "" };
+        s.execute_batch(&format!(
+            "CREATE TABLE tasks (space BIGINT NOT NULL, id BIGINT NOT NULL, title TEXT NOT NULL,
+                votes BIGINT NOT NULL, PRIMARY KEY (space, id));
+            CREATE {kind} INDEX by_title ON tasks (space, title)"
+        ))
+        .unwrap();
+
+        let by_id = "FROM tasks WHERE space = $1 AND id = $2";
+        let select = s.prepare(&format!("SELECT title, votes {by_id}")).unwrap();
+        let update = "UPDATE tasks SET votes = votes + 1 WHERE space = $1 AND id = $2";
+        let update = s.prepare(update).unwrap();
+        let delete = s.prepare(&format!("DELETE {by_id}")).unwrap();
+        for stmt in [&select, &update, &delete] {
+            let plan = stmt.plan.explain();
+            assert!(plan.contains("index=tasks_pkey"), "{plan}");
+        }
+        let by_title = "SELECT id FROM tasks WHERE space = $1 AND title = $2";
+        let by_title = s.prepare(by_title).unwrap();
+        if unique {
+            let plan = by_title.plan.explain();
+            assert!(plan.contains("index=by_title"), "{plan}");
+        }
+
+        s.execute(
+            "INSERT INTO tasks SELECT 1, g, 'task ' || g, 0 FROM generate_series(1, 10000) AS g",
+        )
+        .unwrap();
+        let key = [Value::Int64(1), Value::Int64(5000)];
+        let one = SqlResult::Mutation { rows_affected: 1 };
+        assert_eq!(s.execute_prepared(&update, &key).unwrap(), one);
+        assert_eq!(s.last_exec_stats().rows_scanned, 1);
+        let rows = query_rows(s.execute_prepared(&select, &key).unwrap());
+        let title = || Value::VarChar("task 5000".into());
+        assert_eq!(rows, [vec![title(), Value::Int64(1)]]);
+        assert_eq!(s.last_exec_stats().rows_scanned, 1);
+        let rows = s.execute_prepared(&by_title, &[Value::Int64(1), title()]);
+        assert_eq!(query_rows(rows.unwrap()), [vec![Value::Int64(5000)]]);
+        if unique {
+            assert_eq!(s.last_exec_stats().rows_scanned, 1);
+        }
+        assert_eq!(s.execute_prepared(&delete, &key).unwrap(), one);
+        assert_eq!(s.last_exec_stats().rows_scanned, 1);
+        let rows = s.execute("SELECT id, votes FROM tasks WHERE id BETWEEN 4999 AND 5001");
+        let mut rows = query_rows(rows.unwrap());
+        rows.sort_by_key(|row| format!("{row:?}"));
+        let unchanged = |id| vec![Value::Int64(id), Value::Int64(0)];
+        assert_eq!(rows, [unchanged(4999), unchanged(5001)]);
+
+        // The same for constants that match nothing yet in a full table.
+        for sql in [
+            "SELECT title FROM tasks WHERE space = 9 AND id = 5",
+            "UPDATE tasks SET votes = 1 WHERE space = 9 AND id = 5",
+            "DELETE FROM tasks WHERE space = 9 AND id = 5",
+        ] {
+            let plan = explain_text(&mut s, sql);
+            assert!(plan.contains("index=tasks_pkey"), "{sql}:\n{plan}");
+        }
+        drop(s);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[test]
 fn bound_range_on_a_temporary_index_switches_to_an_index_scan() {
     let dir = temp_dir("temp_range_recheck");

@@ -1192,6 +1192,8 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 
 For a costed parameterized index range, `EXPLAIN` marks the provisional choice with `recheck_at_bind`. After stamp validation, execution estimates the concrete index bounds against current table statistics and chooses between the index and a PAX scan. Both retain the residual filters. If estimates are unavailable, execution keeps the planned choice.
 
+A plan is not chosen again when a table grows. A statement that knows a complete unique key of its table reads a single row whatever the size. For other statements that were prepared while a table was small or empty, prepare them again after it has grown a lot.
+
 ### Diagnosing prepared statement invalidation
 
 `execute_prepared` returns `Error::StatementInvalidated` for a stale table, index, or view binding, `Error::RightsChanged` if the statement was prepared for another user or before a change of the rights that it depends on, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.

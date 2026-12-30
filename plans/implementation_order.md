@@ -1,6 +1,6 @@
 # Order of the implementation: FI-51, planner and statistics
 
-**Status:** written on 2026-12-30 for fdb `ae556d2`. No step is implemented.
+**Status:** written on 2026-12-30 for fdb `ae556d2`. The column "Done" says which steps are implemented.
 
 Three plans belong together, and none can be finished without a part of another one. This document says in which order their steps come. What a step contains is in its plan.
 
@@ -16,7 +16,7 @@ Two plans have parts A and B. So "planner B4" and "statistics B2" below name the
 
 | # | Steps | What it brings | Needs | Done |
 | --- | --- | --- | --- | --- |
-| 1 | [FI-51](frt_improvements_9_plan.md) | Reads by a complete key are fast, also if they were prepared while the table was empty: 0.01 instead of 19.7 ms with 10,000 rows | – | [ ] |
+| 1 | [FI-51](frt_improvements_9_plan.md) | Reads by a complete key are fast, also if they were prepared while the table was empty: 0.01 instead of 19.7 ms with 10,000 rows | – | [x] |
 | 2 | [Statistics A1](statistics_plan.md#a1-ask-once-and-only-for-what-is-needed), [B1](statistics_plan.md#b1-a-plan-that-can-be-replaced), [B2](statistics_plan.md#b2-follow-the-indexes) | **Corrects a wrong result:** `SELECT DISTINCT` after a unique index was dropped. Prepared statements also use new indexes, and reads by key no longer take samples | – | [ ] |
 | 3 | [Planner A1 to A3](planner_plan.md#2-part-a-union-in-recursive-queries) | Large graph traversals: 64 starting nodes in 0.17 instead of 14.6 s in the trial | – | [ ] |
 | 4 | [Planner B1 to B6](planner_plan.md#3-part-b-one-stage-for-reading-and-joining) | Joins: from 6.2 to about 1.7 times the time of the best plan | 1 | [ ] |

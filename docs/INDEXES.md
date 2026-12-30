@@ -588,8 +588,8 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
    - Supported operators: `=`, `<`, `<=`, `>`, `>=` (both `col op expr` and flipped `expr op col`), and non-negated `col BETWEEN low AND high`.
    - For each column, the first encountered equality, lower bound, and upper bound are recorded (`or_insert`); all original conjuncts remain in `pushed_filters` so residual filtering always enforces the complete predicate set.
 3. **Leftmost-prefix matching:** For each index on the table, the optimizer matches a maximal contiguous equality prefix `col_0 = e_0 AND ... AND col_{m-1} = e_{m-1}`, plus optional lower/upper range bounds on the **immediately following** column `col_m` (when `m < index.column_indices.len()`).
-4. **Cost comparison:** The optimizer estimates how many entries each matching index would visit and compares the cheapest index with a PAX scan of the projected columns. An index that matches much of a table that is not resident loses, because it fetches one row at a time. `EXPLAIN` shows both costs. See [SQL_INTERNALS.md](SQL_INTERNALS.md#index-or-pax-scan) for the estimates.
-5. **Deterministic ranking (`ScanScore`):** Cost ties, and tables without statistics, use a 7-tuple compared lexicographically (higher wins):
+4. **Cost comparison:** The optimizer estimates how many entries each matching index would visit and compares the cheapest index with a PAX scan of the projected columns. Between indexes, an estimate below one match counts as one, because the table can grow while a prepared statement keeps its plan. An index that matches much of a table that is not resident loses, because it fetches one row at a time. `EXPLAIN` shows both costs. See [SQL_INTERNALS.md](SQL_INTERNALS.md#index-or-pax-scan) for the estimates.
+5. **Deterministic ranking (`ScanScore`):** Cost ties, and tables without statistics, use a 7-tuple compared lexicographically (higher wins). All indexes that seem to match at most one row are tied, so a complete unique key always wins:
 
 | Priority | Tuple component | Meaning |
 | ---: | :--- | :--- |
