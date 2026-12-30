@@ -29,11 +29,10 @@ use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{ColId, MirExpr, PlanGraph, RelNode, TableColRef};
 use crate::sql::opt::access_path::{
-    IndexCandidate, extract_row_id_point_lookup as mir_extract_row_id_point_lookup, pick_index,
-    scan_score,
+    extract_row_id_point_lookup as mir_extract_row_id_point_lookup, pick_table_index,
 };
 use crate::sql::opt::stats::{self, TableStatsProvider};
-use crate::sql::planner::{PlanStamps, expr_compatible_with_index_col, optimize_query, plan_query};
+use crate::sql::planner::{PlanStamps, optimize_query, plan_query};
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::explain_dbsp_query;
 use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
@@ -1572,40 +1571,39 @@ fn build_mapped_scan_for_dml(
         .map(|&ty| stats::estimate_type_bytes(ty))
         .sum();
     let row_id_bounds = usize::from(bounds.lower.is_some()) + usize::from(bounds.upper.is_some());
-    let picked = (!rel.indexes.is_empty() && prefix > 0)
-        .then(|| db.table_stats(table_id))
-        .flatten()
-        .and_then(|tstats| {
-            let candidates = dml_index_candidates(db, rel, &conjuncts[..prefix]);
-            pick_index(candidates, &tstats, projected_bytes, row_id_bounds)
-        });
-    let (choice, cost) = picked.map_or((None, None), |(path, cost)| (Some(path), cost));
-    let use_index = cost.is_none_or(|cost| cost.prefers_index());
-    let recheck = cost.is_some()
-        && choice.as_ref().is_some_and(|idx| {
-            [&idx.range_lower, &idx.range_upper]
+    let stats = (!rel.indexes.is_empty() && prefix > 0).then(|| db.table_stats(table_id));
+    let picked = stats.flatten().and_then(|stats| {
+        let filters = &conjuncts[..prefix];
+        pick_table_index(&stats, filters, projected_bytes, row_id_bounds, db)
+    });
+    // An index whose range has a parameter compares its costs again when the statement runs.
+    let recheck = picked.as_ref().is_some_and(|index| {
+        let range = [&index.range_lower, &index.range_upper];
+        index.cost.is_some()
+            && range
                 .into_iter()
                 .flatten()
-                .any(|(expr, _)| expr.has_params())
-        });
-    let source = if let Some(choice) = choice.as_ref().filter(|_| use_index || recheck) {
-        stamps.add_index(choice.index_id, table_id);
+                .any(|(value, _)| value.has_params())
+    });
+    let used = (picked.as_ref()).filter(|index| index.is_chosen() || recheck);
+    let source = if let Some(index) = used {
+        stamps.add_index(index.index_id, table_id);
         SourceDesc::IndexScan {
             table_id,
             table_name: rel.name.clone(),
-            index_id: choice.index_id,
-            index_name: choice.index_name.clone(),
-            is_unique: choice.is_unique,
-            key_col_types: choice.key_col_types.clone(),
-            eq_prefix: choice.eq_prefix.clone(),
-            range_lower: choice.range_lower.clone(),
-            range_upper: choice.range_upper.clone(),
+            index_id: index.index_id,
+            index_name: index.index_name.clone(),
+            is_unique: index.is_unique,
+            key_col_types: index.key_col_types.clone(),
+            eq_prefix: index.eq_prefix.clone(),
+            range_lower: index.range_lower.clone(),
+            range_upper: index.range_upper.clone(),
             projection,
             include_row_id: true,
             output_schema: scan_schema,
             filters,
             limit_hint: None,
-            cost,
+            cost: index.cost,
             range_scan: recheck.then(|| Box::new((batch_col_types, bounds))),
         }
     } else {
@@ -1618,7 +1616,7 @@ fn build_mapped_scan_for_dml(
             row_id_bounds: bounds,
             filters,
             limit_hint: None,
-            rejected_index: choice.zip(cost).map(|(path, cost)| (path.index_name, cost)),
+            rejected_index: picked.and_then(|index| Some((index.index_name, index.cost?))),
         }
     };
 
@@ -1668,161 +1666,6 @@ fn build_mapped_scan_for_dml(
     // Trivially valid today (no spools or joins), but the check must not be skippable.
     plan.validate()?;
     Ok(plan)
-}
-
-struct IndexScanChoice {
-    index_id: IndexId,
-    index_name: String,
-    is_unique: bool,
-    key_col_types: Vec<DataType>,
-    eq_prefix: Vec<BoundExpr>,
-    range_lower: Option<(BoundExpr, bool)>,
-    range_upper: Option<(BoundExpr, bool)>,
-}
-
-/// Every index whose leading key columns are constrained by `local_filters`.
-fn dml_index_candidates(
-    db: &SessionCatalog<'_>,
-    rel: &BoundRelation,
-    local_filters: &[BoundExpr],
-) -> Vec<IndexCandidate<IndexScanChoice>> {
-    let n_user = rel.user_col_count;
-    let mut eq_map: std::collections::HashMap<usize, BoundExpr> = std::collections::HashMap::new();
-    let mut lower_map: std::collections::HashMap<usize, (BoundExpr, bool)> =
-        std::collections::HashMap::new();
-    let mut upper_map: std::collections::HashMap<usize, (BoundExpr, bool)> =
-        std::collections::HashMap::new();
-
-    for conj in local_filters {
-        match conj {
-            BoundExpr::Binary { left, op, right } => {
-                let (col_idx, eff_op, val_expr) = match (left.as_ref(), right.as_ref()) {
-                    (BoundExpr::ColumnRef { index, .. }, rhs)
-                        if *index < n_user && has_no_col_refs(rhs) =>
-                    {
-                        (*index, *op, rhs)
-                    }
-                    (lhs, BoundExpr::ColumnRef { index, .. })
-                        if *index < n_user && has_no_col_refs(lhs) =>
-                    {
-                        let flipped = match op {
-                            BinaryOp::Eq => BinaryOp::Eq,
-                            BinaryOp::Lt => BinaryOp::Gt,
-                            BinaryOp::Le => BinaryOp::Ge,
-                            BinaryOp::Gt => BinaryOp::Lt,
-                            BinaryOp::Ge => BinaryOp::Le,
-                            _ => continue,
-                        };
-                        (*index, flipped, lhs)
-                    }
-                    _ => continue,
-                };
-                let col_type = rel.columns[col_idx].data_type;
-                if !expr_compatible_with_index_col(val_expr, col_type) {
-                    continue;
-                }
-                match eff_op {
-                    BinaryOp::Eq => {
-                        eq_map.entry(col_idx).or_insert_with(|| val_expr.clone());
-                    }
-                    BinaryOp::Ge => {
-                        lower_map.entry(col_idx).or_insert((val_expr.clone(), true));
-                    }
-                    BinaryOp::Gt => {
-                        lower_map
-                            .entry(col_idx)
-                            .or_insert((val_expr.clone(), false));
-                    }
-                    BinaryOp::Le => {
-                        upper_map.entry(col_idx).or_insert((val_expr.clone(), true));
-                    }
-                    BinaryOp::Lt => {
-                        upper_map
-                            .entry(col_idx)
-                            .or_insert((val_expr.clone(), false));
-                    }
-                    _ => {}
-                }
-            }
-            BoundExpr::Between {
-                expr,
-                low,
-                high,
-                negated: false,
-            } => {
-                if let BoundExpr::ColumnRef { index, .. } = expr.as_ref()
-                    && *index < n_user
-                    && has_no_col_refs(low)
-                    && has_no_col_refs(high)
-                {
-                    let col_type = rel.columns[*index].data_type;
-                    if expr_compatible_with_index_col(low, col_type) {
-                        lower_map.entry(*index).or_insert(((**low).clone(), true));
-                    }
-                    if expr_compatible_with_index_col(high, col_type) {
-                        upper_map.entry(*index).or_insert(((**high).clone(), true));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut candidates = Vec::new();
-    for idx in &rel.indexes {
-        let mut eq_prefix = Vec::new();
-        let mut key_col_types = Vec::new();
-        for &col_idx in &idx.column_indices {
-            if let Some(expr) = eq_map.get(&col_idx) {
-                eq_prefix.push(expr.clone());
-                key_col_types.push(rel.columns[col_idx].data_type);
-            } else {
-                break;
-            }
-        }
-        let mut range_lower = None;
-        let mut range_upper = None;
-        if eq_prefix.len() < idx.column_indices.len() {
-            let next_col = idx.column_indices[eq_prefix.len()];
-            range_lower = lower_map.get(&next_col).cloned();
-            range_upper = upper_map.get(&next_col).cloned();
-            if range_lower.is_some() || range_upper.is_some() {
-                key_col_types.push(rel.columns[next_col].data_type);
-            }
-        }
-        if eq_prefix.is_empty() && range_lower.is_none() && range_upper.is_none() {
-            continue;
-        }
-        let score = scan_score(
-            idx,
-            eq_prefix.len(),
-            range_lower.is_some(),
-            range_upper.is_some(),
-        );
-        let matches = db.index_matches(
-            idx,
-            &stats::IndexProbe {
-                key_col_types: &key_col_types,
-                eq_prefix: &eq_prefix,
-                range_lower: range_lower.as_ref(),
-                range_upper: range_upper.as_ref(),
-            },
-        );
-        candidates.push(IndexCandidate {
-            path: IndexScanChoice {
-                index_id: idx.index_id,
-                index_name: idx.name.clone(),
-                is_unique: idx.unique,
-                key_col_types,
-                eq_prefix,
-                range_lower,
-                range_upper,
-            },
-            score,
-            matches,
-        });
-    }
-    candidates
 }
 
 fn extract_row_id_point_lookup(

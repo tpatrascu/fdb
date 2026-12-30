@@ -1267,20 +1267,22 @@ pub struct MirRowIdBounds {
     pub upper: Option<(MirExpr, bool)>,
 }
 
+/// An index that a scan can use, and the values of its key. Queries have [`MirExpr`] as values, and
+/// `UPDATE` and `DELETE` have [`BoundExpr`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct IndexAccessPath {
+pub struct IndexAccessPath<E = MirExpr> {
     pub index_id: IndexId,
     pub index_name: String,
     pub is_unique: bool,
     pub key_col_types: Vec<DataType>,
-    pub eq_prefix: Vec<MirExpr>,
-    pub range_lower: Option<(MirExpr, bool)>,
-    pub range_upper: Option<(MirExpr, bool)>,
+    pub eq_prefix: Vec<E>,
+    pub range_lower: Option<(E, bool)>,
+    pub range_upper: Option<(E, bool)>,
     /// Cost comparison with a PAX scan, when the statistics allow one.
     pub cost: Option<AccessCost>,
 }
 
-impl IndexAccessPath {
+impl<E> IndexAccessPath<E> {
     /// Whether the scan should use this index. A costlier index stays on the node only to
     /// explain the choice.
     pub fn is_chosen(&self) -> bool {

@@ -142,3 +142,17 @@ Three tests have another expectation, as the spec says: `sql_index_nested_loop_j
 - **Tests with rare values in a column without an index** come with ST-12.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, all 2,132 tests, and the 37 of `concurrency_tests` in release mode pass. Clippy asked for `then_some` instead of `then` in one place after the tests had run. That was changed, and formatting and clippy checked again, but not all tests.
+
+## B5: commit `Choose the index of UPDATE and DELETE like that of a query`
+
+`pick_table_index` in `access_path.rs` finds and compares the indexes for the filters of an `UPDATE` or `DELETE`, with the code that queries use. The second version of it in `statement_plan.rs` is gone, 160 lines.
+
+| Test | What it shows |
+| --- | --- |
+| `updates_and_deletes_read_a_table_like_a_query` | For 13 filters, `SELECT`, `UPDATE` and `DELETE` use the same index with the same keys, or none |
+
+**The trait for both kinds of expressions is needed.** The first version converted the filters to `MirExpr` instead. That refuses the fields of `OLD` and `NEW`, so `UPDATE` and `DELETE` in triggers failed. Four tests of triggers found this before the commit.
+
+**Deviation:** the filters do not become a plan with a `Scan`. The function that finds the indexes gets them directly, so no plan has to be built and taken apart.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,133 tests pass.

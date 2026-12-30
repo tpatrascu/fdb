@@ -25,6 +25,10 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "dml_index_candidates",
+        "UPDATE and DELETE use access_path::pick_table_index, like queries",
+    ),
+    (
         "TableStats::col_stats",
         "TableStatsProvider::column_stats returns them, without the sizes",
     ),

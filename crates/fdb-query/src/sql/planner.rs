@@ -2728,28 +2728,6 @@ fn lower_row_id_bounds(
     Ok(RowIdBounds { lower, upper })
 }
 
-fn is_numeric_type(dt: DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int32
-            | DataType::Int64
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-    )
-}
-
-#[doc(hidden)]
-pub fn expr_compatible_with_index_col(expr: &BoundExpr, col_type: DataType) -> bool {
-    match expr.inferred_type() {
-        None => true,
-        Some(t) if t == col_type => true,
-        Some(t) if is_numeric_type(t) && is_numeric_type(col_type) => true,
-        Some(DataType::VarChar) if col_type == DataType::Timestamp => true,
-        _ => false,
-    }
-}
-
 pub(crate) fn lower_temporal_mode(
     rp: &RangeJoinPred,
     r_slots: &BTreeMap<ColId, usize>,

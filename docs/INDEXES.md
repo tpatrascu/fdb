@@ -581,7 +581,7 @@ Without coordination between writers and `VACUUM`, a subtle data-loss race can h
 
 ### 8.1 How the optimizer chooses an `IndexScan`
 
-Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`crates/fdb-query/src/sql/opt/access_path.rs`](../crates/fdb-query/src/sql/opt/access_path.rs)) for `SELECT` queries, and via `dml_index_candidates` ([`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)) for `UPDATE` and `DELETE`.
+Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_access_paths` in [`crates/fdb-query/src/sql/opt/access_path.rs`](../crates/fdb-query/src/sql/opt/access_path.rs)) for `SELECT` queries. `UPDATE` and `DELETE` have no such plan, so [`build_mapped_scan_for_dml`](../src/sql/statement_plan.rs) gives their filters to `pick_table_index`, which finds and compares the same indexes.
 
 1. **Exact `_row_id` lookup takes precedence:** If `pushed_filters` contains `_row_id = <const/param>`, `extract_access_paths` suppresses secondary index hints (`index_hint = None`) so target lowering can use the zero-Arrow `PointGet` / `PointUpdate` / `PointDelete` OLTP fast path directly against the clustered B+ tree.
 2. **Predicate extraction:** The extractor inspects top-level CNF conjuncts for comparisons between a bare indexed column and a column-free expression (literal, constant expression, or `$n` parameter) whose inferred type is compatible (`mir_expr_compatible_with_index_col`: same type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`).

@@ -1707,3 +1707,77 @@ fn bound_range_on_a_temporary_index_switches_to_an_index_scan() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn updates_and_deletes_read_a_table_like_a_query() {
+    let dir = temp_dir("dml_index_choice");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL, name VARCHAR);
+             INSERT INTO t SELECT i, i % 5000, i % 2, 'n' || i FROM generate_series(1, 20000) AS g(i);
+             CREATE INDEX t_a_b ON t (a, b);
+             CREATE INDEX t_b ON t (b)",
+        )
+        .unwrap();
+        // How a plan reads the table: the operator, the index and its keys, but no costs.
+        let access = |s: &mut SqlSession, sql: &str| {
+            let plan = explain_text(s, sql);
+            let scan =
+                (plan.lines()).find(|line| line.contains("Scan [") || line.contains("Source ["));
+            let scan = scan.expect(&plan).trim();
+            match (
+                scan.split_once(", projection="),
+                scan.split_once("rejected_index="),
+            ) {
+                (Some(_), Some((_, index))) => format!("not {}", index.split_once('(').unwrap().0),
+                (Some((keys, _)), None) => keys.to_string(),
+                _ => scan.to_string(),
+            }
+        };
+        for (filter, index) in [
+            ("a = 7", "index=t_a_b"),
+            ("7 = a AND b = 1", "index=t_a_b"),
+            ("a = $1", "index=t_a_b"),
+            ("a >= 10 AND 12 > a", "index=t_a_b"),
+            ("a BETWEEN 10 AND 11 AND name <> 'x'", "index=t_a_b"),
+            ("a = 3 AND b >= $1", "index=t_a_b"),
+            ("a = 7 AND id = 7", "index=t_pkey"),
+            ("a = 7 AND b = 1 AND _row_id > 5", "index=t_a_b"),
+            ("a = 7.0", "index=t_a_b"),
+            // Half of all rows, which is cheaper to scan.
+            ("b = 1", "not t_b"),
+            ("a > 3", "not t_a_b"),
+            // No index can help.
+            ("name = 'n7'", "PaxMorselSource [table=t"),
+            ("a + 1 = 7", "PaxMorselSource [table=t"),
+        ] {
+            let read = access(
+                &mut s,
+                &format!("SELECT id, a, b, name FROM t WHERE {filter}"),
+            );
+            assert!(read.contains(index), "{filter}: {read}");
+            for write in ["UPDATE t SET name = 'y' WHERE", "DELETE FROM t WHERE"] {
+                let found = access(&mut s, &format!("{write} {filter}"));
+                assert_eq!(found, read, "{write} {filter}");
+            }
+        }
+        // The keys that the scan gets are right.
+        let changed = s
+            .execute("UPDATE t SET name = 'y' WHERE a BETWEEN 10 AND 11 AND b = 1")
+            .unwrap();
+        assert!(
+            matches!(changed, SqlResult::Mutation { rows_affected: 4 }),
+            "{changed:?}"
+        );
+        let deleted = s
+            .execute("DELETE FROM t WHERE 7 = a AND id > 5007")
+            .unwrap();
+        assert!(
+            matches!(deleted, SqlResult::Mutation { rows_affected: 2 }),
+            "{deleted:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
