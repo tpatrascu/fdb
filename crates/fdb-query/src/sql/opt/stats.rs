@@ -144,6 +144,10 @@ impl SampleSummary {
         self.rows
     }
 
+    pub fn memory_bytes(&self) -> usize {
+        size_of::<Self>() + self.columns.capacity() * size_of::<ColumnSummary>()
+    }
+
     /// The number of columns that the table had.
     pub fn columns(&self) -> usize {
         self.columns.len()

@@ -1,8 +1,9 @@
-//! Editions and samples of tables, with a clock that the tests set (ST-1 to ST-5, ST-8).
+//! Editions and samples of tables, with a clock that the tests set (ST-1 to ST-5, ST-7, ST-8, ST-14).
 
 use super::*;
 use crate::SqlSession;
 use crate::db::statistics::{Checked, EDITION_DELAY, TablePages, TableStatistics};
+use std::sync::atomic::AtomicBool;
 
 struct Fixture {
     dir: PathBuf,
@@ -12,8 +13,17 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Table `t` with `rows` rows.
+    /// Table `t` with `rows` rows, and no thread that checks it.
     fn new(name: &str, rows: i64) -> Self {
+        let fx = Self::with_thread(name, 0);
+        fx.db.stop_statistics_thread();
+        if rows > 0 {
+            fx.insert(rows);
+        }
+        fx
+    }
+
+    fn with_thread(name: &str, rows: i64) -> Self {
         let dir =
             std::env::temp_dir().join(format!("fdb_statistics_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -30,7 +40,9 @@ impl Fixture {
         };
         fx.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT NOT NULL)");
         fx.table = fx.db.table_id("t").unwrap();
-        fx.insert(rows);
+        if rows > 0 {
+            fx.insert(rows);
+        }
         fx
     }
 
@@ -60,8 +72,24 @@ impl Fixture {
         self.db.table_pages(self.table)
     }
 
+    /// Do what the thread would do now, and ask for the edition.
     fn edition(&self) -> u64 {
+        if self.statistics().is_due() {
+            self.check();
+        }
         self.statistics().edition(&self.pages(), self.now)
+    }
+
+    /// Wait until the thread has nothing to do.
+    fn settle(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.db.statistics.is_idle() {
+            assert!(
+                Instant::now() < deadline,
+                "the thread does not come to rest"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     fn check(&self) -> Checked {
@@ -265,6 +293,7 @@ fn a_damaged_page_leads_to_a_plan_without_a_sample() {
     drop(file);
 
     let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    db.stop_statistics_thread();
     let fx = Fixture {
         table: db.table_id("t").unwrap(),
         dir,
@@ -289,5 +318,183 @@ fn a_damaged_page_leads_to_a_plan_without_a_sample() {
     assert_eq!(statistics.current_edition(), 1);
     session.prepare(join).unwrap();
     drop(session);
+    fx.close();
+}
+
+#[test]
+fn a_growing_joined_table_is_sampled_a_few_times() {
+    let fx = Fixture::with_thread("growing", 0);
+    fx.sql("CREATE TABLE other (id BIGINT PRIMARY KEY, n BIGINT); INSERT INTO other VALUES (1, 1)");
+    let session = SqlSession::new(Arc::clone(&fx.db));
+    let join = "SELECT COUNT(*) FROM other o JOIN t ON t.n = o.id WHERE t.id < 10";
+    for block in 0..60 {
+        let mut txn = fx.db.begin_txn();
+        for row in 0..1000 {
+            let id = block * 1000 + row;
+            (txn.insert(fx.table, vec![Value::Int64(id), Value::Int64(id % 10)])).unwrap();
+            if row % 10 == 0 {
+                session.prepare(join).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+    fx.settle();
+    let stats = fx.db.stats().statistics;
+    // Each statement that finds an empty table looks at it again, which costs nothing. `other` has
+    // one sample.
+    assert!(stats.samples_by_statements <= 5, "{stats:?}");
+    assert!((5..=12).contains(&stats.samples_by_thread), "{stats:?}");
+    assert_eq!(stats.samples_by_thread, stats.editions, "{stats:?}");
+    assert_eq!((stats.failures, &stats.last_error), (0, &None));
+    assert!((1..4096).contains(&stats.sampled_bytes), "{stats:?}");
+    // The kept sample keeps up with the table.
+    let sample = fx.statistics().kept_sample().unwrap();
+    assert_eq!(sample.column_stats(60_000.0)[1].ndv, Some(10.0));
+    drop(session);
+    fx.close();
+}
+
+#[test]
+fn a_new_edition_comes_without_a_statement_and_then_the_thread_sleeps() {
+    let fx = Fixture::with_thread("alone", 2000);
+    fx.settle();
+    let statistics = fx.statistics();
+    let first = statistics.edition(&fx.pages(), Instant::now());
+    // All rows change right after an edition, and then nothing is written any more.
+    fx.sql("UPDATE t SET n = 5; UPDATE t SET n = 6");
+    fx.settle();
+    let edition = statistics.current_edition();
+    let (_, has_timer) = fx.db.statistics.activity();
+    assert!(has_timer || edition > first, "{first} -> {edition}");
+    fx.db.statistics.advance_clock(EDITION_DELAY);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while fx.db.statistics.activity().1 {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    fx.settle();
+    assert!(statistics.current_edition() > first);
+    fx.close();
+}
+
+#[test]
+fn the_thread_sleeps_while_nothing_is_written() {
+    let fx = Fixture::with_thread("asleep", 3000);
+    let mut session = SqlSession::new(Arc::clone(&fx.db));
+    session
+        .execute("SELECT COUNT(*) FROM t a JOIN t b ON a.n = b.id")
+        .unwrap();
+    fx.settle();
+    fx.db.statistics.advance_clock(EDITION_DELAY * 2);
+    fx.settle();
+    let (before, has_timer) = fx.db.statistics.activity();
+    assert!(!has_timer);
+    for id in 0..1000 {
+        session
+            .execute(&format!("SELECT n FROM t WHERE id = {id}"))
+            .unwrap();
+    }
+    session
+        .execute("SELECT COUNT(*) FROM t a JOIN t b ON a.n = b.id")
+        .unwrap();
+    assert_eq!(fx.db.statistics.activity(), (before, false));
+    drop(session);
+    fx.close();
+}
+
+#[test]
+fn a_refresh_counts_at_once() {
+    let fx = Fixture::with_thread("refresh", 3000);
+    fx.settle();
+    let statistics = fx.statistics();
+    let edition = statistics.edition(&fx.pages(), Instant::now());
+    let sample = statistics.sample(&fx.pages()).unwrap();
+    fx.sql("UPDATE t SET n = id");
+    fx.db.refresh_statistics(fx.table).unwrap();
+    assert!(statistics.current_edition() > edition);
+    let fresh = statistics.kept_sample().unwrap();
+    let distinct = |s: &crate::sql::opt::stats::SampleSummary| s.column_stats(3000.0)[1].ndv;
+    assert_eq!(distinct(&sample), Some(10.0));
+    assert!(distinct(&fresh).unwrap() > 1000.0);
+    assert!(matches!(
+        fx.db.refresh_statistics(TableId(999_999)),
+        Err(Error::TableIdNotFound(_))
+    ));
+    fx.close();
+}
+
+#[test]
+fn dropping_the_database_ends_the_thread() {
+    // Idle.
+    Fixture::with_thread("end_idle", 0).close();
+    // With a delayed edition.
+    let fx = Fixture::with_thread("end_delayed", 2000);
+    fx.settle();
+    fx.edition();
+    fx.sql("UPDATE t SET n = 5; UPDATE t SET n = 6");
+    fx.close();
+    // At work.
+    for round in 0..10 {
+        let fx = Fixture::with_thread(&format!("end_busy_{round}"), 1000);
+        fx.edition();
+        fx.sampled_rows();
+        fx.insert(3000);
+        let thread = Arc::downgrade(&fx.db.statistics);
+        let start = Instant::now();
+        fx.close();
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert!(thread.upgrade().is_none(), "the thread still runs");
+    }
+}
+
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+#[test]
+fn tables_can_go_away_while_they_are_sampled() {
+    let fx = Fixture::with_thread("gone", 2000);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Checks and samples as often as possible.
+        scope.spawn(|| {
+            while !stop.load(AtomicOrdering::Relaxed) {
+                for name in ["t", "gone"] {
+                    let Ok(id) = fx.db.table_id(name) else {
+                        continue;
+                    };
+                    let Ok(table) = fx.db.get_table_handle(id) else {
+                        continue;
+                    };
+                    table.statistics.sample(&fx.db.table_pages(id));
+                    match fx.db.refresh_statistics(id) {
+                        Ok(()) | Err(Error::TableIdNotFound(_)) => {}
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            }
+        });
+        let _stop = StopOnDrop(&stop);
+        for _ in 0..40 {
+            fx.sql(
+                "CREATE TABLE gone (id BIGINT PRIMARY KEY, n BIGINT);
+                 INSERT INTO gone SELECT i, i FROM generate_series(1, 2000) AS g(i);
+                 TRUNCATE t; VACUUM t;
+                 INSERT INTO t SELECT i, i FROM generate_series(1, 2000) AS g(i);
+                 DELETE FROM t WHERE id > 1000; VACUUM t;
+                 DROP TABLE gone",
+            );
+        }
+    });
+    fx.settle();
+    let stats = fx.db.stats().statistics;
+    assert_eq!((stats.failures, stats.last_error), (0, None));
+    // The sample is one of the table as it is now.
+    fx.db.refresh_statistics(fx.table).unwrap();
+    assert_eq!(fx.sampled_rows(), 1000);
     fx.close();
 }

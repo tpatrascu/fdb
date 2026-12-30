@@ -53,7 +53,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 
 | Entry point | Return type | Scope |
 | --- | --- | --- |
-| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, `CdcStats`, `ViewRecoveryStats` (what this open did for the views), `ViewCheckpointStats`, `ViewTtlStats` (views deleted because nobody used them), and `InMemoryViewStats`. |
+| `Database::stats()` | [`DatabaseStats`](../src/db/mod.rs) | Database high-water marks, `BufferPoolStats`, MVCC visibility fast/slow counts, `HintSweeperStats`, `WalStats`, `CdcStats`, `ViewRecoveryStats` (what this open did for the views), `ViewCheckpointStats`, `ViewTtlStats` (views deleted because nobody used them), `StatisticsStats` (what the planner is told about tables), and `InMemoryViewStats`. |
 | `Database::view_memory_stats(name)` | [`ViewMemoryStats`](../src/dbsp/view.rs) | Limit, current and peak memory of one in-memory view, and the commit at which it was evicted. |
 | `Database::wal_stats()` | [`WalStats`](../src/wal/manager.rs) | WAL append volume, write flushes, group-commit sync epochs, piggybacking, and sync errors. |
 | `Database::cdc_stats()` | [`CdcStats`](../src/cdc/mod.rs) | Retained `.clog` segments/bytes, watermark floors, GC deletions/unlink failures, and degradation flags. |
@@ -74,6 +74,7 @@ Embedded Rust applications inspect the full telemetry surface through [`Database
 | **Buffer pool CoW** (`BufferPoolStats`) | `inplace_mutations`, `cow_clones`, `arrow_snapshots` | `inplace_mutations` are zero-copy writes on uniquely held frames; `cow_clones` occur when a writer mutates a frame currently pinned by an active Arrow scan snapshot. Compare the ratio `cow_clones / (inplace_mutations + cow_clones)` during HTAP overlap. |
 | **MVCC visibility** (`DatabaseStats`) | `visibility_fast_path_hits`, `visibility_slow_path_scans` | Fast-path hits take the $O(N/64)$ bitmap shortcut when all occupied slots have `xmin_committed_hint` set, `active_delete_cnt == 0`, and `max_commit_ts <= snapshot.read_ts`. Persistently high slow-path scans mean pages either have unhinted writes or unvacuumed `active_delete_cnt > 0`. |
 | **Hint sweeper** (`HintSweeperStats`) | `pages_hinted`, `slots_hinted`, `bg_pages_hinted`, `quiet_read_pages_hinted`, `vacuum_pages_hinted`, `skipped_busy_pages` | Rising `skipped_busy_pages` means pages are under active write contention or shared with Arrow snapshots (the sweeper skips them rather than forcing a CoW clone). |
+| **Statistics for the planner** (`StatisticsStats`) | `samples_by_statements`, `samples_by_thread`, `editions`, `failures`, `last_error` | Statements only take the first sample of a table, the thread `fdb-statistics` takes the others. If `samples_by_statements` keeps rising, tables are joined or grouped so rarely that their samples are removed in between. With each new edition of a table, the planner may choose another plan. A failed check costs nothing but older estimates |
 | **WAL & group commit** (`WalStats`) | `records_appended`, `bytes_written`, `sync_epochs`, `synced_commits`, `max_commits_per_sync`, `piggybacked_waiters`, `fast_path_syncs`, `sync_epoch_errors` | `synced_commits / sync_epochs` measures group-commit batching efficiency. Any increment in `sync_epoch_errors` indicates disk/filesystem durability failures during `write_all` or `fdatasync`. |
 | **CDC log** (`CdcStats`) | `segments`, `bytes_retained`, `min_available_commit_ts`, `min_pinned_commit_ts`, `segments_gc_unlink_failures`, `degraded`, `degraded_retryable` | `min_pinned_commit_ts == None` means nothing pins history (sealed segments are GC-eligible immediately after flush). `segments_gc_unlink_failures > 0` means files were dropped from the manifest but could not be unlinked on disk. `degraded_retryable == true` keeps `wal.log` un-truncated across checkpoints until reopen heals the stream. |
 | **View replication** (`ViewCdcStats`) | `applied_commit_ts - durable_commit_ts`, `durable_commit_ts - min_acked_commit_ts`, `retained_bytes`, `last_error`, `queue_overflows`, `expired_slots` | The first difference is the lag of the writer, the second that of the slowest consumer. `last_error` records the last failed writer step until a step succeeds. Checkpoints can fail while output is stalled. Rising `queue_overflows` can indicate slow writes, large deltas or contention for the shared queue budget. |
@@ -327,7 +328,7 @@ flowchart LR
    `false`.
 3. Close the database completely: exit `fdb-sql`, or drop every `Arc<Database>` (including all
    `SqlSession`s and `OwnedTransaction`s). Dropping the last `Database` stops the `HintSweeper`
-   thread, signals `CdcLog::close()`, and releases the advisory lock on `fdb.lock`.
+   and statistics threads, signals `CdcLog::close()`, and releases the advisory lock on `fdb.lock`.
 4. Copy `data.pax`, `wal.log`, and `cdc/` (if present) into the backup destination. Exclude
    `tmp_spill/` (ephemeral) and `fdb.lock` (optional; copying a 0-byte `fdb.lock` is harmless once
    the source process is closed).

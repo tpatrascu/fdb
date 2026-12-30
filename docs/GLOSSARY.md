@@ -104,6 +104,11 @@ Composable topological incremental query DAG compiled from any incrementalizable
 
 ## E
 
+### Edition (of statistics)
+A number for the statistics of a table. It goes up when the table has become so different that another plan may be better, for example when it has twice as many rows.
+- **Code:** [src/db/statistics.rs](../src/db/statistics.rs) (`TableStatistics`, `StatisticsThread`)
+- **Docs:** [SQL_INTERNALS.md](SQL_INTERNALS.md#column-statistics-eng-6), [OPERATIONS.md](OPERATIONS.md)
+
 ### `ExecBatch`
 Universal columnar data unit flowing through vectorized push pipelines, spill run files, and CDC delta entries. It wraps an Apache Arrow 60 `RecordBatch` plus `weights: Option<Int64Array>`: `None` represents implicit weight `+1` per row (zero-overhead OLAP path), while `Some(w)` carries non-null signed `i64` DBSP Z-set multiplicities with `w.len() == batch.num_rows()`. Zero-column batches (`ExecBatch::new_zero_column`) preserve row counts for queries such as `SELECT COUNT(*)`.
 - **Code:** [crates/fdb-query/src/exec/batch.rs](../crates/fdb-query/src/exec/batch.rs) (`ExecBatch`, `ExecBatchCoalescer`)

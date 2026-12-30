@@ -1,7 +1,7 @@
 //! Top-level `Database` and `Transaction` orchestration uniting the Arrow CoW BufferPool,
 //! clustered PAX B+ trees, MVCC, WAL + Checkpointing, and DBSP Materialized Views.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
@@ -246,6 +246,8 @@ pub struct DatabaseStats {
     pub view_recovery: ViewRecoveryStats,
     pub view_checkpoints: ViewCheckpointStats,
     pub view_ttl: ViewTtlStats,
+    /// What the planner is told about tables.
+    pub statistics: StatisticsStats,
     pub in_memory_views: InMemoryViewStats,
     pub udf: UdfStats,
     /// How large the files are, and the limit.
@@ -492,6 +494,7 @@ pub struct Database {
     view_checkpoints: Arc<ViewCheckpointer>,
     view_dropper: Arc<ViewDropper>,
     view_ttl: Arc<ViewTtlSweeper>,
+    statistics: Arc<StatisticsThread>,
     view_memory: Arc<ViewMemoryBudget>,
     /// Stops views that take too long in a commit.
     view_steps: StepWatcher,
@@ -596,6 +599,7 @@ impl Drop for Database {
     fn drop(&mut self) {
         // First, because an expiry in progress needs everything below.
         self.view_ttl.stop();
+        self.statistics.stop();
         self.cdc.close();
         for v in self.views.views_in_order() {
             if let Some(e) = v.epoch() {
@@ -1088,6 +1092,11 @@ impl Database {
             published_frontier_cv: Arc::clone(&published_frontier_cv),
         });
         let view_ttl = Arc::new(ViewTtlSweeper::new(Arc::clone(&view_dropper)));
+        let statistics = Arc::new(StatisticsThread::new(
+            Arc::clone(&bp),
+            Arc::clone(&checkpoint_gate),
+            Arc::clone(&catalog),
+        ));
         static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
         let db = Self {
             hint_sweeper,
@@ -1122,6 +1131,7 @@ impl Database {
             view_checkpoints,
             view_dropper,
             view_ttl,
+            statistics,
             view_memory,
             view_steps: StepWatcher::default(),
             next_in_memory_view_id: AtomicU32::new(crate::types::TEMP_ID_BIT),
@@ -1212,6 +1222,8 @@ impl Database {
         }
         db.usage.set_transactions(db.txn_mgr.listed_txns() as u64);
         db.usage.enforce()?;
+        // Last, so that nothing before it has to stop the thread.
+        db.statistics.start()?;
         Ok(db)
     }
 
@@ -1474,6 +1486,7 @@ impl Database {
             view_recovery: *self.view_recovery.lock().unwrap(),
             view_checkpoints: self.view_checkpoints.stats(),
             view_ttl: self.view_ttl.stats(),
+            statistics: self.statistics.stats(),
             in_memory_views: self.in_memory_view_stats(),
             udf: self.udf.stats(),
             size: self.usage.size(),
@@ -1691,6 +1704,8 @@ mod index_entries;
 pub(crate) use checkpoint::VacuumPosition;
 pub use checkpoint::{CheckpointOutcome, VacuumStep};
 mod statistics;
+pub use statistics::StatisticsStats;
+use statistics::StatisticsThread;
 pub(crate) use statistics::{TablePages, TableStatistics};
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;

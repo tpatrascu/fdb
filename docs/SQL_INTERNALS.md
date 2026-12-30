@@ -445,7 +445,7 @@ While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanA
 
 `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
 
-**Editions.** [`TableStatistics`](../src/db/statistics.rs) decides when a sample is out of date. It counts each row that is inserted, updated or deleted, also before its commit. After changes to a quarter of the rows, and at least 64, the next statement that asks checks the table. It compares it with the last *edition*:
+**Editions.** [`TableStatistics`](../src/db/statistics.rs) decides when a sample is out of date. It counts each row that is inserted, updated or deleted, also before its commit. Changes to a quarter of the rows, and at least 64, wake the thread `fdb-statistics`, which compares the table with the last *edition*:
 
 | Compared with the last edition | New edition |
 | --- | --- |
@@ -453,7 +453,7 @@ While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanA
 | At most half as many rows, or as many changes as there were rows | At most every 10 seconds |
 | Anything else | No |
 
-Fewer than 64 rows count as 64. If a new edition comes too early, the next statement after the 10 seconds makes it. With a new edition, a sample that somebody has used since the last one is replaced, and any other is removed. `TRUNCATE` and `ALTER TABLE` remove it too, and `TRUNCATE` and `VACUUM` lead to a check. An error never makes the statement fail: it is planned without a sample. The session that owns a temporary table keeps its statistics in the same way.
+Fewer than 64 rows count as 64. If a new edition would come too early, the thread checks the table again when the 10 seconds end. Otherwise it sleeps without a timer, and reading never wakes it. With a new edition, a sample that somebody has used since the last one is replaced, and any other is removed. `TRUNCATE` and `ALTER TABLE` remove it too, and `TRUNCATE` and `VACUUM` lead to a check. Statements only take the first sample of a table themselves. An error never makes them fail: they are planned without a sample. The thread never reads temporary tables. The session that owns them checks and samples them when it plans a statement.
 
 `compute_meta` propagates a `ColumnEstimate { ndv, max_freq, origin, recursive }` per `ColId` in `PlanMeta::col_stats`:
 

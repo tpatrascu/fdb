@@ -14,6 +14,10 @@
 //! [`TableHandle::unique_lock`] -> `TableHandle::smo_lock` -> `IndexHandle::smo_lock` ->
 //! page latches.
 //!
+//! The statistics thread takes `checkpoint_gate` and `smo_lock` for one page at a time. A writer wakes
+//! it while it holds any of these locks. So nobody takes one of them while holding the lock of the
+//! thread's queue.
+//!
 //! DDL uses a second chain, `Database::checkpoint_gate` -> `commit_ddl_gate` ->
 //! `catalog_persist_lock` -> `Database::catalog` -> [`TableHandle::schema`], and the two chains
 //! overlap: a writer holding `index_maintenance_lock` descends into `catalog_persist_lock` when

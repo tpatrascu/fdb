@@ -3796,11 +3796,11 @@ fn eng6_column_ndv_and_heavy_hitter_statistics_drive_estimates() {
         );
         assert!(est_of(&plan, "Join [kind=Inner") <= 100.0, "{plan}");
 
-        // Statistics follow the data: after the table grows past the cache key, NDV is
-        // re-sampled.
+        // Statistics follow the data. Do not wait until the thread has noticed.
         let more: Vec<String> = (0..400).map(|i| format!("({}, 0)", 1000 + i)).collect();
         s.execute(&format!("INSERT INTO e VALUES {}", more.join(",")))
             .unwrap();
+        db.refresh_statistics(db.table_id("e").unwrap()).unwrap();
         let plan = explain_logical(&mut s, "SELECT src, COUNT(*) FROM e GROUP BY src");
         assert_eq!(est_of(&plan, "Aggregate"), 451.0, "{plan}");
     }

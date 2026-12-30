@@ -51,8 +51,8 @@ pub use cdc::{
 pub use db::CdcViewSnapshot;
 pub use db::{
     CheckpointOutcome, Database, DatabaseStats, DbConfig, InMemoryViewStats, OwnedTransaction,
-    Transaction, VacuumStep, ViewCheckpointStats, ViewEventTime, ViewRecoveryStats, ViewSeedStats,
-    ViewTtl, ViewTtlStats,
+    StatisticsStats, Transaction, VacuumStep, ViewCheckpointStats, ViewEventTime,
+    ViewRecoveryStats, ViewSeedStats, ViewTtl, ViewTtlStats,
 };
 pub use dbsp::AbelianGroup;
 pub use dbsp::circuit::{DbspCircuit, ViewSpineStats};

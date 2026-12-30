@@ -1,8 +1,11 @@
 //! What the planner is told about a table, apart from what the table itself knows.
 //!
-//! Each write counts in [`TableStatistics`]. After enough of them, a check compares the table with
-//! the last *edition* of its statistics. If another plan may have become better, it replaces the
-//! sample and gives the edition a new number (ST-5).
+//! Each write counts in [`TableStatistics`]. After enough of them, it wakes [`StatisticsThread`]. That
+//! compares the table with the last *edition* of its statistics. If another plan may have become
+//! better, it replaces the sample and gives the edition a new number (ST-5).
+//!
+//! Temporary tables are checked by the session that owns them, because nobody else may read their
+//! pages.
 
 use super::*;
 use crate::btree::sample_leaf;
@@ -28,6 +31,8 @@ pub(crate) struct TableStatistics {
     changes: AtomicU64,
     /// The table has to be checked when `changes` gets here.
     check_at: AtomicU64,
+    /// The thread will check the table, so writes need not wake it.
+    queued: AtomicBool,
     /// The last check found another table, but too early for a new edition.
     early: AtomicBool,
     /// Goes up when the table has become so different that another plan may be better. `0` until
@@ -88,6 +93,7 @@ impl TableStatistics {
             } else {
                 FEW_ROWS
             }),
+            queued: AtomicBool::new(false),
             early: AtomicBool::new(false),
             edition: AtomicU64::new(0),
             basis: Mutex::new(Basis {
@@ -136,17 +142,24 @@ impl TableStatistics {
         *lock(&self.sample) = None;
     }
 
-    /// The number of the statistics of a table that is checked by the statements that read it. The
-    /// first one records what the table looks like, so that the first check can compare.
+    /// The number of the statistics. The first statement that asks records what the table looks like,
+    /// so that the first check can compare. Statements check their temporary tables here.
     pub(crate) fn edition(&self, pages: &TablePages<'_>, now: Instant) -> u64 {
         let known = self.edition.load(AtomicOrdering::Acquire);
         if known == 0 {
             self.first_edition(pages, now);
-        } else if self.is_due() {
+        } else if matches!(pages.place, Place::Session(_)) && self.is_due() {
             // Estimates never make a statement fail. A check that failed is not repeated at once.
             let _ = self.check(pages, now, false);
         }
         self.edition.load(AtomicOrdering::Acquire)
+    }
+
+    /// Whether the thread has to be woken. Only the first who asks has to do that.
+    fn wakes_thread(&self) -> bool {
+        self.changes.load(AtomicOrdering::Relaxed) >= self.check_at.load(AtomicOrdering::Relaxed)
+            && !self.queued.load(AtomicOrdering::Relaxed)
+            && !self.queued.swap(true, AtomicOrdering::AcqRel)
     }
 
     /// Whether a check would do something.
@@ -187,7 +200,9 @@ impl TableStatistics {
         force: bool,
     ) -> Result<Checked> {
         let mut basis = lock(&self.basis);
-        let changes = self.changes.load(AtomicOrdering::Relaxed);
+        // First this and then the changes: a write after that wakes the thread again.
+        self.queued.store(false, AtomicOrdering::SeqCst);
+        let changes = self.changes.load(AtomicOrdering::SeqCst);
         if !force
             && let Some(again) = basis.again
             && now < again.at
@@ -319,6 +334,9 @@ enum Place<'a> {
         bp: &'a BufferPool,
         gate: &'a RwLock<()>,
         catalog: &'a RwLock<CatalogState>,
+        counters: &'a Counters,
+        /// Set for the thread: whether it has to stop.
+        stop: Option<&'a AtomicBool>,
     },
     /// Nobody else reads or writes the temporary tables of a session.
     Session(&'a SessionTempStore),
@@ -363,6 +381,11 @@ impl<'a> TablePages<'a> {
         read: impl FnOnce(&BufferPool) -> Result<T>,
     ) -> Result<T> {
         let (bp, _gate) = match self.place {
+            Place::Database {
+                stop: Some(stop), ..
+            } if stop.load(AtomicOrdering::Relaxed) => {
+                return Err(Error::Cancelled);
+            }
             Place::Database { bp, gate, .. } => (bp, Some(gate.read().unwrap())),
             Place::Session(store) => (&store.bp, None),
         };
@@ -382,6 +405,21 @@ impl<'a> TablePages<'a> {
     /// Count the values on a few leaves spread over the table. The first column of an index gets its
     /// distinct values from there.
     fn sample(&self) -> Result<Sampled> {
+        let start = Instant::now();
+        let sampled = self.take_sample()?;
+        if let Place::Database { counters, stop, .. } = self.place {
+            let samples = match stop {
+                Some(_) => &counters.samples_by_thread,
+                None => &counters.samples_by_statements,
+            };
+            samples.fetch_add(1, AtomicOrdering::Relaxed);
+            let nanos = start.elapsed().as_nanos() as u64;
+            (counters.sampling_nanos).fetch_add(nanos, AtomicOrdering::Relaxed);
+        }
+        Ok(sampled)
+    }
+
+    fn take_sample(&self) -> Result<Sampled> {
         let table = self.table()?;
         let types: Vec<_> = {
             let schema = table.schema.read().unwrap();
@@ -445,16 +483,276 @@ impl CatalogState {
     }
 }
 
-impl Database {
-    pub(crate) fn table_pages(&self, id: TableId) -> TablePages<'_> {
+/// Work of the statistics service since the database was opened. Temporary tables do not count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatisticsStats {
+    /// Samples that a statement had to take, because its table had none.
+    pub samples_by_statements: u64,
+    pub samples_by_thread: u64,
+    pub sampling_time: Duration,
+    /// How often a table was compared with its last edition.
+    pub checks: u64,
+    /// How often a table had become so different that prepared statements plan again.
+    pub editions: u64,
+    /// Memory of the samples that are kept now.
+    pub sampled_bytes: usize,
+    /// Checks that failed. The table keeps its sample and edition.
+    pub failures: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct Counters {
+    samples_by_statements: AtomicU64,
+    samples_by_thread: AtomicU64,
+    sampling_nanos: AtomicU64,
+    checks: AtomicU64,
+    editions: AtomicU64,
+    failures: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
+struct Control {
+    stop: bool,
+    queue: VecDeque<TableId>,
+    /// Tables whose new edition came too early, and when to check them again.
+    later: BTreeMap<TableId, Instant>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// How often the thread had something to do.
+    #[cfg(test)]
+    wakeups: u64,
+    #[cfg(test)]
+    busy: bool,
+    /// Added to the clock.
+    #[cfg(test)]
+    ahead: Duration,
+}
+
+impl Control {
+    fn now(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + self.ahead;
+        now
+    }
+}
+
+/// Checks tables after writes. It sleeps without a timer, unless a new edition has to wait.
+///
+/// Shared by the database and its thread. Holds no reference to the `Database`.
+pub(super) struct StatisticsThread {
+    bp: Arc<BufferPool>,
+    gate: Arc<RwLock<()>>,
+    catalog: Arc<RwLock<CatalogState>>,
+    counters: Counters,
+    /// Writers lock this while they hold locks of a table. So never take another lock with it.
+    control: Mutex<Control>,
+    wake: Condvar,
+    stopping: AtomicBool,
+}
+
+impl StatisticsThread {
+    pub(super) fn new(
+        bp: Arc<BufferPool>,
+        gate: Arc<RwLock<()>>,
+        catalog: Arc<RwLock<CatalogState>>,
+    ) -> Self {
+        Self {
+            bp,
+            gate,
+            catalog,
+            counters: Counters::default(),
+            control: Mutex::default(),
+            wake: Condvar::new(),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn start(self: &Arc<Self>) -> Result<()> {
+        let this = Arc::clone(self);
+        let thread = std::thread::Builder::new()
+            .name("fdb-statistics".into())
+            .spawn(move || this.run())?;
+        lock(&self.control).thread = Some(thread);
+        Ok(())
+    }
+
+    /// Waits for one page at most.
+    pub(super) fn stop(&self) {
+        self.stopping.store(true, AtomicOrdering::Relaxed);
+        let thread = {
+            let mut control = lock(&self.control);
+            control.stop = true;
+            control.thread.take()
+        };
+        self.wake.notify_all();
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+
+    /// A row of a permanent table is inserted, updated or deleted.
+    #[inline]
+    pub(super) fn row_changes(&self, table: &TableHandle) {
+        table.statistics.row_changes();
+        self.wake_for(table);
+    }
+
+    /// Wake the thread if the table has to be checked.
+    #[inline]
+    pub(super) fn wake_for(&self, table: &TableHandle) {
+        if table.statistics.wakes_thread() {
+            lock(&self.control).queue.push_back(table.table_id);
+            self.wake.notify_all();
+        }
+    }
+
+    fn pages(&self, id: TableId, by_thread: bool) -> TablePages<'_> {
         TablePages {
             id,
             place: Place::Database {
                 bp: &self.bp,
-                gate: &self.checkpoint_gate,
+                gate: &self.gate,
                 catalog: &self.catalog,
+                counters: &self.counters,
+                stop: by_thread.then_some(&self.stopping),
             },
         }
+    }
+
+    fn run(&self) {
+        while let Some((id, now)) = self.next() {
+            // A panic must not end the thread. The locks of a table are only held for reading.
+            let checked = catch_unwind(AssertUnwindSafe(|| self.check(id, now, false, true)));
+            let error = match checked {
+                Ok(Ok(Checked::CheckAgain(at))) => {
+                    lock(&self.control).later.insert(id, at);
+                    continue;
+                }
+                Ok(Ok(Checked::Same | Checked::NewEdition)) => continue,
+                // The table is gone, or the database closes.
+                Ok(Err(Error::TableIdNotFound(_) | Error::Cancelled)) => continue,
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "the check panicked".to_string(),
+            };
+            self.counters.failures.fetch_add(1, AtomicOrdering::Relaxed);
+            *lock(&self.counters.last_error) = Some(format!("table {}: {error}", id.0));
+        }
+    }
+
+    /// Wait for the next table to check. `None` when the thread has to end.
+    fn next(&self) -> Option<(TableId, Instant)> {
+        let mut control = lock(&self.control);
+        #[cfg(test)]
+        {
+            control.busy = false;
+        }
+        loop {
+            if control.stop {
+                return None;
+            }
+            let now = control.now();
+            let first = control.later.iter().min_by_key(|(_, at)| **at);
+            let first = first.map(|(&id, &at)| (id, at));
+            let due = first.filter(|(_, at)| *at <= now).map(|(id, _)| id);
+            if let Some(id) = control.queue.pop_front().or(due) {
+                control.later.remove(&id);
+                #[cfg(test)]
+                {
+                    control.wakeups += 1;
+                    control.busy = true;
+                }
+                return Some((id, now));
+            }
+            control = match first {
+                Some((_, at)) => {
+                    let waited = self.wake.wait_timeout(control, at - now);
+                    waited.unwrap_or_else(|poisoned| poisoned.into_inner()).0
+                }
+                None => (self.wake.wait(control)).unwrap_or_else(|poisoned| poisoned.into_inner()),
+            };
+        }
+    }
+
+    fn check(&self, id: TableId, now: Instant, force: bool, by_thread: bool) -> Result<Checked> {
+        let pages = self.pages(id, by_thread);
+        let statistics = Arc::clone(&pages.table()?.statistics);
+        self.counters.checks.fetch_add(1, AtomicOrdering::Relaxed);
+        let checked = statistics.check(&pages, now, force)?;
+        if checked == Checked::NewEdition {
+            self.counters.editions.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+        Ok(checked)
+    }
+
+    pub(super) fn stats(&self) -> StatisticsStats {
+        let get = |counter: &AtomicU64| counter.load(AtomicOrdering::Relaxed);
+        let tables: Vec<_> = {
+            let catalog = self.catalog.read().unwrap();
+            let tables = catalog.tables_by_id.values();
+            tables.map(|table| Arc::clone(&table.statistics)).collect()
+        };
+        let bytes = tables.iter().map(|table| {
+            let sample = lock(&table.sample);
+            sample.as_ref().map_or(0, |sample| sample.memory_bytes())
+        });
+        StatisticsStats {
+            samples_by_statements: get(&self.counters.samples_by_statements),
+            samples_by_thread: get(&self.counters.samples_by_thread),
+            sampling_time: Duration::from_nanos(get(&self.counters.sampling_nanos)),
+            checks: get(&self.counters.checks),
+            editions: get(&self.counters.editions),
+            sampled_bytes: bytes.sum(),
+            failures: get(&self.counters.failures),
+            last_error: lock(&self.counters.last_error).clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl StatisticsThread {
+    /// Let the thread believe that this much time has passed.
+    pub(super) fn advance_clock(&self, by: Duration) {
+        lock(&self.control).ahead += by;
+        self.wake.notify_all();
+    }
+
+    /// Whether it has done everything, apart from what has to wait.
+    pub(super) fn is_idle(&self) -> bool {
+        let control = lock(&self.control);
+        let now = control.now();
+        control.queue.is_empty() && !control.busy && control.later.values().all(|at| *at > now)
+    }
+
+    /// How often it had something to do, and whether it has a timer.
+    pub(super) fn activity(&self) -> (u64, bool) {
+        let control = lock(&self.control);
+        (control.wakeups, !control.later.is_empty())
+    }
+}
+
+impl Database {
+    pub(crate) fn table_pages(&self, id: TableId) -> TablePages<'_> {
+        self.statistics.pages(id, false)
+    }
+
+    /// Bring the statistics of a table up to date now. Afterwards, prepared statements that depend on
+    /// them plan again.
+    ///
+    /// The database does this by itself after enough changes, but at most every 10 seconds for a table
+    /// that does not grow. Use it if you have just replaced most values of a table, and the next query
+    /// must have the best plan.
+    pub fn refresh_statistics(&self, table_id: TableId) -> Result<()> {
+        self.statistics
+            .check(table_id, Instant::now(), true, false)?;
+        Ok(())
+    }
+
+    /// Statements work without the thread too, but with old estimates.
+    #[doc(hidden)]
+    pub fn stop_statistics_thread(&self) {
+        self.statistics.stop();
     }
 
     /// Whether the table has the indexes that a plan was made with.

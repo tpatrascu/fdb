@@ -198,10 +198,10 @@ struct Control {
 
 **Done when**
 
-- [ ] The tests above pass, and those of the spec for the service that do not need FI-52
-- [ ] Reads by key as SQL text never take more than 1 ms because of a sample, while the table grows to 30,000 rows
-- [ ] Inserts are at most 2 % slower, which is about the noise of such a measurement
-- [ ] `concurrency_tests` pass in release mode
+- [x] The tests above pass, and those of the spec for the service that do not need FI-52
+- [x] Reads by key as SQL text never take more than 1 ms because of a sample, while the table grows to 30,000 rows
+- [x] Inserts are at most 2 % slower, which is about the noise of such a measurement
+- [x] `concurrency_tests` pass in release mode
 
 ## 3. Part B: Prepared statements keep up
 

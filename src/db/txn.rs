@@ -451,7 +451,10 @@ impl TxnState {
             db.txn_mgr
                 .mark_table_written(self.snapshot.own_txn_id, table.table_id);
         }
-        table.statistics.row_changes();
+        match db.temp {
+            Some(_) => table.statistics.row_changes(),
+            None => db.db.statistics.row_changes(table),
+        }
         // One row is quick. Stopping halfway would cost the transaction.
         let result = {
             let _shield = stop::shield();

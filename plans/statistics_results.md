@@ -85,3 +85,42 @@
 
 **Checks:** formatting, `clippy` with and without tests, 2,144 tests, and `concurrency_tests` in release mode (37 tests).
 
+
+## A3: commit `Check and sample tables in a thread (ST-7, ST-14)`
+
+- `StatisticsThread` checks a table after enough writes. Statements only read the number of its edition, and take only the first sample.
+- `DatabaseStats::statistics` shows what the service does, and `Database::refresh_statistics` checks a table at once.
+
+| Test | What it shows |
+| --- | --- |
+| `a_growing_joined_table_is_sampled_a_few_times` | 60,000 rows with a join after every tenth: 5 to 12 samples by the thread, one for each edition |
+| `a_new_edition_comes_without_a_statement_and_then_the_thread_sleeps` | All rows change right after an edition. The next one comes after 10 seconds of a clock that the test sets |
+| `the_thread_sleeps_while_nothing_is_written` | 1,000 reads do not wake it, and it has no timer |
+| `a_refresh_counts_at_once` | |
+| `dropping_the_database_ends_the_thread` | Idle, with a delayed edition, and at work |
+| `tables_can_go_away_while_they_are_sampled` | `DROP`, `TRUNCATE` and `VACUUM` next to a thread that samples all the time. No failure, and the last sample is one of the last rows |
+| `eight_threads_write_read_and_change_tables` | In `concurrency_tests`, with checkpoints |
+
+**Measured** in six turns with the version before A2, medians, in a release build without LTO. A desktop used about four of the 16 processors.
+
+| | Before A2 | With A3 |
+| --- | --- | --- |
+| 200,000 inserts in one transaction | 820 ms | 824 ms |
+| 8 threads with 50,000 inserts each | 3,694 ms | 3,677 ms |
+| Open and close a database | 50.6 ms | 50.3 ms |
+| Prepare a read by key | 156 µs | 167 µs |
+| Prepare a join | 807 µs | 848 µs |
+| Read by key as SQL text, while the table grows to 30,000 rows | 191 µs | 193 µs |
+
+The longest of these reads took 0.6 to 7 ms in both versions, for other reasons: a read by a complete key takes no sample since B1.
+
+**Deviations**
+
+- **Finding a table by its ID and looking for errors are the same for the thread and for `refresh_statistics`.** The method does the check itself and does not wait for the thread, as planned.
+- **Statements took up to 5 samples in the first test, and not one.** A statement that finds an empty table looks at it again, because an empty sample is not kept. That reads one page.
+- **`idle_tests` wait until a thread has its name.** On a busy computer, a test could look before a new thread had run.
+
+**Checks:** formatting, `clippy` with and without tests, 2,151 tests, and in release mode `concurrency_tests` (38) and `recovery_tests` (43).
+
+**A test that fails now and then,** also without these changes: `view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix` sometimes cannot open its database again, because the lock of the directory is still held after more than half a second. It failed in one of 24 runs with B6, one of 24 with A2, and in the first full check of A3, but not in the second one. Alone it passed 40 times. What holds the lock is not known.
+

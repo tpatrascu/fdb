@@ -97,13 +97,13 @@ fn wakeups() -> std::collections::BTreeMap<String, u64> {
 /// every second, would never get there.
 #[cfg(target_os = "linux")]
 fn sleeps(threads: &[&str]) {
-    let mut before = wakeups();
+    // A new thread gets its name when it first runs, which can take a moment.
     for name in threads {
-        assert!(
-            before.keys().any(|thread| thread.starts_with(name)),
-            "no {name} in {before:?}"
-        );
+        eventually(&format!("there is a thread {name}"), || {
+            wakeups().keys().any(|thread| thread.starts_with(name))
+        });
     }
+    let mut before = wakeups();
     let mut quiet = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(30);
     while quiet.elapsed() < Duration::from_millis(1_500) {

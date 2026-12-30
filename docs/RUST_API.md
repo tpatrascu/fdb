@@ -58,7 +58,7 @@ flowchart LR
     LOCK --> CHECK{"data.pax exists\nand non-empty?"}
     CHECK -- "No" --> INIT["Init MetaPage + Catalog\nand fsync data.pax + dir"]
     CHECK -- "Yes" --> RECOVER["Override config.page_size from disk,\nrun ARIES WAL recovery,\nproject WAL tail into cdc/"]
-    INIT --> START["Start HintSweeper thread\nand return Database"]
+    INIT --> START["Start HintSweeper and statistics threads\nand return Database"]
     RECOVER --> START
 ```
 
@@ -144,6 +144,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 | `view_recovery` | `ViewRecoveryStats` | What this open did for the views: `restored`, `replayed_frames`, `replayed_bytes`, `replay_steps`, `reseeded_no_checkpoint`, `reseeded_other_layout`, `reseeded_missing_history`, `reseeded_unprojected_wal`, `reseeded_upstream`, `base_scans`, `base_rows` ([view_recovery.rs](../src/db/view_recovery.rs)). |
 | `view_checkpoints` | `ViewCheckpointStats` | Since open: `attempts`, `published`, `failures`, `bytes_written`, `runs_written`, `runs_reused`, `last_background_error`, `deferred_unlinks` ([view_checkpoint.rs](../src/db/view_checkpoint.rs)). |
 | `view_ttl` | `ViewTtlStats` | Views dropped because nobody used them, since open: `expired`, `failures`, `last_expired`, `last_error` ([view_ttl.rs](../src/db/view_ttl.rs)). |
+| `statistics` | `StatisticsStats` | [What the planner is told about tables](SQL_INTERNALS.md#column-statistics-eng-6), since open: `samples_by_statements`, `samples_by_thread`, `sampling_time`, `checks`, `editions` (how often a table had become so different that another plan may be better), `failures` and `last_error`. `sampled_bytes` is the memory of the samples now ([statistics.rs](../src/db/statistics.rs)). |
 | `in_memory_views` | `InMemoryViewStats` | `views`, `budget_bytes`, `claimed_bytes` (live bytes currently reserved across all in-memory views), for [pools of users](CONFIGURATION.md#memory-for-the-views-of-a-user) `user_budget_bytes`, `user_pools`, `user_pools_used_bytes` and `fullest_user_pool_bytes`, and since open `evictions`, of which `evicted_out_of_memory`, `evicted_failed` and `evicted_too_slow` ([db.rs](../src/db/mod.rs)). |
 | `udf` | `UdfStats` | Cumulative native scalar function counters since open: `calls` (logical worker batch attempts), `rows` (active input rows), `starts` (workers launched including validators), `crashes`, and `wait_time` (pool-queue and crash-throttle wait time) ([udf/mod.rs](../src/udf/mod.rs)). |
 
@@ -151,6 +152,7 @@ Logical CDC settings (`CdcConfig`) are stored internally in `CatalogData` rather
 
 | Method | Signature | Behavior |
 | --- | --- | --- |
+| `refresh_statistics` | `(&self, table_id: TableId) -> Result<()>` | Bring the statistics of a table up to date now. The database does this by itself after enough changes, but at most every 10 seconds for a table that does not grow. Use it after replacing most values of a table, if the next query must have the best plan. |
 | `checkpoint` | `(&self) -> Result<Lsn>` | Calls `checkpoint_with_outcome()` and returns its `lsn`. |
 | `checkpoint_with_outcome` | `(&self) -> Result<CheckpointOutcome>` | Saves all materialized views, and fails if one cannot be saved. Then acquires `checkpoint_gate.write()`, reclaims any deferred drops whose pre-drop read snapshots have ended, flushes and fsyncs `<dir>/cdc/`, persists the catalog, flushes WAL and all dirty buffer pool pages, writes `WalRecord::Checkpoint` + `MetaPage`. Returns `CheckpointOutcome { lsn, wal_truncated }`; **truncates `wal.log` (`wal_truncated == true`) whenever no write transactions are active, no logged split of an unfinished index failed to be installed, and CDC is not retryably degraded** (active read-only snapshots do not block WAL truncation), otherwise appends a non-truncating checkpoint. |
 | `vacuum` | `(&self, table_id: TableId) -> Result<VacuumStats>` | Reclaims MVCC row versions that [no reader sees](TRANSACTIONS.md#which-versions-are-dead), compacts fragmented PAX leaves, stamps hint bits, and prunes dead entries from all secondary indexes on `table_id` in bounded batches of 256. Returns `VacuumStats` (`pages_scanned`, `slots_reclaimed`, `pages_compacted`, `overflow_chains_freed`, `pages_freed`, `index_entries_reclaimed`, `pages_hinted`, `hints_stamped`). Frees empty leaves, and lets commits in between small batches. |
@@ -1645,7 +1647,7 @@ unnecessary recovery work:
 
 | Type | What `Drop` does | Recommended practice |
 | --- | --- | --- |
-| `Database` ([db.rs](../src/db/mod.rs)) | Calls `self.cdc.close()` (waking blocked `CdcReader::next_batch_blocking` calls), then stops and joins the `HintSweeper` background thread (declared as the first field so it exits before storage handles close), then releases `fdb.lock`. **Does NOT run `checkpoint()` or flush dirty buffer pool pages.** | Call `db.checkpoint()?` before shutting down if you want dirty pages flushed to `data.pax` and `wal.log` truncated; otherwise the next `Database::open` recovers committed transactions from `wal.log`. |
+| `Database` ([db.rs](../src/db/mod.rs)) | Calls `self.cdc.close()` (waking blocked `CdcReader::next_batch_blocking` calls), stops and joins the statistics thread, then the `HintSweeper` background thread (declared as the first field so it exits before storage handles close), then releases `fdb.lock`. **Does NOT run `checkpoint()` or flush dirty buffer pool pages.** | Call `db.checkpoint()?` before shutting down if you want dirty pages flushed to `data.pax` and `wal.log` truncated; otherwise the next `Database::open` recovers committed transactions from `wal.log`. |
 | `Transaction<'db>` ([db.rs](../src/db/mod.rs)) | If not already committed or aborted, runs `abort_internal` (writes `WalRecord::TxnAbort` and undoes writes), discarding any rollback error. | Call `commit()` or `abort()` explicitly when you need to observe errors. Prefer `OwnedTransaction::finish_readonly()` over dropping a read-only `Transaction<'db>` to avoid writing a `TxnAbort` WAL frame. |
 | `OwnedTransaction` ([db.rs](../src/db/mod.rs)) | Same as `Transaction<'db>`: if unfinished, runs `abort_internal` (logs `TxnAbort` and undoes writes) and discards any error. | Call `finish_readonly()?` for read-only snapshots, `commit()?` for writes, or `abort()?` to observe rollback errors. |
 | `ReadOnlyGuard` ([executor.rs](../src/sql/executor.rs)) | Releases its `OwnedTransaction` via `finish_readonly()` (discarding any error). | Call `guard.finish()?` on normal exit paths to propagate errors; rely on `Drop` for unwind/early-return cleanup. |

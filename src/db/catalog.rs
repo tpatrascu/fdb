@@ -1365,6 +1365,7 @@ impl Database {
         self.install_logged_catalog_image(catalog_page, lsn)?;
         self.catalog.write().unwrap().incomplete_drop = None;
         handle.statistics.tree_replaced(handle.written_rows());
+        self.statistics.wake_for(&handle);
         Ok(true)
     }
 }

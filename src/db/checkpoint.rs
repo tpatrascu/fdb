@@ -148,6 +148,7 @@ impl Database {
                 && let Ok(table) = self.any_table_handle(table_id)
             {
                 table.statistics.check_soon();
+                self.statistics.wake_for(&table);
             }
             if left == 0 || matches!(position, VacuumPosition::Done) {
                 return Ok(());

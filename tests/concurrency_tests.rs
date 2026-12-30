@@ -5218,6 +5218,97 @@ fn threads_share_a_statement_while_indexes_change() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ST-14: the statistics thread checks and samples tables next to writers, readers, and statements
+/// that replace, change and drop tables. A deadlock would make this test hang.
+#[test]
+fn eight_threads_write_read_and_change_tables() {
+    use fdb::{Error, SqlSession};
+
+    let dir = test_dir("statistics_thread");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, n BIGINT);
+         CREATE TABLE b (id BIGINT PRIMARY KEY, n BIGINT);
+         CREATE INDEX a_n ON a (n);
+         INSERT INTO b SELECT g, g % 50 FROM generate_series(1, 500) AS g",
+    )
+    .unwrap();
+    let stop = AtomicBool::new(false);
+    let done: [AtomicUsize; 3] = Default::default();
+    thread::scope(|scope| {
+        for n in 0..8usize {
+            let (db, stop, done) = (&db, &stop, &done);
+            scope.spawn(move || {
+                let _stop = StopOnDrop(stop);
+                let mut s = SqlSession::new(Arc::clone(db));
+                let mut round = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    let from = n * 10_000_000 + round * 100;
+                    let (kind, sql) = match n {
+                        0..3 => (
+                            0,
+                            format!(
+                                "INSERT INTO a SELECT g, g % 50 FROM generate_series({from}, {}) AS g",
+                                from + 99
+                            ),
+                        ),
+                        3 => (0, format!("UPDATE b SET n = {} WHERE id % 7 = {}", round % 50, round % 7)),
+                        4..7 => (
+                            1,
+                            format!("SELECT COUNT(*) FROM a JOIN b ON a.n = b.n WHERE b.id = {}", round % 500),
+                        ),
+                        _ => (
+                            2,
+                            [
+                                "TRUNCATE a",
+                                "CREATE TABLE c AS SELECT id, n FROM b",
+                                "VACUUM a",
+                                "SELECT COUNT(*) FROM c JOIN b ON b.n = c.n",
+                                "DROP TABLE c",
+                                "VACUUM b",
+                            ][round % 6]
+                                .to_string(),
+                        ),
+                    };
+                    match s.execute(&sql) {
+                        Ok(_) => _ = done[kind].fetch_add(1, Ordering::Relaxed),
+                        // `TRUNCATE` does not wait for writers, and two of them can meet.
+                        Err(
+                            Error::TransactionsActive(_)
+                            | Error::WriteConflict { .. }
+                            | Error::StatementInvalidated(_),
+                        ) => {}
+                        // The statement that creates or drops the table was the one that failed.
+                        Err(_) if n == 7 && sql.contains(" c") => {}
+                        Err(error) => panic!("{sql}: {error:?}"),
+                    }
+                }
+            });
+        }
+        let _stop = StopOnDrop(&stop);
+        for _ in 0..20 {
+            thread::sleep(std::time::Duration::from_millis(250));
+            db.checkpoint().unwrap();
+        }
+    });
+    let stats = db.stats().statistics;
+    assert!(
+        done.iter().all(|done| done.load(Ordering::Relaxed) > 5),
+        "{done:?}"
+    );
+    assert!(stats.checks > 5 && stats.editions > 0, "{stats:?}");
+    assert_eq!((stats.failures, stats.last_error), (0, None));
+    drop((host, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 struct StopOnDrop<'a>(&'a AtomicBool);
 
 impl Drop for StopOnDrop<'_> {
