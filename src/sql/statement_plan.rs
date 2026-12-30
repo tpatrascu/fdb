@@ -1,4 +1,4 @@
-//! Plans of all statements, and what they were made for: [`PreparedStatement`], [`PhysicalPlan`],
+//! Plans of all statements, and what they were made for: [`PlannedStatement`], [`PhysicalPlan`],
 //! reading and writing one row by its key, `INSERT`, `UPDATE` and `DELETE`, and `EXPLAIN`. The
 //! [`planner`](super::planner) plans the queries in them.
 
@@ -37,42 +37,44 @@ use crate::sql::types::ColumnMeta;
 use crate::sql::views::explain_dbsp_query;
 use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
 
-#[derive(Debug, Clone)]
-pub struct PreparedStatement {
-    pub plan: PhysicalPlan,
-    pub(crate) function_stamps: Vec<crate::exec::udf::FunctionId>,
-    pub(crate) live_functions: Vec<crate::exec::udf::UdfCall>,
+/// A plan of a [`PreparedStatement`](super::prepared::PreparedStatement) with everything that it
+/// depends on. Never changes.
+#[derive(Debug)]
+pub(crate) struct PlannedStatement {
+    pub plan: Arc<PhysicalPlan>,
+    pub function_stamps: Vec<crate::exec::udf::FunctionId>,
+    pub live_functions: Vec<crate::exec::udf::UdfCall>,
     /// `(table_id, schema_version)` pairs validated before execution.
     pub schema_stamps: Vec<(TableId, u32)>,
     /// Named view registrations referenced by the bound statement.
     pub view_stamps: Vec<(String, u64)>,
-    pub(crate) ordinary_stamps: Vec<(String, ViewId)>,
+    pub ordinary_stamps: Vec<(String, ViewId)>,
     /// Triggers, or their absence, that the write route depends on.
-    pub(crate) trigger_stamps: Vec<TriggerStamp>,
+    pub trigger_stamps: Vec<TriggerStamp>,
     /// When a query expands a view, only its own names can be shadowed.
-    pub(crate) direct_tables: Vec<TableId>,
+    pub direct_tables: Vec<TableId>,
     /// `(index_id, table_id)` pairs validated before execution.
     pub index_stamps: Vec<(IndexId, TableId)>,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
     pub plan_settings_stamp: u64,
-    pub(crate) session_id: Option<u64>,
-    pub(crate) temp_schema_stamps: Vec<(TableId, u32)>,
-    pub(crate) temp_index_stamps: Vec<(IndexId, TableId)>,
+    pub session_id: Option<u64>,
+    pub temp_schema_stamps: Vec<(TableId, u32)>,
+    pub temp_index_stamps: Vec<(IndexId, TableId)>,
     /// Names that DDL resolves again on every run. See [`NameStamp`].
-    pub(crate) name_stamps: Vec<NameStamp>,
-    pub(crate) database: Option<Weak<Database>>,
+    pub name_stamps: Vec<NameStamp>,
+    pub database: Option<Weak<Database>>,
     /// The user that the statement was prepared for, `None` for the host.
-    pub(crate) rights: Option<RightsStamp>,
+    pub rights: Option<RightsStamp>,
     /// The creators of the ordinary views that the statement uses, also below other views, because
     /// they were bound with their rights. Materialized views are not included: they are dropped if
     /// rights that they depend on change.
-    pub(crate) creators: Vec<RightsStamp>,
+    pub creators: Vec<RightsStamp>,
     /// The first snapshot in which every index is unique that the plan relies on.
-    pub(crate) unique_from: u64,
-    pub(crate) kind: StatementKind,
+    pub unique_from: u64,
+    pub kind: StatementKind,
 }
 
-impl PreparedStatement {
+impl PlannedStatement {
     /// Only after rights and permanent IDs have been checked. The pool rechecks
     /// retirement under its own lock. Never retain a lease between operators.
     pub(crate) fn start_functions(&self, _db: &Database) -> Option<crate::udf::CallContextGuard> {
@@ -102,7 +104,7 @@ impl PreparedStatement {
     /// immediately. Keep normal polling whenever a later call is possible.
     pub(crate) fn single_native_call(&self) -> bool {
         self.live_functions.len() == 1
-            && match &self.plan {
+            && match &*self.plan {
                 PhysicalPlan::PointGet { .. }
                 | PhysicalPlan::PointUpdate { .. }
                 | PhysicalPlan::PointDelete { .. } => true,
@@ -121,11 +123,6 @@ impl PreparedStatement {
                 }
                 _ => false,
             }
-    }
-
-    /// What the statement does. `EXPLAIN` has the kind of the statement that it explains.
-    pub fn kind(&self) -> StatementKind {
-        self.kind
     }
 
     /// Whether the definition of an ordinary view is part of the statement.
@@ -508,25 +505,13 @@ pub enum PhysicalPlan {
     ExplainText(String),
 }
 
-/// Optimize and plan a bound SQL statement into a cached `PreparedStatement`.
-pub fn plan_statement(db: &Database, stmt: BoundStatement) -> Result<PreparedStatement> {
-    plan_statement_with_mode(&SessionCatalog::permanent(db), stmt, true)
-}
-
-/// Plan a bound SQL statement using only Phase 1 decorrelation (no logical rewrites,
-/// join reordering, or index shortcuts), for differential equivalence testing.
-pub fn plan_statement_unoptimized(
-    db: &Database,
-    stmt: BoundStatement,
-) -> Result<PreparedStatement> {
-    plan_statement_with_mode(&SessionCatalog::permanent(db), stmt, false)
-}
-
-pub(crate) fn plan_statement_with_mode(
+/// Plan a bound statement. Without `optimize_enabled`, only decorrelate it: no logical rewrites, join
+/// reordering or index shortcuts. That is for tests that compare the results.
+pub(crate) fn plan_statement(
     db: &SessionCatalog<'_>,
     stmt: BoundStatement,
     optimize_enabled: bool,
-) -> Result<PreparedStatement> {
+) -> Result<PlannedStatement> {
     let kind = stmt.kind();
     let mut ordinary_stamps = Vec::new();
     let mut direct_tables = Vec::new();
@@ -558,8 +543,8 @@ pub(crate) fn plan_statement_with_mode(
     let plan = plan_stmt_inner(db, stmt, optimize_enabled, &mut stamps)?;
     // After planning, so that it covers every index that the plan may rely on.
     let unique_from = db.unique_from().min(db.read_ts.unwrap_or(u64::MAX));
-    Ok(PreparedStatement {
-        plan,
+    Ok(PlannedStatement {
+        plan: Arc::new(plan),
         function_stamps: stamps.functions,
         live_functions: stamps.live_functions,
         schema_stamps: stamps.tables,

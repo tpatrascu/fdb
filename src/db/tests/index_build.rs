@@ -665,7 +665,7 @@ fn a_transaction_that_began_before_the_index_still_sees_all_duplicates() {
     let prepared = new.prepare(text).unwrap();
     let session = SqlSession::new(Arc::clone(db));
     let own = session.prepare(text).unwrap();
-    assert!(own.unique_from > 0 && prepared.unique_from > 0);
+    assert!(own.planned().unique_from > 0 && prepared.planned().unique_from > 0);
     let result = old.execute_prepared(&prepared, &[]);
     assert!(
         matches!(result, Err(Error::StatementInvalidated(_))),

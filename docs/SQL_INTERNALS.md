@@ -254,11 +254,11 @@ With a user, `bind_table_factor_query` asks `RelationCatalog::read_access` befor
 
 - **The definition of a view is bound with the current rights of its creator** ([`rights/creator.rs`](../src/rights/creator.rs)), with the same code. If a user created it and it no longer binds, the error is `RightsChanged` and names only the view.
 - **A materialized view stores a hash of the rights that it was built with** (`ViewCreator`). `change_rights` puts the new rights into effect, compares the hashes and drops the views that differ ([`db/revocation.rs`](../src/db/revocation.rs)): first all become unreadable, then their slots and the views themselves go. `CREATE` compares the rights again under `catalog_persist_lock`, which `change_rights` takes after the new rights are in effect. So a view is either found or not created. `Database::open` compares them before it binds a definition.
-- **A host statement over an ordinary view of a user** stores the version of the rights too (`PreparedStatement::creators`).
+- **A host statement over an ordinary view of a user** stores the version of the rights too (`PlannedStatement::creators`).
 - **Statements are refused before their names are looked up** ([`statement/user.rs`](../src/sql/statement/user.rs)), because an error for a missing relation would show which relations exist. `BoundStatement::refused_for_users` then decides once more, without a wildcard.
 - **A host can allow only some kinds of statements** ([`statement/kind.rs`](../src/sql/statement/kind.rs)). This is checked twice in the same way: by the syntax, then by `BoundStatement::kind`, also without a wildcard. The set is in `SessionCatalog::allowed`. The definitions of views and triggers inside a statement are not checked.
 - **A reader of a view with a user** ([`view_reader.rs`](../src/sql/view_reader.rs)) needs the hash of `ViewCreator` for its own rights. It compares again after reading each batch and before returning it. `change_rights` ends the readers that no longer fit (`ViewCdcHub::revoke_user`), after the new rights are in effect. So a reader that is just being opened either exists by then or fails its own check.
-- **Plans belong to a user and a version of the rights** (`PreparedStatement::rights`). A stream compares the version before every batch. No two rights in a process have the same version, also not those of two databases or of one that was opened again.
+- **Plans belong to a user and a version of the rights** (`PlannedStatement::rights`). A stream compares the version before every batch. No two rights in a process have the same version, also not those of two databases or of one that was opened again.
 - **Batches are copied before a user gets them** (`ExecBatch::detached`). A filter over a materialized view leaves the text of hidden rows in the buffers that the batch shares with the view.
 - **Errors pass through one function** without a wildcard, in [`rights/errors.rs`](../src/rights/errors.rs). What may name something hidden becomes `Error::Withheld`.
 
@@ -557,7 +557,7 @@ Without statistics the best-ranked index is used and no cost is printed, so plan
 
 ## 6. Target Lowering, OLTP Fast Paths, and `PipelinePlan` Construction (`crates/fdb-query/src/sql/planner.rs`, `src/sql/statement_plan.rs`)
 
-[`plan_statement`](../src/sql/statement_plan.rs) converts a `BoundStatement` into a `PreparedStatement` wrapping a `PhysicalPlan`. A query in it is planned by [`plan_query`](../crates/fdb-query/src/sql/planner.rs), which lowers HIR -> `PlanGraph`, runs `opt::optimize` (or `opt::decorrelate_only`), and lowers the graph into a `PipelinePlan`. Finally, [`reconcile_output_columns`](../crates/fdb-query/src/sql/planner.rs) overwrites each bind-time `ColumnMeta::data_type` with the post-optimizer `PlanGraph` column type (keeping bind-time names and nullability) so `SqlResult::Query::columns` matches the actual types emitted by `ProjectOp`.
+[`plan_statement`](../src/sql/statement_plan.rs) converts a `BoundStatement` into a `PlannedStatement` wrapping a `PhysicalPlan`. A query in it is planned by [`plan_query`](../crates/fdb-query/src/sql/planner.rs), which lowers HIR -> `PlanGraph`, runs `opt::optimize` (or `opt::decorrelate_only`), and lowers the graph into a `PipelinePlan`. Finally, [`reconcile_output_columns`](../crates/fdb-query/src/sql/planner.rs) overwrites each bind-time `ColumnMeta::data_type` with the post-optimizer `PlanGraph` column type (keeping bind-time names and nullability) so `SqlResult::Query::columns` matches the actual types emitted by `ProjectOp`.
 
 For a plain `SELECT`, `plan_select` looks at the optimized graph before it is lowered, since a read of one row by its key becomes a `PointGet` instead. The planner of queries knows no database. It asks a [`PlanCatalog`](../crates/fdb-query/src/sql/planner.rs) for statistics, schemas, indexes and the columns of materialized views, and returns what the plan depends on as `PlanStamps`.
 
@@ -604,7 +604,7 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
 
 `SqlSession` does **not** maintain an implicit SQL-string cache: `execute` and `execute_params` call `self.prepare(sql)?` on every invocation. Callers reuse compiled plans explicitly via `SqlSession::prepare` -> `PreparedStatement` + `SqlSession::execute_prepared` (or `execute_prepared_stream` / `execute_prepared_stream_with_token`).
 
-Every `PreparedStatement` ([`statement_plan.rs`](../src/sql/statement_plan.rs)) records the following invalidation guards.
+A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `PlannedStatement` ([`statement_plan.rs`](../src/sql/statement_plan.rs)), and its clones share it. An execution takes that `Arc` once and uses it to the end. The `PlannedStatement` records the following invalidation guards.
 
 | Field | Populated By | Invalidated When |
 | :--- | :--- | :--- |

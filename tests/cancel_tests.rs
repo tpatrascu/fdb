@@ -680,7 +680,7 @@ fn the_list_has_every_kind_of_statement() {
         if !case.before.is_empty() {
             db.sql(case.before);
         }
-        found.insert(kind(&db.s.prepare(&case.sql).unwrap().plan));
+        found.insert(kind(&db.s.prepare(&case.sql).unwrap().plan()));
         if db.s.in_transaction() {
             db.sql("ROLLBACK");
         }

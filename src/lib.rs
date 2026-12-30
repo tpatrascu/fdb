@@ -95,7 +95,7 @@ pub use mvcc::hint_sweeper::{HintSweepResult, HintSweeperConfig, HintSweeperStat
 pub use page::DEFAULT_PAGE_SIZE;
 pub use page::meta::{InMemoryViewOptions, ViewRefreshMode, ViewStorage};
 pub use rights::{Action, RestrictedScope, RightsStatement, SlotRights, TableGrantSpec};
-pub use sql::statement_plan::PreparedStatement;
+pub use sql::prepared::PreparedStatement;
 pub use sql::types::ColumnMeta;
 pub use sql::{
     CancelToken, ReadOnlyGuard, SqlBatchStream, SqlResult, SqlSession, StatementKind, ViewChange,

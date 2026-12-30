@@ -155,7 +155,7 @@ fn query_plan(session: &SqlSession, sql: &str) -> Box<PipelinePlan> {
     let prepared = session
         .prepare(sql)
         .unwrap_or_else(|error| panic!("planning `{sql}` failed: {error}"));
-    match prepared.plan {
+    match prepared.plan().as_ref().clone() {
         PhysicalPlan::Query { plan, .. } => plan,
         other => panic!("expected query pipeline for `{sql}`, got {other:?}"),
     }

@@ -21,3 +21,15 @@
 
 - `a_worker_ends_soon_while_it_waits_to_try_again` allows one second for stopping, and the machine was busy with other builds. Alone it passed five times out of five.
 - `a_new_view_holds_up_commits_no_longer_than_its_limit` expects code without optimisation to be slow. To save time, the tests ran with `opt-level = 1` and debug assertions. With the normal `dev` profile it passes, and from here on it always runs with that.
+
+## B1: commit `Let the plan of a prepared statement be replaced`
+
+`PreparedStatement` holds an `Arc` of a `PlannedStatement`, and its clones share it. An execution takes it once. Behaviour is the same as before.
+
+**Deviations**
+
+- **`PreparedStatement` is in a new file,** `src/sql/prepared.rs`. `sql/mod.rs` is long already.
+- **The text of the statement and the lock for planning come with B2,** which is the first to use them.
+- **`plan_statement_unoptimized` is gone,** and `plan_statement` is no longer public. Nobody used them outside of the crate.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,108 tests pass.

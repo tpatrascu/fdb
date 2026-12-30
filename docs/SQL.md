@@ -1179,7 +1179,7 @@ Statistics are measured per pipeline, not per operator, and times cover executio
 
 ### Prepared Statements (`SqlSession::prepare`)
 
-`prepare()` parses, binds, optimizes, and plans once, recording catalog and session guards on the `PreparedStatement` ([`src/sql/mod.rs`](../src/sql/mod.rs), [`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)):
+`prepare()` parses, binds, optimizes, and plans once, recording catalog and session guards in the `PreparedStatement` ([`src/sql/prepared.rs`](../src/sql/prepared.rs), [`src/sql/statement_plan.rs`](../src/sql/statement_plan.rs)):
 
 - a session stamp for changes to `multiway_join`,
 - `(TableId, schema_version)` for every referenced base table,

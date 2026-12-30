@@ -880,7 +880,7 @@ fn native_sql_is_strict_fallible_and_never_runs_during_planning() {
     let stmt = sql
         .prepare("SELECT positive($1), positive(CAST(4 AS INT)), positive(NULL)")
         .unwrap();
-    assert!(failing.plan.explain().contains("positive"));
+    assert!(failing.plan().explain().contains("positive"));
     query(&mut sql, "EXPLAIN SELECT positive(-1)");
     assert_eq!(db.udf_runtime().stats(), before);
     assert!(!db.udf_runtime().has_pool_threads());
@@ -968,9 +968,9 @@ fn native_calls_obey_guards_and_preserve_original_error_rows() {
         .prepare("SELECT x FROM nums WHERE positive(x)>0 AND x>0 ORDER BY x")
         .unwrap();
     assert!(
-        stmt.plan.explain().contains("Filter"),
+        stmt.plan().explain().contains("Filter"),
         "{}",
-        stmt.plan.explain()
+        stmt.plan().explain()
     );
     let SqlResult::Query { rows, .. } = sql.execute_prepared(&stmt, &[]).unwrap() else {
         panic!()
@@ -979,7 +979,7 @@ fn native_calls_obey_guards_and_preserve_original_error_rows() {
     let stmt = sql
         .prepare("SELECT x FROM nums WHERE _row_id=positive(1)")
         .unwrap();
-    assert!(!stmt.plan.explain().contains("PointGet"));
+    assert!(!stmt.plan().explain().contains("PointGet"));
     assert!(matches!(
         sql.execute("UPDATE nums SET x=x WHERE positive(x)>0 AND x>0")
             .unwrap(),
@@ -1048,7 +1048,7 @@ fn native_dml_and_streams_stamp_even_pruned_calls() {
                     Err(Error::StatementInvalidated(_))
                 ),
                 "{:?}",
-                stmt.plan
+                stmt.plan()
             );
         }
         assert!(!db.udf_runtime().has_pool_threads());

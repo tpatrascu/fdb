@@ -1518,8 +1518,8 @@ fn shared_breaker_cte_reuses_its_own_spool() {
     // both consumers can read directly from the breaker's own spool.
     let sql = "WITH g AS (SELECT DISTINCT k FROM t) SELECT x.k, y.k FROM g x, g y";
     let prepared = session.prepare(sql).unwrap();
-    let PhysicalPlan::Query { plan, .. } = &prepared.plan else {
-        panic!("expected a Query plan, got {:?}", prepared.plan);
+    let PhysicalPlan::Query { plan, .. } = &*prepared.plan() else {
+        panic!("expected a Query plan, got {:?}", prepared.plan());
     };
     let stage_names: Vec<&str> = plan.stages.iter().map(|s| s.name.as_str()).collect();
 
@@ -1592,7 +1592,8 @@ fn planner_output_satisfies_pipeline_plan_id_invariants() {
         let prepared = session
             .prepare(sql)
             .unwrap_or_else(|e| panic!("prepare {sql}: {e}"));
-        let plans: Vec<&fdb::exec::pipeline::PipelinePlan> = match &prepared.plan {
+        let plan = prepared.plan();
+        let plans: Vec<&fdb::exec::pipeline::PipelinePlan> = match &*plan {
             PhysicalPlan::Query { plan, .. } | PhysicalPlan::InsertSelect { plan, .. } => {
                 vec![plan]
             }
@@ -1965,7 +1966,8 @@ fn dml_scan_plans_emit_mapped_columns_then_row_id() {
         ),
     ] {
         let prepared = session.prepare(sql).unwrap();
-        let scan = match &prepared.plan {
+        let plan = prepared.plan();
+        let scan = match &*plan {
             PhysicalPlan::ScanUpdate { scan, .. } | PhysicalPlan::ScanDelete { scan, .. } => scan,
             other => panic!("{sql}: expected a scan DML plan, got {other:?}"),
         };
@@ -3241,8 +3243,8 @@ fn shared_aggregate_cte_keeps_its_cte_spool_wrapper() {
     let sql = "WITH g AS (SELECT k, count(*) c FROM t GROUP BY k)
                SELECT x.k, y.c FROM g x, g y";
     let prepared = session.prepare(sql).unwrap();
-    let PhysicalPlan::Query { plan, .. } = &prepared.plan else {
-        panic!("expected a Query plan, got {:?}", prepared.plan);
+    let PhysicalPlan::Query { plan, .. } = &*prepared.plan() else {
+        panic!("expected a Query plan, got {:?}", prepared.plan());
     };
     let stage_names: Vec<&str> = plan.stages.iter().map(|s| s.name.as_str()).collect();
 

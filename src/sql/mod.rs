@@ -5,6 +5,7 @@
 //! -> [`executor`] (direct `OwnedTransaction` & parallel vectorized Arrow PAX pipelines).
 
 pub mod executor;
+pub mod prepared;
 mod statement;
 pub mod statement_plan;
 pub(crate) mod stats;
@@ -55,10 +56,9 @@ use crate::sql::executor::{
     PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
 use crate::sql::expr::eval_predicate;
+use crate::sql::prepared::PreparedStatement;
 pub use crate::sql::settings::{SessionSettings, SettingKey};
-use crate::sql::statement_plan::{
-    NameStamp, PhysicalPlan, PreparedStatement, plan_statement_with_mode,
-};
+use crate::sql::statement_plan::{NameStamp, PhysicalPlan, PlannedStatement, plan_statement};
 use crate::sql::types::{ColumnMeta, format_value};
 pub use crate::sql::view_reader::{ViewChange, ViewReader, ViewRows};
 use crate::types::{UserId, Value};
@@ -363,7 +363,7 @@ impl SqlSession {
             true => Call::StatementWithViews,
             false => Call::Binding,
         };
-        self.returned(statement, call)
+        self.returned(statement.map(PreparedStatement::new), call)
     }
 
     /// The temporary tables that a statement can name. Users have none.
@@ -378,7 +378,7 @@ impl SqlSession {
         sql: &str,
         optimize: bool,
         reads_views: &Cell<bool>,
-    ) -> Result<PreparedStatement> {
+    ) -> Result<PlannedStatement> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
         let answers = stats::PlanAnswers::default();
@@ -404,7 +404,7 @@ impl SqlSession {
             // The binder has already looked at the syntax.
             self.allowed.check(bound.kind())?;
             reads_views.set(bound.query_bindings().is_some_and(|b| !b.views.is_empty()));
-            plan_statement_with_mode(&catalog, bound, optimize)
+            plan_statement(&catalog, bound, optimize)
         };
         let (statement, creators) =
             recording_creators(|| crate::stack::preparing(self.db.memory_manager(), prepare));
@@ -453,7 +453,7 @@ impl SqlSession {
 
     /// The catalog stamps `stmt` was planned against, in the form the stream keeps for its
     /// per-batch re-check.
-    fn stamps_of(stmt: &PreparedStatement) -> PreparedStamps {
+    fn stamps_of(stmt: &PlannedStatement) -> PreparedStamps {
         let mut stamps = PreparedStamps::new(
             stmt.schema_stamps.clone(),
             stmt.view_stamps.clone(),
@@ -467,11 +467,7 @@ impl SqlSession {
         stamps
     }
 
-    fn validate_prepared(
-        &self,
-        stmt: &PreparedStatement,
-        caller: Option<Caller<'_>>,
-    ) -> Result<()> {
+    fn validate_prepared(&self, stmt: &PlannedStatement, caller: Option<Caller<'_>>) -> Result<()> {
         // First, because the plan may contain what somebody else must not see.
         if stmt.rights != caller.map(|caller| caller.stamp()) {
             return Err(Error::RightsChanged("the prepared statement".into()));
@@ -584,16 +580,17 @@ impl SqlSession {
         params: &[Value],
     ) -> Result<SqlResult> {
         self.clear_last_original_error();
+        let stmt = stmt.planned();
         let committing = Cell::new(false);
         let token = self.cancel.clone();
         let result = Self::cancellable(token.as_ref(), || {
             if !matches!(
-                stmt.plan,
+                *stmt.plan,
                 PhysicalPlan::CommitTxn | PhysicalPlan::RollbackTxn
             ) {
                 stop::check()?;
             }
-            self.execute_prepared_inner(stmt, params, &committing)
+            self.execute_prepared_inner(&stmt, params, &committing)
         });
         // A commit updates the views of everybody, so its errors can come from any of them.
         let call = Call::statement(stmt.reads_ordinary_views() || committing.get());
@@ -608,7 +605,7 @@ impl SqlSession {
 
     fn execute_prepared_inner(
         &mut self,
-        stmt: &PreparedStatement,
+        stmt: &PlannedStatement,
         params: &[Value],
         committing: &Cell<bool>,
     ) -> Result<SqlResult> {
@@ -622,7 +619,7 @@ impl SqlSession {
             .effective_memory_manager(self.db.memory_manager(), &self.db.config().exec);
         if self.temp.is_none()
             && matches!(
-                stmt.plan,
+                *stmt.plan,
                 PhysicalPlan::CreateTable {
                     temporary: Some(_),
                     ..
@@ -669,7 +666,7 @@ impl SqlSession {
         result
     }
 
-    fn check_still_readable(&self, stmt: &PreparedStatement) -> Result<()> {
+    fn check_still_readable(&self, stmt: &PlannedStatement) -> Result<()> {
         let stamps = stmt.rights.iter().chain(&stmt.creators);
         if !self.db.rights().are_unchanged(stamps) {
             return Err(Error::RightsChanged("the statement".into()));
@@ -700,16 +697,17 @@ impl SqlSession {
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
         self.clear_last_original_error();
+        let stmt = stmt.planned();
         let stream = Self::cancellable(self.cancel.as_ref(), || {
             stop::check()?;
-            self.open_stream(stmt, params, cancel)
+            self.open_stream(&stmt, params, cancel)
         });
         self.returned(stream, Call::statement(stmt.reads_ordinary_views()))
     }
 
     fn open_stream(
         &self,
-        stmt: &PreparedStatement,
+        stmt: &PlannedStatement,
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
@@ -1223,7 +1221,7 @@ impl SqlSession {
         })
     }
 
-    fn use_views(&self, stmt: &PreparedStatement) -> Result<ViewUses> {
+    fn use_views(&self, stmt: &PlannedStatement) -> Result<ViewUses> {
         if stmt.plan.uses_views() {
             self.db.use_views(&stmt.view_stamps)
         } else {

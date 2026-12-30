@@ -273,7 +273,7 @@ fn sql_index_scan_planner_explain_cross_numeric_and_invalidation() {
     let prep = s
         .prepare("SELECT id FROM items WHERE category = $1 AND price >= $2 ORDER BY id")
         .unwrap();
-    assert!(prep.plan.explain().contains("IndexScan"));
+    assert!(prep.plan().explain().contains("IndexScan"));
     let res = query_rows(
         s.execute_prepared(&prep, &[Value::VarChar("book".into()), Value::Int64(20)])
             .unwrap(),
@@ -482,14 +482,14 @@ fn discarded_flipped_inlj_attempt_leaves_no_index_stamp() {
     let sql = "SELECT p.k, t.note FROM probes p JOIN targets t ON p.k = t.id \
                WHERE t.bucket = 5 ORDER BY p.k";
     let prepared = s.prepare(sql).unwrap();
-    let plan = prepared.plan.explain();
+    let plan = prepared.plan().explain();
     assert!(
         plan.contains("IndexNestedLoopJoin") && plan.contains("index=targets_pkey"),
         "{plan}"
     );
     assert!(!plan.contains("idx_targets_bucket"), "{plan}");
 
-    let stamped: Vec<_> = prepared.index_stamps.iter().map(|&(i, _)| i).collect();
+    let stamped: Vec<_> = prepared.index_stamps().iter().map(|&(i, _)| i).collect();
     assert!(
         stamped.contains(&pkey),
         "the probed index must be stamped: {stamped:?}"
@@ -1222,9 +1222,9 @@ fn prepared_plans_are_invalidated_for_every_index_consumer() {
         )
         .unwrap();
     assert!(
-        join.plan.explain().contains("IndexNestedLoopJoin"),
+        join.plan().explain().contains("IndexNestedLoopJoin"),
         "{}",
-        join.plan.explain()
+        join.plan().explain()
     );
     assert_eq!(
         query_rows(s.execute_prepared(&join, &[Value::Int64(1)]).unwrap()),
@@ -1476,7 +1476,7 @@ fn access_path_follows_selectivity_skew_and_table_growth() {
     // A statement planned on the small table keeps its plan, and its answer, after growth.
     load(0..20);
     let stale = s.prepare("SELECT COUNT(*) FROM a WHERE few = $1").unwrap();
-    assert!(stale.plan.explain().contains("IndexScan"));
+    assert!(stale.plan().explain().contains("IndexScan"));
     load(20..20_000);
     assert_eq!(
         query_rows(s.execute_prepared(&stale, &[Value::Int32(1)]).unwrap()),
@@ -1545,7 +1545,7 @@ fn access_path_follows_selectivity_skew_and_table_growth() {
     }
 
     let range = s.prepare("SELECT COUNT(*) FROM a WHERE k > $1").unwrap();
-    assert!(range.plan.explain().contains("recheck_at_bind"));
+    assert!(range.plan().explain().contains("recheck_at_bind"));
     for (bound, selective) in [(19990, true), (-1, false), (19999, true), (50, false)] {
         let expected = query_rows(
             s.execute(&format!("SELECT COUNT(*) FROM a WHERE k + 0 > {bound}"))
@@ -1568,7 +1568,7 @@ fn access_path_follows_selectivity_skew_and_table_growth() {
         ("SELECT v FROM a WHERE few = $1 AND k = $2", true),
         ("SELECT v FROM a WHERE k > $1", false),
     ] {
-        let plan = s.prepare(sql).unwrap().plan.explain();
+        let plan = s.prepare(sql).unwrap().plan().explain();
         assert_eq!(plan.contains("IndexScan"), indexed, "{sql}:\n{plan}");
     }
     drop(s);
@@ -1602,13 +1602,13 @@ fn complete_unique_key_wins_although_the_table_is_still_empty() {
         let update = s.prepare(update).unwrap();
         let delete = s.prepare(&format!("DELETE {by_id}")).unwrap();
         for stmt in [&select, &update, &delete] {
-            let plan = stmt.plan.explain();
+            let plan = stmt.plan().explain();
             assert!(plan.contains("index=tasks_pkey"), "{plan}");
         }
         let by_title = "SELECT id FROM tasks WHERE space = $1 AND title = $2";
         let by_title = s.prepare(by_title).unwrap();
         if unique {
-            let plan = by_title.plan.explain();
+            let plan = by_title.plan().explain();
             assert!(plan.contains("index=by_title"), "{plan}");
         }
 
@@ -1674,9 +1674,9 @@ fn bound_range_on_a_temporary_index_switches_to_an_index_scan() {
     .unwrap();
     let range = s.prepare("SELECT COUNT(*) FROM a WHERE k > $1").unwrap();
     assert!(
-        range.plan.explain().contains("recheck_at_bind"),
+        range.plan().explain().contains("recheck_at_bind"),
         "{}",
-        range.plan.explain()
+        range.plan().explain()
     );
     for (bound, selective) in [(19990, true), (-1, false), (19999, true), (50, false)] {
         let expected = query_rows(

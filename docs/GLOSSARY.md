@@ -317,8 +317,8 @@ Ephemeral columnar spill file (`RUN_MAGIC = b"FDBR"`, `RUN_VERSION = 1`) written
 ## S
 
 ### Schema evolution (`schema_version`)
-Lazy, non-rewriting `ALTER TABLE ADD COLUMN` mechanism tracked by `TableSchema::version` (`u32`) and stamped onto every `PaxLeaf` page header (`PageHeader::schema_version`). Newly initialized leaves store the added columns directly, while older leaves with a lower `schema_version` are read seamlessly by padding missing trailing columns with their column default (or `NULL`); `PreparedStatement::schema_stamps` invalidates cached SQL plans whenever a referenced table's version changes.
-- **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs), [src/db/mod.rs](../src/db/mod.rs) (`Database::alter_table_add_column`), [src/sql/statement_plan.rs](../src/sql/statement_plan.rs) (`PreparedStatement`)
+Lazy, non-rewriting `ALTER TABLE ADD COLUMN` mechanism tracked by `TableSchema::version` (`u32`) and stamped onto every `PaxLeaf` page header (`PageHeader::schema_version`). Newly initialized leaves store the added columns directly, while older leaves with a lower `schema_version` are read seamlessly by padding missing trailing columns with their column default (or `NULL`); `PlannedStatement::schema_stamps` invalidates cached SQL plans whenever a referenced table's version changes.
+- **Code:** [src/page/pax_leaf.rs](../src/page/pax_leaf.rs), [src/db/mod.rs](../src/db/mod.rs) (`Database::alter_table_add_column`), [src/sql/statement_plan.rs](../src/sql/statement_plan.rs) (`PlannedStatement`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [SQL.md](SQL.md)
 
 ### Secondary index

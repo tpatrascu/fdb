@@ -1169,7 +1169,7 @@ fn a_right_with_a_condition_can_use_an_index_join() {
     let sql = "SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON o.uid = u.id
         WHERE u.id = 5";
     let mut s = session(&db, Some("u"));
-    let plan = s.prepare(sql).unwrap().plan.explain();
+    let plan = s.prepare(sql).unwrap().plan().explain();
     assert!(plan.contains("IndexNestedLoopJoin"), "{plan}");
     assert_eq!(lines(s.execute(sql)).len(), 10);
 }

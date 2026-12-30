@@ -382,7 +382,7 @@ fn a_join_still_looks_up_rows_by_their_key() {
     ] {
         for filter in ["t.list < 50", "l.id < 50", "t.list = 7", "l.id = 7"] {
             let sql = format!("SELECT t.title, l.name FROM {from} WHERE {filter}");
-            let plan = session(&db).prepare(&sql).unwrap().plan.explain();
+            let plan = session(&db).prepare(&sql).unwrap().plan().explain();
             assert!(plan.contains("IndexNestedLoopJoin"), "{sql}\n{plan}");
         }
     }

@@ -282,7 +282,7 @@ fn an_index_join_fails_only_if_a_visible_row_does() {
         .map(|(on, param)| {
             let sql = format!("SELECT l.id, r.id FROM l LEFT JOIN t r ON {on}");
             sessions.each_mut().map(|session| {
-                let plan = session.prepare(&sql).unwrap().plan.explain();
+                let plan = session.prepare(&sql).unwrap().plan().explain();
                 assert_eq!(plan.contains("IndexNestedLoopJoin"), index, "{sql}\n{plan}");
                 outcome(session.execute_params(&sql, &text[..usize::from(param)]))
             })

@@ -132,7 +132,7 @@ fn run(session: &SqlSession, sql: &str) -> Outcome {
 }
 
 fn explain(session: &SqlSession, sql: &str) -> String {
-    session.prepare(sql).unwrap().plan.explain()
+    session.prepare(sql).unwrap().plan().explain()
 }
 
 const TABLE_SCAN: &str = "SELECT * FROM t";

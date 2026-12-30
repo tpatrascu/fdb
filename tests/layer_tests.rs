@@ -78,6 +78,7 @@ const FDB: &[&str] = &[
     "rights/",
     "sql/executor.rs",
     "sql/mod.rs",
+    "sql/prepared.rs",
     "sql/statement/",
     "sql/statement_plan.rs",
     "sql/stats.rs",

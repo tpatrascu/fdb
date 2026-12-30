@@ -2582,7 +2582,7 @@ pub struct PreparedStamps {
     pub(crate) single_native_call: bool,
     /// The user that the statement was prepared for.
     pub(crate) rights: Option<RightsStamp>,
-    /// See [`PreparedStatement::creators`](crate::sql::statement_plan::PreparedStatement).
+    /// See [`PlannedStatement::creators`](crate::sql::statement_plan::PlannedStatement).
     pub(crate) creators: Vec<RightsStamp>,
     schema: Vec<(TableId, u32)>,
     views: Vec<(String, u64)>,
@@ -2642,7 +2642,7 @@ impl PreparedStamps {
 /// [`SqlBatchStream::next_batch`], so the two can never drift apart or report different errors.
 ///
 /// It takes borrowed slices rather than a [`PreparedStamps`] so the pre-execution check can
-/// validate a `PreparedStatement` in place: that path runs on every OLTP execution and must not
+/// validate a `PlannedStatement` in place: that path runs on every OLTP execution and must not
 /// allocate just to read the stamp lists.
 pub(crate) fn validate_stamps(
     db: &Database,

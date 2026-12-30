@@ -378,7 +378,7 @@ pub fn sql(input: &[u8], scratch: &Path) {
     let mut session = SqlSession::new(Arc::clone(db));
     session.set_user(Some("app")).unwrap();
     let plan = |sql: &str| match session.prepare(sql) {
-        Ok(prepared) => (true, prepared.plan.explain()),
+        Ok(prepared) => (true, prepared.plan().explain()),
         Err(err) => (false, err.to_string()),
     };
     let (planned, text) = plan(sql);

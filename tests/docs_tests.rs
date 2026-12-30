@@ -25,6 +25,18 @@ use std::path::{Path, PathBuf};
 /// Describe a removed design in prose instead (see the banner in `docs/IMPLEMENTATION_PLAN.md`).
 const FORBIDDEN_IDENTIFIERS: &[(&str, &str)] = &[
     (
+        "TableStats::col_stats",
+        "TableStatsProvider::column_stats returns them, without the sizes",
+    ),
+    (
+        "plan_statement_unoptimized",
+        "removed; SqlSession::prepare_unoptimized is what tests use",
+    ),
+    (
+        "PreparedStatement::schema_stamps",
+        "the plan of a statement can be replaced; PlannedStatement has the stamps",
+    ),
+    (
         "set_view_step_limit`",
         "replaced by TxnOps::set_view_step_limits(per_view, per_user)",
     ),
