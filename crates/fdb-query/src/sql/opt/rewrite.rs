@@ -2924,7 +2924,6 @@ mod tests {
                 }],
                 col_types: vec![DataType::Int64],
                 col_nullable: vec![false],
-                col_stats: Vec::new(),
             },
         );
 

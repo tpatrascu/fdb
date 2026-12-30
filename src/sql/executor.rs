@@ -661,6 +661,7 @@ fn execute_plan_inner(
         caller,
         allowed: AllowedKinds::ALL,
         read_ts: active_txn.as_ref().map(|txn| txn.read_ts()),
+        answers: None,
     };
     *last_stats = ExecutionStats::default();
     if !matches!(plan, PhysicalPlan::RollbackTxn)

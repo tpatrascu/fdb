@@ -381,6 +381,7 @@ impl SqlSession {
     ) -> Result<PreparedStatement> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
+        let answers = stats::PlanAnswers::default();
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.visible_temp().map(Arc::as_ref),
@@ -389,6 +390,7 @@ impl SqlSession {
             caller,
             allowed: self.allowed,
             read_ts: self.active_txn.as_ref().map(|txn| txn.read_ts()),
+            answers: Some(&answers),
         };
         let prepare = || {
             let bound = binder::parse_session(&catalog, sql);
@@ -783,6 +785,7 @@ impl SqlSession {
                 caller,
                 allowed: self.allowed,
                 read_ts: None,
+                answers: None,
             };
             let query = crate::stack::preparing(self.db.memory_manager(), || {
                 binder::bind_parameterized_values(&catalog, sql_query, params)

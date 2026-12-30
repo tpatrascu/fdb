@@ -12,7 +12,7 @@
 | `estimates_below_one_match_leave_the_choice_to_the_ranking` | Fails: the incomplete key with 0 matches is chosen | Passes |
 | `complete_unique_key_wins_although_the_table_is_still_empty` | Fails: the plan contains `index=by_title` with `rows~0/1` | Passes. `UPDATE`, `SELECT` and `DELETE` scan 1 of 10,000 rows |
 
-**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and `cargo test --locked --all-targets`:  tests, none failed.
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and `cargo test --locked --all-targets`: 2,107 tests, none failed.
 
 **Deviations:** none.
 

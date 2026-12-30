@@ -1,5 +1,7 @@
 //! What the optimizer and the planner learn about the tables of a database.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::db::Database;
@@ -15,7 +17,7 @@ use crate::sql::planner::PlanCatalog;
 use crate::sql::temp_store::SessionCatalog;
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::view_columns;
-use crate::types::{IndexDef, RowId, TableId, TableSchema};
+use crate::types::{IndexDef, IndexId, RowId, TableId, TableSchema};
 
 /// Share of the key range assumed for a range over statement parameters, whose values are not
 /// known when the statement is planned: bounded on one side, and on both.
@@ -26,8 +28,76 @@ impl TableStatsProvider for Database {
     fn table_stats(&self, id: TableId) -> Option<TableStats> {
         SessionCatalog::permanent(self).table_stats(id)
     }
+    fn column_stats(&self, id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
+        SessionCatalog::permanent(self).column_stats(id, rows)
+    }
     fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
         SessionCatalog::permanent(self).index_matches(index, probe)
+    }
+}
+
+/// What the planner was told about each table while it makes one plan. It asks for the same numbers
+/// again and again, and others can write meanwhile. So each question is only answered once.
+#[derive(Default)]
+pub(crate) struct PlanAnswers {
+    tables: RefCell<BTreeMap<TableId, TableAnswers>>,
+    /// Matches by index and key. The key is compared as its text.
+    matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
+}
+
+#[derive(Default)]
+struct TableAnswers {
+    indexes: Option<Vec<IndexDef>>,
+    /// `None` inside if there is no answer, which is remembered too.
+    stats: Option<Option<TableStats>>,
+    columns: Option<Option<Arc<Vec<ColumnStats>>>>,
+}
+
+impl PlanAnswers {
+    /// The binder asks for the indexes too, so this also covers tables that the optimizer removes.
+    pub(crate) fn indexes(
+        &self,
+        table_id: TableId,
+        ask: impl FnOnce() -> Result<Vec<IndexDef>>,
+    ) -> Result<Vec<IndexDef>> {
+        let known = (self.tables.borrow().get(&table_id)).and_then(|table| table.indexes.clone());
+        if let Some(indexes) = known {
+            return Ok(indexes);
+        }
+        let indexes = ask()?;
+        let mut tables = self.tables.borrow_mut();
+        tables.entry(table_id).or_default().indexes = Some(indexes.clone());
+        Ok(indexes)
+    }
+
+    /// One of the answers about a table, which `field` finds.
+    fn of_table<T: Clone>(
+        &self,
+        table_id: TableId,
+        field: impl Fn(&mut TableAnswers) -> &mut Option<Option<T>>,
+        ask: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let known = field(self.tables.borrow_mut().entry(table_id).or_default()).clone();
+        known.unwrap_or_else(|| {
+            let answer = ask();
+            *field(self.tables.borrow_mut().entry(table_id).or_default()) = Some(answer.clone());
+            answer
+        })
+    }
+
+    fn matches(
+        &self,
+        index: &IndexDef,
+        probe: &IndexProbe<'_>,
+        ask: impl FnOnce() -> Option<f64>,
+    ) -> Option<f64> {
+        let key = (index.index_id, format!("{probe:?}"));
+        if let Some(known) = self.matches.borrow().get(&key) {
+            return *known;
+        }
+        let answer = ask();
+        self.matches.borrow_mut().insert(key, answer);
+        answer
     }
 }
 
@@ -36,24 +106,20 @@ impl SessionCatalog<'_> {
     /// and estimated rows, so repeated planning reads no leaves. A secondary index whose
     /// first key column is `c` supplies the NDV of `c` from its sorted entries, which is more
     /// accurate than scaling a leaf sample clustered by `RowId`.
-    fn column_stats(
-        &self,
-        table_id: TableId,
-        schema: &TableSchema,
-        indexes: &[IndexDef],
-        est_rows: f64,
-    ) -> Option<Arc<Vec<ColumnStats>>> {
+    fn read_column_stats(&self, table_id: TableId, est_rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
+        let schema = self.table_schema(table_id).ok()?;
         let (version, epoch) = self.table_stats_epoch(table_id).ok()?;
         let key = (version, epoch, est_rows as u64);
         if let Some(cached) = self.db.cached_column_stats(table_id, key) {
             return Some(cached);
         }
+        asked(|| format!("sample {}", table_id.0));
         let sample = self.sample_table(table_id, STATS_SAMPLE_LEAVES).ok()?;
         let mut stats = sample.column_stats(est_rows);
         // `ALTER TABLE` may have added a column since `schema` was read, but never removes one.
         stats.truncate(schema.columns.len());
         if (sample.rows() as f64) < est_rows {
-            for index in indexes {
+            for index in self.list_indexes(table_id).unwrap_or_default() {
                 let Some(&c) = index.column_indices.first() else {
                     continue;
                 };
@@ -73,13 +139,9 @@ impl SessionCatalog<'_> {
             .cache_column_stats(table_id, key, Arc::clone(&stats));
         Some(stats)
     }
-}
 
-impl TableStatsProvider for SessionCatalog<'_> {
-    fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
-        self.multiway_join
-    }
-    fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
+    fn read_table_stats(&self, table_id: TableId) -> Option<TableStats> {
+        asked(|| format!("size {}", table_id.0));
         let schema = self.table_schema(table_id).ok()?;
         let indexes = self.list_indexes(table_id).unwrap_or_default();
         let (est_rows, est_leaves) = self
@@ -105,10 +167,6 @@ impl TableStatsProvider for SessionCatalog<'_> {
             .max(8);
         let col_types = schema.columns.iter().map(|c| c.data_type).collect();
         let col_nullable = schema.columns.iter().map(|c| c.nullable).collect();
-        let col_stats = self
-            .column_stats(table_id, &schema, &indexes, est_rows)
-            .map(|c| c.as_ref().clone())
-            .unwrap_or_default();
         Some(TableStats {
             est_rows,
             est_leaves,
@@ -117,13 +175,13 @@ impl TableStatsProvider for SessionCatalog<'_> {
             indexes,
             col_types,
             col_nullable,
-            col_stats,
         })
     }
 
     /// Constant keys are looked up in the index tree, so the estimate follows the current data.
     /// Keys over parameters use the sampled number of distinct values instead.
-    fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
+    fn read_index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
+        asked(|| format!("matches {} {probe:?}", index.index_id.0));
         let ranges = [probe.range_lower, probe.range_upper];
         let mut exprs = probe
             .eq_prefix
@@ -158,6 +216,36 @@ impl TableStatsProvider for SessionCatalog<'_> {
     }
 }
 
+impl TableStatsProvider for SessionCatalog<'_> {
+    fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
+        self.multiway_join
+    }
+
+    fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
+        let ask = || self.read_table_stats(table_id);
+        match self.answers {
+            Some(answers) => answers.of_table(table_id, |table| &mut table.stats, ask),
+            None => ask(),
+        }
+    }
+
+    fn column_stats(&self, table_id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
+        let ask = || self.read_column_stats(table_id, rows);
+        match self.answers {
+            Some(answers) => answers.of_table(table_id, |table| &mut table.columns, ask),
+            None => ask(),
+        }
+    }
+
+    fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
+        let ask = || self.read_index_matches(index, probe);
+        match self.answers {
+            Some(answers) => answers.matches(index, probe, ask),
+            None => ask(),
+        }
+    }
+}
+
 impl PlanCatalog for SessionCatalog<'_> {
     fn table_schema(&self, id: TableId) -> Result<TableSchema> {
         self.table_schema(id)
@@ -186,6 +274,19 @@ impl TableStatsProvider for CatalogStats<'_> {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// Questions that needed an answer from the database, for tests.
+    static ASKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Note a question for tests.
+#[inline]
+fn asked(_question: impl FnOnce() -> String) {
+    #[cfg(test)]
+    ASKED.with_borrow_mut(|asked| asked.push(_question()));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::DbConfig;
@@ -193,7 +294,7 @@ mod tests {
     use crate::sql::binder::BoundStatement;
     use crate::sql::ir::{DbspCompat, RelNode, TableColRef};
     use crate::sql::opt::stats::compute_meta;
-    use crate::types::DataType;
+    use crate::types::{DataType, Value};
 
     /// FI-14: every value on overflow pages counts as a value of its own, also if it repeats. Short
     /// values, NULL and defaults of columns added later are counted as they are.
@@ -228,7 +329,9 @@ mod tests {
         ))
         .unwrap();
         let id = db.table_id("t").unwrap();
-        let stats = db.table_stats(id).unwrap().col_stats;
+        let stats = db
+            .column_stats(id, db.table_stats(id).unwrap().est_rows)
+            .unwrap();
         let of = |ndv, max_freq, null_frac| ColumnStats {
             ndv: Some(ndv),
             max_freq: Some(max_freq),
@@ -379,6 +482,66 @@ mod tests {
 
             assert!(db.table_stats(TableId(999_999)).is_none());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ST-4 and ST-6: the planner gets one answer to each question, and samples only what it needs.
+    #[test]
+    fn each_question_is_answered_once_and_only_joins_and_groups_take_samples() {
+        let dir = std::env::temp_dir().join(format!("fdb_plan_answers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let asked = |s: &mut SqlSession, work: &dyn Fn(&mut SqlSession)| {
+            ASKED.take();
+            work(s);
+            ASKED.take()
+        };
+        let samples = |asked: &[String]| asked.iter().filter(|q| q.starts_with("sample")).count();
+        {
+            let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+            let mut s = SqlSession::new(Arc::clone(&db));
+            s.execute_batch(
+                "CREATE TABLE lists (id BIGINT PRIMARY KEY, owner BIGINT);
+                 CREATE TABLE tasks (id BIGINT PRIMARY KEY, list BIGINT, votes BIGINT);
+                 CREATE INDEX tasks_list ON tasks (list);
+                 CREATE INDEX tasks_votes ON tasks (votes);
+                 INSERT INTO lists SELECT g, g % 7 FROM generate_series(1, 50) AS g;
+                 INSERT INTO tasks SELECT g, g % 50, g FROM generate_series(1, 1000) AS g",
+            )
+            .unwrap();
+        }
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "SELECT * FROM tasks WHERE id = 5",
+            "SELECT id FROM tasks WHERE votes < 10 ORDER BY id LIMIT 3",
+            "UPDATE tasks SET votes = 1 WHERE id = 5",
+            "DELETE FROM tasks WHERE id = 6",
+        ] {
+            let asked = asked(&mut s, &|s| drop(s.execute(sql).unwrap()));
+            assert!(!asked.is_empty(), "{sql}");
+            assert_eq!(samples(&asked), 0, "{sql}: {asked:?}");
+        }
+        let asked_by_range = asked(&mut s, &|s| {
+            let range = s.prepare("SELECT id FROM tasks WHERE votes > $1").unwrap();
+            for bound in [0, 500, 990] {
+                s.execute_prepared(&range, &[Value::Int64(bound)]).unwrap();
+            }
+        });
+        assert_eq!(samples(&asked_by_range), 0, "{asked_by_range:?}");
+
+        let mut asked_by_join = asked(&mut s, &|s| {
+            s.prepare(
+                "SELECT l.owner, COUNT(*) FROM lists l JOIN tasks t ON t.list = l.id
+                 WHERE l.id < 20 AND t.votes > $1 GROUP BY l.owner",
+            )
+            .unwrap();
+        });
+        assert_eq!(samples(&asked_by_join), 2, "{asked_by_join:?}");
+        let all = asked_by_join.len();
+        asked_by_join.sort();
+        asked_by_join.dedup();
+        assert_eq!(asked_by_join.len(), all);
+        drop((s, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

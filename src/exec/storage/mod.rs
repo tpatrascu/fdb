@@ -24,7 +24,9 @@ use crate::exec::pipeline::{
 use crate::exec::spill::{MemoryManager, SpillManager, SpineSnapshot};
 use crate::sql::executor::prepared_view;
 use crate::sql::opt::access_path::AccessCost;
-use crate::sql::opt::stats::{IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes};
+use crate::sql::opt::stats::{
+    ColumnStats, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
+};
 use crate::sql::settings::MultiwayJoinMode;
 use crate::types::{DataType, IndexDef, TableId};
 
@@ -56,6 +58,10 @@ impl ExecResources for Database {
 impl TableStatsProvider for OwnedTransaction {
     fn table_stats(&self, id: TableId) -> Option<TableStats> {
         self.catalog().table_stats(id)
+    }
+
+    fn column_stats(&self, id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
+        self.catalog().column_stats(id, rows)
     }
 
     fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {

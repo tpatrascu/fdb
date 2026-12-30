@@ -145,7 +145,6 @@ pub fn view_table_stats(schema: &TableSchema) -> TableStats {
         indexes: Vec::new(),
         col_types: schema.columns.iter().map(|c| c.data_type).collect(),
         col_nullable: schema.columns.iter().map(|c| c.nullable).collect(),
-        col_stats: Vec::new(),
     }
 }
 

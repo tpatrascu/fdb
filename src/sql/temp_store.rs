@@ -9,6 +9,7 @@ use std::sync::{
 };
 
 use super::binder::{AllowedKinds, BoundTableIndexSpec};
+use super::stats::PlanAnswers;
 use crate::btree::{self, TableHandle, TableMorselPlan, collect_leaves_in_range};
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -592,6 +593,8 @@ pub(crate) struct SessionCatalog<'a> {
     pub allowed: AllowedKinds,
     /// The snapshot that the statement will read, if its transaction has already begun.
     pub read_ts: Option<u64>,
+    /// Set while a statement is prepared.
+    pub answers: Option<&'a PlanAnswers>,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
@@ -609,6 +612,7 @@ impl<'a> SessionCatalog<'a> {
             caller: None,
             allowed: AllowedKinds::ALL,
             read_ts: None,
+            answers: None,
         }
     }
     pub fn table_id(&self, name: &str) -> Result<TableId> {
@@ -635,6 +639,12 @@ impl<'a> SessionCatalog<'a> {
         self.db.table_schema(id)
     }
     pub fn list_indexes(&self, id: TableId) -> Result<Vec<IndexDef>> {
+        match self.answers {
+            Some(answers) => answers.indexes(id, || self.read_indexes(id)),
+            None => self.read_indexes(id),
+        }
+    }
+    fn read_indexes(&self, id: TableId) -> Result<Vec<IndexDef>> {
         if id.is_temp()
             && let Some(t) = self.temp
         {

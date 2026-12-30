@@ -1412,6 +1412,7 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
             caller: None,
             allowed: AllowedKinds::ALL,
             read_ts: Some(self.read_ts()),
+            answers: None,
         }
     }
 

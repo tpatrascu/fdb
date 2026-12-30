@@ -502,15 +502,14 @@ fn estimate_inner(tables: &[AdaptiveInnerTable], ctx: &ExecContext<'_>) -> Inner
             continue;
         };
         rows += stats.est_rows;
-        let ndv: Option<f64> = t
-            .key_columns
-            .iter()
-            .map(|&c| stats.col_stats.get(c).and_then(|s| s.ndv))
-            .product();
-        rows_per_probe += match ndv {
-            Some(ndv) if !t.key_columns.is_empty() => (stats.est_rows / ndv.max(1.0)).max(1.0),
-            _ => 1.0,
-        };
+        let columns = (!t.key_columns.is_empty())
+            .then(|| tables_read.column_stats(t.table_id, stats.est_rows))
+            .flatten();
+        let ndv: Option<f64> = columns.and_then(|columns| {
+            let ndv = |&c: &usize| columns.get(c).and_then(|s| s.ndv);
+            t.key_columns.iter().map(ndv).product()
+        });
+        rows_per_probe += ndv.map_or(1.0, |ndv| (stats.est_rows / ndv.max(1.0)).max(1.0));
     }
     InnerEstimate {
         rows,

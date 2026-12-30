@@ -2,6 +2,7 @@
 //! and DBSP compatibility classification (`PlanMeta`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use crate::error::Result;
 use crate::sql::binder::JoinKind;
@@ -25,8 +26,6 @@ pub struct TableStats {
     pub indexes: Vec<IndexDef>,
     pub col_types: Vec<DataType>,
     pub col_nullable: Vec<bool>,
-    /// Per-column distributions (ENG-6), by table column. Empty when not sampled.
-    pub col_stats: Vec<ColumnStats>,
 }
 
 /// Sampled distribution of one table column (ENG-6).
@@ -140,7 +139,14 @@ impl TableSample {
 
 /// Source of table statistics and index metadata for the optimizer (mockable in unit tests).
 pub trait TableStatsProvider {
+    /// Sizes and indexes. Reads no leaf, except for a table with a single page.
     fn table_stats(&self, table_id: TableId) -> Option<TableStats>;
+
+    /// What the values of the columns look like in a table of `rows` rows (ENG-6), by table column.
+    /// Can read pages, so only plans that need it ask for it. `None` without a sample.
+    fn column_stats(&self, _table_id: TableId, _rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
+        None
+    }
 
     /// Estimated entries that an index scan of `probe` visits. `None` when there is no usable
     /// estimate, which makes the access path fall back to its fixed ranking.
@@ -167,11 +173,16 @@ pub struct IndexProbe<'a> {
 #[derive(Debug, Default, Clone)]
 pub struct StaticStatsProvider {
     pub tables: BTreeMap<TableId, TableStats>,
+    pub columns: BTreeMap<TableId, Arc<Vec<ColumnStats>>>,
 }
 
 impl TableStatsProvider for StaticStatsProvider {
     fn table_stats(&self, table_id: TableId) -> Option<TableStats> {
         self.tables.get(&table_id).cloned()
+    }
+
+    fn column_stats(&self, table_id: TableId, _rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
+        self.columns.get(&table_id).cloned()
     }
 }
 
@@ -218,6 +229,18 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
     let output_schema = graph.compute_output_schemas()?;
     let ref_counts = graph.compute_ref_counts();
     let topo = graph.topological_order()?;
+    // Only these estimate rows from the values of columns.
+    let needs_columns = topo.iter().any(|&id| {
+        !matches!(
+            graph.node(id),
+            RelNode::Scan { .. }
+                | RelNode::ViewScan { .. }
+                | RelNode::Filter { .. }
+                | RelNode::Project { .. }
+                | RelNode::TopK { .. }
+                | RelNode::Boundary { .. }
+        )
+    });
 
     let mut unique_keys: Vec<Vec<Vec<ColId>>> = vec![Vec::new(); n];
     let mut stats: Vec<PlanStats> = vec![
@@ -300,7 +323,9 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
 
                 let sel = estimate_filter_selectivity(pushed_filters, base_rows, &ukeys);
                 let est_rows = (base_rows * sel).max(1.0);
-                if let Some(ts) = &tstats {
+                let columns = (tstats.as_ref().filter(|_| needs_columns))
+                    .and_then(|stats| provider.column_stats(*table_id, stats.est_rows));
+                if let Some(columns) = columns {
                     let pinned = eq_constrained_cols(pushed_filters);
                     for &(tcr, cid) in cols {
                         let TableColRef::User(ci) = tcr else {
@@ -310,7 +335,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                             ndv: Some(ndv),
                             max_freq,
                             ..
-                        }) = ts.col_stats.get(ci).copied()
+                        }) = columns.get(ci).copied()
                         else {
                             continue;
                         };
@@ -1660,7 +1685,6 @@ mod tests {
                 ],
                 col_types: vec![DataType::Int64, DataType::Int64, DataType::Int64],
                 col_nullable: vec![false, false, true],
-                col_stats: Vec::new(),
             },
         );
         let scan_a = g.add_node(RelNode::Scan {
@@ -1706,7 +1730,6 @@ mod tests {
                 }],
                 col_types: vec![DataType::Int64, DataType::Int64],
                 col_nullable: vec![false, false],
-                col_stats: Vec::new(),
             },
         );
         let scan_b = g.add_node(RelNode::Scan {
