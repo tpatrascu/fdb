@@ -9,7 +9,7 @@ use crate::sql::ir::lower::try_extract_join_eq_key;
 use crate::sql::ir::{
     ColId, ColumnEstimate, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode,
 };
-use crate::sql::opt::stats::{TableStatsProvider, compute_meta, estimate_join_rows};
+use crate::sql::opt::stats::{KeyStats, TableStatsProvider, compute_meta, estimate_join_rows};
 
 const DPCCP_MAX_RELATIONS: usize = 10;
 
@@ -463,18 +463,18 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
     let mut residuals = Vec::new();
     let mut l_eq_cols = BTreeSet::new();
     let mut r_eq_cols = BTreeSet::new();
-    let mut key_stats = None;
+    let mut key_stats = KeyStats::default();
 
     for p in preds {
         if p.mask != 0 && (p.mask & union) == p.mask && (p.mask & m1) != 0 && (p.mask & m2) != 0 {
             match &p.pred {
                 JoinPred::Eq(k) => {
                     eq_count += 1;
-                    if key_stats.is_none()
-                        && let (MirExpr::Col(a), MirExpr::Col(b)) = (&k.left, &k.right)
-                        && let (Some(sa), Some(sb)) = (g.col_stats.get(a), g.col_stats.get(b))
-                    {
-                        key_stats = Some((*sa, *sb));
+                    match &k.left {
+                        MirExpr::Col(c) if !mask_has_col(m1, *c, leaf_cols) => {
+                            key_stats.add(&k.right, &k.left, g.col_stats)
+                        }
+                        _ => key_stats.add(&k.left, &k.right, g.col_stats),
                     }
                     if let MirExpr::Col(c) = k.left {
                         if mask_has_col(m1, c, leaf_cols) {
@@ -506,7 +506,7 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
         &residuals,
         l_unique,
         r_unique,
-        key_stats,
+        &key_stats,
     );
 
     // Amortize invariant subtrees and builds over the estimated feedback

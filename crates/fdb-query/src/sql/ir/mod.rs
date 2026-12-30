@@ -1619,6 +1619,9 @@ pub struct ColumnEstimate {
     /// Base-table column the values come from, unchanged. Two join keys with the same origin
     /// share their heavy hitters.
     pub origin: Option<(TableId, usize)>,
+    /// Rows of the table that the values come from, without any filters. Only known if the table
+    /// has been sampled, and so never for the circuits of views.
+    pub table_rows: Option<f64>,
     /// Values read back from a recursive CTE's own relation: they add nothing to its domain.
     pub recursive: bool,
 }

@@ -68,6 +68,10 @@ impl TableStatsProvider for OwnedTransaction {
         self.catalog().index_matches(index, probe)
     }
 
+    fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
+        self.catalog().view_rows(name, registration_id)
+    }
+
     fn multiway_join_mode(&self) -> MultiwayJoinMode {
         self.catalog().multiway_join_mode()
     }

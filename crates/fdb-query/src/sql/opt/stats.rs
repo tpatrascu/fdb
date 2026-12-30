@@ -42,6 +42,9 @@ pub struct ColumnStats {
 /// PAX leaves sampled per table for column statistics, spread over the `RowId` range.
 pub const STATS_SAMPLE_LEAVES: usize = 8;
 
+/// Rows of a view whose rows are not known.
+const UNKNOWN_VIEW_ROWS: f64 = 100.0;
+
 /// Step rounds of a recursive CTE assumed by its cardinality estimate (ENG-6).
 pub const RECURSION_ESTIMATE_DEPTH: i32 = 8;
 
@@ -154,6 +157,11 @@ pub trait TableStatsProvider {
         None
     }
 
+    /// Rows of a materialized view (ST-10). `None` if they are not known.
+    fn view_rows(&self, _name: &str, _registration_id: u64) -> Option<f64> {
+        None
+    }
+
     /// The session's `multiway_join` setting (ENG-8).
     fn multiway_join_mode(&self) -> crate::sql::settings::MultiwayJoinMode {
         crate::sql::settings::MultiwayJoinMode::Auto
@@ -194,6 +202,7 @@ pub struct IndexProbe<'a> {
 pub struct StaticStatsProvider {
     pub tables: BTreeMap<TableId, TableStats>,
     pub columns: BTreeMap<TableId, Arc<Vec<ColumnStats>>>,
+    pub views: BTreeMap<String, f64>,
 }
 
 impl TableStatsProvider for StaticStatsProvider {
@@ -203,6 +212,10 @@ impl TableStatsProvider for StaticStatsProvider {
 
     fn column_stats(&self, table_id: TableId, _rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
         self.columns.get(&table_id).cloned()
+    }
+
+    fn view_rows(&self, name: &str, _registration_id: u64) -> Option<f64> {
+        self.views.get(name).copied()
     }
 }
 
@@ -368,6 +381,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                                 ndv: if pinned { 1.0 } else { ndv.max(1.0) },
                                 max_freq: if pinned { 1.0 } else { max_freq.unwrap_or(0.0) },
                                 origin: (!pinned).then_some((*table_id, ci)),
+                                table_rows: Some(base_rows),
                                 recursive: false,
                             },
                         );
@@ -390,9 +404,14 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     DbspCompat::Linear
                 };
             }
-            RelNode::ViewScan { .. } => {
+            RelNode::ViewScan {
+                view_name,
+                registration_id,
+                ..
+            } => {
+                let rows = provider.view_rows(view_name, *registration_id);
                 stats[idx] = PlanStats {
-                    est_rows: 100.0,
+                    est_rows: rows.map_or(UNKNOWN_VIEW_ROWS, |rows| rows.max(1.0)),
                     est_row_bytes: row_bytes,
                 };
                 dbsp_compat[idx] = DbspCompat::Linear;
@@ -509,6 +528,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                                 origin: first
                                     .origin
                                     .filter(|o| parts.iter().all(|(e, _)| e.origin == Some(*o))),
+                                table_rows: parts.iter().map(|(e, _)| e.table_rows).sum(),
                                 recursive: parts.iter().all(|(e, _)| e.recursive),
                             },
                         );
@@ -568,12 +588,10 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     .iter()
                     .any(|uk| !uk.is_empty() && uk.iter().all(|c| r_key_cols.contains(c)));
 
-                let key_stats = eq_keys.iter().find_map(|k| {
-                    let (MirExpr::Col(l), MirExpr::Col(r)) = (&k.left, &k.right) else {
-                        return None;
-                    };
-                    Some((*col_stats.get(l)?, *col_stats.get(r)?))
-                });
+                let mut key_stats = KeyStats::default();
+                for key in eq_keys {
+                    key_stats.add(&key.left, &key.right, &col_stats);
+                }
                 let inner_est = estimate_join_rows(
                     l_rows,
                     r_rows,
@@ -581,7 +599,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     residual,
                     left_key_unique,
                     right_key_unique,
-                    key_stats,
+                    &key_stats,
                 );
                 let est_rows = match kind {
                     JoinKind::Inner => {
@@ -824,6 +842,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                             ndv: SELF_REF_EST_ROWS,
                             max_freq: 0.0,
                             origin: None,
+                            table_rows: None,
                             recursive: true,
                         },
                     );
@@ -888,6 +907,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                             ndv: ndv.max(1.0),
                             max_freq: 0.0,
                             origin: None,
+                            table_rows: None,
                             recursive: false,
                         },
                     );
@@ -939,6 +959,7 @@ fn constant_estimate(distinct: f64) -> ColumnEstimate {
         ndv: distinct,
         max_freq: 1.0 / distinct.max(1.0),
         origin: None,
+        table_rows: None,
         recursive: false,
     }
 }
@@ -1175,13 +1196,90 @@ pub(crate) fn node_any_expr(node: &RelNode, mut test: impl FnMut(&MirExpr) -> bo
     }
 }
 
+/// What is known about the values of the keys of an equi-join (ENG-6).
+#[derive(Debug, Default)]
+pub struct KeyStats {
+    /// Left and right column of each pair of which both are known. A column is only in one pair:
+    /// with `a = b`, the second of `a = c AND b = c` changes nothing.
+    pairs: Vec<[(ColId, ColumnEstimate); 2]>,
+    /// Pairs with an unknown side, such as a calculation.
+    unknown: i32,
+}
+
+impl KeyStats {
+    /// Add the pair `left = right`, where `left` belongs to the left side of the join.
+    pub fn add(
+        &mut self,
+        left: &MirExpr,
+        right: &MirExpr,
+        col_stats: &BTreeMap<ColId, ColumnEstimate>,
+    ) {
+        let known = |expr: &MirExpr| match expr {
+            MirExpr::Col(col) => Some((*col, *col_stats.get(col)?)),
+            _ => None,
+        };
+        let (Some(left), Some(right)) = (known(left), known(right)) else {
+            self.unknown += 1;
+            return;
+        };
+        if !(self.pairs.iter()).any(|[l, r]| l.0 == left.0 || r.0 == right.0) {
+            self.pairs.push([left, right]);
+        }
+    }
+
+    /// Whether the size of a table behind the keys is known, so that [`Self::matches`] can be used.
+    fn know_a_table(&self) -> bool {
+        (self.pairs.iter().flatten()).any(|(_, column)| column.table_rows.is_some())
+    }
+
+    /// Distinct values of the keys on one side: the product for the columns of each table, but not
+    /// more than the table has rows. Filters do not count, because the values that they remove
+    /// are still on the other side.
+    fn distinct(&self, side: usize, rows: f64) -> f64 {
+        let mut tables: Vec<(Option<TableId>, f64, f64)> = Vec::new();
+        for pair in &self.pairs {
+            let column = pair[side].1;
+            let table = column.origin.map(|(table, _)| table);
+            let limit = column.table_rows.unwrap_or(rows).max(1.0);
+            let distinct = column.ndv.clamp(1.0, limit);
+            match (tables.iter_mut()).find(|known| known.0.is_some() && known.0 == table) {
+                Some(known) => known.1 = (known.1 * distinct).min(known.2),
+                None => tables.push((table, distinct, limit)),
+            }
+        }
+        tables.iter().map(|(_, distinct, _)| distinct).product()
+    }
+
+    /// Rows of the join of `l` and `r` rows: `l · r / max(D_l, D_r)` with [`Self::distinct`]
+    /// (ST-11).
+    fn matches(&self, l: f64, r: f64) -> f64 {
+        let distinct = self.distinct(0, l).max(self.distinct(1, r));
+        let uniform = l * r / distinct;
+        // The most frequent values of a table joined with itself match each other.
+        let same = |[l, r]: &[(ColId, ColumnEstimate); 2]| {
+            l.1.origin.is_some() && l.1.origin == r.1.origin
+        };
+        let heavy = if self.pairs.iter().all(same) {
+            let share = |[l, r]: &[(ColId, ColumnEstimate); 2]| l.1.max_freq * r.1.max_freq;
+            l * r * self.pairs.iter().map(share).product::<f64>()
+        } else {
+            0.0
+        };
+        (uniform.max(heavy) * 0.5_f64.powi(self.unknown)).min(l * r)
+    }
+}
+
 /// Estimated rows of an equi-join.
 ///
-/// `key_stats` are the distributions of the first key pair, when both are known (ENG-6). A
-/// many-to-many join then matches `|L|·|R| / max(ndv_L, ndv_R)` rows. When both keys come
-/// from the same base column (a self-join such as `a.src = b.src`), the most frequent value
-/// matches itself, so the join has at least `f_L·|L| · f_R·|R|` rows: this lower bound is
-/// what makes power-law degree skew visible.
+/// If the tables behind the keys are known, [`KeyStats::matches`] tells the rows (ST-11). With a
+/// unique key on one side, there are at most as many as the other side has.
+///
+/// Without a sampled table, the rules below apply. The circuits of views never have one, and depend
+/// on these rules: they are built again after a restart, and have to come out the same.
+/// If both keys of the first known pair have statistics (ENG-6), a many-to-many join matches
+/// `|L|·|R| / max(ndv_L, ndv_R)` rows. When both keys come from the same base column (a self-join
+/// such as `a.src = b.src`), the most frequent value matches itself, so the join has at least
+/// `f_L·|L| · f_R·|R|` rows: this lower bound is what makes power-law degree skew visible.
 pub fn estimate_join_rows(
     l_rows: f64,
     r_rows: f64,
@@ -1189,20 +1287,29 @@ pub fn estimate_join_rows(
     residual: &[MirExpr],
     left_key_unique: bool,
     right_key_unique: bool,
-    key_stats: Option<(ColumnEstimate, ColumnEstimate)>,
+    key_stats: &KeyStats,
 ) -> f64 {
     if l_rows == 0.0 || r_rows == 0.0 {
         return 0.0;
     }
     let base = if eq_key_count == 0 {
         l_rows * r_rows
+    } else if key_stats.know_a_table() {
+        let mut rows = key_stats.matches(l_rows, r_rows);
+        if left_key_unique {
+            rows = rows.min(r_rows);
+        }
+        if right_key_unique {
+            rows = rows.min(l_rows);
+        }
+        rows.max(1.0)
     } else if left_key_unique && right_key_unique {
         l_rows.min(r_rows)
     } else if right_key_unique {
         l_rows
     } else if left_key_unique {
         r_rows
-    } else if let Some((le, re)) = key_stats {
+    } else if let Some(&[(_, le), (_, re)]) = key_stats.pairs.first() {
         let ndv_l = le.ndv.clamp(1.0, l_rows.max(1.0));
         let ndv_r = re.ndv.clamp(1.0, r_rows.max(1.0));
         let uniform = l_rows * r_rows / ndv_l.max(ndv_r);
@@ -1535,14 +1642,88 @@ mod tests {
         );
     }
 
+    /// The keys of a join, each with the columns `2n` and `2n + 1`.
+    fn key_stats(pairs: &[(ColumnEstimate, ColumnEstimate)]) -> KeyStats {
+        let mut stats = KeyStats::default();
+        for (i, &(left, right)) in pairs.iter().enumerate() {
+            let [l, r] = [ColId(2 * i as u32), ColId(2 * i as u32 + 1)];
+            let known = BTreeMap::from([(l, left), (r, right)]);
+            stats.add(&MirExpr::Col(l), &MirExpr::Col(r), &known);
+        }
+        stats
+    }
+
+    /// ST-11.
+    #[test]
+    fn filters_and_all_key_columns_count_in_join_estimates() {
+        let col = |table, column, ndv, rows| ColumnEstimate {
+            ndv,
+            max_freq: 0.0,
+            origin: Some((TableId(table), column)),
+            table_rows: Some(rows),
+            recursive: false,
+        };
+        // 20,000 customers with 100,000 orders.
+        let customer = (
+            col(1, 0, 20_000.0, 20_000.0),
+            col(2, 1, 19_000.0, 100_000.0),
+        );
+        let join = |customers, orders| {
+            let keys = key_stats(&[customer]);
+            estimate_join_rows(customers, orders, 1, &[], true, false, &keys)
+        };
+        assert_eq!(join(20_000.0, 100_000.0), 100_000.0);
+        assert_eq!(join(1.0, 100_000.0), 5.0);
+        assert_eq!(join(1.0, 10.0), 1.0);
+        // The key is unique, so there is at most one match, even if the sample saw fewer values.
+        let few = key_stats(&[(col(1, 0, 10.0, 20_000.0), col(2, 1, 10.0, 100_000.0))]);
+        assert_eq!(
+            estimate_join_rows(20_000.0, 500.0, 1, &[], true, false, &few),
+            500.0
+        );
+
+        // `l.space = t.space AND l.id = t.list`, with 10 spaces of 100 lists each.
+        let space = (col(3, 0, 10.0, 1000.0), col(4, 0, 10.0, 50_000.0));
+        let list = (col(3, 1, 100.0, 1000.0), col(4, 1, 100.0, 50_000.0));
+        let rows = |keys: &KeyStats, count| {
+            estimate_join_rows(1000.0, 50_000.0, count, &[], false, false, keys)
+        };
+        assert_eq!(rows(&key_stats(&[space, list]), 2), 50_000.0);
+        // A side does not have more distinct keys than its table has rows.
+        let id = (col(3, 1, 1000.0, 1000.0), col(4, 1, 10_000.0, 50_000.0));
+        assert_eq!(rows(&key_stats(&[space, id]), 2), 1000.0);
+        // Nothing is known about a calculation, so it halves the rows.
+        let mut keys = key_stats(&[space, list]);
+        keys.add(
+            &MirExpr::Literal(Value::Int64(1)),
+            &MirExpr::Col(ColId(9)),
+            &BTreeMap::new(),
+        );
+        assert_eq!(rows(&keys, 3), 25_000.0);
+        // `a = c AND b = c` with `a = b` is one condition, and not two.
+        let known = BTreeMap::from([
+            (ColId(0), space.0),
+            (ColId(1), space.1),
+            (ColId(2), space.0),
+        ]);
+        let mut keys = KeyStats::default();
+        for left in [0, 2] {
+            let [left, right] = [left, 1].map(|c| MirExpr::Col(ColId(c)));
+            keys.add(&left, &right, &known);
+        }
+        assert_eq!(rows(&keys, 2), 5_000_000.0);
+    }
+
     #[test]
     fn heavy_hitters_raise_many_to_many_join_estimates() {
         let col = |ndv, max_freq, origin| ColumnEstimate {
             ndv,
             max_freq,
             origin,
+            table_rows: None,
             recursive: false,
         };
+        let pair = |left, right| key_stats(&[(left, right)]);
         let t = Some((TableId(7), 0));
         // Uniform keys: |L|·|R| / max NDV.
         let uniform = estimate_join_rows(
@@ -1552,7 +1733,7 @@ mod tests {
             &[],
             false,
             false,
-            Some((col(100.0, 0.01, t), col(100.0, 0.01, t))),
+            &pair(col(100.0, 0.01, t), col(100.0, 0.01, t)),
         );
         assert_eq!(uniform, 10_000.0);
         // One value holds half of both sides of a self-join: it alone matches 500·500.
@@ -1563,7 +1744,7 @@ mod tests {
             &[],
             false,
             false,
-            Some((col(100.0, 0.5, t), col(100.0, 0.5, t))),
+            &pair(col(100.0, 0.5, t), col(100.0, 0.5, t)),
         );
         assert_eq!(skewed, 250_000.0);
         // Different origins share no known heavy hitter: the uniform estimate stands.
@@ -1574,7 +1755,7 @@ mod tests {
             &[],
             false,
             false,
-            Some((col(100.0, 0.5, t), col(100.0, 0.01, Some((TableId(8), 1))))),
+            &pair(col(100.0, 0.5, t), col(100.0, 0.01, Some((TableId(8), 1)))),
         );
         assert_eq!(other, 10_000.0);
     }
@@ -1583,45 +1764,45 @@ mod tests {
     fn estimate_join_rows_covers_all_join_regimes_and_non_unique_f13() {
         // Empty side -> 0.0
         assert_eq!(
-            estimate_join_rows(0.0, 500.0, 1, &[], false, true, None),
+            estimate_join_rows(0.0, 500.0, 1, &[], false, true, &KeyStats::default()),
             0.0
         );
         assert_eq!(
-            estimate_join_rows(500.0, 0.0, 1, &[], true, false, None),
+            estimate_join_rows(500.0, 0.0, 1, &[], true, false, &KeyStats::default()),
             0.0
         );
 
         // Cross join (eq_key_count == 0) -> |L| * |R|
         assert_eq!(
-            estimate_join_rows(20.0, 30.0, 0, &[], false, false, None),
+            estimate_join_rows(20.0, 30.0, 0, &[], false, false, &KeyStats::default()),
             600.0
         );
 
         // Unique-unique -> min(|L|, |R|)
         assert_eq!(
-            estimate_join_rows(100.0, 500.0, 1, &[], true, true, None),
+            estimate_join_rows(100.0, 500.0, 1, &[], true, true, &KeyStats::default()),
             100.0
         );
         assert_eq!(
-            estimate_join_rows(500.0, 100.0, 1, &[], true, true, None),
+            estimate_join_rows(500.0, 100.0, 1, &[], true, true, &KeyStats::default()),
             100.0
         );
 
         // FK-PK (right unique) -> |L|
         assert_eq!(
-            estimate_join_rows(100.0, 500.0, 1, &[], false, true, None),
+            estimate_join_rows(100.0, 500.0, 1, &[], false, true, &KeyStats::default()),
             100.0
         );
         // PK-FK (left unique) -> |R|
         assert_eq!(
-            estimate_join_rows(500.0, 100.0, 1, &[], true, false, None),
+            estimate_join_rows(500.0, 100.0, 1, &[], true, false, &KeyStats::default()),
             100.0
         );
 
         // Non-unique many-to-many (F-13):
         // 1) filtered(100) ⋈ lookup(500): strictly > FK-PK (100.0) and strictly < cross (50_000.0)
-        let fk_pk = estimate_join_rows(100.0, 500.0, 1, &[], false, true, None);
-        let m2m = estimate_join_rows(100.0, 500.0, 1, &[], false, false, None);
+        let fk_pk = estimate_join_rows(100.0, 500.0, 1, &[], false, true, &KeyStats::default());
+        let m2m = estimate_join_rows(100.0, 500.0, 1, &[], false, false, &KeyStats::default());
         let expected_m2m = 100.0 * 500.0 / 500.0_f64.powf(0.75);
         assert!((m2m - expected_m2m).abs() < 1e-6);
         assert!(
@@ -1630,21 +1811,21 @@ mod tests {
         );
 
         // 2) Equal sizes (500, 500): strictly > FK-PK (500.0)
-        let eq_fk_pk = estimate_join_rows(500.0, 500.0, 1, &[], false, true, None);
-        let eq_m2m = estimate_join_rows(500.0, 500.0, 1, &[], false, false, None);
+        let eq_fk_pk = estimate_join_rows(500.0, 500.0, 1, &[], false, true, &KeyStats::default());
+        let eq_m2m = estimate_join_rows(500.0, 500.0, 1, &[], false, false, &KeyStats::default());
         assert!(eq_m2m > eq_fk_pk, "m2m={eq_m2m}, fk_pk={eq_fk_pk}");
 
         // 3) big(3000) ⋈ mid(300): strictly > min(3000, 300) = 300
-        let big_mid = estimate_join_rows(3000.0, 300.0, 1, &[], false, false, None);
+        let big_mid = estimate_join_rows(3000.0, 300.0, 1, &[], false, false, &KeyStats::default());
         assert!(big_mid > 300.0 && big_mid < 3000.0 * 300.0, "got {big_mid}");
 
         // 4) Extra equi-keys decrease non-unique estimate monotonically via 0.5^extra, floored at 1.0
-        let m2m_k1 = estimate_join_rows(100.0, 500.0, 1, &[], false, false, None);
-        let m2m_k2 = estimate_join_rows(100.0, 500.0, 2, &[], false, false, None);
-        let m2m_k3 = estimate_join_rows(100.0, 500.0, 3, &[], false, false, None);
+        let m2m_k1 = estimate_join_rows(100.0, 500.0, 1, &[], false, false, &KeyStats::default());
+        let m2m_k2 = estimate_join_rows(100.0, 500.0, 2, &[], false, false, &KeyStats::default());
+        let m2m_k3 = estimate_join_rows(100.0, 500.0, 3, &[], false, false, &KeyStats::default());
         assert!((m2m_k2 - m2m_k1 * 0.5).abs() < 1e-6);
         assert!((m2m_k3 - m2m_k1 * 0.25).abs() < 1e-6);
-        let m2m_many = estimate_join_rows(10.0, 10.0, 20, &[], false, false, None);
+        let m2m_many = estimate_join_rows(10.0, 10.0, 20, &[], false, false, &KeyStats::default());
         assert_eq!(m2m_many, 1.0);
 
         // Residual selectivity applies on top of join base cardinality.
@@ -1655,7 +1836,7 @@ mod tests {
             &[cmp_col_lit(ColId(0), BinaryOp::Gt, 5)],
             false,
             true,
-            None,
+            &KeyStats::default(),
         );
         assert!((with_res - 33.0).abs() < 1e-9, "got {with_res}");
     }

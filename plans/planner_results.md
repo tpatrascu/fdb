@@ -80,3 +80,22 @@ The random queries in `random_sql_tests.rs` now also run with each method.
 **Deviation:** `validate` does not know the indexes of a table, so it cannot check that the index exists. The planner does when it builds the operator.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,128 tests pass.
+
+## B3: commit `Know the rows of views, and of joins over keys (ST-10, ST-11)`
+
+- **ST-10:** a query knows the rows of a view, as the sum over its runs.
+- **ST-11:** filters on the side with the key count, and so do all columns of a key.
+
+| Test | What it shows |
+| --- | --- |
+| `queries_know_the_rows_of_views_and_circuits_do_not` | 700 rows instead of 100 in a query. `EXPLAIN DBSP` is the same with empty and with full tables |
+| `filters_and_all_key_columns_count_in_join_estimates` | 1 of 20,000 customers joins with 5 of 100,000 orders. A key of two columns uses the distinct values of both |
+
+**The circuits are the same.** Seven test programs that create views ran before and after this step, and wrote down each of their 741 different view plans. All are equal, apart from the registration numbers of views.
+
+**Deviations**
+
+- **The new formula needs a table with a sample behind at least one key.** The plan says that circuits never have distinct values, but they have some for `VALUES` and for the rows of a recursion. So these alone are not enough.
+- **A column counts once per join.** With `a = b`, the second condition of `a = c AND b = c` changes nothing. Otherwise a chain of equal keys would be far too small.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,130 tests pass.

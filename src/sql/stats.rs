@@ -35,6 +35,9 @@ impl TableStatsProvider for Database {
     fn index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
         SessionCatalog::permanent(self).index_matches(index, probe)
     }
+    fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
+        SessionCatalog::permanent(self).view_rows(name, registration_id)
+    }
 }
 
 /// What the planner was told about each table while it makes one plan. It asks for the same numbers
@@ -44,6 +47,8 @@ pub(crate) struct PlanAnswers {
     tables: RefCell<BTreeMap<TableId, TableAnswers>>,
     /// Matches by index and key. The key is compared as its text.
     matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
+    /// Rows by the registration of a view.
+    views: RefCell<HashMap<u64, Option<f64>>>,
 }
 
 #[derive(Default)]
@@ -263,6 +268,30 @@ impl TableStatsProvider for SessionCatalog<'_> {
             None => ask(),
         }
     }
+
+    /// The rows of all runs of the view, which are known without reading them. A row that a later
+    /// run removes counts twice until the runs are merged.
+    fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
+        let ask = || {
+            let view = self.get_view(name)?;
+            if view.registration_id() != registration_id {
+                return None;
+            }
+            let output = view.snapshot_uncounted().ok()?;
+            Some(output.runs().iter().map(|run| run.row_count() as f64).sum())
+        };
+        match self.answers {
+            Some(answers) => {
+                let known = answers.views.borrow().get(&registration_id).copied();
+                known.unwrap_or_else(|| {
+                    let rows = ask();
+                    answers.views.borrow_mut().insert(registration_id, rows);
+                    rows
+                })
+            }
+            None => ask(),
+        }
+    }
 }
 
 impl PlanCatalog for SessionCatalog<'_> {
@@ -309,10 +338,10 @@ fn asked(_question: impl FnOnce() -> String) {
 mod tests {
     use super::*;
     use crate::db::DbConfig;
-    use crate::sql::SqlSession;
     use crate::sql::binder::BoundStatement;
     use crate::sql::ir::{DbspCompat, RelNode, TableColRef};
     use crate::sql::opt::stats::compute_meta;
+    use crate::sql::{SqlResult, SqlSession};
     use crate::types::{DataType, Value};
 
     /// FI-14: every value on overflow pages counts as a value of its own, also if it repeats. Short
@@ -561,6 +590,47 @@ mod tests {
         asked_by_join.dedup();
         assert_eq!(asked_by_join.len(), all);
         drop((s, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ST-10. Circuits have to come out the same after a restart, so they do not follow the data.
+    #[test]
+    fn queries_know_the_rows_of_views_and_circuits_do_not() {
+        let dir = std::env::temp_dir().join(format!("fdb_view_rows_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut session = SqlSession::new(Arc::clone(&db));
+        let mut run = |sql: &str| session.execute(sql).unwrap();
+        // Without the names of the columns.
+        let rows_of_v = |plan: &str| {
+            let line = plan.lines().find(|line| line.contains("ViewScan [view=v"));
+            line.unwrap().split("est_rows=").nth(1).unwrap().to_string()
+        };
+        run("CREATE TABLE t (id BIGINT PRIMARY KEY, k BIGINT NOT NULL)");
+        run("CREATE TABLE u (id BIGINT PRIMARY KEY, k BIGINT NOT NULL)");
+        run("CREATE MATERIALIZED VIEW v AS SELECT id, k FROM t WHERE id >= 0");
+        let text = |result: SqlResult| match result {
+            SqlResult::Query { rows, .. } => {
+                let lines = rows.iter().map(|row| match &row[0] {
+                    Value::VarChar(line) => line.as_str(),
+                    other => panic!("{other:?}"),
+                });
+                lines.collect::<Vec<_>>().join("\n")
+            }
+            other => panic!("{other:?}"),
+        };
+        let query = "EXPLAIN LOGICAL SELECT v.id, u.id FROM v JOIN u ON u.k = v.k";
+        let view = "EXPLAIN DBSP SELECT v.id, u.id AS u, t.id AS t \
+             FROM v JOIN u ON u.k = v.k JOIN t ON t.id = u.id WHERE t.k > 1";
+        let empty = text(run(view));
+        assert_eq!(rows_of_v(&text(run(query))), "1.0]");
+
+        run("INSERT INTO t SELECT i, i % 7 FROM generate_series(1, 700) AS g(i)");
+        run("INSERT INTO u SELECT i, i % 7 FROM generate_series(1, 70) AS g(i)");
+        assert_eq!(rows_of_v(&text(run(query))), "700.0]");
+        assert_eq!(text(run(view)), empty);
+        drop(session);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
