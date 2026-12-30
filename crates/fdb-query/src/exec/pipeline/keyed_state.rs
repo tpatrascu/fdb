@@ -198,6 +198,15 @@ impl KeyedStateStore {
         Ok(())
     }
 
+    /// Add different rows that the store does not have yet, when memory is short. They go to the part
+    /// that can spill, and not into the hash map first.
+    pub fn insert_new(&mut self, batch: &ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
+        if self.spine.is_none() {
+            self.spill(ctx)?;
+        }
+        self.spine.as_mut().unwrap().insert_delta(batch)
+    }
+
     /// Called only after all readers have gone away (or directly by the
     /// UNION sink, whose step cannot read seen). Returns changed rows.
     pub fn upsert(

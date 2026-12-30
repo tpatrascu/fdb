@@ -18,7 +18,7 @@ Two plans have parts A and B. So "planner B4" and "statistics B2" below name the
 | --- | --- | --- | --- | --- |
 | 1 | [FI-51](frt_improvements_9_plan.md) | Reads by a complete key are fast, also if they were prepared while the table was empty: 0.01 instead of 19.7 ms with 10,000 rows | – | [x] |
 | 2 | [Statistics A1](statistics_plan.md#a1-ask-once-and-only-for-what-is-needed), [B1](statistics_plan.md#b1-a-plan-that-can-be-replaced), [B2](statistics_plan.md#b2-follow-the-indexes) | **Corrects a wrong result:** `SELECT DISTINCT` after a unique index was dropped. Prepared statements also use new indexes, and reads by key no longer take samples | – | [x] |
-| 3 | [Planner A1 to A3](planner_plan.md#2-part-a-union-in-recursive-queries) | Large graph traversals: 64 starting nodes in 0.17 instead of 14.6 s in the trial | – | [ ] |
+| 3 | [Planner A1 to A3](planner_plan.md#2-part-a-union-in-recursive-queries) | Large graph traversals: 64 starting nodes in 0.17 instead of 14.6 s in the trial | – | [x] |
 | 4 | [Planner B1 to B6](planner_plan.md#3-part-b-one-stage-for-reading-and-joining) | Joins: from 6.2 to about 1.7 times the time of the best plan | 1 | [ ] |
 | 5 | [Statistics A2, A3](statistics_plan.md#a2-count-check-and-keep) | The service with its thread. Samples are kept, and statements hardly pause for them | 2 | [ ] |
 | 6 | [Statistics B3](statistics_plan.md#b3-follow-the-data) | Prepared statements on one table keep up with its growth | 2, 5 | [ ] |

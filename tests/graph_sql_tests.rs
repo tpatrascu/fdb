@@ -239,19 +239,25 @@ fn canonicalize_multiset(rows: &[Vec<Value>]) -> Vec<Vec<OrdValue>> {
 }
 
 fn open_graph_db(graph: &Graph, tag: &str) -> (TestDir, Arc<Database>) {
-    open_graph_with_ratio(graph, tag, ExecutionConfig::default().spill_trigger_ratio)
+    open_graph_with(
+        graph,
+        tag,
+        ExecutionConfig::default().spill_trigger_ratio,
+        4,
+    )
 }
 
 // Make even the small topology fixtures exercise the disk path under
 // the tight statement cap. The default-memory runs still fit in RAM.
 fn open_recursive_graph_db(graph: &Graph, tag: &str) -> (TestDir, Arc<Database>) {
-    open_graph_with_ratio(graph, tag, 0.025)
+    open_graph_with(graph, tag, 0.025, 4)
 }
 
-fn open_graph_with_ratio(
+fn open_graph_with(
     graph: &Graph,
     tag: &str,
     spill_trigger_ratio: f64,
+    worker_threads: usize,
 ) -> (TestDir, Arc<Database>) {
     let dir = TestDir::new(&format!("{tag}_{}", graph.name));
     let db = Arc::new(
@@ -260,7 +266,7 @@ fn open_graph_with_ratio(
             DbConfig {
                 sync_on_commit: false,
                 exec: ExecutionConfig {
-                    worker_threads: 4,
+                    worker_threads,
                     target_batch_size: 32,
                     spill_trigger_ratio,
                     ..ExecutionConfig::default()
@@ -2567,8 +2573,9 @@ fn eng10_explain_analyze_reports_per_round_recursion_statistics() {
         vec![ints(&[0])]
     );
 
-    // Spill bytes appear under a tight statement memory limit.
-    s.execute("SET statement_memory_limit_bytes = 262144")
+    // Spill bytes appear under a tight statement memory limit. With less than 300 KiB, it depends on
+    // the sizes of the runs on disk whether there is room to merge the last ones.
+    s.execute("SET statement_memory_limit_bytes = 524288")
         .unwrap();
     let text = explain_text(&mut s, &format!("EXPLAIN ANALYZE {X1_TC}"));
     let spilled = s.last_exec_stats().bytes_spilled;
@@ -3237,5 +3244,235 @@ fn x9_incremental_reachability_and_degree_views() {
                 check(&mut s, &graph, &views, "reopen");
             }
         }
+    }
+}
+
+fn open_union_db(graph: &Graph, tag: &str) -> (TestDir, Arc<Database>) {
+    open_graph_with(
+        graph,
+        tag,
+        ExecutionConfig::default().spill_trigger_ratio,
+        7,
+    )
+}
+
+/// The sorted rows of a recursion, which must be the same with one worker and with many.
+/// Also returns how often the set of known numbers was given up, with each number of workers.
+fn union_rows(
+    db: &Arc<Database>,
+    settings: &[&str],
+    sql: &str,
+) -> (Vec<Vec<OrdValue>>, [usize; 2]) {
+    let mut results = [1, 7].map(|workers| {
+        let mut s = SqlSession::new(Arc::clone(db));
+        s.execute(&format!("SET worker_threads = {workers}"))
+            .unwrap();
+        for setting in settings {
+            s.execute(setting).unwrap();
+        }
+        let (result, profile) = fdb::exec::profile::measure(false, || s.execute(sql).unwrap());
+        assert_eq!(db.memory_manager().used_bytes(), 0, "{sql}");
+        assert_eq!(db.spill_manager().active_file_count(), 0, "{sql}");
+        let given_up = profile.calls.get("recursive_sets_given_up").copied();
+        (
+            canonicalize_multiset(&query_rows(result)),
+            given_up.unwrap_or(0),
+        )
+    });
+    let rows = std::mem::take(&mut results[1].0);
+    assert!(results[0].0 == rows, "{sql}");
+    (rows, [results[0].1, results[1].1])
+}
+
+#[test]
+fn a_union_of_numbers_returns_each_row_once() {
+    // Every node has many paths from every other one.
+    let graph = gen_rmat(7, 8, 21);
+    let (_dir, db) = open_union_db(&graph, "union_numbers");
+    let reachable = oracle_transitive_closure(&graph);
+    let sources: Vec<i64> = (0..16).collect();
+    // Each node as a value of each type.
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("CREATE TABLE m (id BIGINT PRIMARY KEY, a INT, b BIGINT, c UINT64, d TIMESTAMP)")
+        .unwrap();
+    type Convert = fn(i64) -> Value;
+    let types: [(&str, Convert); 4] = [
+        ("a", |v| Value::Int32(v as i32 - 9)),
+        ("b", |v| Value::Int64(i64::MAX - v)),
+        ("c", |v| Value::UInt64(u64::MAX - v as u64)),
+        ("d", |v| Value::Timestamp(9 - v)),
+    ];
+    let m = db.table_id("m").unwrap();
+    let mut tx = db.begin_txn();
+    for &id in &graph.nodes {
+        let values = types.iter().map(|(_, value)| value(id));
+        tx.insert(m, std::iter::once(Value::Int64(id)).chain(values).collect())
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    for (i, &(ty, value)) in types.iter().enumerate() {
+        let (other, other_value) = types[(i + 1) % types.len()];
+        let sql = format!(
+            "WITH RECURSIVE r(s, v) AS (
+                SELECT {other}, {ty} FROM m WHERE id < 16 UNION
+                SELECT r.s, y.{ty} FROM r JOIN m x ON x.{ty} = r.v
+                JOIN edges e ON e.src = x.id JOIN m y ON y.id = e.dst
+             ) SELECT s, v FROM r"
+        );
+        let expected: BTreeSet<(i64, i64)> = (sources.iter().map(|&s| (s, s)))
+            .chain(reachable.iter().copied().filter(|&(s, _)| s < 16))
+            .collect();
+        let expected: Vec<_> = (expected.iter())
+            .map(|&(s, v)| vec![other_value(s), value(v)])
+            .collect();
+        let (rows, given_up) = union_rows(&db, &[], &sql);
+        assert!(rows == canonicalize_multiset(&expected), "{sql}");
+        assert_eq!(given_up, [0, 0]);
+
+        let sql = format!(
+            "WITH RECURSIVE r(v) AS (
+                SELECT {ty} FROM m WHERE id < 16 UNION
+                SELECT y.{ty} FROM r JOIN m x ON x.{ty} = r.v
+                JOIN edges e ON e.src = x.id JOIN m y ON y.id = e.dst
+             ) SELECT v FROM r"
+        );
+        let expected: BTreeSet<i64> = (sources.iter().copied())
+            .chain(reachable.iter().filter(|(s, _)| *s < 16).map(|&(_, v)| v))
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|&v| vec![value(v)]).collect();
+        let (rows, _) = union_rows(&db, &[], &sql);
+        assert!(rows == canonicalize_multiset(&expected), "{sql}");
+    }
+}
+
+#[test]
+fn a_union_keeps_rows_with_null_apart() {
+    let (_dir, db) = open_union_db(&gen_path(200), "union_null");
+    // Every round returns all kinds of rows again, mixed in one batch. A row without NULL that
+    // arrives next to one with NULL must still be recognised.
+    let sql = "WITH RECURSIVE x(a, b) AS (
+            SELECT NULLIF(id % 3, 0), NULLIF(id % 2, 0) FROM nodes UNION
+            SELECT NULLIF((n.id + COALESCE(x.a, 0)) % 5, 0), NULLIF((n.id + COALESCE(x.b, 0)) % 7, 0)
+            FROM x JOIN nodes n ON n.id < 100
+        ) SELECT a, b FROM x";
+    let number = |v: i64| if v == 0 { Value::Null } else { Value::Int64(v) };
+    let mut expected = BTreeSet::new();
+    let mut frontier: BTreeSet<(i64, i64)> = (0..200).map(|id| (id % 3, id % 2)).collect();
+    while !frontier.is_empty() {
+        expected.extend(frontier.iter().copied());
+        frontier = (frontier.iter())
+            .flat_map(|&(a, b)| (0..100).map(move |id| ((id + a) % 5, (id + b) % 7)))
+            .filter(|row| !expected.contains(row))
+            .collect();
+    }
+    assert!(
+        [(0, 0), (0, 1), (1, 0), (1, 1)]
+            .iter()
+            .all(|r| expected.contains(r))
+    );
+    let expected: Vec<_> = (expected.iter())
+        .map(|&(a, b)| vec![number(a), number(b)])
+        .collect();
+    let (rows, _) = union_rows(&db, &[], sql);
+    assert_eq!(rows, canonicalize_multiset(&expected));
+}
+
+#[test]
+fn a_union_changes_to_the_spilling_store_with_little_memory() {
+    let graph = gen_rmat(8, 8, 5);
+    let (_dir, db) = open_union_db(&graph, "union_memory");
+    let sql = "WITH RECURSIVE r(s, v) AS (
+            SELECT id, id FROM nodes UNION
+            SELECT r.s, NULLIF(e.dst, 7) FROM r JOIN edges e ON e.src = r.v
+        ) SELECT s, v FROM r";
+    let mut expected = BTreeSet::new();
+    let mut next: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for &(src, dst, _) in &graph.edges {
+        next.entry(src).or_default().insert(dst);
+    }
+    for &source in &graph.nodes {
+        let mut todo = vec![Some(source)];
+        while let Some(node) = todo.pop() {
+            if !expected.insert((source, node)) {
+                continue;
+            }
+            if let Some(next) = node.and_then(|node| next.get(&node)) {
+                todo.extend(next.iter().map(|&v| (v != 7).then_some(v)));
+            }
+        }
+    }
+    let expected: Vec<_> = (expected.iter())
+        .map(|&(s, v)| vec![Value::Int64(s), v.map_or(Value::Null, Value::Int64)])
+        .collect();
+    let expected = canonicalize_multiset(&expected);
+    assert!(expected.len() > 20_000, "{}", expected.len());
+    let before = db.spill_manager().total_bytes_spilled();
+    let (rows, given_up) = union_rows(&db, &[], sql);
+    assert!(rows == expected, "{} rows", rows.len());
+    assert_eq!(given_up, [0, 0]);
+    assert_eq!(db.spill_manager().total_bytes_spilled(), before);
+    // The first rounds fit. Then the set is given up, by one worker only.
+    let little = "SET statement_memory_limit_bytes = 1048576";
+    let (rows, given_up) = union_rows(&db, &[little], sql);
+    assert!(rows == expected, "{} rows", rows.len());
+    assert_eq!(given_up, [1, 1]);
+    assert!(db.spill_manager().total_bytes_spilled() > before);
+
+    // A cancelled recursion releases the set.
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("SET worker_threads = 7").unwrap();
+    let token = fdb::CancelToken::new();
+    let other = token.clone();
+    let monitor = Arc::clone(&db);
+    let cancel = std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while monitor.memory_manager().used_bytes() < 1 << 20 && start.elapsed().as_secs() < 10 {
+            std::thread::yield_now();
+        }
+        other.cancel();
+    });
+    let endless = "WITH RECURSIVE r(s, v) AS (
+            SELECT id, id FROM nodes UNION
+            SELECT r.s + 1, n.id FROM r JOIN nodes n ON n.id % 16 = r.v % 16
+        ) SELECT s, v FROM r";
+    let result = s.execute_stream_params_with_token(endless, &[], token);
+    cancel.join().unwrap();
+    assert!(matches!(result, Err(fdb::Error::Cancelled)));
+    drop(result);
+    assert_eq!(db.memory_manager().used_bytes(), 0);
+    assert_eq!(db.spill_manager().active_file_count(), 0);
+}
+
+#[test]
+fn the_row_limit_counts_rows_of_all_workers() {
+    let graph = gen_complete(40);
+    let (_dir, db) = open_union_db(&graph, "union_limit");
+    let sql = "WITH RECURSIVE r(s, v) AS (
+            SELECT id, id FROM nodes UNION SELECT r.s, e.dst FROM r JOIN edges e ON e.src = r.v
+        ) SELECT s, v FROM r";
+    // Edges only lead to larger nodes, so `v` is reached from `v + 1` nodes. It has `39 - v` edges.
+    let steps: usize = (0..40).map(|v| (v + 1) * (39 - v)).sum();
+    for workers in [1, 7] {
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute(&format!("SET worker_threads = {workers}"))
+            .unwrap();
+        s.execute(&format!("SET max_recursion_rows = {steps}"))
+            .unwrap();
+        assert_eq!(query_rows(s.execute(sql).unwrap()).len(), 820);
+        s.execute(&format!("SET max_recursion_rows = {}", steps - 1))
+            .unwrap();
+        match s.execute(sql) {
+            Err(fdb::Error::RecursionLimitExceeded {
+                kind: fdb::RecursionLimitKind::Rows,
+                count,
+                limit,
+                ..
+            }) => {
+                assert_eq!((limit, count), (steps as u64 - 1, steps as u64));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(db.memory_manager().used_bytes(), 0);
+        assert_eq!(db.spill_manager().active_file_count(), 0);
     }
 }

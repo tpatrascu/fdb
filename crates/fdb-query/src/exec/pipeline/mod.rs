@@ -19,6 +19,7 @@ pub mod recursive;
 mod recursive_group;
 pub mod scan;
 pub mod scheduler;
+mod seen;
 pub mod sort;
 pub mod spool;
 pub mod table_func;

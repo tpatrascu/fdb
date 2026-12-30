@@ -92,7 +92,7 @@ const FDB: &[&str] = &[
 ];
 
 /// Everything that `fdb-query` may depend on, apart from Arrow.
-const QUERY_DEPENDENCIES: &[&str] = &["getrandom", "sqlparser", "stacker"];
+const QUERY_DEPENDENCIES: &[&str] = &["getrandom", "hashbrown", "sqlparser", "stacker"];
 
 const QUERY_CRATE: &str = "crates/fdb-query";
 

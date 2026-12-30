@@ -6,6 +6,7 @@
 //! budget enforcement, and spill-capable indexing without growing the Rust call stack.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_schema::SchemaRef;
@@ -13,6 +14,7 @@ use arrow_schema::SchemaRef;
 use super::join::sip;
 use super::keyed_state::{KeyedStateStore, MultiRowKeyedStore, SharedMultiRowState, SharedState};
 use super::plan::{OpDesc, RecursiveLookupTarget, SharedHoistedJoin, StepRunner};
+use super::seen::Seen;
 use crate::dbsp::ops::{PositiveWeightExpander, align_batch_schema};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, PrepareStage, StagedBatch};
@@ -268,50 +270,52 @@ impl FrontierBuf {
     }
 }
 
+/// What all pipelines of one member write to.
 struct RoundOutput {
-    frontier: FrontierBuf,
-    seen: Option<KeyedStateStore>,
-    step_rows: u64,
-    count_rows: bool,
+    frontier: Mutex<FrontierBuf>,
+    /// Only for `UNION`.
+    seen: Option<Seen>,
+    step_rows: AtomicU64,
+    /// Off for the anchor, whose rows do not count.
+    count_rows: AtomicBool,
     name: String,
 }
 
-/// UNION candidates enter the seen index directly. A shared lock serializes
-/// the probe and insertion across workers, so equal candidates in two
-/// batches can never both enter the frontier.
-struct FusedSeenFrontierSink(Arc<Mutex<RoundOutput>>);
+/// UNION candidates enter the seen rows directly. [`Seen`] accepts each row from one worker only,
+/// so equal candidates in two batches can never both enter the frontier. Workers only wait for
+/// each other to add new rows to the frontier.
+struct FusedSeenFrontierSink(Arc<RoundOutput>);
 
 impl FusedSeenFrontierSink {
     fn push(&self, batch: ExecBatch, ctx: &ExecContext<'_>) -> Result<()> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut out = self.0.lock().unwrap();
-        if out.count_rows {
-            out.step_rows = out.step_rows.saturating_add(batch.num_rows() as u64);
+        let out = &self.0;
+        if out.count_rows.load(Ordering::Relaxed) {
+            let rows = batch.num_rows() as u64;
+            let count = out.step_rows.fetch_add(rows, Ordering::Relaxed) + rows;
             let limit = ctx.max_recursion_rows();
-            if limit != 0 && out.step_rows > limit {
+            if limit != 0 && count > limit {
                 return Err(Error::RecursionLimitExceeded {
                     cte: out.name.clone(),
                     kind: crate::error::RecursionLimitKind::Rows,
-                    count: out.step_rows,
+                    count,
                     limit,
                 });
             }
         }
-        let next = if let Some(seen) = &mut out.seen {
+        let push = |next: ExecBatch| {
             #[cfg(any(test, feature = "test-hooks"))]
-            crate::exec::profile::count("recursive_anti_rows", batch.num_rows());
-            let Some(changed) = seen.upsert(batch, None, ctx)? else {
-                return Ok(());
-            };
-            changed
-        } else {
-            batch
+            crate::exec::profile::count("recursive_frontier_rows", next.num_rows());
+            out.frontier.lock().unwrap().push(next, ctx)
+        };
+        let Some(seen) = &out.seen else {
+            return push(batch);
         };
         #[cfg(any(test, feature = "test-hooks"))]
-        crate::exec::profile::count("recursive_frontier_rows", next.num_rows());
-        out.frontier.push(next, ctx)
+        crate::exec::profile::count("recursive_anti_rows", batch.num_rows());
+        seen.admit(batch, ctx, push)
     }
 }
 
@@ -574,7 +578,7 @@ pub(crate) fn execute_recursive_group_stage(
 
     let mut states: Vec<Option<SharedState>> = Vec::with_capacity(num_members);
     let mut keeps: Vec<bool> = Vec::with_capacity(num_members);
-    let mut results: Vec<Arc<Mutex<RoundOutput>>> = Vec::with_capacity(num_members);
+    let mut results: Vec<Arc<RoundOutput>> = Vec::with_capacity(num_members);
     for m in &desc.members {
         let (st, keep) = match &m.mode {
             RecursiveMode::Keyed {
@@ -592,22 +596,16 @@ pub(crate) fn execute_recursive_group_stage(
         };
         states.push(st);
         keeps.push(keep);
-        let seen = if m.mode.distinct() {
-            Some(KeyedStateStore::new(
-                m.schema.clone(),
-                (0..m.schema.fields().len()).collect(),
-                ctx,
-            )?)
-        } else {
-            None
-        };
-        results.push(Arc::new(Mutex::new(RoundOutput {
-            frontier: FrontierBuf::default(),
+        let seen = (m.mode.distinct())
+            .then(|| Seen::new(m.schema.clone(), ctx))
+            .transpose()?;
+        results.push(Arc::new(RoundOutput {
+            frontier: Mutex::default(),
             seen,
-            step_rows: 0,
-            count_rows: false,
+            step_rows: AtomicU64::new(0),
+            count_rows: AtomicBool::new(false),
             name: m.cte_name.clone(),
-        })));
+        }));
     }
 
     // 1. Evaluate all anchor pipelines across all members.
@@ -726,11 +724,8 @@ pub(crate) fn execute_recursive_group_stage(
         }
         let mut frontiers: Vec<Arc<SpoolBuffer>> = Vec::with_capacity(num_members);
         for (m_idx, m) in desc.members.iter().enumerate() {
-            let buf = {
-                let mut res = results[m_idx].lock().unwrap();
-                res.count_rows = true;
-                std::mem::take(&mut res.frontier)
-            };
+            results[m_idx].count_rows.store(true, Ordering::Relaxed);
+            let buf = std::mem::take(&mut *results[m_idx].frontier.lock().unwrap());
             let mut frontier = buf.finish(ctx)?;
             if let Some(state) = &states[m_idx] {
                 // All worker pipelines have joined, so no reader can observe an
@@ -946,13 +941,12 @@ pub(crate) fn execute_recursive_group_stage(
             if let Some(state) = states[m_idx].take() {
                 state.read().unwrap().scan_all(outputs[m_idx], ctx)?;
             }
-            if let Some(seen) = results[m_idx].lock().unwrap().seen.take() {
-                seen.scan_all(outputs[m_idx], ctx)?;
+            if let Some(seen) = &results[m_idx].seen {
+                seen.finish(outputs[m_idx], ctx)?;
             }
             outputs[m_idx].seal_checked(ctx)?;
         } else {
             let _ = states[m_idx].take();
-            let _ = results[m_idx].lock().unwrap().seen.take();
             outputs[m_idx].seal();
         }
     }

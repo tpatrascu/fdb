@@ -114,9 +114,9 @@ The memory reservation is 0 after each, also after cancelling. The existing test
 
 **Done when**
 
-- [ ] `graph-bench` (scale 13, 16 edges per node): 64 starting nodes take at most 0.4 s instead of 14.6, and no query is more than 1.2 times slower
-- [ ] Everything reachable from 16 nodes takes at most a third of the time with 7 threads compared with 1 thread before the change, and is not slower with 1 thread
-- [ ] The peak memory of these queries, from `ExecutionStats`, is not higher than before
+- [x] `graph-bench` (scale 13, 16 edges per node): 64 starting nodes take at most 0.4 s instead of 14.6, and no query is more than 1.2 times slower
+- [x] Everything reachable from 16 nodes takes at most a third of the time with 7 threads compared with 1 thread before the change, and is not slower with 1 thread
+- [x] The peak memory of these queries, from `ExecutionStats`, is not higher than before
 
 ## 3. Part B: One stage for reading and joining
 
