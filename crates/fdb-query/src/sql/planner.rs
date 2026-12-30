@@ -27,11 +27,12 @@ use crate::sql::binder::{AggKind, BoundQuery, CteId, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
-    ColId, JoinEqKey, JoinMethod, JoinSide, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
+    ColId, JoinChoice, JoinEqKey, JoinMethod, JoinSide, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
     RangeJoinMode, RangeJoinPred, RecursiveSelfRole, RecursiveStepBranchSplit, RelNode,
     TableColRef,
 };
 use crate::sql::opt;
+use crate::sql::opt::physical::cost::JoinCost;
 use crate::sql::opt::physical::join::{flipped, lookup_index, lookup_values};
 use crate::sql::opt::stats::TableStatsProvider;
 use crate::sql::types::ColumnMeta;
@@ -2147,7 +2148,7 @@ impl<'a> PhysicalLowerer<'a> {
         eq_keys: &[JoinEqKey],
         residual: &[MirExpr],
         range_pred: Option<&RangeJoinPred>,
-        method: Option<&JoinMethod>,
+        method: Option<&JoinChoice>,
     ) -> Result<(StreamingStageDesc, Vec<ColId>)> {
         // An inner join may be oriented either way by the cost model.
         // Prefer probing a Mode I `State` or Mode F `Old`/`New` index over scanning it.
@@ -2209,6 +2210,7 @@ impl<'a> PhysicalLowerer<'a> {
                     residual,
                     index,
                     &key_columns,
+                    None,
                 )?;
                 if !self
                     .index_join_tables
@@ -2226,11 +2228,12 @@ impl<'a> PhysicalLowerer<'a> {
             lowered_left = Some((l_stage, l_cols));
         }
 
+        let cost = method.and_then(|choice| choice.cost);
         if let Some(JoinMethod::IndexLookup {
             outer,
             index,
             key_columns,
-        }) = method
+        }) = method.map(|choice| &choice.method)
         {
             let (outer, inner, keys) = match outer {
                 JoinSide::Left => (left, right, eq_keys.to_vec()),
@@ -2246,6 +2249,7 @@ impl<'a> PhysicalLowerer<'a> {
                 residual,
                 *index,
                 key_columns,
+                cost,
             )?;
             return Ok((stage, out_cols));
         }
@@ -2498,6 +2502,7 @@ impl<'a> PhysicalLowerer<'a> {
                 residual_on,
                 combined_schema,
                 output_schema,
+                cost,
             });
             Ok((l_stage, out_cols))
         } else {
@@ -2543,6 +2548,7 @@ impl<'a> PhysicalLowerer<'a> {
         residual: &[MirExpr],
         index: IndexId,
         key_columns: &[usize],
+        cost: Option<JoinCost>,
     ) -> Result<Vec<ColId>> {
         // An ENG-4 adaptive scan is private to its step template, which lowers it per use.
         debug_assert!(
@@ -2693,6 +2699,7 @@ impl<'a> PhysicalLowerer<'a> {
             residual_on,
             combined_schema,
             output_schema,
+            cost,
         });
 
         Ok(out_cols)

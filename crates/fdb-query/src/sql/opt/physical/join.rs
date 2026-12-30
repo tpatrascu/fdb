@@ -3,21 +3,26 @@
 use std::collections::BTreeMap;
 
 use crate::sql::binder::JoinKind;
-use crate::sql::expr::BinaryOp;
+use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::{
-    JoinEqKey, JoinMethod, JoinSide, MirExpr, NodeId, PlanGraph, RelNode, TableColRef,
+    IndexAccessPath, JoinChoice, JoinEqKey, JoinMethod, JoinSide, MirExpr, NodeId, PlanGraph,
+    PlanStats, RelNode, TableColRef,
 };
 use crate::sql::opt::access_path::mir_expr_compatible_with_index_col;
-use crate::sql::opt::stats::{ForcedJoin, TableStatsProvider};
+use crate::sql::opt::physical::cost::{self, Input, JoinCost};
+use crate::sql::opt::stats::{ForcedJoin, IndexProbe, TableStats, TableStatsProvider};
 use crate::types::{IndexDef, IndexId};
 
-/// `None` if `id` is no join, or if its predicate over a time range decides the method.
+/// `None` if `id` is no join, or if its predicate over a time range decides the method. `share` is
+/// the part of the result that is needed.
 pub(super) fn choose(
     graph: &PlanGraph,
     id: NodeId,
     ref_counts: &[u32],
+    stats: &[PlanStats],
+    share: f64,
     provider: &dyn TableStatsProvider,
-) -> Option<JoinMethod> {
+) -> Option<JoinChoice> {
     let RelNode::Join {
         left,
         right,
@@ -30,19 +35,178 @@ pub(super) fn choose(
         return None;
     };
     if eq_keys.is_empty() {
-        return Some(JoinMethod::NestedLoop);
+        return Some(JoinChoice {
+            method: JoinMethod::NestedLoop,
+            cost: None,
+        });
     }
-    let forced = provider.forced_join();
+    // The sides that an index can look up. A shared scan is read once for all of its consumers.
     let allowed = |inner: NodeId| {
-        // A shared scan is read once for all of its consumers.
-        ref_counts[inner.0 as usize] == 1
-            && forced != ForcedJoin::Hash
-            && eq_keys.iter().all(|key| !key.null_safe)
+        ref_counts[inner.0 as usize] == 1 && eq_keys.iter().all(|key| !key.null_safe)
     };
-    let lookup = |outer: JoinSide, partial: bool| {
+    let sides = Sides {
+        left: *left,
+        right: *right,
+        eq_keys,
+        look_up_left: *kind == JoinKind::Inner && allowed(*left),
+        look_up_right: matches!(
+            kind,
+            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+        ) && allowed(*right),
+    };
+    let choice = by_cost(graph, &sides, stats, share, provider);
+    Some(choice.unwrap_or_else(|| JoinChoice {
+        method: by_rule(graph, &sides, provider),
+        cost: None,
+    }))
+}
+
+struct Sides<'a> {
+    left: NodeId,
+    right: NodeId,
+    eq_keys: &'a [JoinEqKey],
+    look_up_left: bool,
+    look_up_right: bool,
+}
+
+/// The cheapest method. `None` if a cost is not known, because a table has no statistics.
+fn by_cost(
+    graph: &PlanGraph,
+    sides: &Sides<'_>,
+    stats: &[PlanStats],
+    share: f64,
+    provider: &dyn TableStatsProvider,
+) -> Option<JoinChoice> {
+    let input = |side: NodeId| {
+        let rows = stats[side.0 as usize].est_rows;
+        // The index of a scan knows how many rows there are at most.
+        let found = match graph.node(side) {
+            RelNode::Scan {
+                index_hint: Some(hint),
+                ..
+            } => hint.cost.map(|cost| cost.matches.max(1.0)),
+            _ => None,
+        };
+        Some(Input {
+            rows: found.map_or(rows, |found| found.min(rows)),
+            read: cost::read(graph, graph.node(side), provider)?,
+        })
+    };
+    let (left, right) = (input(sides.left)?, input(sides.right)?);
+    // `None` inside if no index can do it.
+    let look_up = |possible: bool, inner: NodeId, outer: JoinSide, keys: &[JoinEqKey]| {
+        let RelNode::Scan {
+            table_id,
+            index_hint,
+            ..
+        } = graph.node(inner)
+        else {
+            return Some(None);
+        };
+        if !possible {
+            return Some(None);
+        }
+        let table = provider.table_stats(*table_id)?;
+        let mut best: Option<(f64, Candidate<'_>)> = None;
+        for candidate in lookup_candidates(graph, inner, keys, &table.indexes) {
+            let matches = match candidate.is_complete {
+                true => None,
+                false => Some(match known_key_matches(&candidate, index_hint.as_deref()) {
+                    Some(matches) => matches,
+                    None => unknown_key_matches(&candidate, &table, provider)?,
+                }),
+            };
+            let probe = cost::probe(matches, &table);
+            let is_better = |(cost, other): &(f64, Candidate<'_>)| {
+                probe < *cost || (probe == *cost && candidate.score() > other.score())
+            };
+            if best.as_ref().is_none_or(is_better) {
+                best = Some((probe, candidate));
+            }
+        }
+        Some(best.map(|(probe, candidate)| (probe, candidate.method(outer))))
+    };
+    let left_index = look_up(
+        sides.look_up_left,
+        sides.left,
+        JoinSide::Right,
+        &flipped(sides.eq_keys),
+    )?;
+    let right_index = look_up(
+        sides.look_up_right,
+        sides.right,
+        JoinSide::Left,
+        sides.eq_keys,
+    )?;
+    let index_join = |outer: Input, probe: f64| {
+        cost::index_join(outer, probe, cost::outer_share(share, outer.rows))
+    };
+    let cost = JoinCost {
+        left_rows: left.rows,
+        right_rows: right.rows,
+        hash: cost::hash_join(left, right, cost::outer_share(share, left.rows)),
+        look_up_left: left_index.as_ref().map(|index| index_join(right, index.0)),
+        look_up_right: right_index.as_ref().map(|index| index_join(left, index.0)),
+    };
+    let left_cost = cost.look_up_left.unwrap_or(f64::INFINITY);
+    let right_cost = cost.look_up_right.unwrap_or(f64::INFINITY);
+    let wanted = match provider.forced_join() {
+        ForcedJoin::No if right_cost.min(left_cost) > cost.hash => ForcedJoin::Hash,
+        ForcedJoin::No if left_cost < right_cost => ForcedJoin::LookUpLeft,
+        ForcedJoin::No => ForcedJoin::LookUpRight,
+        forced => forced,
+    };
+    let method = match (wanted, left_index, right_index) {
+        (ForcedJoin::LookUpLeft, Some((_, method)), _) => method,
+        (ForcedJoin::LookUpRight, _, Some((_, method))) => method,
+        _ => JoinMethod::Hash,
+    };
+    Some(JoinChoice {
+        method,
+        cost: Some(cost),
+    })
+}
+
+/// Entries of an index for one key, if filters of the scan have the values of all its columns. Then
+/// the other side can only have these values as well.
+fn known_key_matches(candidate: &Candidate<'_>, hint: Option<&IndexAccessPath>) -> Option<f64> {
+    let hint = hint.filter(|hint| {
+        hint.index_id == candidate.index.index_id
+            && hint.eq_prefix.len() == candidate.key_columns.len()
+            && hint.range_lower.is_none()
+            && hint.range_upper.is_none()
+    })?;
+    hint.cost.map(|cost| cost.matches.max(1.0))
+}
+
+/// Entries of an index for one key whose values are only known when the statement runs.
+fn unknown_key_matches(
+    candidate: &Candidate<'_>,
+    table: &TableStats,
+    provider: &dyn TableStatsProvider,
+) -> Option<f64> {
+    let columns = candidate.index.column_indices.iter();
+    let key_col_types: Option<Vec<_>> = columns.map(|&c| table.col_types.get(c).copied()).collect();
+    let eq_prefix: Vec<_> = (0..candidate.key_columns.len())
+        .map(|index| BoundExpr::Param { index })
+        .collect();
+    let probe = IndexProbe {
+        key_col_types: &key_col_types?,
+        eq_prefix: &eq_prefix,
+        range_lower: None,
+        range_upper: None,
+    };
+    let matches = provider.index_matches(candidate.index, &probe);
+    matches.filter(|matches| matches.is_finite())
+}
+
+/// Without statistics: look up the other side of one with a filter, or a complete unique key.
+fn by_rule(graph: &PlanGraph, sides: &Sides<'_>, provider: &dyn TableStatsProvider) -> JoinMethod {
+    let forced = provider.forced_join();
+    let look_up = |outer: JoinSide, partial: bool| {
         let (inner, keys) = match outer {
-            JoinSide::Left => (*right, eq_keys.clone()),
-            JoinSide::Right => (*left, flipped(eq_keys)),
+            JoinSide::Left => (sides.right, sides.eq_keys.to_vec()),
+            JoinSide::Right => (sides.left, flipped(sides.eq_keys)),
         };
         let RelNode::Scan { table_id, .. } = graph.node(inner) else {
             return None;
@@ -56,31 +220,21 @@ pub(super) fn choose(
         })
     };
     let selective = |side: NodeId| is_filtered_or_selective(graph, side);
-
-    // If only the right side has a filter, look up its rows in the left one.
-    if *kind == JoinKind::Inner && allowed(*left) {
-        let wanted = match forced {
-            ForcedJoin::LookUpLeft => true,
-            ForcedJoin::LookUpRight => false,
-            _ => selective(*right) && !selective(*left),
-        };
-        if wanted && let Some(method) = lookup(JoinSide::Right, true) {
-            return Some(method);
-        }
-    }
-    if matches!(
-        kind,
-        JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
-    ) && allowed(*right)
-        && forced != ForcedJoin::LookUpLeft
-        && let Some(method) = lookup(
-            JoinSide::Left,
-            forced == ForcedJoin::LookUpRight || selective(*left),
-        )
-    {
-        return Some(method);
-    }
-    Some(JoinMethod::Hash)
+    let left_wanted = match forced {
+        ForcedJoin::No => selective(sides.right) && !selective(sides.left),
+        forced => forced == ForcedJoin::LookUpLeft,
+    };
+    let right_wanted = matches!(forced, ForcedJoin::No | ForcedJoin::LookUpRight);
+    let partial = forced == ForcedJoin::LookUpRight || selective(sides.left);
+    (left_wanted && sides.look_up_left)
+        .then(|| look_up(JoinSide::Right, true))
+        .flatten()
+        .or_else(|| {
+            (right_wanted && sides.look_up_right)
+                .then(|| look_up(JoinSide::Left, partial))
+                .flatten()
+        })
+        .unwrap_or(JoinMethod::Hash)
 }
 
 /// The same keys for the join with its sides swapped.
@@ -149,6 +303,56 @@ pub(crate) fn lookup_values<'a>(
     values
 }
 
+/// An index that can look up the rows of a scan.
+struct Candidate<'a> {
+    index: &'a IndexDef,
+    /// The first columns of the index that have a known value.
+    key_columns: Vec<usize>,
+    /// Whether these are the whole key of a unique index.
+    is_complete: bool,
+}
+
+impl Candidate<'_> {
+    /// Which index is better, as far as this is known without statistics.
+    fn score(&self) -> (bool, usize, bool, usize, u32) {
+        (
+            self.is_complete,
+            self.key_columns.len(),
+            self.index.unique,
+            usize::MAX - self.index.column_indices.len(),
+            u32::MAX - self.index.index_id.0,
+        )
+    }
+
+    fn method(self, outer: JoinSide) -> JoinMethod {
+        JoinMethod::IndexLookup {
+            outer,
+            index: self.index.index_id,
+            key_columns: self.key_columns,
+        }
+    }
+}
+
+/// All indexes that can look up the rows of `scan` for each row of the other side.
+fn lookup_candidates<'a>(
+    graph: &PlanGraph,
+    scan: NodeId,
+    eq_keys: &[JoinEqKey],
+    indexes: &'a [IndexDef],
+) -> Vec<Candidate<'a>> {
+    let values = lookup_values(graph, scan, eq_keys);
+    let candidates = indexes.iter().filter_map(|index| {
+        let columns = index.column_indices.iter().copied();
+        let key_columns: Vec<usize> = columns.take_while(|c| values.contains_key(c)).collect();
+        (key_columns.iter().any(|c| values[c].1)).then_some(Candidate {
+            index,
+            is_complete: index.unique && key_columns.len() == index.column_indices.len(),
+            key_columns,
+        })
+    });
+    candidates.collect()
+}
+
 /// The best index to look up the rows of `scan` for each row of the other side, with the columns of
 /// its key that are used. Without `partial`, only a complete unique key counts.
 pub(crate) fn lookup_index(
@@ -158,28 +362,13 @@ pub(crate) fn lookup_index(
     indexes: &[IndexDef],
     partial: bool,
 ) -> Option<(IndexId, Vec<usize>)> {
-    let values = lookup_values(graph, scan, eq_keys);
-    let candidates = indexes.iter().filter_map(|index| {
-        let columns = index.column_indices.iter().copied();
-        let known: Vec<usize> = columns.take_while(|c| values.contains_key(c)).collect();
-        let is_complete = index.unique && known.len() == index.column_indices.len();
-        if !(is_complete || partial) || !known.iter().any(|c| values[c].1) {
-            return None;
-        }
-        let score = (
-            is_complete,
-            known.len(),
-            index.unique,
-            usize::MAX - index.column_indices.len(),
-            u32::MAX - index.index_id.0,
-        );
-        Some((score, index.index_id, known))
-    });
-    let (_, index, known) = candidates.max_by_key(|candidate| candidate.0)?;
-    Some((index, known))
+    let mut candidates = lookup_candidates(graph, scan, eq_keys, indexes);
+    candidates.retain(|candidate| candidate.is_complete || partial);
+    let best = candidates.into_iter().max_by_key(Candidate::score)?;
+    Some((best.index.index_id, best.key_columns))
 }
 
-/// The single selectivity notion behind the choice of a side in [`choose`].
+/// The single selectivity notion behind the choice of a side in [`by_rule`].
 ///
 /// "Selective" means "expected to emit substantially fewer rows than a plain scan of
 /// its leaves", which is exactly what makes a subplan a good INLJ *outer* side (few

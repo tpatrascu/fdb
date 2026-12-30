@@ -99,3 +99,46 @@ The random queries in `random_sql_tests.rs` now also run with each method.
 - **A column counts once per join.** With `a = b`, the second condition of `a = c AND b = c` changes nothing. Otherwise a chain of equal keys would be far too small.
 
 **Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, and all 2,130 tests pass.
+
+## B4: commit `Choose the method of a join by cost (ST-9, PL-19)`
+
+**Plans are 1.4 instead of 6.2 times as slow as the best one.** `plan-bench` with 100,000 orders, both versions in turn:
+
+| Chosen plan over the fastest one | Before | After |
+| --- | --- | --- |
+| Average (geometric), goal 1.9 | 6.2 times | **1.4 times** |
+| Worst | 1,730 times | 6.7 times |
+| More than 1.5 times | 25 of 38 queries | 11 of 38 |
+
+| Query, ms | Before | After |
+| --- | --- | --- |
+| All items with products | 800 | 3.1 |
+| Customers of one product | 1,071 | 2.8 |
+| Orders of customers in a frequent country | 104 | 4.4 |
+| A customer and its orders with a status | 261 | 0.15 |
+
+**Two goals are missed for now.** Both have the same cause: a filter such as `country = 'is'` still counts as 10 % of the table. ST-12 replaces this guess, so these queries are measured again after it.
+
+- Two queries take more than twice as long as before: customers in a rare country without orders (0.5 to 0.8 before, 4.2 to 4.5 ms after), and in some runs orders of customers by the start of a name (0.7 to 2.4 before, 1.8 to 2.4 ms after).
+- "Nodes of a kind in 2 steps" over 5 tables takes 8 instead of 4.5 ms. The index knows that the first node has 5 edges, but the order of the joins is chosen with 10 % of all edges.
+
+**`graph-bench`:** 17 of 18 queries take 0.8 to 1.2 times as long. "2 hops from one node" goes from 1.8 to 2.3 ms, also in 7 runs. Its plan and the time to run it (0.38 ms) are the same, so this is planning. Repeated 400 times, planning takes 1.0 instead of 0.9 ms. Three steps over nodes of some kinds take 0.3 ms.
+
+**Planning** takes 0.26 ms longer for the median query of `plan-bench`, and up to 0.9 ms for a join of 4 tables. Each index of a join is asked how many rows a key matches. ST-3 will remember these answers, and then this is measured again. A read by key takes as long as before.
+
+**The circuits are the same.** Seven test programs wrote down the plan of each view, 748 different ones before and 749 after. 747 are equal. The other three belong to random queries that only become a view if the query does not fail. Whether `10 / (c - 5)` divides by zero can depend on the method of a join, so other queries became views.
+
+| Test | What it shows |
+| --- | --- |
+| `the_method_of_a_join_follows_its_cost` | The method for one and for many rows on each side, a frequent value, both sides filtered, a key of two columns, views with 100 and with 20,000 rows, three tables, and `LIMIT`. Each query returns the rows of the plan without optimization |
+| `a_recursive_step_looks_up_few_rows_before_it_joins_whole_tables` | From one node the step looks up edges and nodes, from 5,000 it joins them before |
+
+Three tests have another expectation, as the spec says: `sql_index_nested_loop_join_planner_and_execution`, `a_join_still_looks_up_rows_by_their_key` and `g1_permanent_ctas_truncate_and_multi_table_dml`.
+
+**Deviations**
+
+- **An index that knows how many rows a scan finds** sets an upper limit for the rows of that side, and for the matches of a lookup with the same key. Otherwise the 5 orders of a small customer would count as 10,000.
+- **PL-19 stays in `join_order.rs`,** but it looks at the rows of the first round, and not at the average of 16 rounds.
+- **Tests with rare values in a column without an index** come with ST-12.
+
+**Checks:** `cargo fmt --all -- --check`, both runs of `cargo clippy --locked` with `-D warnings`, all 2,132 tests, and the 37 of `concurrency_tests` in release mode pass. Clippy asked for `then_some` instead of `then` in one place after the tests had run. That was changed, and formatting and clippy checked again, but not all tests.

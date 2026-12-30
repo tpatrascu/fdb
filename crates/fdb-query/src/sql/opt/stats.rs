@@ -49,7 +49,7 @@ const UNKNOWN_VIEW_ROWS: f64 = 100.0;
 pub const RECURSION_ESTIMATE_DEPTH: i32 = 8;
 
 /// Rows assumed for each recursive self-reference while estimating a step's fanout.
-const SELF_REF_EST_ROWS: f64 = 100.0;
+pub(super) const SELF_REF_EST_ROWS: f64 = 100.0;
 
 /// How often each value occurs in each column of a sample of rows. Keeps every distinct value
 /// once, so the caller can drop a value as soon as it is counted.
@@ -1005,7 +1005,7 @@ fn distinct_combinations(
 }
 
 /// Anchor rows of a whole recursive group: a mutual-recursion member may have none itself.
-fn group_anchor_rows(members: &[RecMember], stats: &[PlanStats]) -> f64 {
+pub(super) fn group_anchor_rows(members: &[RecMember], stats: &[PlanStats]) -> f64 {
     members
         .iter()
         .flat_map(|m| &m.anchors)

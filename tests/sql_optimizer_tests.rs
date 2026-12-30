@@ -142,8 +142,7 @@ fn explain_logical_golden_tests() {
         );
         assert!(plan_left.contains("Output: [c1(name)]"), "{plan_left}");
         assert!(
-            plan_left
-                .contains("Join [kind=Left, eq=[c0(id) = c6(uid)], method=hash, est_rows=2.0]"),
+            plan_left.contains("Join [kind=Left, eq=[c0(id) = c6(uid)], method=hash, rows~2 x 2,"),
             "{plan_left}"
         );
         assert!(
@@ -4445,6 +4444,147 @@ fn explain_logical_shows_the_method_of_a_join() {
         let plan = explain_logical(&mut s, &format!("SELECT a.id, b.k FROM {join}"));
         let found = plan.split("method=").nth(1).unwrap_or(&plan);
         assert!(found.starts_with(method), "{join}\n{plan}");
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ST-9. How the plan joins, in the order of its operators: `hash`, or the table with the index.
+fn join_methods(plan: &str) -> Vec<&str> {
+    let joins = plan.lines().filter_map(|line| {
+        if let Some((_, join)) = line.split_once("IndexNestedLoopJoin [") {
+            let table = join.split_once("table=").unwrap().1;
+            return Some(table.split(',').next().unwrap());
+        }
+        line.contains("HashJoin [").then_some("hash")
+    });
+    joins.collect()
+}
+
+#[test]
+fn the_method_of_a_join_follows_its_cost() {
+    let dir = std::env::temp_dir().join(format!("fdb_join_costs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    // 20,000 customers with 2 orders each, but customer 0 has 20,000 more.
+    s.execute_batch(
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
+         CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL, total BIGINT NOT NULL);
+         CREATE TABLE lists (space BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (space, id));
+         CREATE TABLE tasks (id BIGINT PRIMARY KEY, space BIGINT NOT NULL, list BIGINT NOT NULL);
+         CREATE TABLE one (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL);
+         INSERT INTO customers SELECT i, 'c' || i FROM generate_series(0, 19999) AS g(i);
+         INSERT INTO orders SELECT i, CASE WHEN i < 20000 THEN 0 ELSE i % 20000 END, i % 100
+             FROM generate_series(0, 59999) AS g(i);
+         INSERT INTO lists SELECT i % 20, i FROM generate_series(0, 1999) AS g(i);
+         INSERT INTO tasks SELECT i, i % 20, i % 2000 FROM generate_series(0, 19999) AS g(i);
+         INSERT INTO one VALUES (1, 77);
+         CREATE INDEX orders_customer ON orders (customer);
+         CREATE INDEX tasks_list ON tasks (space, list);
+         CREATE MATERIALIZED VIEW small AS SELECT id AS k FROM customers WHERE id < 100;
+         CREATE MATERIALIZED VIEW large AS SELECT id AS k FROM customers WHERE id >= 0",
+    )
+    .unwrap();
+    let customers = "customers c JOIN orders o ON o.customer = c.id";
+    for (from, expected) in [
+        // Everything on both sides.
+        (customers.to_string(), vec!["hash"]),
+        // One order.
+        (format!("{customers} WHERE o.id = 5"), vec!["customers"]),
+        // The index knows how many orders the two customers have.
+        (
+            format!("{customers} WHERE o.customer = 5 AND c.name <> ''"),
+            vec!["customers"],
+        ),
+        (
+            format!("{customers} WHERE o.customer = 0 AND c.name <> ''"),
+            vec!["hash"],
+        ),
+        // The filter also holds for the orders, which are then the smaller work.
+        (format!("{customers} WHERE c.id = 5"), vec!["customers"]),
+        // A key of two columns.
+        (
+            "tasks t JOIN lists l ON l.space = t.space AND l.id = t.list".into(),
+            vec!["hash"],
+        ),
+        (
+            "tasks t JOIN lists l ON l.space = t.space AND l.id = t.list WHERE t.id = 7".into(),
+            vec!["lists"],
+        ),
+        // Rows of a view.
+        (
+            "small v JOIN customers c ON c.id = v.k".into(),
+            vec!["customers"],
+        ),
+        (
+            "large v JOIN customers c ON c.id = v.k".into(),
+            vec!["hash"],
+        ),
+        // Only the first orders are needed.
+        (
+            "orders o LEFT JOIN customers c ON c.id = o.customer".into(),
+            vec!["hash"],
+        ),
+        (
+            "one JOIN customers c ON c.id = one.customer JOIN orders o ON o.customer = c.id".into(),
+            vec!["customers", "orders"],
+        ),
+    ] {
+        let sql = format!("SELECT * FROM {from}");
+        let plan = s.prepare(&sql).unwrap().plan().explain();
+        assert_eq!(join_methods(&plan), expected, "{sql}\n{plan}");
+        assert_opt_equiv(&mut s, &sql, false);
+    }
+    // With a limit, only the first orders have to be looked up. `EXPLAIN` shows it.
+    let all = "SELECT * FROM orders o LEFT JOIN customers c ON c.id = o.customer";
+    let cost = |sql: &str| -> f64 {
+        let plan = s.prepare(sql).unwrap().plan().explain();
+        let cost = plan.split("look_up_right_cost=").nth(1).expect(&plan);
+        cost[..cost.find(']').unwrap()].parse().unwrap()
+    };
+    assert!(cost(&format!("{all} LIMIT 10")) * 4.0 < cost(all));
+    // But not if they are sorted first.
+    let sorted = format!("{all} ORDER BY o.total LIMIT 10");
+    assert_eq!(cost(&sorted), cost(all));
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_recursive_step_looks_up_few_rows_before_it_joins_whole_tables() {
+    // PL-19. Joining all edges with their nodes before the recursion only pays off for many rows.
+    let dir = std::env::temp_dir().join(format!("fdb_step_lookups_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE nodes (id BIGINT PRIMARY KEY, kind BIGINT NOT NULL);
+         CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL);
+         INSERT INTO nodes SELECT i, i % 10 FROM generate_series(0, 4999) AS g(i);
+         INSERT INTO edges SELECT i % 5000, (i * 7 + 1) % 5000 FROM generate_series(0, 19999) AS g(i);
+         CREATE INDEX edges_src ON edges (src)",
+    )
+    .unwrap();
+    let step = |start: &str| {
+        format!(
+            "WITH RECURSIVE r(v) AS ({start} UNION SELECT e.dst FROM r JOIN edges e ON e.src = r.v \
+             JOIN nodes n ON n.id = e.dst WHERE n.kind IN (1, 2, 3)) SELECT * FROM r"
+        )
+    };
+    let one = step("SELECT CAST(17 AS BIGINT)");
+    let many = step("SELECT id FROM nodes");
+    let plan = s.prepare(&one).unwrap().plan().explain();
+    assert!(
+        plan.contains("AdaptiveIndexVariant #0 [tables=[edges, nodes]"),
+        "{plan}"
+    );
+    let plan = s.prepare(&many).unwrap().plan().explain();
+    assert!(!plan.contains("AdaptiveIndexVariant"), "{plan}");
+    for sql in [&one, &many] {
+        assert_opt_equiv(&mut s, sql, false);
     }
     drop(s);
     drop(db);

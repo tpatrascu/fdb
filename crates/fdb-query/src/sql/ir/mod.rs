@@ -17,6 +17,7 @@ use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
 use crate::sql::opt::access_path::AccessCost;
+use crate::sql::opt::physical::cost::JoinCost;
 use crate::sql::types::{
     format_value, infer_binary_type, infer_unary_type, unify_branch_types, value_data_type,
 };
@@ -1293,7 +1294,24 @@ pub enum JoinSide {
     Right,
 }
 
-/// How a join is executed.
+/// How a join is executed, and what that and the other methods cost. No costs are known without
+/// statistics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinChoice {
+    pub method: JoinMethod,
+    pub cost: Option<JoinCost>,
+}
+
+impl fmt::Display for JoinChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.method)?;
+        match self.cost {
+            Some(cost) => write!(f, ", {cost}"),
+            None => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum JoinMethod {
     /// Build a hash table of the right side.
@@ -1438,7 +1456,7 @@ pub enum RelNode {
         /// How the join is executed. `None` before `opt::physical` has run and in circuits, which
         /// means a hash join or a nested loop. Also `None` with a `range_pred`, and in recursive
         /// steps, which choose again in each round.
-        method: Option<Box<JoinMethod>>,
+        method: Option<Box<JoinChoice>>,
     },
     /// Worst-case optimal inner equi-join of three or more inputs over a cyclic core (ENG-8),
     /// evaluated by Generic Join over lazily built tries. Output is every input's columns,

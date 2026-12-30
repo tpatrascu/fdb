@@ -58,7 +58,7 @@ const LEAF_ROW_BYTES: f64 = 100.0;
 /// One index match: a tree descent, a visibility check and a key recheck, and the extra cost
 /// when its leaf is not resident. Matches are fetched one at a time, in key order.
 const ROW_FETCH: f64 = 1.0;
-const FETCH_MISS: f64 = 70.0;
+pub(crate) const FETCH_MISS: f64 = 70.0;
 /// Share of the table left by `_row_id` bounds on one side, and on both.
 const ROW_ID_OPEN_SHARE: f64 = 1.0 / 3.0;
 const ROW_ID_CLOSED_SHARE: f64 = 0.1;

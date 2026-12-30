@@ -1476,7 +1476,7 @@ fn g1_permanent_ctas_truncate_and_multi_table_dml() {
         );
 
         // Self-join UPDATE ... FROM (Halloween protection + post-update target in RETURNING).
-        let self_ret = query_rows(
+        let mut self_ret = query_rows(
             s.execute(
                 "UPDATE src AS a
                  SET val = a.val + b.val
@@ -1486,6 +1486,8 @@ fn g1_permanent_ctas_truncate_and_multi_table_dml() {
             )
             .unwrap(),
         );
+        // The order depends on which side the join reads first.
+        self_ret.sort_by_key(|row| format!("{row:?}"));
         assert_eq!(
             self_ret,
             vec![

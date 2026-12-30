@@ -380,7 +380,13 @@ fn a_join_still_looks_up_rows_by_their_key() {
         "tasks t JOIN lists l ON l.id = t.list",
         "lists l JOIN tasks t ON l.id = t.list",
     ] {
-        for filter in ["t.list < 50", "l.id < 50", "t.list = 7", "l.id = 7"] {
+        // With all tasks of 50 lists, a hash join would be cheaper.
+        for filter in [
+            "t.list < 50 AND t.id = 7",
+            "l.id < 50 AND t.id = 7",
+            "t.list = 7",
+            "l.id = 7",
+        ] {
             let sql = format!("SELECT t.title, l.name FROM {from} WHERE {filter}");
             let plan = session(&db).prepare(&sql).unwrap().plan().explain();
             assert!(plan.contains("IndexNestedLoopJoin"), "{sql}\n{plan}");

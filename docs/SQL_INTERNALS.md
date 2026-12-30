@@ -494,6 +494,7 @@ Filter selectivity uses deterministic heuristics; joins, groups and distinct use
   total_cost = left.cost + right.cost + step_cost
   ```
   where `cross_penalty = 10.0 * (left.est_rows * right.est_rows)` when `eq_count == 0` (heavily penalizing Cartesian products) and `0.0` otherwise.
+- **In a recursive step (PL-19),** the rows of the recursion stay on the left. The cost of everything on the right counts for one of 16 rounds. If the right side is a table with statistics and an index on the key, looking up the rows of the first round may cost less, and then that counts. So tables are only joined with each other before the recursion if that is cheaper. From one starting node, a step looks up its edges and their nodes. From thousands, it first joins all edges with their nodes.
 - After `reorder_joins` changes the graph, `opt::optimize_with_config` runs one cleanup pass of `pushdown_predicates`, `prune_columns`, and `eliminate_redundant`.
 
 #### Phase 3c · Cyclic inner joins
@@ -516,7 +517,7 @@ The optimizer greedily chooses the smallest prefix bound, breaking ties by varia
 The phase repeats until nothing is new, so a filter gets through a chain of joins. It runs after the join order was chosen, because the join returns as many rows as before, and the estimates would count the filter twice. `PlanGraph::derived_filters` remembers what was added:
 
 - `compute_meta` estimates joins without them, but scans with them.
-- Phase 4b does not call a side selective only because of them. An `IndexNestedLoopJoin` is chosen as if they did not exist.
+- Phase 4b counts them, because they make a side cheaper to read. Only its rule for tables without statistics does not call a side selective because of them.
 - `EXPLAIN LOGICAL` lists them as `derived=[...]` instead of `filters=[...]`.
 
 Incremental views use this phase too. Since the filters are part of a circuit, a stored view with such a join is [computed again](OPERATIONS.md#restore-or-rebuild-a-materialized-view) from its tables at the first open after an update from before this phase.
@@ -557,18 +558,27 @@ Without statistics the best-ranked index is used and no cost is printed, so plan
 
 ### 5.6 Methods of Joins (`crates/fdb-query/src/sql/opt/physical/`)
 
-Phase 4b ([`choose_join_methods`](../crates/fdb-query/src/sql/opt/physical/mod.rs)) writes a `JoinMethod` into each join, and the planner follows it. `EXPLAIN LOGICAL` shows it as `method=...`. Joins with the rows of a recursion get none, because they choose again in each round. Circuits do not run this phase.
+Phase 4b ([`choose_join_methods`](../crates/fdb-query/src/sql/opt/physical/mod.rs)) writes a `JoinChoice` into each join, and the planner follows it. `EXPLAIN LOGICAL` shows it as `method=...`. Joins with the rows of a recursion get none, because they choose again in each round. Circuits do not run this phase.
 
-| Method | When |
-| :--- | :--- |
-| Look up the left side | For `Inner`, if the right side is selective and the left one is not |
-| Look up the right side | For `Inner`, `Left`, `Semi` and `Anti`, if the left side is selective, or if the lookup knows the complete key of a unique index |
-| Hash join | All other joins with a key |
-| Nested loop | Joins without a key |
+A join with a key has up to three methods, and the one with the lowest cost wins (ST-9). A join without a key is a nested loop. Costs are microseconds of one thread, but only their ratios matter ([`physical/cost.rs`](../crates/fdb-query/src/sql/opt/physical/cost.rs)):
+
+| Method | Possible for | Cost |
+| :--- | :--- | :--- |
+| Hash join, with the right side in the hash table | All joins with a key | `300 + read(R) + 0.08 * R + read(L) + 0.015 * L` |
+| Look up the right side | `Inner`, `Left`, `Semi` and `Anti` | `read(L) + L * lookup` |
+| Look up the left side | `Inner` | `read(R) + R * lookup` |
+
+- **`L` and `R`** are the estimated rows of both sides, after their filters. If a side has an index for its filters, the rows that the index counted are an upper limit.
+- **`read`** is the cost of the access path that [phase 4](#55-access-path-selection-cratesfdb-querysrcsqloptaccess_pathrs) chose for a table. Everything else counts as 0, because each method that is possible has to read it.
+- **`lookup`** is 1.5 for the complete key of a unique index, and otherwise 8 and 2.5 for each match. Matches come from the index itself: for a key that filters already know, the rows with that key, otherwise the average of all keys. Pages that are not in the buffer pool cost extra, as for other index scans.
+- **`LIMIT` without `ORDER BY`** needs only a part of the left side, or of the side that a lookup reads. That part counts, but at least two batches, since a join only stops between them. The phase goes from the root down to pass it on.
+- **Without statistics** for one of the tables, a rule decides: look up the left side if the right one is selective and the left one is not. Otherwise look up the right side, if the left one is selective or if the lookup knows the complete key of a unique index. Otherwise use a hash join.
+
+`EXPLAIN` and `EXPLAIN LOGICAL` print the costs at the join, for example `rows~56616 x 1, hash_cost=1151, look_up_left_cost=19, look_up_right_cost=85113`. Costs are missing if the rule decided. [`plan-bench`](../src/bin/plan-bench.rs) runs each of its queries with every method, and shows how far the chosen plan is from the best one. Use it to check a change of the constants.
 
 - **A lookup needs** a side that is a `Scan` with no other consumer, keys that are not null-safe, and an index whose first columns have a known value. At least one value has to come from the other side. The rest can be constants in filters of the scan.
-- **The best index** is a complete unique key, then the one with the most known columns, then a unique one, then one with fewer columns.
-- **Selective** is a side with a filter, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with a limit, a `Semi` or `Anti` join, or a `Project`, `Window` or `Negate` above one of these. A `UnionAll` is if all of its branches are.
+- **The best index** has the cheapest lookup. If that is equal or not known, it is a complete unique key, then the one with the most known columns, then a unique one, then one with fewer columns.
+- **Selective,** for the rule without statistics, is a side with a filter, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with a limit, a `Semi` or `Anti` join, or a `Project`, `Window` or `Negate` above one of these. A `UnionAll` is if all of its branches are.
 - **`validate` checks** that a method is possible for its join. That the index exists is checked when the planner builds the operator.
 
 ---
@@ -768,33 +778,33 @@ ORDER BY total_spend DESC;
    - `customers` fits in a single PAX leaf (`20` live rows); `region = 'eu'` selectivity is `0.1`, giving `est_rows = 2.0`.
    - `orders` (400 rows) spans a height-2 B+ tree whose internal-only `estimate_rows` estimates ~`527` rows; `status = 'paid' AND amount >= 200` has selectivity `0.1 * 0.33 = 0.033`, giving `est_rows = 17.4`.
    - **DPccp flips the join:** Even though the SQL wrote `customers JOIN orders`, `17.4 > 2.0`, so `combine_dp_entries` puts `orders` on the left (`n0`) and the smaller `customers` on the right (`n1`), rewriting `eq=[c5(customer_id) = c0(id)]`.
-   - Because `c0(id)` is `customers_pkey` (`right_key_unique = true`), `estimate_join_rows` estimates the FK-to-PK join at `l_rows = 17.4`. `Aggregate` estimates `17.4 * 0.2 = 3.5`; `HAVING` (`>= 1000`) estimates `3.5 * 0.33 = 1.1`.
+   - Because `c0(id)` is `customers_pkey` (`right_key_unique = true`), `estimate_join_rows` uses that and the 20 different values of the key: `17.4 * 2.0 / 20 = 1.7` rows. `Aggregate` and `HAVING` (`>= 1000`) then estimate `1.7` and `1.0`.
 6. **Phase 4 — Access Path Selection ([`opt/access_path.rs`](../crates/fdb-query/src/sql/opt/access_path.rs)):**
-   - On `orders`, `idx_orders_status_amt (status, amount)` matches `eq_prefix = ['paid']` (`eq=1`) and `range_lower = (200, true)` (`range=(true,false)`).
+   - On `orders`, `idx_orders_status_amt (status, amount)` matches `eq_prefix = ['paid']` (`eq=1`) and `range_lower = (200, true)` (`range=(true,false)`). It has about 90 matching entries, and fetching their rows would cost more than reading the small table (`index_cost=90, scan_cost=53`). So the scan does not use it, and shows it as `rejected_index`.
    - On `customers`, `region = 'eu'` has no matching index, so `index_hint = None`.
-   - Phase 4b examines `n2: Join(orders, customers)`: nothing else reads the scan of `customers`, and `customers_pkey (id)` is a unique index whose whole key is known from `customer_id`. So the join looks up each order in it, and needs no pipeline that builds a hash table.
+   - Phase 4b compares two methods for `n2: Join(orders, customers)`. Looking up 17 orders in `customers_pkey (id)` costs 79, and a hash join 405, mostly for starting another pipeline. Looking up `orders` is not possible, because no index starts with `customer_id`.
 
 #### Captured `EXPLAIN LOGICAL` Output (`fdb-sql`)
 
 ```text
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-| QUERY PLAN                                                                                                                                                                                                                   |
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-| Output: [c2(tier), c11(order_cnt), c12(total_spend)]                                                                                                                                                                         |
-| n6: TopK [order=[c12(total_spend) DESC], est_rows=1.1]                                                                                                                                                                       |
-|   n5: Project [exprs=[c2:=c2(tier), c11:=c9(__agg_0), c12:=c10(__agg_1)], est_rows=1.1]                                                                                                                                      |
-|     n4: Filter [predicates=[(c10(__agg_1) >= 1000)], est_rows=1.1]                                                                                                                                                           |
-|       n3: Aggregate [group_by=[c2(tier)], aggs=[c9:=CountStar(*), c10:=Sum(c7(amount))], est_rows=3.5]                                                                                                                       |
-|         n2: Join [kind=Inner, eq=[c5(customer_id) = c0(id)], method=look up right side in index #1, columns [0], est_rows=17.4]                                                                                              |
-|           n0: Scan [table=orders, cols=[u1->c5(customer_id), u2->c6(status), u3->c7(amount)], index=idx_orders_status_amt(eq=1, range=(true,false)), filters=[(c6(status) = 'paid') AND (c7(amount) >= 200)], est_rows=17.4] |
-|           n1: Scan [table=customers, cols=[u0->c0(id), u1->c1(region), u2->c2(tier)], filters=[(c1(region) = 'eu')], est_rows=2.0]                                                                                           |
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| QUERY PLAN                                                                                                                                                                                                                            |
++---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Output: [c2(tier), c11(order_cnt), c12(total_spend)]                                                                                                                                                                                  |
+| n6: TopK [order=[c12(total_spend) DESC], est_rows=1.0]                                                                                                                                                                                |
+|   n5: Project [exprs=[c2:=c2(tier), c11:=c9(__agg_0), c12:=c10(__agg_1)], est_rows=1.0]                                                                                                                                               |
+|     n4: Filter [predicates=[(c10(__agg_1) >= 1000)], est_rows=1.0]                                                                                                                                                                    |
+|       n3: Aggregate [group_by=[c2(tier)], aggs=[c9:=CountStar(*), c10:=Sum(c7(amount))], est_rows=1.7]                                                                                                                                |
+|         n2: Join [kind=Inner, eq=[c5(customer_id) = c0(id)], method=look up right side in index #1, columns [0], rows~17 x 2, hash_cost=405, look_up_right_cost=79, est_rows=1.7]                                                     |
+|           n0: Scan [table=orders, cols=[u1->c5(customer_id), u2->c6(status), u3->c7(amount)], rejected_index=idx_orders_status_amt(eq=1, range=(true,false)), filters=[(c6(status) = 'paid') AND (c7(amount) >= 200)], est_rows=17.4] |
+|           n1: Scan [table=customers, cols=[u0->c0(id), u1->c1(region), u2->c2(tier)], filters=[(c1(region) = 'eu')], est_rows=2.0]                                                                                                    |
++---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 (8 row(s))
 ```
 
 7. **Target Lowering ([`planner.rs`](../crates/fdb-query/src/sql/planner.rs)):**
    - Not a `PointGet` (root is `n6: TopK`).
-   - `lower_join` follows the method of `n2: Join(orders, customers)` and builds an **`IndexNestedLoopJoin`**. It records index stamps for both `idx_orders_status_amt` and `customers_pkey`.
+   - `lower_join` follows the method of `n2: Join(orders, customers)` and builds an **`IndexNestedLoopJoin`**. It records an index stamp for `customers_pkey`, the only index that the plan uses.
    - `n3: Aggregate` closes `Pipeline #0 [hash_agg_0]` into `spool #0`.
    - `n4: Filter` -> `n5: Project` -> `n6: TopK` (no `LIMIT`, so `SinkDesc::Sort`) forms `Pipeline #1 [sort_1]` into ordered `spool #1`.
    - `FinalPipeline` streams directly from `SpoolSource [spool=#1, ordered=true]`.
@@ -802,26 +812,26 @@ ORDER BY total_spend DESC;
 #### Captured `EXPLAIN` Output (`fdb-sql`)
 
 ```text
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-| QUERY PLAN                                                                                                                                                                                     |
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-| Pipeline #0 [hash_agg_0]:                                                                                                                                                                      |
-|   IndexScan [table=orders, index=idx_orders_status_amt, unique=false, eq_prefix=['paid'], range=[200,..), projection=[1, 2, 3], row_id=false, filters=[(status = 'paid') AND (amount >= 200)]] |
-|   -> IndexNestedLoopJoin [Inner, table=customers, index=customers_pkey, probes=[customer_id]]                                                                                                  |
-|   => HashAggregate [spool=#0, groups=1, aggs=2]                                                                                                                                                |
-| Pipeline #1 [sort_1]:                                                                                                                                                                          |
-|   SpoolSource [spool=#0, ordered=false]                                                                                                                                                        |
-|   -> Filter [predicate=(__agg_1 >= 1000)]                                                                                                                                                      |
-|   -> Project [cols=3]                                                                                                                                                                          |
-|   => Sort [spool=#1, keys=1]                                                                                                                                                                   |
-| FinalPipeline:                                                                                                                                                                                 |
-|   SpoolSource [spool=#1, ordered=true]                                                                                                                                                         |
-+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| QUERY PLAN                                                                                                                                                                                            |
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+| Pipeline #0 [hash_agg_0]:                                                                                                                                                                             |
+|   PaxMorselSource [table=orders, projection=[1, 2, 3], row_id=false, filters=[(status = 'paid') AND (amount >= 200)], rejected_index=idx_orders_status_amt(rows~90/528, index_cost=90, scan_cost=53)] |
+|   -> IndexNestedLoopJoin [Inner, table=customers, index=customers_pkey, probes=[customer_id], rows~17 x 2, hash_cost=405, look_up_right_cost=79]                                                      |
+|   => HashAggregate [spool=#0, groups=1, aggs=2]                                                                                                                                                       |
+| Pipeline #1 [sort_1]:                                                                                                                                                                                 |
+|   SpoolSource [spool=#0, ordered=false]                                                                                                                                                               |
+|   -> Filter [predicate=(__agg_1 >= 1000)]                                                                                                                                                             |
+|   -> Project [cols=3]                                                                                                                                                                                 |
+|   => Sort [spool=#1, keys=1]                                                                                                                                                                          |
+| FinalPipeline:                                                                                                                                                                                        |
+|   SpoolSource [spool=#1, ordered=true]                                                                                                                                                                |
++-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
 (11 row(s))
 ```
 
 8. **Execution ([`executor.rs`](../src/sql/executor.rs)):**
-   - `validate_prepared` verifies database identity plus the `customers`/`orders` schema stamps and `idx_orders_status_amt`/`customers_pkey` index stamps.
+   - `validate_prepared` verifies database identity plus the `customers`/`orders` schema stamps and the `customers_pkey` index stamp.
    - Autocommit acquires a zero-WAL `ReadOnlyGuard`, runs `Pipeline #0` -> `Pipeline #1` -> `FinalPipeline` via `execute_pipeline_plan_to_rows`, stores `ExecutionStats` into `session.last_exec_stats`, releases the snapshot, and returns:
 
 ```text

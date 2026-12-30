@@ -7,9 +7,12 @@ use crate::error::Result;
 use crate::sql::binder::JoinKind;
 use crate::sql::ir::lower::try_extract_join_eq_key;
 use crate::sql::ir::{
-    ColId, ColumnEstimate, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode,
+    ColId, ColumnEstimate, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode, TableColRef,
 };
-use crate::sql::opt::stats::{KeyStats, TableStatsProvider, compute_meta, estimate_join_rows};
+use crate::sql::opt::stats::{
+    KeyStats, SELF_REF_EST_ROWS, TableStatsProvider, compute_meta, estimate_join_rows,
+    group_anchor_rows,
+};
 
 const DPCCP_MAX_RELATIONS: usize = 10;
 
@@ -109,7 +112,12 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
             .collect();
 
         let varying: Vec<_> = leaves.iter().map(|l| variant.contains(l)).collect();
+        let lookups = (varying.contains(&true))
+            .then(|| StepLookups::new(graph, id, &leaves, &meta, provider))
+            .transpose()?
+            .flatten();
         let hypergraph = Hypergraph {
+            lookups,
             leaf_cols: &leaf_cols,
             leaf_ukeys: &leaf_ukeys,
             preds: &preds,
@@ -246,10 +254,81 @@ pub(super) struct DpEntry {
 /// Exact DPccp join ordering for `n <= 10` relations using connected-subgraph bitmask enumeration.
 /// Leaves and predicates of one inner-join hypergraph, with the plan's column statistics.
 pub(super) struct Hypergraph<'a> {
+    /// In a recursive step, if tables with statistics take part.
+    pub(super) lookups: Option<StepLookups>,
     pub(super) leaf_cols: &'a [BTreeSet<ColId>],
     pub(super) leaf_ukeys: &'a [Vec<Vec<ColId>>],
     pub(super) preds: &'a [IndexedPred],
     pub(super) col_stats: &'a BTreeMap<ColId, ColumnEstimate>,
+}
+
+/// Looking up the rows of a round in the indexes of tables (PL-19). A recursive step can do that
+/// instead of building a hash table for all rounds.
+pub(super) struct StepLookups {
+    /// Rows of the first round for each row that the estimates of the step assume.
+    first_round: f64,
+    /// For each leaf, the first columns of its indexes and how many rows one key matches.
+    leaves: Vec<Vec<(ColId, f64)>>,
+}
+
+impl StepLookups {
+    /// Costs in the unit of [`combine_dp_entries`], a row that is looked up in a hash table. They
+    /// have the same ratio to building one as in [`cost`](super::physical::cost).
+    const LOOKUP: f64 = 200.0;
+    const MATCH: f64 = 60.0;
+
+    /// For the join `id` of `leaves` in a recursive step. `None` without a table that has both
+    /// statistics and an index, as in circuits.
+    fn new(
+        graph: &PlanGraph,
+        id: NodeId,
+        leaves: &[NodeId],
+        meta: &PlanMeta,
+        provider: &dyn TableStatsProvider,
+    ) -> Result<Option<Self>> {
+        let of_leaf = |leaf: &NodeId| {
+            let RelNode::Scan { table_id, cols, .. } = graph.node(*leaf) else {
+                return Vec::new();
+            };
+            let indexes = provider.table_stats(*table_id).map(|table| table.indexes);
+            let first_columns = indexes.into_iter().flatten().filter_map(|index| {
+                let first = TableColRef::User(*index.column_indices.first()?);
+                let (_, col) = cols.iter().find(|(place, _)| *place == first)?;
+                let known = meta.col_stats.get(col)?;
+                Some((*col, known.table_rows? / known.ndv.max(1.0)))
+            });
+            first_columns.collect()
+        };
+        let of_leaves: Vec<_> = leaves.iter().map(of_leaf).collect();
+        if of_leaves.iter().all(Vec::is_empty) {
+            return Ok(None);
+        }
+        // The innermost recursion around the join comes first.
+        for group in graph.topological_order()? {
+            if let RelNode::RecursiveGroup { members } = graph.node(group)
+                && (graph.split_recursive_group(group)?.dependent_set).contains(&id)
+            {
+                let rows = group_anchor_rows(members, &meta.stats).max(1.0);
+                return Ok(Some(Self {
+                    first_round: rows / SELF_REF_EST_ROWS,
+                    leaves: of_leaves,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The cost of looking up `rows` rows of the step in the leaf `mask`, by one of `keys`.
+    fn cost(&self, rows: f64, mask: u64, keys: &BTreeSet<ColId>) -> Option<f64> {
+        if mask.count_ones() != 1 {
+            return None;
+        }
+        let indexes = &self.leaves[mask.trailing_zeros() as usize];
+        let matches = (indexes.iter().filter(|(col, _)| keys.contains(col)))
+            .map(|&(_, matches)| matches)
+            .min_by(f64::total_cmp)?;
+        Some(rows * self.first_round * (Self::LOOKUP + Self::MATCH * matches))
+    }
 }
 
 pub(super) fn solve_dpccp(
@@ -526,12 +605,20 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
     } else {
         0.0
     };
-    let rounds = if mixed { 16.0 } else { 1.0 };
-    let total_cost = left_e.cost
-        + left_e.est_rows
-        + est_rows
-        + cross_penalty
-        + (right_e.cost + 2.0 * right_e.est_rows) / rounds;
+    let mut right_cost = right_e.cost + 2.0 * right_e.est_rows;
+    if mixed {
+        right_cost /= 16.0;
+        // Tables are only joined with each other before the recursion if that is cheaper than
+        // looking up the rows of the first round.
+        let (mask, keys) = if probe_first {
+            (m2, &r_eq_cols)
+        } else {
+            (m1, &l_eq_cols)
+        };
+        let look_up = (g.lookups.as_ref()).and_then(|l| l.cost(left_e.est_rows, mask, keys));
+        right_cost = right_cost.min(look_up.unwrap_or(f64::INFINITY));
+    }
+    let total_cost = left_e.cost + left_e.est_rows + est_rows + cross_penalty + right_cost;
 
     DpEntry {
         is_variant: e1.is_variant || e2.is_variant,
@@ -678,7 +765,6 @@ pub(super) fn materialize_join_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::ir::TableColRef;
     use crate::sql::ir::validate::validate;
     use crate::sql::opt::stats::{StaticStatsProvider, TableStats};
     use crate::types::{DataType, TableId};

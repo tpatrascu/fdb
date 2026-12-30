@@ -399,10 +399,11 @@ fn sql_index_nested_loop_join_planner_and_execution() {
         ]
     );
 
-    // 4. Unindexed right table still uses HashJoin
+    // 4. Unindexed right table still uses HashJoin. The left side cannot be looked up, because all
+    // of its rows are in the result.
     let plan_hash = explain_text(
         &mut s,
-        "SELECT u.name, x.label FROM users u JOIN unindexed x ON u.id = x.k",
+        "SELECT u.name, x.label FROM users u LEFT JOIN unindexed x ON u.id = x.k",
     );
     assert!(plan_hash.contains("HashJoin"), "{plan_hash}");
 

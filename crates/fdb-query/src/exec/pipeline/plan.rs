@@ -47,6 +47,7 @@ use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
 use crate::sql::opt::access_path::AccessCost;
+use crate::sql::opt::physical::cost::JoinCost;
 use crate::types::{DataType, IndexId, TableId, Value};
 
 /// Reusable immutable vectorized push-pipeline DAG stored in `PreparedStatement`.
@@ -209,6 +210,8 @@ pub enum OpDesc {
         residual_on: Option<VecExpr>,
         combined_schema: SchemaRef,
         output_schema: SchemaRef,
+        /// For `EXPLAIN`.
+        cost: Option<JoinCost>,
     },
     NestedLoopJoinProbe {
         nlj_id: usize,
@@ -235,6 +238,8 @@ pub enum OpDesc {
         residual_on: Option<VecExpr>,
         combined_schema: SchemaRef,
         output_schema: SchemaRef,
+        /// For `EXPLAIN`.
+        cost: Option<JoinCost>,
     },
     TemporalJoinProbe {
         temporal_id: usize,
@@ -1574,6 +1579,7 @@ impl RuntimeState {
                     combined_schema,
                     output_schema,
                     residual_on,
+                    cost: _,
                 } => {
                     let budget = &mut required.probes[*join_id];
                     budget.other_sources |= desc.source.collect_spools(&mut budget.spools);
@@ -1958,6 +1964,7 @@ impl RuntimeState {
                     residual_on,
                     combined_schema,
                     output_schema,
+                    cost: _,
                 } => BoxedOp::new(HashJoinProbeOp::new(
                     Arc::clone(self.hash_joins[*join_id].as_ref().unwrap()),
                     *kind,
@@ -2452,6 +2459,11 @@ pub fn open_pipeline_plan_stream(
 // EXPLAIN Formatting
 // =========================================================================
 
+/// The costs of a join inside the brackets of `EXPLAIN`.
+fn explain_cost(cost: &Option<JoinCost>) -> String {
+    cost.map_or_else(String::new, |cost| format!(", {cost}"))
+}
+
 impl PipelinePlan {
     pub fn fmt_explain(&self, out: &mut String, indent: usize) {
         self.fmt_explain_with_telemetry(out, indent, None);
@@ -2774,13 +2786,15 @@ impl OpDesc {
                 join_id,
                 kind,
                 left_keys,
+                cost,
                 ..
             } => {
                 let ks: Vec<String> = left_keys.iter().map(ToString::to_string).collect();
                 let _ = write!(
                     out,
-                    "HashJoin [#{join_id}, {kind:?}, probe_keys=[{}]]",
-                    ks.join(", ")
+                    "HashJoin [#{join_id}, {kind:?}, probe_keys=[{}]{}]",
+                    ks.join(", "),
+                    explain_cost(cost)
                 );
             }
             OpDesc::NestedLoopJoinProbe {
@@ -2797,13 +2811,15 @@ impl OpDesc {
                 right_table_name,
                 right_index_name,
                 probe_exprs,
+                cost,
                 ..
             } => {
                 let ps: Vec<String> = probe_exprs.iter().map(ToString::to_string).collect();
                 let _ = write!(
                     out,
-                    "IndexNestedLoopJoin [{kind:?}, table={right_table_name}, index={right_index_name}, probes=[{}]]",
-                    ps.join(", ")
+                    "IndexNestedLoopJoin [{kind:?}, table={right_table_name}, index={right_index_name}, probes=[{}]{}]",
+                    ps.join(", "),
+                    explain_cost(cost)
                 );
             }
             OpDesc::TemporalJoinProbe {
@@ -3264,6 +3280,7 @@ mod tests {
                 residual_on: None,
                 combined_schema: Arc::clone(&output),
                 output_schema: Arc::clone(&output),
+                cost: None,
             }],
         };
         let plan = PipelinePlan {
@@ -3478,6 +3495,7 @@ mod tests {
             residual_on: None,
             combined_schema: Arc::clone(schema),
             output_schema: Arc::clone(schema),
+            cost: None,
         }
     }
 

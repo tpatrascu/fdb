@@ -523,6 +523,7 @@ fn rewrite_core(
         })
         .collect();
     let hypergraph = Hypergraph {
+        lookups: None,
         leaf_cols: &new_cols,
         leaf_ukeys: &new_ukeys,
         preds: &indexed,
@@ -652,6 +653,7 @@ fn binary_intermediate_bound(
     }
     let ukeys = vec![Vec::new(); core.len()];
     let g = Hypergraph {
+        lookups: None,
         leaf_cols: &cols,
         leaf_ukeys: &ukeys,
         preds: &preds,

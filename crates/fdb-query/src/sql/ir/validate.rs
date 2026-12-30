@@ -134,9 +134,9 @@ pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
                 )));
             }
             RelNode::Join {
-                method: Some(method),
+                method: Some(choice),
                 ..
-            } => check_join_method(graph, id, method)?,
+            } => check_join_method(graph, id, &choice.method)?,
             RelNode::RecursiveGroup { members } => {
                 if members.is_empty() {
                     return Err(Error::SqlPlan(format!(
@@ -770,7 +770,7 @@ fn validate_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::ir::{JoinEqKey, MirExpr, TableColRef};
+    use crate::sql::ir::{JoinChoice, JoinEqKey, MirExpr, TableColRef};
     use crate::types::{DataType, IndexId, TableId, Value};
 
     #[test]
@@ -893,7 +893,10 @@ mod tests {
             let root = g.root;
             if let RelNode::Join { kind, method, .. } = g.node_mut(root) {
                 *kind = join_kind;
-                *method = Some(Box::new(join_method));
+                *method = Some(Box::new(JoinChoice {
+                    method: join_method,
+                    cost: None,
+                }));
             }
             validate(&g, false).is_ok()
         };
