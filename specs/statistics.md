@@ -133,13 +133,13 @@ Besides:
 
 **ST-5. Number the statistics.** The *edition* of a table goes up when another plan may have become better. A plan remembers the edition that it was made with.
 
-A statement only reads the number. The thread checks a table when it is woken: it estimates the rows, and sets `check_at` to the current changes plus a quarter of the rows, but at least 64. Then:
+A statement only reads the number. The thread checks a table when it is woken: it estimates the rows, and sets `check_at` to the current changes plus a quarter of the rows, but at least 64. If half as many rows as there were at the last edition have changed before that, it is due then. Then:
 
 | Compared with the last edition | New edition |
 | --- | --- |
 | At least twice as many rows | At once |
 | At most half as many rows | At most every 10 seconds |
-| As many rows have changed as there were | At most every 10 seconds |
+| Changes to at least half as many rows as there were | At most every 10 seconds |
 | Anything else | No |
 
 - **The first statement that asks for the edition records the rows.** Without that, the first check would have nothing to compare with. It would have to give a new edition, and every statement would be planned twice after opening.
@@ -147,6 +147,7 @@ A statement only reads the number. The thread checks a table when it is woken: i
 - **Growth has no delay,** because an early plan gets slower with each row. It is limited anyway: at most 18 editions on the way from empty to 10 million rows.
 - **The delay is for tables that are filled and emptied by turns.** Otherwise their plans would be computed again all the time.
 - **A delayed edition is not forgotten.** If the second or third row of the table applies too early, the thread remembers when the 10 seconds end, and checks the table again then. Without this rule, nobody would look again if the writes stop in the meantime: after an `UPDATE` of all rows, a prepared statement still took 27 ms, and 0.008 ms with the rule.
+- **Half of the rows are enough for the third row,** because their number is an estimate, and the thread always comes a little late. Before, as many changes as rows were needed, and a single `UPDATE` of all rows usually gave no edition.
 - **The third row catches everything else,** such as an `UPDATE` that gives a column other values. It does not compare any values, so a check reads no index. If nothing important has changed, the new plan is the same as the old one. It costs 0.1 ms for one table and about 2 ms for a join, at most every 10 seconds.
 - **First the sample, then the edition.** If the table has a sample in use, the thread replaces it before the number goes up. So a statement that plans again because of the edition finds the new sample, and does not plan twice.
 - **An edition can come a little late,** by the time that the thread needs. Until then, a statement keeps its plan, which is slower at worst and never wrong. While a table is loaded, the thread follows, so the last edition is at most about one doubling behind.

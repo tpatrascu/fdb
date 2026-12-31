@@ -216,7 +216,15 @@ impl TableStatistics {
         }
         let rows = pages.rows().map(|rows| rows.max(FEW_ROWS));
         let quarter = rows.as_ref().map_or(basis.rows, |rows| *rows).div_ceil(4);
-        let next = changes + quarter.max(FEW_ROWS);
+        let mut next = changes + quarter.max(FEW_ROWS);
+        // Half of the rows, like for a table that shrinks. An `UPDATE` of all rows has to count, but
+        // their number is an estimate. If rows were deleted before, it can be half as large again as
+        // the real one.
+        let many = basis.changes + basis.rows.div_ceil(2);
+        // The thread always comes a little late, so the next quarter could end after the writes do.
+        if changes < many {
+            next = next.min(many);
+        }
         self.check_at.store(next, AtomicOrdering::Relaxed);
         self.early.store(false, AtomicOrdering::Relaxed);
         basis.again = None;
@@ -227,7 +235,7 @@ impl TableStatistics {
             None => return Ok(Checked::Same),
             Some(at) => {
                 let doubled = rows >= basis.rows * 2;
-                let other = rows * 2 <= basis.rows || changes - basis.changes >= basis.rows;
+                let other = rows * 2 <= basis.rows || changes >= many;
                 if !doubled && !other {
                     return Ok(Checked::Same);
                 }
@@ -454,7 +462,8 @@ impl<'a> TablePages<'a> {
         let table = self.table()?;
         let all = RowId(0)..RowId(u64::MAX);
         let plan = self.read(&table, |bp| split_table_morsels(bp, &table, all, 1))?;
-        Ok(plan.est_row_count as u64)
+        // Just after a leaf was split, the estimate is half as large again as the table.
+        Ok((plan.est_row_count as u64).min(table.written_rows()))
     }
 
     /// Count the values on a few leaves spread over the table. The first column of an index gets its

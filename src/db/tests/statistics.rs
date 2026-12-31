@@ -356,25 +356,63 @@ fn a_growing_joined_table_is_sampled_a_few_times() {
 
 #[test]
 fn a_new_edition_comes_without_a_statement_and_then_the_thread_sleeps() {
-    let fx = Fixture::with_thread("alone", 2000);
-    fx.settle();
-    let statistics = fx.statistics();
-    let first = statistics.edition(&fx.pages(), Instant::now());
-    // All rows change right after an edition, and then nothing is written any more.
-    fx.sql("UPDATE t SET n = 5; UPDATE t SET n = 6");
-    fx.settle();
-    let edition = statistics.current_edition();
-    let (_, has_timer) = fx.db.statistics.activity();
-    assert!(has_timer || edition > first, "{first} -> {edition}");
-    fx.db.statistics.advance_clock(EDITION_DELAY);
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while fx.db.statistics.activity().1 {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+    for rows in [100, 1001, 2000, 20_000] {
+        let fx = Fixture::with_thread(&format!("alone_{rows}"), rows);
+        fx.settle();
+        let statistics = fx.statistics();
+        let first = statistics.edition(&fx.pages(), Instant::now());
+        // All rows change once right after an edition, and then nothing is written any more.
+        fx.sql("UPDATE t SET n = id");
+        fx.settle();
+        let edition = statistics.current_edition();
+        let (_, has_timer) = fx.db.statistics.activity();
+        assert!(has_timer || edition > first, "{rows}: {first} -> {edition}");
+        fx.db.statistics.advance_clock(EDITION_DELAY);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while fx.db.statistics.activity().1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        fx.settle();
+        assert!(statistics.current_edition() > first, "{rows}");
+        fx.close();
     }
-    fx.settle();
-    assert!(statistics.current_edition() > first);
-    fx.close();
+}
+
+#[test]
+fn a_change_of_all_rows_counts_however_late_the_checks_are() {
+    // Rows that are gone make the estimate of the others worse.
+    let sizes = [64, 100, 809, 1001, 20_000].map(|rows| [(rows, 0), (rows, rows)]);
+    for (rows, gone) in sizes.into_iter().flatten() {
+        let mut fx = Fixture::new(&format!("late_{rows}_{gone}"), gone);
+        fx.sql("DELETE FROM t; VACUUM t");
+        fx.insert(rows);
+        let statistics = fx.statistics();
+        let mut edition = fx.edition();
+        // The thread runs only after so many more rows were written.
+        for late in [0, 1, rows / 100, rows / 25, rows / 5, rows / 3] {
+            let mut waited = 0;
+            for _ in 0..rows {
+                statistics.row_changes();
+                if statistics.is_due() {
+                    waited += 1;
+                    if waited > late {
+                        fx.check();
+                        waited = 0;
+                    }
+                }
+            }
+            fx.edition();
+            fx.now += EDITION_DELAY;
+            edition += 1;
+            assert_eq!(
+                fx.edition(),
+                edition,
+                "{rows} rows, {gone} gone, {late} late"
+            );
+        }
+        fx.close();
+    }
 }
 
 #[test]
