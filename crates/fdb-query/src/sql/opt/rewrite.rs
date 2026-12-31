@@ -12,10 +12,10 @@ use crate::sql::binder::{AggKind, JoinKind};
 use crate::sql::expr::{BinaryOp, ScalarFunc, UnaryOp, eval_expr};
 use crate::sql::ir::lower::try_extract_join_eq_key;
 use crate::sql::ir::{
-    ApplyKind, ColId, ColInfo, MirAggExpr, MirExpr, NodeId, PlanGraph, RangeJoinMode,
-    RangeJoinPred, RelNode, collect_mir_chain, fold_balanced_mir,
+    ApplyKind, ColId, ColInfo, MirAggExpr, MirExpr, NodeId, PlanGraph, PlanMeta, RangeJoinMode,
+    RangeJoinPred, RelNode, Shape, collect_mir_chain, fold_balanced_mir,
 };
-use crate::sql::opt::stats::{TableStatsProvider, compute_meta, is_unique_on};
+use crate::sql::opt::stats::is_unique_on;
 use crate::types::{DataType, Value};
 
 /// `COUNT(x)` of a column that is never NULL counts rows, so it is `COUNT(*)` (preserving any
@@ -736,9 +736,11 @@ fn add_filter_node(
 /// `LEFT JOIN` NULL-preservation rules).
 pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
     let mut changed = false;
-    let mut schemas = graph.compute_output_schemas()?;
-    let mut ref_counts = graph.compute_ref_counts();
-    let topo = graph.topological_order()?;
+    let Shape {
+        order: topo,
+        mut schemas,
+        mut ref_counts,
+    } = graph.shape()?;
 
     // Walk top-down (reverse topological order) so outer filters cascade down in one sweep.
     for id in topo.into_iter().rev() {
@@ -1388,8 +1390,11 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
 /// of shared DAG nodes).
 pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
     let n = graph.nodes.len();
-    let orig_schemas = graph.compute_output_schemas()?;
-    let topo = graph.topological_order()?;
+    let Shape {
+        order: topo,
+        schemas: orig_schemas,
+        ..
+    } = graph.shape()?;
 
     let mut live: Vec<BTreeSet<ColId>> = vec![BTreeSet::new(); n];
     for &c in &graph.output_cols {
@@ -1750,12 +1755,8 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
 }
 
 /// Pass 2d: Redundant operator elimination & `Empty` propagation.
-pub fn eliminate_redundant(
-    graph: &mut PlanGraph,
-    provider: &dyn TableStatsProvider,
-) -> Result<bool> {
+pub fn eliminate_redundant(graph: &mut PlanGraph, meta: &PlanMeta) -> Result<bool> {
     let mut changed = false;
-    let meta = compute_meta(graph, provider)?;
     let mut ref_counts = meta.ref_counts.clone();
     let topo = graph.topological_order()?;
 
@@ -2759,7 +2760,9 @@ mod tests {
     use super::*;
     use crate::sql::ir::TableColRef;
     use crate::sql::ir::validate::validate;
-    use crate::sql::opt::stats::{StaticStatsProvider, TableStats};
+    use crate::sql::opt::stats::{
+        StaticStatsProvider, TableStats, TableStatsProvider, compute_meta,
+    };
     use crate::types::{IndexDef, IndexId, TableId};
 
     fn make_table_scan(
@@ -2786,6 +2789,10 @@ mod tests {
             index_hint: None,
         });
         (n, cids)
+    }
+
+    fn eliminate_redundant(g: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
+        super::eliminate_redundant(g, &compute_meta(g, provider)?)
     }
 
     #[test]

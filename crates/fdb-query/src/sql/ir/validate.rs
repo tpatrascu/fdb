@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{Error, Result};
 use crate::sql::binder::{CteId, JoinKind};
 use crate::sql::ir::{
-    ApplyKind, ColId, JoinMethod, JoinSide, NodeId, PlanGraph, RangeJoinMode, RelNode,
+    ApplyKind, ColId, JoinMethod, JoinSide, NodeId, PlanGraph, RangeJoinMode, RelNode, Shape,
 };
 use crate::sql::opt::physical::join::{flipped, lookup_values};
 
@@ -18,8 +18,11 @@ use crate::sql::opt::physical::join::{flipped, lookup_values};
 /// 5. When `allow_apply == false`, zero `RelNode::Apply` nodes remain.
 pub fn validate(graph: &PlanGraph, allow_apply: bool) -> Result<()> {
     // 1. Acyclicity & reachability
-    let topo = graph.topological_order()?;
-    let schemas = graph.compute_output_schemas()?;
+    let Shape {
+        order: topo,
+        schemas,
+        ..
+    } = graph.shape()?;
 
     // Check all column IDs in output_cols exist and are produced by root.
     let root_schema: BTreeSet<ColId> = schemas[graph.root.0 as usize].iter().copied().collect();

@@ -214,6 +214,57 @@ fn an_empty_sample_is_not_kept() {
     fx.close();
 }
 
+/// Counting the keys of an index took more time than all the rest of planning (PL-21).
+#[test]
+fn the_keys_of_an_index_are_counted_once_for_each_edition() {
+    let mut fx = Fixture::new("index_keys", 10);
+    fx.sql("CREATE INDEX t_n ON t (n)");
+    let index = |fx: &Fixture| {
+        let indexes = fx.db.list_indexes(fx.table).unwrap();
+        indexes.iter().find(|i| i.name == "t_n").unwrap().index_id
+    };
+    // Whether they are counted now, and what the planner is told.
+    let keys = |fx: &Fixture, columns: usize| {
+        fx.edition();
+        let mut has_counted = false;
+        let count = || {
+            has_counted = true;
+            fx.db.estimate_index_ndv(index(fx), &[DataType::Int64])
+        };
+        let found = fx.statistics().index_keys(index(fx), columns, count);
+        (has_counted, found.unwrap())
+    };
+    // With so few rows, there is no new edition although the table grows a lot.
+    assert_eq!(keys(&fx, 1), (true, (10.0, 10.0)));
+    assert!(keys(&fx, 1).0);
+    fx.insert(2_000);
+    let (has_counted, (entries, distinct)) = keys(&fx, 1);
+    assert!(
+        has_counted && (1_500.0..2_500.0).contains(&entries),
+        "{entries}"
+    );
+    assert!((5.0..20.0).contains(&distinct), "{distinct}");
+    assert_eq!(keys(&fx, 1), (false, (entries, distinct)));
+    // Other columns are counted on their own.
+    assert!(keys(&fx, 2).0);
+    assert!(!keys(&fx, 1).0 && !keys(&fx, 2).0);
+    // Still the same edition.
+    fx.insert(500);
+    assert_eq!(keys(&fx, 1), (false, (entries, distinct)));
+    fx.insert(3_000);
+    let (has_counted, now) = keys(&fx, 1);
+    assert!(has_counted && now.0 > entries * 2.0, "{now:?}");
+    assert!(!keys(&fx, 1).0);
+    // Another index has nothing to do with the old one.
+    fx.sql("DROP INDEX t_n; CREATE INDEX t_n ON t (n)");
+    assert!(keys(&fx, 1).0);
+    assert!(!keys(&fx, 1).0);
+    fx.sql("TRUNCATE t");
+    fx.now += EDITION_DELAY;
+    assert_eq!(keys(&fx, 1), (true, (0.0, 1.0)));
+    fx.close();
+}
+
 #[test]
 fn numbers_never_go_down() {
     let mut fx = Fixture::new("monotonic", 1000);

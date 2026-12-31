@@ -1,0 +1,36 @@
+# Plan: Faster Planning, Simpler Plans, and Limits in Recursions
+
+Implements steps 6, 4, 5 and 8 of [planner.md](../specs/planner.md#5-implementation-and-tests), in this order. Results are in [planner_next_results.md](planner_next_results.md).
+
+## Phases
+
+One commit each. A phase is done when its own tests and [all checks](planner_access_paths_plan.md#checks) pass.
+
+| Phase | Content | Done when |
+| --- | --- | --- |
+| **1** | Two tests that failed now and then | Hundreds of repeats pass, and the cause is known |
+| **2** | PL-20 and PL-21: check the plan twice, and only work out what has changed | A join of 5 tables is prepared in at most 0.8 ms |
+| **3** | Prepared recursive statements follow their tables | As good as a new statement after each growth |
+| **4** | PL-22: a session keeps the plans of SQL text | A read by key as text takes about as long as a prepared one |
+| **5** | PL-8: remove unused `LEFT JOIN`s from queries | |
+| **6** | PL-12: group by the key only | |
+| **7** | PL-13: a CTE that only reads, filters and projects becomes part of each reader | |
+| **8** | PL-15: filters and limits on the depth enter a recursion | |
+| **9** | PL-16: a recursion stops when the answer is complete | |
+| **10** | PL-17: `OR` in a join becomes two joins | |
+| **11** | Why does a lookup in the join of a view take 80 µs? | The cause is known, and removed if that is possible |
+| **12** | PL-23, and PL-24 if phase 11 leaves a reason for it | |
+| **13** | Measure again, documentation, status of the spec | |
+
+Phase 3 comes before phase 4, because a kept plan that ignores its tables would be worse than today, where each text is planned again.
+
+## Decisions
+
+| | Question | Decision |
+| --- | --- | --- |
+| N1 | How do tests get the check after each pass? | From the feature `test-hooks`, which only builds of tests have. So no test has to ask for it. Tests are stricter than what users get, never the other way round |
+| N2 | When does a rewrite run again? | After any change since it last found nothing. Its own changes count too, unless one run does everything at once. Tests check at the end of phase 2 of the optimizer that nothing is left to do |
+
+## What must not change
+
+As in the [last plan](planner_access_paths_plan.md#what-must-not-change). Until phase 12, the circuits of views stay as they are.

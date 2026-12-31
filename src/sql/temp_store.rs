@@ -733,13 +733,15 @@ impl<'a> SessionCatalog<'a> {
         let statistics = Arc::clone(&self.db.get_table_handle(id)?.statistics);
         Ok((statistics, self.db.table_pages(id)))
     }
-    pub fn estimate_index_ndv(&self, id: IndexId, types: &[DataType]) -> Result<(f64, f64)> {
-        if id.is_temp()
-            && let Some(t) = self.temp
-        {
-            return index::estimate_prefix_ndv(&t.bp, t.index(id)?.as_ref(), types);
-        }
-        self.db.estimate_index_ndv(id, types)
+    pub fn estimate_index_ndv(&self, index: &IndexDef, types: &[DataType]) -> Result<(f64, f64)> {
+        let id = index.index_id;
+        let (statistics, _) = self.statistics(index.table_id)?;
+        statistics.index_keys(id, types.len(), || match self.temp {
+            Some(t) if id.is_temp() => {
+                index::estimate_prefix_ndv(&t.bp, t.index(id)?.as_ref(), types)
+            }
+            _ => self.db.estimate_index_ndv(id, types),
+        })
     }
 }
 

@@ -11,7 +11,7 @@ use crate::sql::index_keys::IndexKeys;
 use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
     ColId, ColumnEstimate, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RecMember,
-    RecursiveMode, RelNode, TableColRef,
+    RecursiveMode, RelNode, Shape, TableColRef,
 };
 use crate::sql::opt::sample::{RowReservoir, SampleRows, ScanFilters, filter_share};
 use crate::types::{DataType, IndexDef, TableId, Value};
@@ -430,9 +430,11 @@ pub(crate) fn compute_meta_with(
     };
 
     let n = graph.nodes.len();
-    let output_schema = graph.compute_output_schemas()?;
-    let ref_counts = graph.compute_ref_counts();
-    let topo = graph.topological_order()?;
+    let Shape {
+        order: topo,
+        schemas: output_schema,
+        ref_counts,
+    } = graph.shape()?;
     // Only these estimate rows from the values of columns.
     let needs_columns = topo.iter().any(|&id| {
         !matches!(

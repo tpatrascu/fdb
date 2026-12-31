@@ -10,8 +10,7 @@ use crate::sql::ir::{
     ColId, ColumnEstimate, JoinEqKey, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode, TableColRef,
 };
 use crate::sql::opt::stats::{
-    KeyStats, SELF_REF_EST_ROWS, TableStatsProvider, compute_meta, estimate_join_rows,
-    group_anchor_rows,
+    KeyStats, SELF_REF_EST_ROWS, TableStatsProvider, estimate_join_rows, group_anchor_rows,
 };
 
 const DPCCP_MAX_RELATIONS: usize = 10;
@@ -19,13 +18,16 @@ const DPCCP_MAX_RELATIONS: usize = 10;
 /// Reorder connected `Inner`/`Cross` join trees using DPccp (<= 10 leaves) or greedy
 /// min-cardinality (> 10 leaves), and orient every `Inner`/`Cross` join so the smaller
 /// estimated side is on the right (build side of `HashJoin`).
-pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
-    let meta = compute_meta(graph, provider)?;
+pub fn reorder_joins(
+    graph: &mut PlanGraph,
+    meta: &PlanMeta,
+    provider: &dyn TableStatsProvider,
+) -> Result<bool> {
     let positional = super::PositionalInputs::record(graph, &meta.output_schema);
     let topo = graph.topological_order()?;
     // Ordering a join adds nodes that `meta` does not know, also as the anchors of a group. So look
     // at the groups before that.
-    let steps = recursive_steps(graph, &topo, &meta)?;
+    let steps = recursive_steps(graph, &topo, meta)?;
     let variant: BTreeSet<NodeId> = steps.iter().flat_map(|s| &s.nodes).copied().collect();
     let mut visited_in_hypergraph: BTreeSet<NodeId> = BTreeSet::new();
     let mut changed = false;
@@ -51,7 +53,7 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
         let mut internal_joins: Vec<NodeId> = Vec::new();
         collect_inner_hypergraph(
             graph,
-            &meta,
+            meta,
             id,
             true,
             &mut leaves,
@@ -116,7 +118,7 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
 
         let varying: Vec<_> = leaves.iter().map(|l| variant.contains(l)).collect();
         let lookups = (varying.contains(&true))
-            .then(|| StepLookups::new(graph, id, &leaves, &meta, &steps, provider))
+            .then(|| StepLookups::new(graph, id, &leaves, meta, &steps, provider))
             .flatten();
         let hypergraph = Hypergraph {
             lookups,
@@ -790,7 +792,7 @@ pub(super) fn materialize_join_tree(
 mod tests {
     use super::*;
     use crate::sql::ir::validate::validate;
-    use crate::sql::opt::stats::{StaticStatsProvider, TableStats};
+    use crate::sql::opt::stats::{StaticStatsProvider, TableStats, compute_meta};
     use crate::types::{DataType, TableId};
 
     fn add_table(
@@ -823,6 +825,10 @@ mod tests {
             index_hint: None,
         });
         (n, c)
+    }
+
+    fn reorder_joins(g: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
+        super::reorder_joins(g, &compute_meta(g, provider)?, provider)
     }
 
     #[test]

@@ -11,16 +11,19 @@ pub mod sample;
 pub mod stats;
 pub mod wcoj;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::sql::ir::validate::validate;
-use crate::sql::ir::{ColId, MirExpr, NodeId, PlanGraph, RelNode};
+use crate::sql::ir::{ColId, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode};
 use crate::sql::opt::stats::{PlanRule, TableStatsProvider};
+use crate::sql::settings::MultiwayJoinMode;
 
 #[derive(Debug, Clone)]
 pub struct OptimizeConfig {
     pub max_rewrite_rounds: usize,
     pub enable_join_reorder: bool,
     pub enable_access_paths: bool,
+    /// Check the plan after each pass, not only before the first and after the last one. Tests do
+    /// that, to find the pass that breaks a plan. A plan that fails is an error either way.
     pub validate_each_pass: bool,
     /// Allow Phase 3c to plan worst-case optimal multiway joins (subject to the session's
     /// `multiway_join` setting). Off for incremental views, which have no such operator.
@@ -35,7 +38,7 @@ impl Default for OptimizeConfig {
             max_rewrite_rounds: 16,
             enable_join_reorder: true,
             enable_access_paths: true,
-            validate_each_pass: true,
+            validate_each_pass: cfg!(any(test, feature = "test-hooks")),
             enable_multiway_join: true,
             derive_join_filters: true,
         }
@@ -53,141 +56,226 @@ pub fn optimize(graph: PlanGraph, provider: &dyn TableStatsProvider) -> Result<P
 }
 
 pub fn optimize_with_config(
-    mut graph: PlanGraph,
+    graph: PlanGraph,
     provider: &dyn TableStatsProvider,
     cfg: &OptimizeConfig,
 ) -> Result<PlanGraph> {
-    if cfg.validate_each_pass {
-        validate(&graph, true)?;
+    let mut plan = Optimizer {
+        graph,
+        provider,
+        cfg,
+        changes: 0,
+        meta: None,
+    };
+    validate(&plan.graph, true)?;
+    plan.run()?;
+    validate(&plan.graph, false)?;
+    Ok(plan.graph)
+}
+
+/// A rewrite of phase 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rewrite {
+    Simplify,
+    CommonConditions,
+    PushDown,
+    Prune,
+    Eliminate,
+}
+
+impl Rewrite {
+    /// In the order in which they run.
+    const ALL: [Self; 5] = [
+        Self::Simplify,
+        Self::CommonConditions,
+        Self::PushDown,
+        Self::Prune,
+        Self::Eliminate,
+    ];
+
+    /// Whether one run does all that there is to do, so that it only has to run again after another
+    /// rewrite has changed the plan. The others can make new work for themselves.
+    fn is_done_at_once(self) -> bool {
+        matches!(self, Self::CommonConditions | Self::Prune)
+    }
+}
+
+/// A plan, and what is known about it.
+struct Optimizer<'a> {
+    graph: PlanGraph,
+    provider: &'a dyn TableStatsProvider,
+    cfg: &'a OptimizeConfig,
+    /// How often the plan was changed.
+    changes: usize,
+    /// The estimates for the plan as it is now, if a pass needed them since the last change.
+    meta: Option<PlanMeta>,
+}
+
+impl Optimizer<'_> {
+    /// Every pass that has changed the plan has to call this.
+    fn changed(&mut self) -> Result<()> {
+        self.changes += 1;
+        self.meta = None;
+        if self.cfg.validate_each_pass {
+            validate(&self.graph, false)?;
+        }
+        Ok(())
     }
 
-    // Phase 1: Initial simplification + subquery decorrelation
-    rewrite::simplify_exprs(&mut graph);
-    if cfg.validate_each_pass {
-        validate(&graph, true)?;
-    }
-    decorrelate::decorrelate(&mut graph)?;
-    if cfg.validate_each_pass {
-        validate(&graph, false)?;
+    /// Run a pass that needs the estimates. They are only worked out if the last pass that did so
+    /// was followed by a change.
+    fn with_meta(
+        &mut self,
+        pass: impl FnOnce(&mut PlanGraph, &PlanMeta, &dyn TableStatsProvider) -> Result<bool>,
+    ) -> Result<bool> {
+        let meta = match self.meta.take() {
+            Some(meta) => meta,
+            None => stats::compute_meta(&self.graph, self.provider)?,
+        };
+        let has_changed = pass(&mut self.graph, &meta, self.provider)?;
+        if has_changed {
+            self.changed()?;
+        } else {
+            self.meta = Some(meta);
+        }
+        Ok(has_changed)
     }
 
-    // Phase 2: Fixed-point logical rewrites. Nested boundaries disappear from the inside out,
-    // each after its filters have reached the scan, which can take two rounds.
-    let boundaries = (graph.nodes.iter())
-        .filter(|n| matches!(n, RelNode::Boundary { .. }))
-        .count();
-    for _ in 0..cfg.max_rewrite_rounds + 2 * boundaries {
-        let mut changed = false;
-        if rewrite::simplify_exprs(&mut graph) {
-            changed = true;
-            if cfg.validate_each_pass {
-                validate(&graph, false)?;
+    fn uses(&self, rule: PlanRule) -> bool {
+        self.cfg.enable_access_paths && !self.provider.is_off(rule)
+    }
+
+    /// Returns whether the plan has changed.
+    fn rewrite(&mut self, rewrite: Rewrite) -> Result<bool> {
+        let graph = &mut self.graph;
+        let has_changed = match rewrite {
+            Rewrite::Simplify => rewrite::simplify_exprs(graph),
+            Rewrite::CommonConditions => {
+                self.uses(PlanRule::CommonConditions)
+                    && rewrite::factor_common_conditions(&mut self.graph)
+            }
+            Rewrite::PushDown => rewrite::pushdown_predicates(graph)?,
+            Rewrite::Prune => rewrite::prune_columns(graph)?,
+            // Counts its changes itself.
+            Rewrite::Eliminate => {
+                return self.with_meta(|graph, meta, _| rewrite::eliminate_redundant(graph, meta));
+            }
+        };
+        if has_changed {
+            self.changed()?;
+        }
+        Ok(has_changed)
+    }
+
+    /// Phase 2: run each rewrite until none of them finds anything.
+    fn rewrite_all(&mut self) -> Result<()> {
+        // Nested boundaries disappear from the inside out, each after its filters have reached the
+        // scan, which can take two rounds.
+        let is_boundary = |n: &&RelNode| matches!(n, RelNode::Boundary { .. });
+        let boundaries = self.graph.nodes.iter().filter(is_boundary).count();
+        // By rewrite, the state of the plan in which it has nothing to do.
+        let mut done_at = [None; Rewrite::ALL.len()];
+        for _ in 0..self.cfg.max_rewrite_rounds + 2 * boundaries {
+            for (at, rewrite) in Rewrite::ALL.into_iter().enumerate() {
+                if done_at[at] == Some(self.changes) {
+                    continue;
+                }
+                let has_changed = self.rewrite(rewrite)?;
+                if !has_changed || rewrite.is_done_at_once() {
+                    done_at[at] = Some(self.changes);
+                }
+            }
+            if done_at.iter().all(|&at| at == Some(self.changes)) {
+                return match self.cfg.validate_each_pass {
+                    true => self.check_rewrites(),
+                    false => Ok(()),
+                };
             }
         }
-        if cfg.enable_access_paths
-            && !provider.is_off(PlanRule::CommonConditions)
-            && rewrite::factor_common_conditions(&mut graph)
+        Ok(())
+    }
+
+    /// For tests: whether really no rewrite has anything to do.
+    fn check_rewrites(&mut self) -> Result<()> {
+        // Do not trust the estimates of an earlier pass either.
+        self.meta = None;
+        for rewrite in Rewrite::ALL {
+            if self.rewrite(rewrite)? {
+                let problem = format!("{rewrite:?} was not done after phase 2");
+                return Err(Error::SqlPlan(problem));
+            }
+        }
+        Ok(())
+    }
+
+    fn run(&mut self) -> Result<()> {
+        // Phase 1: Initial simplification + subquery decorrelation
+        rewrite::simplify_exprs(&mut self.graph);
+        if self.cfg.validate_each_pass {
+            validate(&self.graph, true)?;
+        }
+        decorrelate::decorrelate(&mut self.graph)?;
+        self.changed()?;
+
+        // Phase 2: Fixed-point logical rewrites
+        self.rewrite_all()?;
+
+        // Phase 2b: Temporal band join recognition before join reordering can split predicates.
+        if rewrite::extract_band_joins(&mut self.graph)? {
+            self.changed()?;
+        }
+
+        // Phase 3: Cost-based join ordering & build-side orientation
+        if self.cfg.enable_join_reorder && self.with_meta(join_order::reorder_joins)? {
+            // One quick post-reorder pass to prune/fuse any newly exposed simplifications.
+            for rewrite in [Rewrite::PushDown, Rewrite::Prune, Rewrite::Eliminate] {
+                self.rewrite(rewrite)?;
+            }
+        }
+
+        // Phase 3c: Worst-case optimal multiway joins over cyclic cores (ENG-8)
+        if self.cfg.enable_join_reorder
+            && self.cfg.enable_multiway_join
+            && self.provider.multiway_join_mode() != MultiwayJoinMode::Off
+            && wcoj::has_joins(&self.graph)
+            && self.with_meta(wcoj::select_multiway_joins)?
         {
-            changed = true;
-            if cfg.validate_each_pass {
-                validate(&graph, false)?;
-            }
+            self.rewrite(Rewrite::Prune)?;
         }
-        if rewrite::pushdown_predicates(&mut graph)? {
-            changed = true;
-            if cfg.validate_each_pass {
-                validate(&graph, false)?;
-            }
-        }
-        if rewrite::prune_columns(&mut graph)? {
-            changed = true;
-            if cfg.validate_each_pass {
-                validate(&graph, false)?;
-            }
-        }
-        if rewrite::eliminate_redundant(&mut graph, provider)? {
-            changed = true;
-            if cfg.validate_each_pass {
-                validate(&graph, false)?;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
 
-    // Phase 2b: Temporal band join recognition before join reordering can split predicates.
-    if rewrite::extract_band_joins(&mut graph)? && cfg.validate_each_pass {
-        validate(&graph, false)?;
-    }
-
-    // Phase 3: Cost-based join ordering & build-side orientation
-    if cfg.enable_join_reorder && join_order::reorder_joins(&mut graph, provider)? {
-        if cfg.validate_each_pass {
-            validate(&graph, false)?;
+        // Phase 3d: Filters that follow from join keys. Not earlier, because a join that they reduce
+        // on both sides returns as many rows as before, and the estimates above would not know that.
+        if self.cfg.derive_join_filters && derive::derive_join_filters(&mut self.graph)? {
+            self.changed()?;
         }
-        // One quick post-reorder pass to prune/fuse any newly exposed simplifications.
-        let _ = rewrite::pushdown_predicates(&mut graph)?;
-        let _ = rewrite::prune_columns(&mut graph)?;
-        let _ = rewrite::eliminate_redundant(&mut graph, provider)?;
-        if cfg.validate_each_pass {
-            validate(&graph, false)?;
-        }
-    }
 
-    // Phase 3c: Worst-case optimal multiway joins over cyclic cores (ENG-8)
-    if cfg.enable_join_reorder
-        && cfg.enable_multiway_join
-        && wcoj::select_multiway_joins(&mut graph, provider)?
-    {
-        if cfg.validate_each_pass {
-            validate(&graph, false)?;
+        // Phase 3e: `ORDER BY … LIMIT` below left joins and unions
+        if self.uses(PlanRule::LimitBelow)
+            && limit::pass_limits_down(&mut self.graph, self.provider)?
+        {
+            self.changed()?;
         }
-        let _ = rewrite::prune_columns(&mut graph)?;
-        if cfg.validate_each_pass {
-            validate(&graph, false)?;
+
+        if !self.cfg.enable_access_paths {
+            return Ok(());
         }
-    }
-
-    // Phase 3d: Filters that follow from join keys. Not earlier, because a join that they reduce
-    // on both sides returns as many rows as before, and the estimates above would not know that.
-    if cfg.derive_join_filters && derive::derive_join_filters(&mut graph)? && cfg.validate_each_pass
-    {
-        validate(&graph, false)?;
-    }
-
-    // Phase 3e: `ORDER BY … LIMIT` below left joins and unions
-    if cfg.enable_access_paths
-        && !provider.is_off(PlanRule::LimitBelow)
-        && limit::pass_limits_down(&mut graph, provider)?
-        && cfg.validate_each_pass
-    {
-        validate(&graph, false)?;
-    }
-
-    // Phase 4a: Access-path extraction (`_row_id` bounds & secondary index hints)
-    if cfg.enable_access_paths {
-        access_path::extract_access_paths(&mut graph, provider);
-        if cfg.validate_each_pass {
-            validate(&graph, false)?;
-        }
+        // Phase 4a: Access-path extraction (`_row_id` bounds & secondary index hints)
+        access_path::extract_access_paths(&mut self.graph, self.provider);
+        self.changed()?;
 
         // Phase 4b: The method of each join
-        physical::choose_join_methods(&mut graph, provider)?;
-        if cfg.validate_each_pass {
-            validate(&graph, false)?;
-        }
+        physical::choose_join_methods(&mut self.graph, self.provider)?;
+        self.changed()?;
 
         // Phase 4c: `ORDER BY … LIMIT`, `MIN` and `MAX` through the order of an index. Phase 4d:
         // `DISTINCT` through its groups
-        let ordered = physical::order::choose_index_orders(&mut graph, provider)?;
-        let grouped = physical::groups::choose_index_groups(&mut graph, provider)?;
-        if (ordered || grouped) && cfg.validate_each_pass {
-            validate(&graph, false)?;
+        let ordered = physical::order::choose_index_orders(&mut self.graph, self.provider)?;
+        let grouped = physical::groups::choose_index_groups(&mut self.graph, self.provider)?;
+        if ordered || grouped {
+            self.changed()?;
         }
+        Ok(())
     }
-
-    Ok(graph)
 }
 
 /// The columns of all inputs that are matched by position: those of unions and recursive queries.
@@ -253,9 +341,35 @@ pub fn decorrelate_only(mut graph: PlanGraph) -> Result<PlanGraph> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sql::opt::stats::StaticStatsProvider;
+    use crate::types::{DataType, Value};
+
+    /// Users get two checks and tests get all of them. What is accepted is the same (F-06).
+    #[test]
+    fn tests_check_the_plan_after_each_pass() {
+        assert!(OptimizeConfig::default().validate_each_pass);
+    }
 
     #[test]
-    fn default_config_validates_each_pass() {
-        assert!(OptimizeConfig::default().validate_each_pass);
+    fn a_wrong_plan_is_an_error_with_and_without_the_checks_in_between() {
+        for validate_each_pass in [true, false] {
+            let mut graph = PlanGraph::new();
+            let known = graph.mint_col("a", DataType::Int64, false);
+            let unknown = graph.mint_col("b", DataType::Int64, false);
+            graph.root = graph.add_node(RelNode::Values {
+                cols: vec![known],
+                rows: vec![vec![MirExpr::Literal(Value::Int64(1))]],
+            });
+            let cfg = OptimizeConfig {
+                validate_each_pass,
+                ..OptimizeConfig::default()
+            };
+            let provider = StaticStatsProvider::default();
+            graph.output_cols = vec![known];
+            optimize_with_config(graph.clone(), &provider, &cfg).unwrap();
+            graph.output_cols = vec![unknown];
+            let err = optimize_with_config(graph, &provider, &cfg).unwrap_err();
+            assert!(err.to_string().contains("not produced by root"), "{err}");
+        }
     }
 }

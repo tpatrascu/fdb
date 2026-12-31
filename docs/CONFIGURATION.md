@@ -296,7 +296,7 @@ Public inside `fdb::sql::opt::OptimizeConfig` (not re-exported at the crate root
 | `max_rewrite_rounds` | `usize` | `16` | Maximum fixed-point iterations of Phase 2 logical rewrites (`simplify_exprs`, `pushdown_predicates`, `prune_columns`, `eliminate_redundant`). |
 | `enable_join_reorder` | `bool` | `true` | Enables Phase 3 cost-based DPccp/greedy join ordering and build-side orientation. |
 | `enable_access_paths` | `bool` | `true` | Enables Phase 4: `_row_id` ranges, secondary indexes for filters, joins, `ORDER BY … LIMIT`, `MIN`, `MAX` and `DISTINCT`, and the rules that prepare for them. Off for circuits of views. |
-| `validate_each_pass` | `bool` | `true` | Runs structural/type IR verification (`sql::ir::validate`) after every optimizer pass. |
+| `validate_each_pass` | `bool` | `true` with the feature `test-hooks`, otherwise `false` | Runs structural/type IR verification (`sql::ir::validate`) after every optimizer pass. Without it, only before the first and after the last one. |
 
 ---
 

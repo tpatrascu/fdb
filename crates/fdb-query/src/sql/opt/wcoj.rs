@@ -24,7 +24,7 @@ use crate::sql::opt::join_order::{
     Hypergraph, IndexedPred, JoinPlanTree, JoinPred, collect_inner_hypergraph,
     materialize_join_tree, solve_join_order,
 };
-use crate::sql::opt::stats::{TableStatsProvider, compute_meta};
+use crate::sql::opt::stats::TableStatsProvider;
 use crate::sql::settings::MultiwayJoinMode;
 use crate::types::DataType;
 
@@ -137,17 +137,20 @@ pub(crate) fn estimate_multiway_rows(
         .max(1.0)
 }
 
+/// Whether there are enough joins for a cycle.
+pub(super) fn has_joins(graph: &PlanGraph) -> bool {
+    let is_join = |node: &&RelNode| matches!(node, RelNode::Join { .. });
+    graph.nodes.iter().filter(is_join).count() >= 2
+}
+
 /// Replace cyclic inner-join cores by [`RelNode::MultiwayJoin`] where the `multiway_join`
 /// setting and the cost comparison allow it. Returns whether the graph changed.
 pub fn select_multiway_joins(
     graph: &mut PlanGraph,
+    meta: &PlanMeta,
     provider: &dyn TableStatsProvider,
 ) -> Result<bool> {
     let mode = provider.multiway_join_mode();
-    if mode == MultiwayJoinMode::Off {
-        return Ok(false);
-    }
-    let meta = compute_meta(graph, provider)?;
     let positional = super::PositionalInputs::record(graph, &meta.output_schema);
     let topo = graph.topological_order()?;
     let variant = graph.all_recursive_dependent_nodes()?;
@@ -172,7 +175,7 @@ pub fn select_multiway_joins(
         let mut internal = Vec::new();
         collect_inner_hypergraph(
             graph,
-            &meta,
+            meta,
             id,
             true,
             &mut leaves,
@@ -188,7 +191,7 @@ pub fn select_multiway_joins(
         {
             continue;
         }
-        let Some(new_root) = rewrite_core(graph, &meta, &leaves, preds, mode) else {
+        let Some(new_root) = rewrite_core(graph, meta, &leaves, preds, mode) else {
             continue;
         };
         if graph.root == id {

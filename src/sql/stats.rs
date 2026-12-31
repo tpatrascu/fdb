@@ -270,7 +270,7 @@ impl SessionCatalog<'_> {
             return Some(matches);
         }
         let eq_types = &keys.types[..keys.columns.len()];
-        let (entries, distinct) = self.estimate_index_ndv(index.index_id, eq_types).ok()?;
+        let (entries, distinct) = self.estimate_index_ndv(index, eq_types).ok()?;
         let share = match (&keys.lower, &keys.upper) {
             _ if keys.like.is_some() => CLOSED_RANGE_SHARE,
             (None, None) => 1.0,

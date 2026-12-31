@@ -1359,7 +1359,12 @@ pub(crate) fn estimate_prefix_ndv(
                 };
                 let count = leaf.entry_count();
                 pairs += count.saturating_sub(1);
-                changes += (1..count).filter(|&i| prefix(i) != prefix(i - 1)).count();
+                let mut last = (count > 0).then(|| prefix(0));
+                for slot in 1..count {
+                    let next = Some(prefix(slot));
+                    changes += usize::from(next != last);
+                    last = next;
+                }
                 if count > 0 {
                     leaf_prefixes.insert(prefix(count / 2).to_vec());
                 }

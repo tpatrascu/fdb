@@ -296,7 +296,7 @@ The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 
 ### Structural and Semantic Validation (`crates/fdb-query/src/sql/ir/validate.rs`)
 
-[`validate(graph, allow_apply)`](../crates/fdb-query/src/sql/ir/validate.rs) enforces five invariants and runs after **every** individual optimizer sub-pass by default (`OptimizeConfig::validate_each_pass = true`):
+[`validate(graph, allow_apply)`](../crates/fdb-query/src/sql/ir/validate.rs) enforces five invariants. It runs before the first and after the last pass of the optimizer, in all builds. Tests also run it after **every** pass in between (`OptimizeConfig::validate_each_pass`), which finds the pass that broke a plan:
 
 1. **Acyclicity & bounds:** `graph.topological_order()` succeeds (no cycles, all `NodeId`s in bounds) and every `ColId` in every node schema and `graph.output_cols` is in bounds and produced by `graph.root`.
 2. **Lexical scope check (`validate_scope`):** Walks top-down, propagating enclosing `Apply::correlated_cols` into inner subtrees. Every `ColId` referenced in any expression must be in the node's child schema(s) or in `enclosing_corr`; for `Join`, `eq_keys[i].left` may reference only `left` (or `enclosing_corr`) and `eq_keys[i].right` only `right` (or `enclosing_corr`).
@@ -317,7 +317,12 @@ The rows of [Z-sets](RUST_API.md#z-sets-of-a-user) are checked twice:
 | `enable_multiway_join` | `true` | Enables Phase 3c when join reordering is enabled. The incremental view compiler disables it. |
 | `derive_join_filters` | `true` | Enables Phase 3d. |
 | `enable_access_paths` | `true` | Enables Phase 4 `_row_id` bound and secondary-index hint extraction. |
-| `validate_each_pass` | `true` | Calls `ir::validate::validate` before Phase 1 and after every pass that mutates the graph. |
+| `validate_each_pass` | `true` in tests (`test-hooks`), otherwise `false` | Calls `ir::validate::validate` also after every pass that changes the graph, and checks at the end of Phase 2 that no rewrite has anything left to do. |
+
+`Optimizer` holds the plan and counts its changes. That saves work in two places:
+
+- **A rewrite of Phase 2 only runs again if there was a change since it last found nothing.** `PushDown`, `Simplify` and `Eliminate` can make new work for themselves, so their own changes count too. `CommonConditions` and `Prune` do everything at once.
+- **`PlanMeta` stays until the next change.** The last run of `Eliminate`, the order of the joins and the choice of multiway joins often need the same one. Every pass that changes the graph must therefore call `Optimizer::changed`.
 
 For differential equivalence tests, [`opt::decorrelate_only`](../crates/fdb-query/src/sql/opt/mod.rs) (exposed internally via `SqlSession::prepare_unoptimized`) runs only Phase 1 decorrelation and skips rewrites, join ordering, and access-path extraction.
 
@@ -441,6 +446,7 @@ While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanA
 
 `SessionCatalog::column_stats` ([`sql/stats.rs`](../src/sql/stats.rs)) uses the sample that is kept with the table:
 
+- **The keys of an index** are not part of it. The first plan that needs to know how many different values the first columns of an index have counts them on up to 8 leaves (`estimate_prefix_ndv`). `TableStatistics::index_keys` keeps the numbers until the next edition of the table.
 - **Taking it** reads up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels, and counts the values of every live row on them (`btree::sample_leaf`). The checkpoint gate and the SMO lock are taken for each leaf anew, so writers wait for one leaf at most. The table is looked up again each time, and the sample ends if it was dropped or truncated meanwhile.
 - **Values are compared** by their canonical join-key encoding, so `3` and `3.0` are one value. Overflow pages are never read: the number of its first page stands for a long value, so planning needs little memory however long the values are. A long value that repeats therefore counts as several, and NDV is too high for such a column. That affects estimates only.
 - **What is kept** is a [`SampleSummary`](../crates/fdb-query/src/sql/opt/stats.rs) with a few numbers for each column, and up to 512 rows to [try filters on](#sampled-rows). The statistics are worked out from them for the current number of rows, so a sample stays useful while the table grows.

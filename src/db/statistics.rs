@@ -46,10 +46,23 @@ pub(crate) struct TableStatistics {
     basis: Mutex<Basis>,
     /// Only locked to take or replace the `Arc`, never while pages are read.
     sample: Mutex<Option<Arc<KeptSample>>>,
+    /// How many different keys its indexes have. Removed together with the sample.
+    index_keys: Mutex<Vec<KeptKeys>>,
     /// A statement has used the sample since the last edition.
     sample_used: AtomicBool,
     /// Held while a statement takes the first sample, so that others wait for it.
     first_sample: Mutex<()>,
+}
+
+/// What was counted for the first `columns` columns of an index, and in which edition of the table.
+/// Counting reads some leaves, which takes longer than all the rest of planning a small statement.
+#[derive(Debug, Clone, Copy)]
+struct KeptKeys {
+    index: IndexId,
+    columns: usize,
+    edition: u64,
+    entries: f64,
+    distinct: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +120,7 @@ impl TableStatistics {
                 again: None,
             }),
             sample: Mutex::new(None),
+            index_keys: Mutex::default(),
             sample_used: AtomicBool::new(false),
             first_sample: Mutex::new(()),
         }
@@ -144,6 +158,7 @@ impl TableStatistics {
     /// Call it after the change that makes the sample useless.
     pub(super) fn remove_sample(&self) {
         *lock(&self.sample) = None;
+        lock(&self.index_keys).clear();
     }
 
     /// The number of the statistics. The first statement that asks records what the table looks like,
@@ -270,6 +285,39 @@ impl TableStatistics {
         };
         self.edition.fetch_add(1, AtomicOrdering::Release);
         Ok(Checked::NewEdition)
+    }
+
+    /// Entries of an index and different values of its first `columns` columns, from `count` unless
+    /// they are known for this edition.
+    pub(crate) fn index_keys(
+        &self,
+        index: IndexId,
+        columns: usize,
+        count: impl FnOnce() -> Result<(f64, f64)>,
+    ) -> Result<(f64, f64)> {
+        // Before counting. If the edition changes meanwhile, the numbers count as old.
+        let edition = self.edition.load(AtomicOrdering::Acquire);
+        let is_same = |kept: &KeptKeys| kept.index == index && kept.columns == columns;
+        let known = lock(&self.index_keys).iter().copied().find(is_same);
+        if let Some(known) = known.filter(|known| known.edition == edition) {
+            return Ok((known.entries, known.distinct));
+        }
+        let (entries, distinct) = count()?;
+        // The next edition only comes with twice as many rows, so what was counted in an almost
+        // empty index would be wrong for too long. It costs next to nothing to count again.
+        if edition != 0 && entries >= FEW_ROWS as f64 {
+            let mut kept = lock(&self.index_keys);
+            // Also those of indexes that were dropped, which nobody asks for in this edition.
+            kept.retain(|kept| kept.edition == edition && !is_same(kept));
+            kept.push(KeptKeys {
+                index,
+                columns,
+                edition,
+                entries,
+                distinct,
+            });
+        }
+        Ok((entries, distinct))
     }
 
     /// The sample of the table. The first statement that needs one takes it, and others wait for it.

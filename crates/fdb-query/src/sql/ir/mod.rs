@@ -1733,6 +1733,17 @@ pub struct PlanGraph {
     pub(crate) first_rows: BTreeMap<NodeId, FirstRows>,
 }
 
+/// The nodes of a [`PlanGraph`] and what they return, see [`PlanGraph::shape`].
+#[derive(Debug, Clone)]
+pub(crate) struct Shape {
+    /// The nodes that the root needs, each one after its inputs.
+    pub order: Vec<NodeId>,
+    /// The columns of each node.
+    pub schemas: Vec<Vec<ColId>>,
+    /// How many nodes read each one.
+    pub ref_counts: Vec<u32>,
+}
+
 /// The input of a `TopK` has its rows in the order of an index, so only the first ones are read
 /// (PL-6). `opt::physical::order` adds it in the last phase.
 #[derive(Debug, Clone)]
@@ -1863,14 +1874,18 @@ impl PlanGraph {
 
     /// Compute parent reference counts across all reachable nodes (root gets +1).
     pub fn compute_ref_counts(&self) -> Vec<u32> {
+        match self.topological_order() {
+            Ok(order) => self.ref_counts_in(&order),
+            Err(_) => vec![0; self.nodes.len()],
+        }
+    }
+
+    fn ref_counts_in(&self, order: &[NodeId]) -> Vec<u32> {
         let mut counts = vec![0u32; self.nodes.len()];
-        let Ok(order) = self.topological_order() else {
-            return counts;
-        };
         if (self.root.0 as usize) < counts.len() {
             counts[self.root.0 as usize] = 1;
         }
-        for id in order {
+        for id in order.iter().copied() {
             for child in self.nodes[id.0 as usize].children() {
                 if (child.0 as usize) < counts.len() {
                     counts[child.0 as usize] += 1;
@@ -1889,9 +1904,23 @@ impl PlanGraph {
 
     /// Compute the exact output `ColId` list for every node in topological order.
     pub fn compute_output_schemas(&self) -> Result<Vec<Vec<ColId>>> {
-        let mut schemas: Vec<Vec<ColId>> = vec![Vec::new(); self.nodes.len()];
+        Ok(self.output_schemas_in(&self.topological_order()?))
+    }
+
+    /// All that the passes of the optimizer ask about the nodes. It is right until one of them
+    /// changes the graph.
+    pub(crate) fn shape(&self) -> Result<Shape> {
         let order = self.topological_order()?;
-        for id in order {
+        Ok(Shape {
+            schemas: self.output_schemas_in(&order),
+            ref_counts: self.ref_counts_in(&order),
+            order,
+        })
+    }
+
+    fn output_schemas_in(&self, order: &[NodeId]) -> Vec<Vec<ColId>> {
+        let mut schemas: Vec<Vec<ColId>> = vec![Vec::new(); self.nodes.len()];
+        for &id in order {
             let out = match &self.nodes[id.0 as usize] {
                 RelNode::Scan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
                 RelNode::ViewScan { cols, .. } => cols.iter().map(|(_, c)| *c).collect(),
@@ -1975,7 +2004,7 @@ impl PlanGraph {
             };
             schemas[id.0 as usize] = out;
         }
-        Ok(schemas)
+        schemas
     }
 
     /// Remove unreachable nodes and renumber remaining nodes densely in topological order.
