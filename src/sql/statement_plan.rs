@@ -1599,6 +1599,9 @@ fn build_mapped_scan_for_dml(
     let used = (picked.as_ref()).filter(|index| index.is_chosen() || recheck);
     let source = if let Some(index) = used {
         stamps.add_index(index.index_id, table_id);
+        for part in &index.also {
+            stamps.add_index(part.index_id, table_id);
+        }
         SourceDesc::IndexScan {
             table_id,
             table_name: rel.name.clone(),
@@ -1606,6 +1609,7 @@ fn build_mapped_scan_for_dml(
             index_name: index.index_name.clone(),
             is_unique: index.is_unique,
             keys: index.keys.clone(),
+            also: index.also.clone(),
             projection,
             include_row_id: true,
             output_schema: scan_schema,

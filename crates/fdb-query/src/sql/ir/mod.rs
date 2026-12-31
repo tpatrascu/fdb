@@ -16,7 +16,7 @@ use crate::sql::binder::{
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
-use crate::sql::index_keys::IndexKeys;
+use crate::sql::index_keys::{IndexKeys, IndexPart};
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::physical::cost::JoinCost;
 use crate::sql::types::{
@@ -1298,6 +1298,8 @@ pub struct IndexAccessPath<E = MirExpr> {
     pub index_name: String,
     pub is_unique: bool,
     pub keys: IndexKeys<E>,
+    /// If there are any, the scan returns all rows that are found with `keys` or with one of these.
+    pub also: Vec<IndexPart<E>>,
     /// Cost comparison with a PAX scan, when the statistics allow one.
     pub cost: Option<AccessCost>,
 }
@@ -1312,7 +1314,15 @@ impl<E> IndexAccessPath<E> {
     /// Whether the scan compares the costs again when the statement runs, because only then the
     /// values are known that they depend on. `has_params` says that of a value.
     pub fn is_rechecked(&self, has_params: impl Fn(&E) -> bool) -> bool {
-        self.cost.is_some() && self.keys.open_values().any(has_params)
+        self.cost.is_some()
+            && self
+                .all_keys()
+                .flat_map(IndexKeys::open_values)
+                .any(has_params)
+    }
+
+    pub fn all_keys(&self) -> impl Iterator<Item = &IndexKeys<E>> {
+        std::iter::once(&self.keys).chain(self.also.iter().map(|part| &part.keys))
     }
 }
 
@@ -2101,6 +2111,9 @@ impl PlanGraph {
                         idx.keys.lower.is_some(),
                         idx.keys.upper.is_some()
                     );
+                    for part in &idx.also {
+                        let _ = write!(out, " or {}", part.index_name);
+                    }
                 }
                 if let Some(rr) = row_id_range
                     && (rr.lower.is_some() || rr.upper.is_some())

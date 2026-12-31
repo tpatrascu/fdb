@@ -208,6 +208,95 @@ fn simplify_pred_list(preds: &mut Vec<MirExpr>, cols: &[ColInfo]) -> bool {
     *preds != orig
 }
 
+/// Pass 2a, for queries only: `(a AND b) OR (a AND c)` becomes `a AND (b OR c)`. An index, a join or
+/// a scan can then use `a`. Views keep the circuits that they have.
+pub fn factor_common_conditions(graph: &mut PlanGraph) -> bool {
+    let cols = &graph.cols;
+    let mut changed = false;
+    for node in &mut graph.nodes {
+        let (RelNode::Scan {
+            pushed_filters: predicates,
+            ..
+        }
+        | RelNode::Filter { predicates, .. }
+        | RelNode::Join {
+            residual: predicates,
+            ..
+        }) = node
+        else {
+            continue;
+        };
+        for at in (0..predicates.len()).rev() {
+            if let Some(factored) = common_conditions(&predicates[at], cols) {
+                predicates.splice(at..=at, factored);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// `None` if the parts of `expr`, which are joined by `OR`, have no condition in common.
+fn common_conditions(expr: &MirExpr, cols: &[ColInfo]) -> Option<Vec<MirExpr>> {
+    const MOST_CONDITIONS: usize = 256;
+    let MirExpr::Binary {
+        left,
+        op: BinaryOp::Or,
+        right,
+    } = expr
+    else {
+        return None;
+    };
+    let parts = collect_mir_chain(left, right, BinaryOp::Or);
+    if parts.len() > MOST_CONDITIONS {
+        return None;
+    }
+    let mut parts: Vec<_> = (parts.into_iter())
+        .map(|part| MirExpr::split_conjuncts(part.clone()))
+        .collect();
+    if parts.iter().map(Vec::len).sum::<usize>() > MOST_CONDITIONS {
+        return None;
+    }
+    let mut common = Vec::new();
+    let mut at = 0;
+    while let Some(condition) = parts[0].get(at) {
+        // Evaluated first from now on. If it can fail, it already has to be the first one in each
+        // part. Otherwise it would fail for rows that another condition kept away from it.
+        let is_common = match is_infallible_pred(condition, cols) {
+            true => parts.iter().all(|part| part.contains(condition)),
+            false => {
+                !condition.is_non_deterministic()
+                    && parts.iter().all(|part| part.first() == Some(condition))
+            }
+        };
+        if !is_common {
+            at += 1;
+            continue;
+        }
+        let condition = condition.clone();
+        for part in &mut parts {
+            part.retain(|other| *other != condition);
+        }
+        common.push(condition);
+    }
+    if common.is_empty() {
+        return None;
+    }
+    // `a OR (a AND b)` is `a`.
+    if parts.iter().all(|part| !part.is_empty()) {
+        let join = |op| {
+            move |left, right| MirExpr::Binary {
+                left: Box::new(left),
+                op,
+                right: Box::new(right),
+            }
+        };
+        let parts = (parts.into_iter()).filter_map(|p| p.into_iter().reduce(join(BinaryOp::And)));
+        common.extend(parts.reduce(join(BinaryOp::Or)));
+    }
+    Some(common)
+}
+
 pub fn simplify_expr_in_place(expr: &mut MirExpr, cols: &[ColInfo]) -> bool {
     let before = expr.clone();
     *expr = simplify_expr(expr.clone(), cols);
@@ -3821,6 +3910,58 @@ mod tests {
                 .into_iter()
                 .any(|id| matches!(g.node(id), RelNode::Boundary { .. }));
             assert_eq!(kept, keep);
+        }
+    }
+
+    /// PL-4: conditions may only move to the front of an `OR` if they do not fail there for a row
+    /// that did not reach them before.
+    #[test]
+    fn common_conditions_of_an_or_move_out_of_it() {
+        let mut g = PlanGraph::new();
+        let cols = ["a", "b", "c"].map(|name| g.mint_col(name, DataType::Int64, true));
+        let bin = |left: &MirExpr, op, right: &MirExpr| MirExpr::Binary {
+            left: Box::new(left.clone()),
+            op,
+            right: Box::new(right.clone()),
+        };
+        let int = |n| MirExpr::Literal(Value::Int64(n));
+        let [a, b, c] = cols.map(|col| bin(&MirExpr::Col(col), BinaryOp::Eq, &int(1)));
+        // 10 / a > 1
+        let ratio = bin(&int(10), BinaryOp::Div, &MirExpr::Col(cols[0]));
+        let fails = bin(&ratio, BinaryOp::Gt, &int(1));
+        let and = |parts: &[&MirExpr]| {
+            let parts = parts.iter().map(|&part| part.clone());
+            parts.reduce(|l, r| bin(&l, BinaryOp::And, &r)).unwrap()
+        };
+        let or = |l: &MirExpr, r: &MirExpr| bin(l, BinaryOp::Or, r);
+        for (expr, expected) in [
+            (
+                or(&and(&[&a, &b]), &and(&[&a, &c])),
+                Some(vec![a.clone(), or(&b, &c)]),
+            ),
+            (
+                or(&and(&[&b, &a]), &and(&[&c, &a])),
+                Some(vec![a.clone(), or(&b, &c)]),
+            ),
+            (or(&a, &and(&[&a, &fails])), Some(vec![a.clone()])),
+            (
+                or(&and(&[&a, &b]), &and(&[&b, &a])),
+                Some(vec![a.clone(), b.clone()]),
+            ),
+            (or(&and(&[&a, &b]), &c), None),
+            // It can fail, so it only moves if it was evaluated first anyway.
+            (or(&and(&[&b, &fails]), &and(&[&c, &fails])), None),
+            (or(&and(&[&fails, &b]), &and(&[&c, &fails])), None),
+            (
+                or(&and(&[&fails, &b]), &and(&[&fails, &c])),
+                Some(vec![fails.clone(), or(&b, &c)]),
+            ),
+            (
+                or(&and(&[&a, &fails, &b]), &and(&[&a, &fails, &c])),
+                Some(vec![a.clone(), fails.clone(), or(&b, &c)]),
+            ),
+        ] {
+            assert_eq!(common_conditions(&expr, &g.cols), expected, "{expr:?}");
         }
     }
 }

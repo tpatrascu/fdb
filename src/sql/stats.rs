@@ -262,8 +262,12 @@ impl SessionCatalog<'_> {
             return self.matches_of_keys(index.index_id, keys, &[]);
         }
         let can_be_known = !probe.is_lookup && keys.values().all(BoundExpr::needs_only_params);
-        if can_be_known && let Some(params) = self.answers.and_then(|answers| answers.params) {
-            return self.matches_of_keys(index.index_id, keys, params);
+        // `EXPLAIN` can come without values.
+        if can_be_known
+            && let Some(params) = self.answers.and_then(|answers| answers.params)
+            && let Some(matches) = self.matches_of_keys(index.index_id, keys, params)
+        {
+            return Some(matches);
         }
         let eq_types = &keys.types[..keys.columns.len()];
         let (entries, distinct) = self.estimate_index_ndv(index.index_id, eq_types).ok()?;

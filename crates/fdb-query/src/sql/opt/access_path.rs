@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc};
-use crate::sql::index_keys::{IndexKeys, KeyColumn, MAX_KEY_RANGES};
+use crate::sql::index_keys::{IndexKeys, IndexPart, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::ir::{
     ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode,
     TableColRef,
@@ -27,6 +27,8 @@ use crate::types::{DataType, IndexDef, IndexId};
 pub struct SeedIndexPlan {
     pub index_id: IndexId,
     pub keys: IndexKeys<BoundExpr>,
+    /// The view also needs the rows that are found with one of these.
+    pub also: Vec<IndexPart<BoundExpr>>,
     pub est_matches: f64,
     pub cost: AccessCost,
 }
@@ -96,6 +98,13 @@ impl AccessCost {
         }
     }
 
+    /// With more matches than this, reading the table is cheaper.
+    #[doc(hidden)]
+    pub fn most_matches(&self) -> usize {
+        let one = (self.index / self.matches.max(1.0)).max(1.0);
+        ((self.scan / one) as usize).max(1000)
+    }
+
     pub fn prefers_index(&self) -> bool {
         self.index <= self.scan
     }
@@ -143,7 +152,11 @@ impl<E> IndexCandidate<E> {
     ) -> Option<AccessCost> {
         let matches = self.matches.filter(|matches| matches.is_finite())?;
         let cost = AccessCost::new(matches, stats, projected_bytes, row_id_bounds);
-        Some(cost.with_ranges(self.path.keys.count().unwrap_or(ARRAY_RANGES)))
+        let ranges = self
+            .path
+            .all_keys()
+            .map(|keys| keys.count().unwrap_or(ARRAY_RANGES));
+        Some(cost.with_ranges(ranges.sum()))
     }
 }
 
@@ -401,6 +414,8 @@ trait KeyExpr: Clone {
     fn as_like(&self) -> Option<(&Self, &Self)>;
     /// The operand of `expr IS NULL`.
     fn as_is_null(&self) -> Option<&Self>;
+    /// The operand of `expr IS NOT NULL`.
+    fn as_is_not_null(&self) -> Option<&Self>;
     /// Unlike `==` of values, this tells 0.0 from -0.0.
     fn is_same(&self, other: &Self) -> bool;
     fn as_column(&self) -> Option<ColId>;
@@ -464,6 +479,12 @@ impl KeyExpr for MirExpr {
     fn as_is_null(&self) -> Option<&Self> {
         match self {
             MirExpr::IsNull(expr) => Some(expr),
+            _ => None,
+        }
+    }
+    fn as_is_not_null(&self) -> Option<&Self> {
+        match self {
+            MirExpr::IsNotNull(expr) => Some(expr),
             _ => None,
         }
     }
@@ -541,6 +562,12 @@ impl KeyExpr for BoundExpr {
     fn as_is_null(&self) -> Option<&Self> {
         match self {
             BoundExpr::IsNull(expr) => Some(expr),
+            _ => None,
+        }
+    }
+    fn as_is_not_null(&self) -> Option<&Self> {
+        match self {
+            BoundExpr::IsNotNull(expr) => Some(expr),
             _ => None,
         }
     }
@@ -677,12 +704,47 @@ impl TableColumns<'_> {
         Some((found?, values))
     }
 
+    /// Whether `filter` only has conditions that an index could apply to some column, joined by `AND`
+    /// and `OR`. They cannot fail, and a scan of the table evaluates them before all others. So the
+    /// errors of the others do not depend on the choice of an index. That could tell a user
+    /// something about rows that it cannot see.
+    fn cannot_fail<E: KeyExpr>(&self, filter: &E) -> bool {
+        let mut open = vec![filter];
+        while let Some(expr) = open.pop() {
+            if let Some((left, BinaryOp::And | BinaryOp::Or, right)) = expr.as_binary() {
+                open.extend([right, left]);
+                continue;
+            }
+            let column = |expr: Option<&E>| expr.and_then(|expr| self.number(expr));
+            let like = || {
+                let (expr, pattern) = expr.as_like()?;
+                let column = self.number(expr)?;
+                Some(self.types[column] == DataType::VarChar && self.can_look_up(column, pattern))
+            };
+            let any = || {
+                let (expr, array) = expr.as_any()?;
+                let column = self.number(expr)?;
+                Some(array.is_fixed() && array.array_fits(self.types[column], self.infos))
+            };
+            let can_apply = self.comparison(expr).is_some()
+                || expr.as_in().is_some() && self.list(expr).is_some()
+                || column(expr.as_is_null()).is_some()
+                || column(expr.as_is_not_null()).is_some()
+                || like().unwrap_or(false)
+                || any().unwrap_or(false);
+            if !can_apply {
+                return false;
+            }
+        }
+        true
+    }
+
     /// The bound that `a < 1 OR (a = 1 AND b < 2)` sets for `a`, which is `a <= 1`. The binder makes
     /// that of `(a, b) < (1, 2)`.
     fn bound_of_rows<E: KeyExpr>(&self, expr: &E) -> Option<(usize, BinaryOp, E)> {
         const MOST_PARTS: usize = 16;
         let parts = operands(expr, BinaryOp::Or);
-        if !(2..=MOST_PARTS).contains(&parts.len()) {
+        if !(2..=MOST_PARTS).contains(&parts.len()) || !self.cannot_fail(expr) {
             return None;
         }
         let comparisons = |part| {
@@ -855,12 +917,98 @@ fn index_candidates<E: KeyExpr>(
                 index_name: index.name.clone(),
                 is_unique: index.unique,
                 keys,
+                also: Vec::new(),
                 cost: None,
             },
             score,
         })
     });
-    candidates.collect()
+    let mut candidates: Vec<_> = candidates.collect();
+    if !provider.is_off(PlanRule::SeveralIndexes) {
+        let unions = (0..filters.len())
+            .filter(|&at| table.list(&filters[at]).is_none())
+            .filter_map(|at| union_candidate(tstats, &table, filters, at, provider))
+            .take(MOST_UNIONS);
+        candidates.extend(unions);
+    }
+    candidates
+}
+
+/// Conditions with `OR` that several indexes are tried for, in one table.
+const MOST_UNIONS: usize = 4;
+/// Parts of such a condition.
+const MOST_UNION_PARTS: usize = 16;
+
+/// Reads the rows for each part of the condition `filters[at]` with the best index for that part and
+/// all other conditions. `None` if there is a part that no index helps with.
+fn union_candidate<E: KeyExpr>(
+    tstats: &TableStats,
+    table: &TableColumns<'_>,
+    filters: &[E],
+    at: usize,
+    provider: &dyn TableStatsProvider,
+) -> Option<IndexCandidate<E>> {
+    let parts = operands(&filters[at], BinaryOp::Or);
+    if !(2..=MOST_UNION_PARTS).contains(&parts.len()) || !table.cannot_fail(&filters[at]) {
+        return None;
+    }
+    let others = || filters[..at].iter().chain(&filters[at + 1..]).cloned();
+    let without: Vec<E> = others().collect();
+    let without = KeyConditions::new(&without, table, provider);
+    let mut found = Vec::with_capacity(parts.len());
+    let mut matches = 0.0;
+    for part in parts {
+        let part = operands(part, BinaryOp::And).into_iter().cloned();
+        // Its own conditions first, because the first one of a kind counts.
+        let conditions =
+            KeyConditions::new(&part.chain(others()).collect::<Vec<_>>(), table, provider);
+        let mut best: Option<(f64, IndexPart<E>, usize)> = None;
+        for index in &tstats.indexes {
+            let Some(keys) = conditions.keys(&index.column_indices, table.types) else {
+                continue;
+            };
+            let plain = without.keys(&index.column_indices, table.types);
+            if plain.is_some_and(|plain| plain.is_same(&keys, E::is_same)) {
+                continue;
+            }
+            let matches = key_matches(index, &keys, table.infos, provider)?;
+            let columns = keys.columns.len();
+            let is_better = |(least, _, most): &(f64, IndexPart<E>, usize)| {
+                let (matches, least) = (matches.max(1.0), least.max(1.0));
+                matches < least || (matches == least && columns > *most)
+            };
+            if best.as_ref().is_none_or(is_better) {
+                let part = IndexPart {
+                    index_id: index.index_id,
+                    index_name: index.name.clone(),
+                    keys,
+                };
+                best = Some((matches, part, columns));
+            }
+        }
+        let (least, part, _) = best?;
+        matches += least;
+        found.push(part);
+    }
+    let counts = found.iter().map(|part| part.keys.count().unwrap_or(1));
+    if counts.sum::<usize>() > MAX_KEY_RANGES {
+        return None;
+    }
+    let mut found = found.into_iter();
+    let first = found.next()?;
+    Some(IndexCandidate {
+        path: IndexAccessPath {
+            index_id: first.index_id,
+            index_name: first.index_name,
+            is_unique: false,
+            keys: first.keys,
+            also: found.collect(),
+            cost: None,
+        },
+        // A single index is better if it finds as many rows.
+        score: Default::default(),
+        matches: Some(matches),
+    })
 }
 
 fn key_matches<E: KeyExpr>(
@@ -937,10 +1085,14 @@ pub fn extract_seed_index_plans(
         });
         if let Some((candidate, cost)) = best
             && let Some(keys) = bind_keys(&candidate.path.keys, col_infos)
+            && let Ok(also) = (candidate.path.also.iter())
+                .map(|part| part.try_map(|value| value.bind(col_infos).ok_or(())))
+                .collect()
         {
             let plan = SeedIndexPlan {
                 index_id: candidate.path.index_id,
                 keys,
+                also,
                 est_matches: cost.matches,
                 cost,
             };
@@ -1543,6 +1695,7 @@ mod tests {
                         index_name: index.name.clone(),
                         is_unique: index.unique,
                         keys: IndexKeys::<MirExpr>::new(Vec::new(), Vec::new()),
+                        also: Vec::new(),
                         cost: None,
                     },
                     score: scan_score(index, eq, false, false),

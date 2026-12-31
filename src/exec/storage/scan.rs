@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use arrow_schema::SchemaRef;
@@ -16,6 +17,7 @@ use crate::exec::batch::{ExecBatch, arrow_type_to_fdb, rows_to_record_batch};
 use crate::exec::cursor::OwnedPaxCursor;
 use crate::exec::pipeline::scan::{RowIdBounds, eval_row_id_range, eval_usize_limit};
 use crate::exec::pipeline::{ExecContext, PipelineSource};
+use crate::exec::spill::MemoryReservation;
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::{encode_bounds_after, encode_key_prefix, encode_text_start};
 use crate::sql::expr::{
@@ -590,7 +592,7 @@ pub(crate) fn index_key_ranges(
 }
 
 /// Sort `ranges`, and join those that overlap.
-fn in_order(mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
+pub(crate) fn in_order(mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
     ranges.sort();
     let mut joined: Vec<KeyRange> = Vec::with_capacity(ranges.len());
     for (lower, upper) in ranges {
@@ -615,11 +617,28 @@ fn in_order(mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
 
 /// Secondary B+ tree index scan followed by projected PAX point lookups and vectorized
 /// MVCC recheck filtering, emitting coalesced `ExecBatch`es.
+/// Rows that were found in several indexes, and the memory for them.
+pub(crate) struct FoundRows {
+    rows: Arc<[RowId]>,
+    _memory: MemoryReservation,
+}
+
+impl FoundRows {
+    pub(crate) fn new(rows: Vec<RowId>, memory: MemoryReservation) -> Self {
+        Self {
+            rows: rows.into(),
+            _memory: memory,
+        }
+    }
+}
+
 pub struct IndexScanSource {
     table_id: TableId,
     index_id: IndexId,
     output_schema: SchemaRef,
     ranges: Vec<KeyRange>,
+    /// Read instead of `ranges`.
+    found: Option<FoundRows>,
     projection: Vec<usize>,
     include_row_id: bool,
     filters: ScanFilters,
@@ -682,6 +701,7 @@ impl IndexScanSource {
             index_id,
             output_schema,
             ranges,
+            found: None,
             projection,
             include_row_id,
             filters,
@@ -689,23 +709,46 @@ impl IndexScanSource {
         })
     }
 
+    /// Whether the limit or a filter already rules out all rows.
+    pub(crate) fn returns_nothing(&self) -> bool {
+        self.limit_hint == Some(0) || self.filters.never
+    }
+
+    /// Read these rows, and no ranges of the index.
+    pub(crate) fn read_rows(&mut self, found: FoundRows) {
+        self.found = Some(found);
+    }
+
+    fn is_empty(&self) -> bool {
+        match &self.found {
+            Some(found) => found.rows.is_empty(),
+            None => self.ranges.is_empty(),
+        }
+    }
+
     fn pull_batch(
         &self,
         local: &mut IndexScanLocal,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        if self.ranges.is_empty() {
+        if self.is_empty() {
             return Ok(None);
         }
         let txn = super::transaction(ctx)?;
         if matches!(local.state, IndexScanState::Start) {
-            local.state = IndexScanState::Reading {
-                scan: txn.open_owned_index_scan(
+            let scan = match &self.found {
+                Some(found) => {
+                    txn.open_owned_row_scan(self.table_id, found.rows.clone(), &self.projection)
+                }
+                None => txn.open_owned_index_scan(
                     self.table_id,
                     self.index_id,
                     self.ranges.clone(),
                     &self.projection,
-                )?,
+                ),
+            };
+            local.state = IndexScanState::Reading {
+                scan: scan?,
                 remaining: self.limit_hint,
             };
         }
@@ -819,7 +862,7 @@ impl PipelineSource for IndexScanSource {
     }
 
     fn is_exhausted(&self, local: &Self::LocalState) -> bool {
-        self.ranges.is_empty() || matches!(local.state, IndexScanState::Finished)
+        self.is_empty() || matches!(local.state, IndexScanState::Finished)
     }
 }
 

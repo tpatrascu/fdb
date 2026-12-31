@@ -315,14 +315,20 @@ pub enum PlanRule {
     IsNull,
     /// `(a, b) < (1, 2)` reads the range up to `a <= 1` (PL-5).
     RowComparison,
+    /// Several indexes are read for a condition with `OR` (PL-4).
+    SeveralIndexes,
+    /// `(a AND b) OR (a AND c)` becomes `a AND (b OR c)` (PL-4).
+    CommonConditions,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
         Self::RowComparison,
+        Self::SeveralIndexes,
+        Self::CommonConditions,
     ];
 }
 

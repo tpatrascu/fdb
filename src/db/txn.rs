@@ -1727,18 +1727,28 @@ impl<D: std::ops::Deref<Target = Database>> Drop for TxnOps<D> {
     }
 }
 
-/// Reads the rows of some ranges of an index, one range after the other.
+/// Reads the rows of some ranges of an index, or rows that were found before.
 pub(crate) struct OwnedIndexScan {
     db: Arc<Database>,
     txn_id: TxnId,
     table: Arc<TableHandle>,
-    index: Arc<IndexHandle>,
-    /// The range that is read now, then those that follow.
-    ranges: std::vec::IntoIter<KeyRange>,
-    current: Option<(IndexRangeCursor, Option<Vec<u8>>)>,
+    entries: IndexEntries,
     projection: Vec<usize>,
     output_width: usize,
-    key_slots: Vec<usize>,
+}
+
+enum IndexEntries {
+    Ranges {
+        index: Arc<IndexHandle>,
+        /// The range that is read now, then those that follow.
+        current: Option<(IndexRangeCursor, Option<Vec<u8>>)>,
+        ranges: std::vec::IntoIter<KeyRange>,
+        key_slots: Vec<usize>,
+    },
+    Rows {
+        rows: Arc<[RowId]>,
+        next: usize,
+    },
 }
 
 /// Bytes that a batch of an index scan can still take.
@@ -1982,13 +1992,55 @@ impl OwnedTransaction {
             db: Arc::clone(&self.db),
             txn_id: self.txn_id(),
             table,
-            index,
-            ranges: ranges.into_iter(),
-            current: None,
+            entries: IndexEntries::Ranges {
+                index,
+                current: None,
+                ranges: ranges.into_iter(),
+                key_slots,
+            },
             projection: fetch_projection,
             output_width: projection.len(),
-            key_slots,
         })
+    }
+
+    /// Read those of `rows` that are visible, in this order. The caller has to check all conditions
+    /// again, because there is no key that could tell whether a row still has the values it was
+    /// found by.
+    pub(crate) fn open_owned_row_scan(
+        &self,
+        table_id: TableId,
+        rows: Arc<[RowId]>,
+        projection: &[usize],
+    ) -> Result<OwnedIndexScan> {
+        self.ensure_active()?;
+        let (state, storage) = self.rows(table_id.is_temp());
+        Ok(OwnedIndexScan {
+            db: Arc::clone(&self.db),
+            txn_id: self.txn_id(),
+            table: storage.readable_table(table_id, state)?,
+            entries: IndexEntries::Rows { rows, next: 0 },
+            projection: projection.to_vec(),
+            output_width: projection.len(),
+        })
+    }
+
+    /// The rows of up to `max_entries` entries of an index below `upper`, visible or not. `None`
+    /// means that there are no entries left.
+    pub(crate) fn next_index_rows(
+        &self,
+        index_id: IndexId,
+        cursor: &mut IndexRangeCursor,
+        upper: Option<&[u8]>,
+        max_entries: usize,
+    ) -> Result<Option<Vec<RowId>>> {
+        self.ensure_active()?;
+        let (_, db) = self.rows(index_id.is_temp());
+        let index = db.get_index_handle(index_id)?;
+        let Some(keys) = cursor.next_keys(db.bp, &index, upper, max_entries)? else {
+            return Ok(None);
+        };
+        let rows: Result<Vec<_>> = keys.iter().map(|key| decode_entry_row_id(key)).collect();
+        rows.map(Some)
     }
 
     /// Read the visible rows of up to `max_entries` entries, and stop earlier once `budget` is
@@ -2008,17 +2060,59 @@ impl OwnedTransaction {
             ));
         }
         let (state, db) = self.rows(scan.table.table_id.is_temp());
+        let read = |row_id, budget: &IndexBatchBudget| {
+            point_get_within(
+                db.bp,
+                db.txn_mgr,
+                &scan.table,
+                row_id,
+                Some(&scan.projection),
+                &state.snapshot,
+                db.sweeper,
+                budget.row_limit(),
+            )
+        };
+        let (index, current, ranges, key_slots) = match &mut scan.entries {
+            IndexEntries::Ranges {
+                index,
+                current,
+                ranges,
+                key_slots,
+            } => (index, current, ranges, key_slots),
+            IndexEntries::Rows { rows, next } => {
+                if *next == rows.len() {
+                    return Ok(None);
+                }
+                let end = rows.len().min(*next + max_entries.max(1));
+                let mut found = Vec::with_capacity(end - *next);
+                while *next < end && !budget.is_used_up() && !is_cancelled() {
+                    match read(rows[*next], budget)? {
+                        PointRead::Row(row) => {
+                            budget.take(estimate_values_row_bytes(&row.values, true));
+                            found.push(row);
+                        }
+                        PointRead::Missing => {}
+                        PointRead::TooLong => {
+                            budget.close();
+                            break;
+                        }
+                    }
+                    *next += 1;
+                }
+                return Ok(Some(found));
+            }
+        };
         let (keys, cursor) = loop {
-            if scan.current.is_none() {
-                let Some((lower, upper)) = scan.ranges.next() else {
+            if current.is_none() {
+                let Some((lower, upper)) = ranges.next() else {
                     return Ok(None);
                 };
-                scan.current = Some((IndexRangeCursor::new(&lower), upper));
+                *current = Some((IndexRangeCursor::new(&lower), upper));
             }
-            let (cursor, upper) = scan.current.as_mut().expect("set above");
-            match cursor.next_keys(db.bp, &scan.index, upper.as_deref(), max_entries)? {
-                Some(keys) => break (keys, &mut scan.current.as_mut().expect("set above").0),
-                None => scan.current = None,
+            let (cursor, upper) = current.as_mut().expect("set above");
+            match cursor.next_keys(db.bp, index, upper.as_deref(), max_entries)? {
+                Some(keys) => break (keys, &mut current.as_mut().expect("set above").0),
+                None => *current = None,
             }
         };
 
@@ -2028,18 +2122,7 @@ impl OwnedTransaction {
             if is_cancelled() {
                 break;
             }
-            let row_id = decode_entry_row_id(&key)?;
-            let read = point_get_within(
-                db.bp,
-                db.txn_mgr,
-                &scan.table,
-                row_id,
-                Some(&scan.projection),
-                &state.snapshot,
-                db.sweeper,
-                budget.row_limit(),
-            )?;
-            let mut row = match read {
+            let mut row = match read(decode_entry_row_id(&key)?, budget)? {
                 PointRead::Row(row) => row,
                 PointRead::Missing => continue,
                 PointRead::TooLong => {
@@ -2048,7 +2131,7 @@ impl OwnedTransaction {
                     break;
                 }
             };
-            if encode_row_key_prefix(&row.values, &scan.key_slots) == strip_row_id(&key) {
+            if encode_row_key_prefix(&row.values, key_slots) == strip_row_id(&key) {
                 row.values.truncate(scan.output_width);
                 budget.take(estimate_values_row_bytes(&row.values, true));
                 rows.push(row);
@@ -2067,11 +2150,20 @@ impl OwnedTransaction {
     /// [`Self::next_owned_index_rows`] says why.
     pub(crate) fn index_scan_may_have_more(&self, scan: &OwnedIndexScan) -> bool {
         let (_, db) = self.rows(scan.table.table_id.is_temp());
-        let has_more = |cursor: &IndexRangeCursor, upper: Option<&[u8]>| {
-            (cursor.may_have_more(db.bp, &scan.index, upper)).unwrap_or(true)
+        let (index, current, ranges) = match &scan.entries {
+            IndexEntries::Rows { rows, next } => return *next < rows.len(),
+            IndexEntries::Ranges {
+                index,
+                current,
+                ranges,
+                ..
+            } => (index, current, ranges),
         };
-        (scan.current.as_ref()).is_some_and(|(cursor, upper)| has_more(cursor, upper.as_deref()))
-            || (scan.ranges.as_slice().iter())
+        let has_more = |cursor: &IndexRangeCursor, upper: Option<&[u8]>| {
+            (cursor.may_have_more(db.bp, index, upper)).unwrap_or(true)
+        };
+        (current.as_ref()).is_some_and(|(cursor, upper)| has_more(cursor, upper.as_deref()))
+            || (ranges.as_slice().iter())
                 .any(|(lower, upper)| has_more(&IndexRangeCursor::new(lower), upper.as_deref()))
     }
 

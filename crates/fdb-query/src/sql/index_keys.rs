@@ -3,7 +3,7 @@
 use std::fmt;
 
 use crate::sql::expr::BoundExpr;
-use crate::types::DataType;
+use crate::types::{DataType, IndexId};
 
 /// The most ranges of an index that one scan reads. With more, it reads the table.
 pub const MAX_KEY_RANGES: usize = 64;
@@ -107,6 +107,28 @@ impl<E> IndexKeys<E> {
         })
     }
 
+    /// Whether both are the same, with `is_same` for values.
+    pub fn is_same(&self, other: &Self, is_same: impl Fn(&E, &E) -> bool) -> bool {
+        let shape = |keys: &Self| {
+            let columns = keys.columns.iter();
+            let columns: Vec<_> = columns
+                .map(|column| (std::mem::discriminant(column), column.values().len()))
+                .collect();
+            let bound = |bound: &Option<(E, bool)>| bound.as_ref().map(|(_, inclusive)| *inclusive);
+            (
+                columns,
+                bound(&keys.lower),
+                bound(&keys.upper),
+                keys.like.is_some(),
+            )
+        };
+        shape(self) == shape(other)
+            && self
+                .values()
+                .zip(other.values())
+                .all(|(a, b)| is_same(a, b))
+    }
+
     pub fn try_map<T, F>(
         &self,
         mut map: impl FnMut(&E) -> Result<T, F>,
@@ -124,6 +146,24 @@ impl<E> IndexKeys<E> {
             lower,
             upper,
             like: self.like.as_ref().map(map).transpose()?,
+        })
+    }
+}
+
+/// A further index that a scan reads for a condition with `OR`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexPart<E> {
+    pub index_id: IndexId,
+    pub index_name: String,
+    pub keys: IndexKeys<E>,
+}
+
+impl<E> IndexPart<E> {
+    pub fn try_map<T, F>(&self, map: impl FnMut(&E) -> Result<T, F>) -> Result<IndexPart<T>, F> {
+        Ok(IndexPart {
+            index_id: self.index_id,
+            index_name: self.index_name.clone(),
+            keys: self.keys.try_map(map)?,
         })
     }
 }

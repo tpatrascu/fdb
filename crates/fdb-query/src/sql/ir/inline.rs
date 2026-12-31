@@ -199,6 +199,10 @@ fn clone_node(
                     keys: (h.keys)
                         .try_map(|e| Ok::<_, Infallible>(e.remap_cols(col_map)))
                         .unwrap_or_else(|never| match never {}),
+                    also: (h.also.iter())
+                        .map(|part| part.try_map(|e| Ok::<_, Infallible>(e.remap_cols(col_map))))
+                        .collect::<std::result::Result<_, Infallible>>()
+                        .unwrap_or_else(|never| match never {}),
                     cost: h.cost,
                 })
             }),

@@ -10,8 +10,8 @@ use std::any::Any;
 use std::sync::Arc;
 
 pub use inlj::IndexNestedLoopJoinOp;
+pub(crate) use scan::{FoundRows, coerce_index_eq_value, in_order, index_key_ranges};
 pub use scan::{IndexScanSource, KeyRange, PaxMorselSource};
-pub(crate) use scan::{coerce_index_eq_value, index_key_ranges};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
@@ -22,13 +22,15 @@ use crate::exec::pipeline::{
     TableAccess, TableScan,
 };
 use crate::exec::spill::{MemoryManager, SpillManager, SpineSnapshot};
+use crate::exec::stop;
+use crate::index::IndexRangeCursor;
 use crate::sql::executor::prepared_view;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{
     ColumnStats, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
 };
 use crate::sql::settings::MultiwayJoinMode;
-use crate::types::{DataType, IndexDef, TableId};
+use crate::types::{DataType, IndexDef, IndexId, RowId, TableId, Value};
 
 /// The transaction whose snapshot a statement reads.
 ///
@@ -103,21 +105,31 @@ impl TableAccess for OwnedTransaction {
             )?;
             Ok(BoxedSource::new(source))
         };
-        let Ok(Some(ranges)) = index_key_ranges(scan.keys, ctx.params) else {
+        let table_without_bounds = || {
             let fields = scan.output_schema.fields().iter();
             let types: Vec<_> = fields
                 .map(|field| arrow_type_to_fdb(field.data_type()))
                 .collect::<Result<_>>()?;
-            return table(&types, &RowIdBounds::default());
+            table(&types, &RowIdBounds::default())
         };
+        let Ok(Some(mut parts)) = key_ranges(scan, ctx.params) else {
+            return table_without_bounds();
+        };
+        let cost = self.index_cost(scan, &parts).or(scan.cost);
         if let Some((types, bounds)) = scan.range_scan
-            && (self.index_cost(scan, &ranges).or(scan.cost)).is_some_and(|c| !c.prefers_index())
+            && cost.is_some_and(|cost| !cost.prefers_index())
         {
             return table(types, bounds);
         }
-        Ok(BoxedSource::new(IndexScanSource::new(
+        // Without the key, there is no way to see that a row was found twice in several indexes.
+        let several = parts.len() > 1;
+        let (index_id, ranges) = match several {
+            true => (scan.index_id, Vec::new()),
+            false => parts.pop().expect("at least one index"),
+        };
+        let mut source = IndexScanSource::new(
             scan.table_id,
-            scan.index_id,
+            index_id,
             Arc::clone(scan.output_schema),
             ranges,
             scan.projection.to_vec(),
@@ -125,7 +137,15 @@ impl TableAccess for OwnedTransaction {
             scan.filters,
             scan.limit_hint,
             ctx.params,
-        )?))
+        )?;
+        if several && !source.returns_nothing() {
+            let most = cost.map_or(usize::MAX, |cost| cost.most_matches());
+            match self.find_rows(&parts, most, ctx)? {
+                Some(rows) => source.read_rows(rows),
+                None => return table_without_bounds(),
+            }
+        }
+        Ok(BoxedSource::new(source))
     }
 
     fn index_join(&self, join: &IndexJoin<'_>, _ctx: &ExecContext<'_>) -> Result<BoxedOp> {
@@ -150,22 +170,87 @@ impl TableAccess for OwnedTransaction {
 }
 
 impl OwnedTransaction {
-    /// What it costs to read `ranges`, which depend on the parameters of this run. `None` without an
+    /// What it costs to read `parts`, which depend on the parameters of this run. `None` without an
     /// estimate. Then the plan stays as it is.
-    fn index_cost(&self, scan: &IndexScan<'_>, ranges: &[KeyRange]) -> Option<AccessCost> {
+    fn index_cost(
+        &self,
+        scan: &IndexScan<'_>,
+        parts: &[(IndexId, Vec<KeyRange>)],
+    ) -> Option<AccessCost> {
         let (types, bounds) = scan.range_scan?;
         // The session catalog also resolves temporary tables and indexes.
         let db = self.catalog();
-        let entries = |(lower, upper): &KeyRange| {
-            db.estimate_index_range(scan.index_id, lower, upper.as_deref())
+        let ranges = || (parts.iter()).flat_map(|(id, ranges)| ranges.iter().map(|r| (*id, r)));
+        let entries = |(index_id, (lower, upper)): (IndexId, &KeyRange)| {
+            db.estimate_index_range(index_id, lower, upper.as_deref())
         };
-        let matches: f64 = ranges.iter().map(entries).sum::<Result<_>>().ok()?;
+        let matches: f64 = ranges().map(entries).sum::<Result<_>>().ok()?;
         let stats = db.table_stats(scan.table_id)?;
         let projected = types.iter().map(|&ty| estimate_type_bytes(ty)).sum();
         let count = usize::from(bounds.lower.is_some()) + usize::from(bounds.upper.is_some());
         let cost = AccessCost::new(matches, &stats, projected, count);
-        Some(cost.with_ranges(ranges.len()))
+        Some(cost.with_ranges(ranges().count()))
     }
+
+    /// The rows that at least one of `parts` has an entry for, each of them once and in the order of
+    /// the table. `None` if there are more than `most`, or too many for the memory. Reading the table
+    /// is better then.
+    fn find_rows(
+        &self,
+        parts: &[(IndexId, Vec<KeyRange>)],
+        most: usize,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<FoundRows>> {
+        const STEP: usize = 1024;
+        let mut memory = ctx.reserve_memory("rows of several indexes");
+        let mut rows: Vec<RowId> = Vec::new();
+        for (index_id, ranges) in parts {
+            for (lower, upper) in ranges {
+                let mut cursor = IndexRangeCursor::new(lower);
+                while let Some(found) =
+                    self.next_index_rows(*index_id, &mut cursor, upper.as_deref(), STEP)?
+                {
+                    // The source notices it as well, and then ends.
+                    if ctx.is_cancelled() {
+                        return Ok(Some(FoundRows::new(Vec::new(), memory)));
+                    }
+                    stop::check()?;
+                    if memory.try_grow(found.len() * size_of::<RowId>()).is_err() {
+                        return Ok(None);
+                    }
+                    rows.extend(found);
+                    if rows.len() > most {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        Ok(Some(FoundRows::new(rows, memory)))
+    }
+}
+
+/// The ranges to read of each index.
+type IndexRanges = Vec<(IndexId, Vec<KeyRange>)>;
+
+/// The ranges of each index that `scan` reads. `None` if there are too many.
+fn key_ranges(scan: &IndexScan<'_>, params: &[Value]) -> Result<Option<IndexRanges>> {
+    let mut parts: Vec<(IndexId, Vec<KeyRange>)> = Vec::with_capacity(1 + scan.also.len());
+    let also = scan.also.iter().map(|part| (part.index_id, &part.keys));
+    for (index_id, keys) in std::iter::once((scan.index_id, scan.keys)).chain(also) {
+        let Some(ranges) = index_key_ranges(keys, params)? else {
+            return Ok(None);
+        };
+        match parts.iter_mut().find(|(id, _)| *id == index_id) {
+            Some((_, known)) => {
+                known.extend(ranges);
+                *known = in_order(std::mem::take(known));
+            }
+            None => parts.push((index_id, ranges)),
+        }
+    }
+    Ok(Some(parts))
 }
 
 fn pax_source(scan: &TableScan, ctx: &ExecContext) -> Result<(BoxedSource, bool)> {
@@ -330,6 +415,7 @@ mod tests {
             table_id: TableId(1),
             index_id: IndexId(3),
             keys: &IndexKeys::new(Vec::new(), Vec::new()),
+            also: &[],
             projection: &[],
             include_row_id: false,
             output_schema: &schema,

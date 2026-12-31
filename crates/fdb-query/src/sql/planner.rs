@@ -959,8 +959,13 @@ impl<'a> PhysicalLowerer<'a> {
                     && (idx.is_chosen() || recheck)
                 {
                     push_index_stamp(self.index_stamps, idx.index_id, *table_id);
-                    let keys =
-                        (idx.keys).try_map(|e| e.to_bound_expr(&empty_slots, &self.graph.cols))?;
+                    let bind = |e: &MirExpr| e.to_bound_expr(&empty_slots, &self.graph.cols);
+                    let keys = idx.keys.try_map(bind)?;
+                    let also = (idx.also.iter()).map(|part| part.try_map(bind));
+                    let also = also.collect::<Result<Vec<_>>>()?;
+                    for part in &also {
+                        push_index_stamp(self.index_stamps, part.index_id, *table_id);
+                    }
                     let output_schema = self.schema_for_cols(&scan_cols);
                     SourceDesc::IndexScan {
                         table_id: *table_id,
@@ -969,6 +974,7 @@ impl<'a> PhysicalLowerer<'a> {
                         index_name: idx.index_name.clone(),
                         is_unique: idx.is_unique,
                         keys,
+                        also,
                         projection,
                         include_row_id,
                         output_schema,

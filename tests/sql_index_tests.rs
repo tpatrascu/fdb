@@ -1791,9 +1791,9 @@ fn lists_patterns_null_and_rows_read_ranges_of_an_index() {
         let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
         let mut s = SqlSession::new(Arc::clone(&db));
         for sql in [
-            "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, state BIGINT, name VARCHAR, at BIGINT)",
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, state BIGINT, name VARCHAR, at BIGINT, pad VARCHAR)",
             "INSERT INTO t SELECT n, CASE WHEN n % 1000 = 0 THEN NULL ELSE n % 500 END, n % 3,
-                 'name' || CAST(n AS VARCHAR), n / 4
+                 'name' || CAST(n AS VARCHAR), n / 4, 'a longer text, as many tables have it, so that reading all rows is not that cheap'
              FROM generate_series(1, 20000) AS g(n)",
             "CREATE INDEX by_space ON t (space, state)",
             "CREATE INDEX by_name ON t (name)",
@@ -1861,7 +1861,57 @@ fn lists_patterns_null_and_rows_read_ranges_of_an_index() {
                 "range=LIKE 'name199_9'",
                 10,
             ),
-            ("(at, id) < (10, 42)", vec![], "range=(..,10]", 41),
+            (
+                "space = 3 OR name = 'name77'",
+                vec![],
+                "eq_prefix=[3], or index=by_name, eq_prefix=['name77']",
+                41,
+            ),
+            // The same rows in both indexes, and twice the same index.
+            (
+                "space = 3 OR name = 'name3'",
+                vec![],
+                "eq_prefix=[3], or index=by_name",
+                40,
+            ),
+            (
+                "space = $1 OR name = $2 OR space IS NULL",
+                vec![int(3), text("name77")],
+                "or index=by_name, eq_prefix=[$2], or index=by_space, eq_prefix=[IS NULL]",
+                61,
+            ),
+            // Too many rows when it runs, so the scan reads the table.
+            (
+                "space = 3 OR name LIKE $1",
+                vec![text("%")],
+                "or index=by_name, range=LIKE $1",
+                20_000,
+            ),
+            (
+                "space = 3 AND state = 1 OR space = 4 AND state = 2",
+                vec![],
+                "eq_prefix=[3, 1], or index=by_space, eq_prefix=[4, 2]",
+                26,
+            ),
+            (
+                "state = 1 AND (space = 3 OR name = 'name7')",
+                vec![],
+                "eq_prefix=[3, 1], or index=by_name",
+                14,
+            ),
+            // The common condition is the key.
+            (
+                "(space = 3 AND id < 5000) OR (space = 3 AND id > 15000)",
+                vec![],
+                "eq_prefix=[3]",
+                20,
+            ),
+            (
+                "(at, id) < (10, 42)",
+                vec![],
+                "range=(..,10), or index=by_time, eq_prefix=[10], range=(..,42)",
+                41,
+            ),
         ] {
             let sql = format!("SELECT id FROM t WHERE {filter}");
             let plan = explain_text(&mut s, &sql);
@@ -1906,6 +1956,10 @@ fn lists_patterns_null_and_rows_read_ranges_of_an_index() {
             }
         }
         for filter in [
+            // No index helps with the second part.
+            "space = 3 OR state = 1",
+            // The other part can fail, and must do so for the same rows as without an index.
+            "space = 3 OR name = 'name7' AND 10 / state < 5",
             "name ILIKE 'name199%'",
             "name NOT LIKE 'name199%'",
             "name LIKE '%99'",
@@ -1918,6 +1972,36 @@ fn lists_patterns_null_and_rows_read_ranges_of_an_index() {
         let plan = s.prepare("SELECT id FROM t WHERE name LIKE $1").unwrap();
         let error = s.execute_prepared(&plan, &[int(1)]).unwrap_err();
         assert!(error.to_string().contains("VARCHAR"), "{error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PL-4: the condition that both parts of the `OR` have becomes the key of a hash join.
+#[test]
+fn a_join_uses_the_common_condition_of_an_or_as_its_key() {
+    let dir = temp_dir("common_condition");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, tier BIGINT)")
+            .unwrap();
+        s.execute("INSERT INTO t SELECT n, n % 7 FROM generate_series(1, 100) AS g(n)")
+            .unwrap();
+        for join in ["JOIN", "LEFT JOIN"] {
+            let sql = format!(
+                "SELECT a.id, b.id FROM t a {join} t b
+                 ON (a.tier = b.tier AND a.id < 5) OR (a.tier = b.tier AND b.id > 95) ORDER BY 1, 2"
+            );
+            let plan = explain_text(&mut s, &sql);
+            assert!(
+                plan.contains("HashJoin") && plan.contains("probe_keys=[tier]"),
+                "{plan}"
+            );
+            let plain = s.prepare_unoptimized(&sql).unwrap();
+            let expected = query_rows(s.execute_prepared(&plain, &[]).unwrap());
+            assert!(expected.len() > 100);
+            assert_eq!(query_rows(s.execute(&sql).unwrap()), expected);
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

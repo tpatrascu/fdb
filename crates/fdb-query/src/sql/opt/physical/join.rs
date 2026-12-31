@@ -175,6 +175,7 @@ fn known_key_matches(candidate: &Candidate<'_>, hint: Option<&IndexAccessPath>) 
         hint.index_id == candidate.index.index_id
             && hint.keys.columns.len() == candidate.key_columns.len()
             && hint.keys.is_one_value()
+            && hint.also.is_empty()
     })?;
     hint.cost.map(|cost| cost.matches.max(1.0))
 }

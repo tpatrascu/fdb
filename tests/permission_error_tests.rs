@@ -77,6 +77,10 @@ fn conditions() -> Vec<(String, Value)> {
         ("10 / (price - 5) <> $1", Value::Int64(0)),
         ("10 / (price - $1) <> 0", Value::Int64(-1)),
         ("CAST(title AS BIGINT) = $1", Value::Int64(0)),
+        (
+            "(title = 'secret' OR 10 / (price - 5) <> $1)",
+            Value::Int64(0),
+        ),
         // No row passes these.
         ("id = $1", Value::Null),
         ("title < $1", Value::Null),
@@ -95,6 +99,12 @@ fn conditions() -> Vec<(String, Value)> {
             "title >= 's' AND title < 't' AND id = 1",
             "at > '2026-05-01'",
             "price < 10",
+            // Conditions that read several ranges or several indexes.
+            "title IN ('secret', 'visible')",
+            "title LIKE 'sec%'",
+            "(title = 'secret' OR price = 5)",
+            "((title = 'secret' AND price < 10) OR (id = 1 AND title = 'secret'))",
+            "(at, id) > ('2026-05-01', 3)",
         ] {
             // Every column with the name of its relation, so that joins can use them too.
             all.push((format!("{failing} AND {other}"), param.clone()));
@@ -106,10 +116,10 @@ fn conditions() -> Vec<(String, Value)> {
 
 /// Put `r.` before each column.
 fn qualified(condition: &str) -> String {
-    let words = condition.split_inclusive([' ', '(', ')']);
+    let words = condition.split_inclusive([' ', '(', ')', ',']);
     let mut sql = String::new();
     for word in words {
-        let name = word.trim_end_matches([' ', '(', ')']);
+        let name = word.trim_end_matches([' ', '(', ')', ',']);
         if ["id", "title", "price", "at"].contains(&name) {
             sql += "r.";
         }

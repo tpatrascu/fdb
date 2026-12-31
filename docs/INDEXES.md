@@ -590,6 +590,7 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
    - `col IS NULL`, which is one range at the end of the values of the column.
    - `col LIKE pattern` with a `VARCHAR` column: the range of all texts that begin like the pattern does before its first `%` or `_`. A pattern in a parameter is looked at when the statement runs. `ILIKE` and `NOT LIKE` use no index.
    - `(a, b) < (x, y)`, and what the binder makes of it: `a < x OR (a = x AND b < y)`. The range goes up to `a <= x`.
+   - Conditions joined by `OR`, if there is an index for each part. See [several indexes](#83-runtime-execution-of-indexscansource).
    - For each column, the first encountered equality, lower bound, and upper bound are recorded, and of several lists the shortest one, unless there is an equality; all original conjuncts remain in `pushed_filters` so residual filtering always enforces the complete predicate set.
 3. **Leftmost-prefix matching:** For each index on the table, the optimizer matches a maximal contiguous equality prefix `col_0 = e_0 AND ... AND col_{m-1} = e_{m-1}`, plus optional lower/upper range bounds on the **immediately following** column `col_m` (when `m < index.column_indices.len()`). A list can stand in place of each equality. `space IN (3, 4) AND state = 3` then reads two ranges, and two lists read one for each combination. An index uses no more columns than give 64 ranges (`MAX_KEY_RANGES`), and at most one array.
 4. **Cost comparison:** The optimizer estimates how many entries each matching index would visit and compares the cheapest index with a PAX scan of the projected columns. Between indexes, an estimate below one match counts as one, because the table can grow while a prepared statement keeps its plan. An index that matches much of a table that is not resident loses, because it fetches one row at a time. `EXPLAIN` shows both costs. See [SQL_INTERNALS.md](SQL_INTERNALS.md#index-or-pax-scan) for the estimates.
@@ -609,7 +610,7 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 
 | Pattern | Behavior |
 | :--- | :--- |
-| `WHERE a = 1 OR b = 2` | Disjunctions over several columns are not split into index unions; falls back to `PaxMorselSource` |
+| `WHERE a = 1 OR b = 2` with an index for `a` only | Needs an index for each part, because the rows of the others are not found otherwise; falls back to `PaxMorselSource` |
 | `WHERE col NOT IN (1, 2, 3)`, or `IN` with more than 64 values | Falls back to `PaxMorselSource` |
 | `WHERE name LIKE '%foo'`, `ILIKE`, `NOT LIKE` | No common beginning, so the index would be read completely; falls back to `PaxMorselSource` |
 | `WHERE LOWER(email) = 'a@b.com'` or `WHERE tier + 1 = 3` | Expressions on columns do not match plain column indexes |
@@ -621,6 +622,7 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 When lowered to `SourceDesc::IndexScan`, `IndexScanSource` ([`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)) executes as follows:
 - **Type coercion of bounds:** `coerce_index_eq_value` and `coerce_index_range_bound` evaluate bound expressions (including `$1` parameters) and map cross-type numeric comparisons onto the column's exact domain via `numeric_comparison_pivot` ([`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)) — for example, `int32_col = 1.5` short-circuits to empty (`Ok(None)`), while `int32_col > 1.5` adjusts the pivot to `> 1` (`Int32(1)`, exclusive). `VarChar` bounds on `Timestamp` columns parse ISO-8601 strings.
 - **Several ranges:** [`index_key_ranges`](../src/exec/storage/scan.rs) works out the ranges when the statement runs. It leaves out `NULL`, sorts them, and joins those that are equal or overlap, so that `IN ($1, $2)` returns no row twice. If an array has more than 64 different values, or a value does not fit the column, the scan reads the table instead.
+- **Several indexes:** for `a = 1 OR b = 2`, the scan first collects the `RowId`s of all matching entries, sorts them and removes duplicates. Then it reads the rows in the order of the table and checks all conditions. It reads the table instead if it finds more entries than that is worth, or if there is no memory for them. If all parts use the same index, their ranges are joined and read like those of a list.
 - **Single-threaded streaming:** `IndexScanSource` inherits `PipelineSource::max_parallelism() == 1` ([`crates/fdb-query/src/exec/pipeline/mod.rs`](../crates/fdb-query/src/exec/pipeline/mod.rs)) and pulls coalesced `ExecBatch`es in ascending index key order via `OwnedTransaction::next_owned_index_rows`.
 - **Early stop & cancellation:** Respects `limit_hint` (stopping once enough rows survive residual filters) and `CancelToken`.
 - **DML scans:** `ScanUpdate` and `ScanDelete` reuse `SourceDesc::IndexScan` with `serial: true` and `include_row_id: true`, emitting `RETURNING` rows in deterministic index key order.
@@ -683,7 +685,15 @@ IndexScan [table=users, index=idx_users_country_tier, unique=false, eq_prefix=[I
 -> Project [cols=2]
 ```
 
-`country = 'US' OR country = 'DE'` uses the index in the same way.
+`country = 'US' OR country = 'DE'` uses the index in the same way. Conditions on different columns read one index each:
+
+```sql
+EXPLAIN SELECT id, email FROM users WHERE id = 7 OR email LIKE 'ann%';
+```
+
+```text
+IndexScan [table=users, index=users_pkey, unique=false, eq_prefix=[7], or index=users_email_key, range=LIKE 'ann%', projection=[0, 1], row_id=false, filters=[((id = 7) OR (email LIKE 'ann%'))]]
+```
 
 #### `IndexNestedLoopJoin` on a `PRIMARY KEY` and on a non-unique composite prefix
 

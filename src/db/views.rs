@@ -1589,10 +1589,15 @@ impl Database {
         emit: &mut dyn FnMut(arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<bool> {
         // Preserve exact filter/error semantics by letting full scan evaluate errors.
-        let Ok(Some(ranges)) = index_key_ranges(&plan.keys, &[]) else {
+        let also = plan.also.iter().map(|part| (part.index_id, &part.keys));
+        let parts: Result<Option<Vec<_>>> = std::iter::once((plan.index_id, &plan.keys))
+            .chain(also)
+            .map(|(id, keys)| Ok(index_key_ranges(keys, &[])?.map(|ranges| (id, ranges))))
+            .collect();
+        let Ok(Some(parts)) = parts else {
             return Ok(false);
         };
-        if ranges.is_empty() {
+        if parts.iter().all(|(_, ranges)| ranges.is_empty()) {
             self.view_seeds.lock().unwrap().index_seeded_scans += 1;
             if recovering {
                 self.view_recovery.lock().unwrap().base_scans += 1;
@@ -1600,11 +1605,15 @@ impl Database {
             return Ok(true);
         }
 
-        let index_handle = match self.get_index_handle(plan.index_id) {
-            Ok(h) => h,
-            Err(Error::IndexIdNotFound(_)) => return Ok(false),
-            Err(err) => return Err(err),
-        };
+        let mut ranges = Vec::new();
+        for (index_id, part) in parts {
+            let index = match self.get_index_handle(index_id) {
+                Ok(h) => h,
+                Err(Error::IndexIdNotFound(_)) => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            ranges.extend(part.into_iter().map(|range| (Arc::clone(&index), range)));
+        }
         let table_handle = self.get_table_handle(table_id)?;
         let table_schema = table_handle.schema_snapshot();
         let proj_fields: Vec<(&str, DataType, bool)> = projection
@@ -1698,8 +1707,8 @@ impl Database {
             Ok(())
         };
 
-        for (lower, upper) in &ranges {
-            index_scan_range(&self.bp, &index_handle, lower, upper.as_deref(), |rid| {
+        for (index, (lower, upper)) in &ranges {
+            index_scan_range(&self.bp, index, lower, upper.as_deref(), |rid| {
                 if cancelled.load(AtomicOrdering::Acquire) {
                     return Err(Error::Cancelled);
                 }

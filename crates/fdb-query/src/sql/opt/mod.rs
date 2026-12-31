@@ -13,7 +13,7 @@ pub mod wcoj;
 use crate::error::Result;
 use crate::sql::ir::validate::validate;
 use crate::sql::ir::{ColId, MirExpr, NodeId, PlanGraph, RelNode};
-use crate::sql::opt::stats::TableStatsProvider;
+use crate::sql::opt::stats::{PlanRule, TableStatsProvider};
 
 #[derive(Debug, Clone)]
 pub struct OptimizeConfig {
@@ -77,6 +77,15 @@ pub fn optimize_with_config(
     for _ in 0..cfg.max_rewrite_rounds + 2 * boundaries {
         let mut changed = false;
         if rewrite::simplify_exprs(&mut graph) {
+            changed = true;
+            if cfg.validate_each_pass {
+                validate(&graph, false)?;
+            }
+        }
+        if cfg.enable_access_paths
+            && !provider.is_off(PlanRule::CommonConditions)
+            && rewrite::factor_common_conditions(&mut graph)
+        {
             changed = true;
             if cfg.validate_each_pass {
                 validate(&graph, false)?;

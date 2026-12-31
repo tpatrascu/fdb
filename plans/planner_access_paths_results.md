@@ -53,3 +53,16 @@
 - **`IS NULL`** can also stand before other columns: `a IS NULL AND b = 5` uses both columns of an index over `(a, b)`.
 - **`(a, b) < (1, 2)`** is turned into `a < 1 OR (a = 1 AND b < 2)` by the binder. The planner recognizes this form, also if somebody writes it like that.
 - **Not covered:** `starts_with`, which fdb does not have, and `ILIKE`.
+
+## Phase 4: commit `Read several indexes for conditions with OR (PL-4)`
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Orders of a customer or of a time | 0.83 | 0.04 | 0.09 |
+| Two kinds of orders of a customer | 1.88 | 0.05 | 0.05 |
+
+- **Each part of the `OR` needs an index.** The rows are collected first, sorted and read once each in the order of the table. If there are more entries than that is worth, or no memory for them, the table is read instead.
+- **Only conditions that cannot fail** may occur. For `space = 3 OR name = 'x' AND 10 / state < 5`, the table is read as before.
+- **Common conditions** also move out of the `ON` of a join. `(a.x = b.x AND …) OR (a.x = b.x AND …)` becomes a hash join.
+- **`(a, b) < (1, 2)`** now reads exactly the matching rows in two ranges.
+- **`EXPLAIN` without values** for its parameters showed no estimates. It now shows the average.
