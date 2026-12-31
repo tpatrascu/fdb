@@ -23,7 +23,10 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
     let meta = compute_meta(graph, provider)?;
     let positional = super::PositionalInputs::record(graph, &meta.output_schema);
     let topo = graph.topological_order()?;
-    let variant = graph.all_recursive_dependent_nodes()?;
+    // Ordering a join adds nodes that `meta` does not know, also as the anchors of a group. So look
+    // at the groups before that.
+    let steps = recursive_steps(graph, &topo, &meta)?;
+    let variant: BTreeSet<NodeId> = steps.iter().flat_map(|s| &s.nodes).copied().collect();
     let mut visited_in_hypergraph: BTreeSet<NodeId> = BTreeSet::new();
     let mut changed = false;
 
@@ -113,8 +116,7 @@ pub fn reorder_joins(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -
 
         let varying: Vec<_> = leaves.iter().map(|l| variant.contains(l)).collect();
         let lookups = (varying.contains(&true))
-            .then(|| StepLookups::new(graph, id, &leaves, &meta, provider))
-            .transpose()?
+            .then(|| StepLookups::new(graph, id, &leaves, &meta, &steps, provider))
             .flatten();
         let hypergraph = Hypergraph {
             lookups,
@@ -262,6 +264,34 @@ pub(super) struct Hypergraph<'a> {
     pub(super) col_stats: &'a BTreeMap<ColId, ColumnEstimate>,
 }
 
+/// What the steps of one recursive group consist of.
+struct RecursiveSteps {
+    /// Nodes that read the group.
+    nodes: BTreeSet<NodeId>,
+    /// Estimated rows of all anchors, at least one.
+    anchor_rows: f64,
+}
+
+/// The recursive groups of `graph` with nested ones first. `meta` has to belong to this graph.
+fn recursive_steps(
+    graph: &PlanGraph,
+    topo: &[NodeId],
+    meta: &PlanMeta,
+) -> Result<Vec<RecursiveSteps>> {
+    let groups = topo.iter().filter_map(|&id| match graph.node(id) {
+        RelNode::RecursiveGroup { members } => Some((id, members)),
+        _ => None,
+    });
+    groups
+        .map(|(id, members)| {
+            Ok(RecursiveSteps {
+                nodes: graph.split_recursive_group(id)?.dependent_set,
+                anchor_rows: group_anchor_rows(members, &meta.stats).max(1.0),
+            })
+        })
+        .collect()
+}
+
 /// Looking up the rows of a round in the indexes of tables (PL-19). A recursive step can do that
 /// instead of building a hash table for all rounds.
 pub(super) struct StepLookups {
@@ -284,8 +314,9 @@ impl StepLookups {
         id: NodeId,
         leaves: &[NodeId],
         meta: &PlanMeta,
+        steps: &[RecursiveSteps],
         provider: &dyn TableStatsProvider,
-    ) -> Result<Option<Self>> {
+    ) -> Option<Self> {
         let of_leaf = |leaf: &NodeId| {
             let RelNode::Scan { table_id, cols, .. } = graph.node(*leaf) else {
                 return Vec::new();
@@ -301,21 +332,14 @@ impl StepLookups {
         };
         let of_leaves: Vec<_> = leaves.iter().map(of_leaf).collect();
         if of_leaves.iter().all(Vec::is_empty) {
-            return Ok(None);
+            return None;
         }
         // The innermost recursion around the join comes first.
-        for group in graph.topological_order()? {
-            if let RelNode::RecursiveGroup { members } = graph.node(group)
-                && (graph.split_recursive_group(group)?.dependent_set).contains(&id)
-            {
-                let rows = group_anchor_rows(members, &meta.stats).max(1.0);
-                return Ok(Some(Self {
-                    first_round: rows / SELF_REF_EST_ROWS,
-                    leaves: of_leaves,
-                }));
-            }
-        }
-        Ok(None)
+        let step = steps.iter().find(|step| step.nodes.contains(&id))?;
+        Some(Self {
+            first_round: step.anchor_rows / SELF_REF_EST_ROWS,
+            leaves: of_leaves,
+        })
     }
 
     /// The cost of looking up `rows` rows of the step in the leaf `mask`, by one of `keys`.

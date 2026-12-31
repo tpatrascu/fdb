@@ -4591,6 +4591,42 @@ fn a_recursive_step_looks_up_few_rows_before_it_joins_whole_tables() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The join of an anchor gets a new node when it is ordered. The step of the other member is
+/// ordered after that, and depends on how many rows the anchors have.
+#[test]
+fn recursive_tables_that_use_each_other_can_start_with_a_join() {
+    let dir = temp_dir("mutual_anchor_join");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE a (x BIGINT NOT NULL);
+         CREATE TABLE b (y BIGINT NOT NULL);
+         CREATE TABLE e (src BIGINT NOT NULL, dst BIGINT NOT NULL);
+         INSERT INTO a VALUES (1), (2), (3);
+         INSERT INTO b SELECT i FROM generate_series(2, 9) AS g(i);
+         INSERT INTO e SELECT i, i + 1 FROM generate_series(1, 20) AS g(i);
+         CREATE INDEX e_src ON e (src)",
+    )
+    .unwrap();
+    let step = "r1(v, w) AS (SELECT e.dst, r2.w FROM r2 JOIN e ON e.src = r2.v)";
+    for anchor in ["a JOIN b ON a.x = b.y", "b JOIN a ON a.x = b.y"] {
+        let start =
+            format!("r2(v, w) AS (SELECT a.x, b.y FROM {anchor} UNION SELECT v, w FROM r1)");
+        for members in [format!("{step}, {start}"), format!("{start}, {step}")] {
+            for result in ["r1", "r2"] {
+                let sql = format!("WITH RECURSIVE {members} SELECT v, w FROM {result}");
+                let rows = assert_opt_equiv(&mut s, &sql, false);
+                // From 2 and from 3 up to 21.
+                let starts = if result == "r2" { 2 } else { 0 };
+                assert_eq!(rows.len(), 19 + 18 + starts, "{sql}");
+            }
+        }
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ST-12: filters are tried on sampled rows, and an index knows the values that are too rare for them.
 #[test]
 fn filters_are_estimated_from_sampled_rows() {
