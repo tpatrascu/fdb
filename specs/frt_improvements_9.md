@@ -1,6 +1,6 @@
 # Improvements for FRT, part 9: the right index for a table that is still empty, and plans that keep up with it
 
-**Status:** proposed on 2026-12-30. FI-52 was added on the same day, and then rewritten for the [statistics service](statistics.md). It now includes joins. FI-51 is implemented ([results](../plans/frt_improvements_9_results.md)), FI-52 too, except for recursive queries ([results](../plans/statistics_results.md)). [The order of all steps](../plans/implementation_order.md) has the plans. The numbers continue those of [part 8](frt_improvements_8.md).
+**Status:** proposed on 2026-12-30. FI-52 was added on the same day, and then rewritten for the [statistics service](statistics.md). It now includes joins. FI-51 is implemented ([results](../plans/frt_improvements_9_results.md)), FI-52 too ([results](../plans/statistics_results.md)), since [step 6 of the planner](../plans/planner_next_results.md) also for recursive queries. [The order of all steps](../plans/implementation_order.md) has the plans. The numbers continue those of [part 8](frt_improvements_8.md).
 **Based on:** fdb `ef91c6e`, plus trials with a changed copy of it ([appendix A](#appendix-a-trials)). Nothing else in this repository has been changed.
 
 ## 1. Summary
@@ -111,7 +111,7 @@ A plan remembers two numbers for each table that it was made for. Each execution
 | Number | Goes up | Which statements compare it |
 | --- | --- | --- |
 | `index_epoch` in the [`TableStatistics`](statistics.md#31-the-service) of the table | An index of the table becomes usable or is dropped | All |
-| [Edition](statistics.md#31-the-service) of the statistics (ST-5) | The table has twice as many rows, or half as many, or as many rows have changed as there were | Those whose plan depends on the statistics, except recursive queries |
+| [Edition](statistics.md#31-the-service) of the statistics (ST-5) | The table has twice as many rows, or half as many, or as many rows have changed as there were | Those whose plan depends on the statistics |
 
 - **The two are separate, because only the first is about correct results.** The statistics are estimates, and their [thread](statistics.md#31-the-service) (ST-14) may be late with a new edition. `index_epoch` may not be late. It changes under the same lock as the list of indexes, in `drop_index` and when a build is published. Otherwise a new plan could remember the new number with the old indexes.
 - **A plan depends on the statistics of the tables whose sizes were asked for while it was made** (ST-6). An `INSERT ... VALUES` asks for none, so it is never planned again because of growth. A read by the complete key asks and is planned again, which costs 0.06 ms for each doubling of the table.
@@ -203,7 +203,7 @@ Planning a statement on one table again takes 0.06 to 0.3 ms and never samples i
 
 - the `DISTINCT` statement above returns each value once after `DROP INDEX`, also in a session that did not drop the index, if the index is dropped between the comparison and the snapshot, and if there was a `TRUNCATE` before the drop. A stream that is open meanwhile returns each value once, too;
 - the first three statements of the second table, and an `UPDATE` and a `DELETE` with the first condition, are prepared while the table is empty. They run each time it has four times as many rows, up to 100,000, after `Database::refresh_statistics` so that the test does not depend on the thread. Their plan is then that of a statement prepared at that moment, and so is `rows_scanned`. The same for the five joins above;
-- a table that grows row by row causes at most one new plan per statement for each doubling, and none for `INSERT ... VALUES` and recursive queries. A join of a view follows the size of the view;
+- a table that grows row by row causes at most one new plan per statement for each doubling, and none for `INSERT ... VALUES`. A join of a view follows the size of the view;
 - a statement follows an `UPDATE` that gives an indexed column many more distinct values, without growth. Also if the last edition is less than 10 seconds old and nothing is written after the `UPDATE`;
 - a statement uses an index that was created later, and goes on without one that was dropped. `ON CONFLICT` without its index still fails;
 - after `ADD COLUMN`, a change of rights, a replaced view or a new trigger, the errors are the same as today, also if there is a new edition or an index has changed at the same time;

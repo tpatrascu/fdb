@@ -21,8 +21,7 @@ use crate::types::{IndexId, TableId, Value};
 /// A statement that was planned by [`SqlSession::prepare`].
 ///
 /// If an index of its tables is created or dropped, the next execution plans the statement again. So
-/// does one after a table has become much larger or smaller, or has other values, unless the statement
-/// has a recursion.
+/// does one after a table has become much larger or smaller, or has other values.
 ///
 /// A statement with a join can have up to four more plans, for parameters that match far more or fewer
 /// rows than usual.

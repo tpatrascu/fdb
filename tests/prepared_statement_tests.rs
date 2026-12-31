@@ -398,14 +398,13 @@ fn a_growing_table_gives_one_plan_for_each_doubling_at_most() {
     .unwrap();
     let insert = s.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     let read = s.prepare("SELECT v FROM t WHERE id = $1").unwrap();
-    // These keep their plan.
-    let others = [
+    let recursive = s.prepare(
         "WITH RECURSIVE r(n) AS (SELECT CAST($1 AS BIGINT) UNION SELECT t.v FROM t JOIN r ON t.id = r.n) SELECT n FROM r",
-    ]
-    .map(|sql| s.prepare(sql).unwrap());
-    let first = [&insert, &others[0]].map(|statement| statement.plan());
-    let mut plans = 0;
-    let mut last = read.plan();
+    )
+    .unwrap();
+    let first = insert.plan();
+    let (mut plans, mut recursive_plans) = (0, 0);
+    let (mut last, mut last_recursive) = (read.plan(), recursive.plan());
     s.execute("BEGIN").unwrap();
     for id in 0..5000 {
         run(&mut s, &insert, &[id, id % 7]);
@@ -415,16 +414,21 @@ fn a_growing_table_gives_one_plan_for_each_doubling_at_most() {
             plans += 1;
         }
         if id % 100 == 0 {
-            run(&mut s, &others[0], &[id]);
+            run(&mut s, &recursive, &[id]);
+            if !Arc::ptr_eq(&last_recursive, &recursive.plan()) {
+                last_recursive = recursive.plan();
+                recursive_plans += 1;
+            }
         }
     }
     s.execute("COMMIT").unwrap();
     // The thread can be late, but does not give two editions for one doubling.
     assert!((1..=8).contains(&plans), "{plans}");
-    for (statement, first) in [&insert, &others[0]].iter().zip(&first) {
-        assert!(Arc::ptr_eq(&statement.plan(), first));
-    }
-    assert_eq!(db.db.stats().statistics.plans_renewed_for_data, plans);
+    assert!((1..=8).contains(&recursive_plans), "{recursive_plans}");
+    // Other data cannot change this one.
+    assert!(Arc::ptr_eq(&insert.plan(), &first));
+    let renewed = db.db.stats().statistics.plans_renewed_for_data;
+    assert_eq!(renewed, plans + recursive_plans);
     drop(s);
     db.close();
 }
@@ -470,6 +474,18 @@ fn joins_follow_tables_that_grow() {
         (
             "SELECT t.id FROM open JOIN tasks t ON t.id = open.task WHERE t.list = $1",
             vec![3],
+        ),
+        // Recursions too, also if two tables are joined in each step.
+        (
+            "WITH RECURSIVE r(n) AS (SELECT CAST($1 AS BIGINT) UNION SELECT t.list FROM r JOIN tasks t ON t.id = r.n)
+             SELECT r.n, l.owner FROM r JOIN lists l ON l.id = r.n",
+            vec![399],
+        ),
+        (
+            "WITH RECURSIVE r(n) AS (SELECT CAST($1 AS BIGINT)
+                 UNION SELECT l.id FROM r JOIN tasks t ON t.id = r.n JOIN lists l ON l.id = t.list)
+             SELECT n FROM r",
+            vec![399],
         ),
     ];
     let early = cases.map(|(sql, params)| (sql, s.prepare(sql).unwrap(), params));
@@ -768,7 +784,7 @@ fn a_statement_has_few_plans_and_loses_them_with_its_tables() {
     db.close();
 }
 
-/// Without a join, a second plan would bring nothing. A recursive query keeps its plan.
+/// Without a join, a second plan would bring nothing. A recursive query decides in each round.
 #[test]
 fn only_joins_have_plans_for_other_values() {
     let db = orders_of_customers("only_joins");

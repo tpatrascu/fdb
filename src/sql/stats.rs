@@ -118,15 +118,14 @@ impl<'a> PlanAnswers<'a> {
         Ok(indexes)
     }
 
-    /// The tables whose indexes the plan may depend on. If it `follows_data`, with the editions of
-    /// those whose sizes were asked for.
-    pub(crate) fn reads(&self, follows_data: bool) -> Vec<TableRead> {
+    /// The tables whose indexes the plan may depend on, with the editions of those whose sizes were
+    /// asked for.
+    pub(crate) fn reads(&self) -> Vec<TableRead> {
         let tables = self.tables.borrow();
         let reads = tables.iter().filter_map(|(&id, table)| {
             let (indexes, epoch) = table.indexes.as_ref()?;
             let ids = indexes.iter().map(|index| index.index_id).collect();
-            let edition = table.edition.filter(|_| follows_data);
-            Some(TableRead::new(id, *epoch, edition, ids))
+            Some(TableRead::new(id, *epoch, table.edition, ids))
         });
         reads.collect()
     }

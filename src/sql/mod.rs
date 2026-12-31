@@ -431,10 +431,8 @@ impl SqlSession {
             .collect();
         statement.index_stamps.retain(|(id, _)| !id.is_temp());
         if statement.plan.depends_on_indexes() {
-            statement.reads = answers.reads(statement.follows_data);
-            if statement.follows_data {
-                statement.view_reads = answers.view_reads(&statement.view_stamps);
-            }
+            statement.reads = answers.reads();
+            statement.view_reads = answers.view_reads(&statement.view_stamps);
         }
         statement.name_stamps = statement
             .plan

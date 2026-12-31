@@ -25,3 +25,18 @@ The goal for the last one was 800 µs. All 56 queries of `plan-bench` keep their
 
 - **Most of it is none of the two rules.** A profile showed that 40 % of the time went into counting the different keys of indexes, which reads up to 8 leaves each time. These numbers are now kept with the table until its next edition, like its sample. Counting itself also decoded every key twice.
 - **These times are of a build without test hooks.** Before, the timing program was an example, and Cargo builds examples with the hooks.
+
+## Phase 3: recursive statements follow their tables
+
+Prepared while the tables were empty, then executed with 100,000 nodes and 250,000 edges. Medians of 40:
+
+| | Before | Now | A new statement |
+| --- | --- | --- | --- |
+| All nodes that can be reached | 66 ms | 68 ms | 66 ms |
+| The same with their names | 112 ms | 112 ms | 110 ms |
+| **Only over nodes of one kind** | **638 ms** | **0.08 ms** | 0.04 ms |
+| From all nodes of one kind | 71 ms | 74 ms | 70 ms |
+
+The exception was made when another plan could be worse than the first one. That is no longer so: since step 3 of the statistics, the steps of a recursion are planned with real numbers (PL-19), and a prepared statement now gets the plan that a new one would get.
+
+Recursive statements still have no extra plans for unusual parameters. They choose between index and hash in each round anyway.

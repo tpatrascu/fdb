@@ -58,12 +58,10 @@ pub(crate) struct PlannedStatement {
     /// Permanent indexes that the plan reads. Only a stream validates them, before each batch. Before
     /// an execution, `reads` decides.
     pub index_stamps: Vec<(IndexId, TableId)>,
-    /// The tables that the plan was made for. Another plan is made if their indexes change, or their
-    /// data if the plan `follows_data`.
+    /// The tables that the plan was made for. Another plan is made if their indexes or data change.
     pub reads: Vec<TableRead>,
-    /// The same for materialized views, if the plan `follows_data`.
+    /// The same for materialized views.
     pub view_reads: Vec<ViewRead>,
-    pub follows_data: bool,
     pub planned_at: Instant,
     /// The keys with parameters that the plan was made for, if other values need another plan.
     pub probes: Vec<Probe>,
@@ -624,11 +622,11 @@ pub(crate) fn plan_statement(
         view_reads: vec![],
         planned_at: Instant::now(),
         probes: match db.answers {
-            Some(answers) if stamps.has_joins && !stamps.ignores_data => answers.probes(),
+            // A recursion chooses between index and hash in each round, whatever the values are.
+            Some(answers) if stamps.has_joins && !stamps.has_recursion => answers.probes(),
             _ => vec![],
         },
         variants: Variants::default(),
-        follows_data: !stamps.ignores_data,
         plan_settings_stamp: 0,
         database: None,
         rights: None,
