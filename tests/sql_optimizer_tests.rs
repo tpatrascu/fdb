@@ -184,7 +184,7 @@ fn explain_logical_golden_tests() {
         // 3. Multi-use CTE preserves exact shared NodeId (`refs=2` & matching `SharedRef(n...)`)
         let plan_cte = explain_logical(
             &mut s,
-            "WITH eng AS (SELECT id, name FROM users WHERE dept = 'eng')
+            "WITH eng AS (SELECT DISTINCT id, name FROM users WHERE dept = 'eng')
              SELECT a.name, b.name FROM eng a JOIN eng b ON a.id = b.id",
         );
         let shared_line = plan_cte
@@ -5463,6 +5463,71 @@ fn a_key_in_group_by_decides_the_other_columns_of_its_table() {
     let plan = explain_logical(&mut s, sql);
     let [join, limit] = ["Join [kind=Left", "TopK"].map(|node| plan.rfind(node));
     assert!(join.unwrap() < limit.unwrap(), "{plan}");
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn each_reader_of_a_simple_cte_gets_its_own_copy() {
+    let dir = temp_dir("copy_cte");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, x BIGINT);
+         CREATE MATERIALIZED VIEW m AS SELECT id, a FROM t WHERE x > 0;
+         INSERT INTO t SELECT g, g % 7, g % 5 FROM generate_series(1, 5000) AS g",
+    )
+    .unwrap();
+    let readers =
+        "SELECT p.a, q.a FROM w p JOIN w q ON q.id = p.id + 1 WHERE p.id = 5 AND q.id < 9";
+    // How often the table or view is read.
+    for (scans, cte) in [
+        (2, "AS (SELECT * FROM t)"),
+        (2, "AS (SELECT id, a * 2 AS a FROM t WHERE x < 3)"),
+        (
+            2,
+            "AS (SELECT * FROM (SELECT id, a FROM t WHERE a > 1) AS i WHERE id > 1)",
+        ),
+        (2, "AS (SELECT * FROM t), v AS (SELECT 1)"),
+        (2, "AS NOT MATERIALIZED (SELECT DISTINCT id, a FROM t)"),
+        (1, "AS MATERIALIZED (SELECT * FROM t)"),
+        (1, "AS (SELECT DISTINCT id, a FROM t)"),
+        (1, "AS (SELECT id, a FROM t ORDER BY x LIMIT 100)"),
+        (1, "AS (SELECT id, a FROM m)"),
+        (
+            1,
+            "AS (WITH i AS MATERIALIZED (SELECT * FROM t) SELECT * FROM i)",
+        ),
+    ] {
+        let sql = format!("WITH w {cte} {readers}");
+        assert_opt_equiv(&mut s, &sql, false);
+        let plan = explain_logical(&mut s, &sql);
+        assert_eq!(plan.matches("Scan [").count(), scans, "{sql}\n{plan}");
+    }
+    // Readers that need all rows share one result.
+    let counts = "(SELECT COUNT(*) FROM w), (SELECT SUM(a) FROM w)";
+    for (scans, columns) in [
+        (1, counts.to_string()),
+        (2, format!("{counts}, (SELECT a FROM w WHERE id = 8)")),
+        (
+            3,
+            format!("{counts}, (SELECT a FROM w WHERE id = 8), (SELECT x FROM w WHERE id = 9)"),
+        ),
+    ] {
+        let sql = format!("WITH w AS (SELECT * FROM t WHERE x < 3) SELECT {columns}");
+        assert_opt_equiv(&mut s, &sql, false);
+        let plan = explain_logical(&mut s, &sql);
+        assert_eq!(plan.matches("Scan [").count(), scans, "{sql}\n{plan}");
+    }
+    // Both readers see the same random numbers.
+    let same = "WITH w AS (SELECT id, random() AS r FROM t)
+                SELECT COUNT(*) FROM w p JOIN w q ON p.id = q.id AND p.r = q.r";
+    let rows = query_rows(s.execute(same).unwrap());
+    assert_eq!(rows, vec![vec![Value::Int64(5000)]]);
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }

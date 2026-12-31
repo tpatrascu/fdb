@@ -3138,7 +3138,7 @@ fn g7_bag_set_operations_and_materialized_ctes() {
         format!("WITH c AS {m} (SELECT x FROM l) SELECT COUNT(*) FROM c a JOIN c b ON a.x = b.x")
     };
     for (m, spools) in [
-        ("", true),
+        ("", false),
         ("MATERIALIZED", true),
         ("NOT MATERIALIZED", false),
     ] {
@@ -3146,6 +3146,9 @@ fn g7_bag_set_operations_and_materialized_ctes() {
         assert_eq!(text.contains("CteSpool"), spools, "{m}: {text}");
         assert_eq!(compact(&mut s, &twice(m)), "11", "{m}");
     }
+    // Without a hint, only a CTE that is more than a filter over a table is computed once.
+    let grouped = twice("").replace("FROM l)", "FROM l GROUP BY x)");
+    assert!(compact(&mut s, &format!("EXPLAIN LOGICAL {grouped}")).contains("SharedRef"));
 }
 
 #[test]

@@ -56,7 +56,7 @@ Medians, SQL text with one parameter that is another number each time:
 - **`kept_plans_never_change_an_answer`** compares a session that keeps plans with one that does not, over 2,400 random steps: 39 changes by others (rows, indexes, tables with other columns under an old name, views, triggers, rights), temporary tables, settings and users. Rows and errors are always the same. Without the checks of prepared statements, it fails in the first round.
 - **`execute_prepared` is not faster by this.** Its time for a read by key was 7.2 µs before phase 2 and is 7.5 now. The code that it runs is the same, so this is most likely where the compiler puts it.
 
-## Phases 5 and 6: PL-8 and PL-12
+## Phases 5 to 7: PL-8, PL-12 and PL-13
 
 With 100,000 orders and 10,000 customers. Medians:
 
@@ -68,7 +68,11 @@ With 100,000 orders and 10,000 customers. Medians:
 | Orders by customer: key, name and country | 18.1 ms | 8.9 ms |
 | The best ten customers with their names | 13.1 ms | 5.0 ms |
 | Name in the `GROUP BY`, but only the key is selected | 17.3 ms | 5.0 ms |
+| Two readers of a CTE, each with its own filter | 1.18 ms | 0.07 ms |
+| Two readers that need all rows of a CTE | 1.22 ms | 1.27 ms |
 
 - **More goes away than the specification asks for:** also subqueries in `SELECT` whose column nobody reads, because they become the same kind of join.
 - **Only texts are fetched again.** Carrying numbers along costs less than the join. With few rows per group, texts are carried too.
-- **Random queries:** `reads_through_an_index_give_the_rows_of_a_scan` now also has views with joins that nobody needs, keys in `GROUP BY`. It found two mistakes in the first version of PL-8. It had to become stricter first: an invalid plan was only counted as an error, and is now a failure.
+- **Not every reader of a CTE gets a copy.** At first they all did, and a slow condition over the whole table took 2.6 ms instead of 1.4, because it ran twice.
+- **CTEs with joins are still computed once.** The specification leaves them out too.
+- **Random queries:** `reads_through_an_index_give_the_rows_of_a_scan` now also has views with joins that nobody needs, keys in `GROUP BY`, and CTEs with several readers. It found two mistakes in the first version of PL-8. It had to become stricter first: an invalid plan was only counted as an error, and is now a failure.

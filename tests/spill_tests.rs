@@ -1210,7 +1210,7 @@ fn external_window_and_spilled_multi_consumer_cte_match_in_memory() {
         assert_clean_resources(&db_ram);
     }
 
-    let cte = "WITH big AS (SELECT id, part, pad FROM metrics WHERE part < 20) \
+    let cte = "WITH big AS MATERIALIZED (SELECT id, part, pad FROM metrics WHERE part < 20) \
                SELECT a.id, b.match_id, a.pad FROM big a \
                LEFT JOIN (SELECT id AS match_id, part FROM big) b ON a.id = b.match_id AND a.part = b.part";
     let plan = query_plan(&s_spill, cte);

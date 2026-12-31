@@ -1708,11 +1708,39 @@ impl Reads<'_> {
         }
     }
 
+    /// A CTE with several readers, each with its own conditions.
+    fn cte_with_readers(&mut self, filter: &str) -> String {
+        let how = self
+            .rng
+            .pick(&["", "", "", "", "NOT MATERIALIZED", "MATERIALIZED"]);
+        let cte = match self.rng.below(5) {
+            0 => format!("SELECT DISTINCT a, b, x, id, s, f, d FROM r{filter}"),
+            1 => format!("SELECT x + 1 AS x, id, a, b, s, f, d FROM r{filter}"),
+            2 => format!("SELECT * FROM (SELECT * FROM r WHERE id > 20) AS r{filter}"),
+            _ => format!("SELECT * FROM r{filter}"),
+        };
+        let filters = [self.filter(), self.filter(), self.filter()];
+        let [one, two, three] = &filters;
+        let second = match self.one_in(3) {
+            true => format!(", v AS (SELECT * FROM w{three})"),
+            false => format!(", v AS (SELECT * FROM r{three})"),
+        };
+        let query = match self.rng.below(5) {
+            0 => format!("SELECT id, s FROM w{one} UNION ALL SELECT id, s FROM w{two} UNION ALL SELECT id, s FROM v"),
+            1 => format!("SELECT p.id, q.id, q.x FROM (SELECT * FROM w{one}) AS p JOIN (SELECT * FROM w{two}) AS q ON p.id = q.id + 1"),
+            2 => format!("SELECT (SELECT COUNT(*) FROM w{one}), (SELECT MAX(x) FROM w{two}), (SELECT COUNT(*) FROM v)"),
+            3 => "SELECT id, (SELECT COUNT(*) FROM w AS i WHERE i.a = o.a AND i.id < 9) FROM w AS o WHERE o.id IN (SELECT id FROM v WHERE b = 1)".into(),
+            _ => format!("SELECT p.id, q.s FROM v AS p LEFT JOIN w AS q ON q.id = p.id AND q.a = 2 WHERE p.id IN (SELECT x FROM w{two})"),
+        };
+        format!("WITH w AS {how} ({cte}){second} {query}")
+    }
+
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(16);
+        let kind = self.rng.below(17);
         let filter = self.filter();
         match kind {
+            16 => (self.cte_with_readers(&filter), false),
             14.. => (self.key_groups(&filter), false),
             12.. => (self.unused_join(&filter), false),
             0 | 1 => (format!("SELECT * FROM r{filter}"), false),
@@ -1871,6 +1899,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 // Few of these small tables are large enough for an order of an index.
                 let has_groups = sql.contains("DISTINCT") || sql.contains("GROUP BY");
                 let rule = match rng.below(4) {
+                    0 | 1 if sql.starts_with("WITH") => PlanRule::CopyCte,
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
                         PlanRule::GroupByKey

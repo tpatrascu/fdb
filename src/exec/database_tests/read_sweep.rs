@@ -242,7 +242,7 @@ fn window_and_spool_reads() {
         "spool",
         [900, 40],
         UNIFORM,
-        "WITH c AS (SELECT id, k, pad FROM l WHERE id + k > 3) \
+        "WITH c AS MATERIALIZED (SELECT id, k, pad FROM l WHERE id + k > 3) \
          SELECT x.id, y.pad FROM c x JOIN c y ON x.id = y.id",
         &["spool_read_block"],
     );
@@ -413,7 +413,7 @@ fn a_stepped_ram_join_probes_without_any_free_memory() {
     );
     assert_probe_needs_no_free_memory(
         "paused_union",
-        "WITH c AS (SELECT id, k, pad FROM l WHERE id + k > 3) \
+        "WITH c AS MATERIALIZED (SELECT id, k, pad FROM l WHERE id + k > 3) \
          SELECT c.id, c.pad FROM c JOIN r ON c.k = r.k WHERE r.id < 2 \
          UNION ALL SELECT c.id, c.pad FROM c JOIN r ON c.k = r.k WHERE r.id = 5",
         "spool_read_block",

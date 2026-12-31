@@ -337,10 +337,12 @@ pub enum PlanRule {
     UnusedJoins,
     /// `GROUP BY` with a key leaves out other columns of the table (PL-12).
     GroupByKey,
+    /// Each reader of a simple CTE gets its own copy (PL-13).
+    CopyCte,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -353,6 +355,7 @@ impl PlanRule {
         Self::EntryBudget,
         Self::UnusedJoins,
         Self::GroupByKey,
+        Self::CopyCte,
     ];
 }
 

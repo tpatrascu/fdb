@@ -35,6 +35,7 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | N5 | What is not kept? | Long texts, everything but reading and changing rows, and plans with native functions |
 | N6 | When may a `LEFT JOIN` go? | If each left row comes out exactly once. The index that proves this is checked again when a statement is executed, as for `DISTINCT` |
 | N7 | When are group columns fetched again? | If they have variable length, no aggregate reads them, and a group has at least 4 rows |
+| N8 | Which readers of a CTE get a copy? | Those that may need fewer rows. The others share one result |
 
 ## What must not change
 

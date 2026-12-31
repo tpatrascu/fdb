@@ -2158,7 +2158,7 @@ fn explain_prints_discriminating_plan_fields_and_breaker_tags() {
     // 3. A shared *unordered* CTE prints `ordered=false` on every reader of its spool.
     let unordered_cte = explain(
         &mut session,
-        "WITH c AS (SELECT id, price FROM items WHERE price > 5)
+        "WITH c AS MATERIALIZED (SELECT id, price FROM items WHERE price > 5)
          SELECT a.id FROM c a JOIN c b ON a.id = b.id",
     );
     assert_eq!(

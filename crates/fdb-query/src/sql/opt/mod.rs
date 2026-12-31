@@ -4,6 +4,7 @@ pub mod access_path;
 pub mod decorrelate;
 pub mod derive;
 mod group_key;
+mod inline_cte;
 pub mod join_order;
 pub mod limit;
 pub mod physical;
@@ -223,6 +224,12 @@ impl Optimizer<'_> {
         // Phase 1: Initial simplification + subquery decorrelation
         rewrite::simplify_exprs(&mut self.graph);
         if self.cfg.validate_each_pass {
+            validate(&self.graph, true)?;
+        }
+        if self.uses(PlanRule::CopyCte)
+            && inline_cte::copy_simple_ctes(&mut self.graph)?
+            && self.cfg.validate_each_pass
+        {
             validate(&self.graph, true)?;
         }
         decorrelate::decorrelate(&mut self.graph)?;
