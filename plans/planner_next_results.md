@@ -55,3 +55,16 @@ Medians, SQL text with one parameter that is another number each time:
 - **64 plans need about 0.4 MB** per session: 100 sessions with 64 different statements each, of four kinds.
 - **`kept_plans_never_change_an_answer`** compares a session that keeps plans with one that does not, over 2,400 random steps: 39 changes by others (rows, indexes, tables with other columns under an old name, views, triggers, rights), temporary tables, settings and users. Rows and errors are always the same. Without the checks of prepared statements, it fails in the first round.
 - **`execute_prepared` is not faster by this.** Its time for a read by key was 7.2 µs before phase 2 and is 7.5 now. The code that it runs is the same, so this is most likely where the compiler puts it.
+
+## Phase 5: PL-8
+
+With 100,000 orders and 10,000 customers. Medians:
+
+| | Before | Now |
+| --- | --- | --- |
+| Count the rows of a view with a `LEFT JOIN` | 1.51 ms | 0.49 ms |
+| A sum for each status from the same view | 2.67 ms | 1.39 ms |
+| One row of the view by its key | 0.015 ms | 0.008 ms |
+
+- **More goes away than the specification asks for:** also subqueries in `SELECT` whose column nobody reads, because they become the same kind of join.
+- **Random queries:** `reads_through_an_index_give_the_rows_of_a_scan` now also has views with joins that nobody needs. It found two mistakes in the first version of PL-8. It had to become stricter first: an invalid plan was only counted as an error, and is now a failure.

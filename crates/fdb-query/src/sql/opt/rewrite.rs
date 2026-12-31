@@ -1386,23 +1386,20 @@ fn node_output_schema(node: &RelNode, schemas: &[Vec<ColId>]) -> Vec<ColId> {
     }
 }
 
-/// Pass 2c: Top-down `ColId` dead-column pruning (unioning required columns across all parents
-/// of shared DAG nodes).
-pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
-    let n = graph.nodes.len();
-    let Shape {
-        order: topo,
-        schemas: orig_schemas,
-        ..
-    } = graph.shape()?;
-
-    let mut live: Vec<BTreeSet<ColId>> = vec![BTreeSet::new(); n];
+/// The columns of each node that something above it uses. `order` is topological, and `schemas` are
+/// the columns that each node returns.
+pub(super) fn live_columns(
+    graph: &PlanGraph,
+    order: &[NodeId],
+    schemas: &[Vec<ColId>],
+) -> Vec<BTreeSet<ColId>> {
+    let mut live: Vec<BTreeSet<ColId>> = vec![BTreeSet::new(); graph.nodes.len()];
     for &c in &graph.output_cols {
         live[graph.root.0 as usize].insert(c);
     }
 
     // Propagate liveness top-down (reverse topological order).
-    for &id in topo.iter().rev() {
+    for &id in order.iter().rev() {
         let idx = id.0 as usize;
         let cur_live = live[idx].clone();
 
@@ -1447,7 +1444,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                     .filter_map(|(pos, c)| cur_live.contains(c).then_some(pos))
                     .collect();
                 for &ch in inputs {
-                    let ch_schema = &orig_schemas[ch.0 as usize];
+                    let ch_schema = &schemas[ch.0 as usize];
                     let child = &mut live[ch.0 as usize];
                     for &pos in &live_positions {
                         if let Some(&cc) = ch_schema.get(pos) {
@@ -1462,7 +1459,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
             RelNode::Negate { input } | RelNode::Distinct { input } => {
                 // All columns of Distinct/Negate determine tuple identity!
                 let child = &mut live[input.0 as usize];
-                child.extend(orig_schemas[input.0 as usize].iter().copied());
+                child.extend(schemas[input.0 as usize].iter().copied());
             }
             RelNode::MultiwayJoin {
                 inputs,
@@ -1478,7 +1475,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                     p.collect_cols(&mut needed);
                 }
                 for &ch in inputs {
-                    let child_schema = &orig_schemas[ch.0 as usize];
+                    let child_schema = &schemas[ch.0 as usize];
                     let child = &mut live[ch.0 as usize];
                     for c in child_schema {
                         if needed.contains(c) {
@@ -1495,10 +1492,8 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 range_pred,
                 ..
             } => {
-                let l_schema: BTreeSet<ColId> =
-                    orig_schemas[left.0 as usize].iter().copied().collect();
-                let r_schema: BTreeSet<ColId> =
-                    orig_schemas[right.0 as usize].iter().copied().collect();
+                let l_schema: BTreeSet<ColId> = schemas[left.0 as usize].iter().copied().collect();
+                let r_schema: BTreeSet<ColId> = schemas[right.0 as usize].iter().copied().collect();
                 let mut needed = cur_live;
                 for k in eq_keys {
                     k.left.collect_cols(&mut needed);
@@ -1543,7 +1538,7 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
             } => {
                 let child = &mut live[input.0 as usize];
                 let in_schema: BTreeSet<ColId> =
-                    orig_schemas[input.0 as usize].iter().copied().collect();
+                    schemas[input.0 as usize].iter().copied().collect();
                 for &c in &cur_live {
                     if in_schema.contains(&c) {
                         child.insert(c);
@@ -1587,20 +1582,33 @@ pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
                 // unprojected columns affect UNION set identity and step termination conditions.
                 for m in members {
                     for &a in &m.anchors {
-                        live[a.0 as usize].extend(orig_schemas[a.0 as usize].iter().copied());
+                        live[a.0 as usize].extend(schemas[a.0 as usize].iter().copied());
                     }
                     for &s in &m.steps {
-                        live[s.0 as usize].extend(orig_schemas[s.0 as usize].iter().copied());
+                        live[s.0 as usize].extend(schemas[s.0 as usize].iter().copied());
                     }
                 }
             }
             RelNode::RecursiveOutput { .. } => {}
             RelNode::Apply { outer, inner, .. } => {
-                live[outer.0 as usize].extend(orig_schemas[outer.0 as usize].iter().copied());
-                live[inner.0 as usize].extend(orig_schemas[inner.0 as usize].iter().copied());
+                live[outer.0 as usize].extend(schemas[outer.0 as usize].iter().copied());
+                live[inner.0 as usize].extend(schemas[inner.0 as usize].iter().copied());
             }
         }
     }
+    live
+}
+
+/// Pass 2c: Top-down `ColId` dead-column pruning (unioning required columns across all parents
+/// of shared DAG nodes).
+pub fn prune_columns(graph: &mut PlanGraph) -> Result<bool> {
+    let n = graph.nodes.len();
+    let Shape {
+        order: topo,
+        schemas: orig_schemas,
+        ..
+    } = graph.shape()?;
+    let live = live_columns(graph, &topo, &orig_schemas);
 
     // Apply pruning to each node bottom-up, tracking post-pruning output schemas so UnionAll
     // aligns every branch (shared or unshared, including 0-column pruning) against its actual
@@ -2163,7 +2171,7 @@ fn is_negated(graph: &PlanGraph, mut id: NodeId) -> bool {
     }
 }
 
-fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
+pub(super) fn replace_node_uses(graph: &mut PlanGraph, old: NodeId, new: NodeId) {
     if graph.root == old {
         graph.root = new;
     }

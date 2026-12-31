@@ -560,6 +560,13 @@ The phase repeats until nothing is new, so a filter gets through a chain of join
 
 Incremental views use this phase too. Since the filters are part of a circuit, a stored view with such a join is [computed again](OPERATIONS.md#restore-or-rebuild-a-materialized-view) from its tables at the first open after an update from before this phase.
 
+#### Rules for whole operators
+
+These belong to `PlanRule` too, so that tests can switch off each of them. Views do not use them, because their circuits must stay correct when an index is dropped.
+
+- **Unused joins ([`opt/unused_joins.rs`](../crates/fdb-query/src/sql/opt/unused_joins.rs), in Phase 2):** a `Left`, `Single`, `Mark` or `Asof` join whose own columns nobody uses is replaced by its left side, if each left row comes out exactly once. For `Left` and `Single`, that needs a unique key among the join columns or a side with at most one row. Columns that a filter fixes to one value count as part of the key. Key columns of another number type only count if both are integers. The join stays if it calls a native or volatile function. An unused expression can still name its columns, so `prune_columns` runs first.
+
+
 #### Phase 3e · `LIMIT` below joins and unions
 
 [`pass_limits_down`](../crates/fdb-query/src/sql/opt/limit.rs) adds a `TopK` with `limit + offset` further down, for queries only. The one above stays, because joins do not keep the order and only it has the `OFFSET`.

@@ -5229,3 +5229,133 @@ fn an_index_has_the_order_of_every_type() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_left_join_goes_away_if_nobody_needs_it() {
+    let dir = temp_dir("unused_joins");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, u BIGINT, small INT, f DOUBLE, k BIGINT);
+         CREATE TABLE u (id BIGINT PRIMARY KEY, kind BIGINT, name VARCHAR, code BIGINT NOT NULL, maybe BIGINT);
+         CREATE TABLE pairs (a BIGINT, b BIGINT, x BIGINT, PRIMARY KEY (a, b));
+         CREATE UNIQUE INDEX u_code ON u (code);
+         CREATE UNIQUE INDEX u_maybe ON u (maybe);
+         INSERT INTO t SELECT g, g % 7, g % 5, g % 3, g FROM generate_series(1, 50) AS g;
+         INSERT INTO u SELECT g, g % 2, 'n' || g, g + 100, NULL FROM generate_series(1, 6) AS g;
+         INSERT INTO pairs SELECT g % 5, g, g FROM generate_series(1, 20) AS g;
+         CREATE VIEW wide AS SELECT t.id, t.k, u.name, c.n, p.x FROM t
+             LEFT JOIN u ON u.id = t.u
+             LEFT JOIN (SELECT kind, COUNT(*) AS n FROM u GROUP BY kind) c ON c.kind = t.u
+             LEFT JOIN pairs p ON p.a = t.u AND p.b = t.id",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let joins = |s: &mut SqlSession, sql: &str| {
+        assert_opt_equiv(s, sql, false);
+        explain_logical(s, sql).matches("Join [").count()
+    };
+    for (left, sql) in [
+        (0, "SELECT id, k FROM wide"),
+        (0, "SELECT COUNT(*) FROM wide WHERE k < 20"),
+        (1, "SELECT id, name FROM wide"),
+        (1, "SELECT id FROM wide WHERE x > 3"),
+        (2, "SELECT id, n FROM wide ORDER BY name"),
+        (0, "SELECT t.id FROM t LEFT JOIN u ON u.code = t.id"),
+        (0, "SELECT t.id FROM t LEFT JOIN u ON u.id = t.small"),
+        (
+            0,
+            "SELECT t.id FROM t LEFT JOIN u ON u.id = t.u AND u.name > 'n3'",
+        ),
+        (
+            0,
+            "SELECT t.id FROM t LEFT JOIN pairs p ON p.b = t.id AND p.a = 2",
+        ),
+        (0, "SELECT t.id FROM t LEFT JOIN u ON u.id = 3"),
+        (
+            0,
+            "SELECT t.id FROM t LEFT JOIN (SELECT MAX(x) FROM pairs) m ON TRUE",
+        ),
+        (
+            0,
+            "SELECT a.id FROM t a LEFT JOIN u ON u.id = a.u LEFT JOIN u v ON v.id = u.kind",
+        ),
+        (
+            0,
+            "SELECT x.id FROM (SELECT id, (SELECT name FROM u WHERE u.id = t.u) FROM t) x",
+        ),
+        (
+            0,
+            "SELECT x.id FROM (SELECT id, u IN (SELECT kind FROM u) FROM t) x",
+        ),
+        (0, "SELECT t.id FROM u RIGHT JOIN t ON u.id = t.u"),
+        // More than one row can match.
+        (1, "SELECT t.id FROM t LEFT JOIN u ON u.kind = t.u"),
+        (1, "SELECT t.id FROM t LEFT JOIN pairs p ON p.a = t.u"),
+        (1, "SELECT t.id FROM t LEFT JOIN u ON u.id > t.u"),
+        // This index allows `NULL` in many rows.
+        (
+            1,
+            "SELECT t.id FROM t LEFT JOIN u ON u.maybe IS NOT DISTINCT FROM t.u",
+        ),
+        // Two large integers can be near the same fraction. The planner does not look closer.
+        (1, "SELECT t.id FROM t LEFT JOIN u ON u.id = t.f"),
+        // Rows without a match, on either side, make a difference.
+        (1, "SELECT t.id FROM t JOIN u ON u.id = t.u"),
+        (1, "SELECT t.id FROM t FULL JOIN u ON u.id = t.u"),
+        // Volatile functions are always called.
+        (
+            1,
+            "SELECT t.id FROM t LEFT JOIN u ON u.id = t.u AND random() < 0.5",
+        ),
+        (
+            1,
+            "SELECT t.id FROM t LEFT JOIN (SELECT id, random() AS r FROM u) v ON v.id = t.u AND v.r < 2",
+        ),
+    ] {
+        assert_eq!(
+            joins(&mut s, sql),
+            left,
+            "{sql}\n{}",
+            explain_logical(&mut s, sql)
+        );
+    }
+    // Views that hide rows keep doing so.
+    s.set_view_boundaries(true);
+    for (left, sql) in [
+        (0, "SELECT id, k FROM wide"),
+        (0, "SELECT t.id FROM t LEFT JOIN wide ON wide.id = t.id"),
+        (1, "SELECT id FROM wide WHERE 10 / k > 0 AND n = 3"),
+    ] {
+        assert_eq!(
+            joins(&mut s, sql),
+            left,
+            "{sql}\n{}",
+            explain_logical(&mut s, sql)
+        );
+    }
+    s.set_view_boundaries(false);
+    // More than one row in a subquery stays an error.
+    let error = "SELECT x.id FROM (SELECT id, (SELECT name FROM u WHERE kind = 1) FROM t) x";
+    assert!(s.execute(error).is_err());
+
+    // A prepared statement whose plan left out the join notices that the index is gone, or the table.
+    let sql = "SELECT t.id FROM t LEFT JOIN u ON u.code = t.id + 100 WHERE t.id < 3";
+    let prepared = s.prepare(sql).unwrap();
+    let count = |s: &mut SqlSession| {
+        s.execute_prepared(&prepared, &[])
+            .map(|r| query_rows(r).len())
+    };
+    assert_eq!(count(&mut s).unwrap(), 2);
+    s.execute_batch("DROP INDEX u_code; INSERT INTO u VALUES (50, 1, 'again', 101, NULL)")
+        .unwrap();
+    assert_eq!(count(&mut s).unwrap(), 3);
+    s.execute("DROP VIEW wide").unwrap();
+    s.execute("DROP TABLE u").unwrap();
+    assert!(count(&mut s).is_err());
+    drop((prepared, s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -9,6 +9,7 @@ pub mod physical;
 pub mod rewrite;
 pub mod sample;
 pub mod stats;
+mod unused_joins;
 pub mod wcoj;
 
 use crate::error::{Error, Result};
@@ -81,16 +82,18 @@ enum Rewrite {
     PushDown,
     Prune,
     Eliminate,
+    UnusedJoins,
 }
 
 impl Rewrite {
     /// In the order in which they run.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Simplify,
         Self::CommonConditions,
         Self::PushDown,
         Self::Prune,
         Self::Eliminate,
+        Self::UnusedJoins,
     ];
 
     /// Whether one run does all that there is to do, so that it only has to run again after another
@@ -156,9 +159,16 @@ impl Optimizer<'_> {
             }
             Rewrite::PushDown => rewrite::pushdown_predicates(graph)?,
             Rewrite::Prune => rewrite::prune_columns(graph)?,
-            // Counts its changes itself.
+            // The last two count their changes themselves.
             Rewrite::Eliminate => {
                 return self.with_meta(|graph, meta, _| rewrite::eliminate_redundant(graph, meta));
+            }
+            Rewrite::UnusedJoins => {
+                return Ok(self.uses(PlanRule::UnusedJoins)
+                    && unused_joins::has_candidates(&self.graph)
+                    && self.with_meta(|graph, meta, _| {
+                        unused_joins::remove_unused_joins(graph, meta)
+                    })?);
             }
         };
         if has_changed {

@@ -333,10 +333,12 @@ pub enum PlanRule {
     /// If this is off, an index is read in order also if that is expensive, and gives up after no
     /// more entries than expected (PL-6).
     EntryBudget,
+    /// A left join goes away if nobody needs its right side (PL-8).
+    UnusedJoins,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -347,6 +349,7 @@ impl PlanRule {
         Self::IndexOrder,
         Self::IndexGroups,
         Self::EntryBudget,
+        Self::UnusedJoins,
     ];
 }
 

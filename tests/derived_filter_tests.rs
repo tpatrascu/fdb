@@ -257,7 +257,12 @@ fn each_kind_of_join_allows_its_own_directions() {
             &none,
         ),
     ] {
-        let sql = format!("SELECT t.id FROM {sql}");
+        // Without a column of `lists`, a left join would go away.
+        let columns = match sql.contains("LEFT JOIN lists") {
+            true => "t.id, l.id",
+            false => "t.id",
+        };
+        let sql = format!("SELECT {columns} FROM {sql}");
         assert_eq!(
             tables_with_derived(&db, &sql),
             expected,

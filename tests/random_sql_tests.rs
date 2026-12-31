@@ -1606,11 +1606,67 @@ impl Reads<'_> {
         sql
     }
 
+    /// Like a query on a view with more joins than it needs. Some of them can go away, and others
+    /// return rows of `r` several times.
+    fn unused_join(&mut self, filter: &str) -> String {
+        let filter = filter.replace(" id ", " r.id ").replace("(id ", "(r.id ");
+        let right = self.rng.pick(&[
+            "l o ON o.number = r.a",
+            "l o ON o.number = r.b",
+            "l o ON o.number = r.f",
+            "l o ON o.number = r.a AND o.name > 'o'",
+            "l o ON o.number = r.a + 1",
+            "l o ON o.number = 2",
+            "l o ON o.number = 2 AND o.list = r.a",
+            "l o ON o.list = r.a",
+            "l o ON o.number IS NOT DISTINCT FROM r.a",
+            "l o ON o.number >= r.a",
+            "(SELECT list, COUNT(*) AS name FROM l GROUP BY list) o ON o.list = r.a",
+            "(SELECT list, COUNT(*) AS name FROM l GROUP BY list) o ON o.list IS NOT DISTINCT FROM r.a",
+            "(SELECT list, name, COUNT(*) FROM l GROUP BY list, name) o ON o.list = r.a",
+            "(SELECT DISTINCT list, 1 AS name FROM l) o ON o.list = r.a",
+            "(SELECT COUNT(*) AS name FROM l) o ON TRUE",
+            "(SELECT name FROM l ORDER BY number LIMIT 1) o ON TRUE",
+            "(SELECT name FROM l ORDER BY number LIMIT 2) o ON TRUE",
+            "(SELECT l.number, m.name FROM l LEFT JOIN l m ON m.number = l.list) o ON o.number = r.a",
+            "(SELECT l.number, m.name FROM l LEFT JOIN l m ON m.list = l.list) o ON o.number = r.a",
+            "(SELECT number, name FROM l UNION ALL SELECT list, name FROM l) o ON o.number = r.a",
+        ]);
+        let kind = self
+            .rng
+            .pick(&["LEFT", "LEFT", "LEFT", "LEFT", "FULL", "INNER"]);
+        let extra = self.rng.pick(&[
+            "o.name",
+            "(SELECT name FROM l WHERE number = r.a) AS name",
+            "(SELECT COUNT(*) FROM l WHERE list = r.a) AS name",
+            "r.a IN (SELECT list FROM l) AS name",
+            "EXISTS (SELECT 1 FROM l WHERE list = r.b) AS name",
+        ]);
+        let view = format!("(SELECT r.*, {extra} FROM r {kind} JOIN {right}) AS r");
+        let columns = self.rng.pick(&[
+            "id, a",
+            "id, a",
+            "s",
+            "COUNT(*)",
+            "id, name",
+            "x, id, x + 1",
+        ]);
+        let again = "LEFT JOIN l again ON again.number = r.b";
+        match self.rng.below(4) {
+            0 if columns != "id, name" => format!("SELECT {columns} FROM {view} {again}{filter}"),
+            1 if columns != "COUNT(*)" => format!(
+                "SELECT {columns} FROM {view}{filter} UNION ALL SELECT {columns} FROM {view} WHERE b = 1"
+            ),
+            _ => format!("SELECT {columns} FROM {view}{filter}"),
+        }
+    }
+
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(12);
+        let kind = self.rng.below(14);
         let filter = self.filter();
         match kind {
+            12.. => (self.unused_join(&filter), false),
             0 | 1 => (format!("SELECT * FROM r{filter}"), false),
             2 => {
                 let values: Vec<_> = (0..1 + self.rng.below(3))
@@ -1767,6 +1823,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 // Few of these small tables are large enough for an order of an index.
                 let has_groups = sql.contains("DISTINCT") || sql.contains("GROUP BY");
                 let rule = match rng.below(4) {
+                    0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if has_groups => PlanRule::IndexGroups,
                     0 => rng.pick(&[
                         PlanRule::IndexOrder,
@@ -1874,6 +1931,9 @@ fn reads_alike(
         all.push(("deleted", deleted));
     }
     for (name, rows) in &all {
+        if let Err(Error::SqlPlan(error)) = rows {
+            return Err(format!("{name} {error}"));
+        }
         if let (Ok(rows), Ok(plain)) = (rows, &plain)
             && rows != plain
         {
@@ -1886,7 +1946,7 @@ fn reads_alike(
 
 #[test]
 fn reads_through_an_index_give_the_rows_of_a_scan() {
-    let results = in_threads(15000, reads);
+    let results = in_threads(26000, reads);
     let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));

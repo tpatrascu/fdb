@@ -33,6 +33,7 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | N3 | When is a kept plan used for SQL text? | If it passes everything that a prepared statement is checked for. Any doubt means planning again, never an error |
 | N4 | `execute_params` plans for its values. Which others may use that plan? | Those that match about as many entries of the same indexes. If anything else was estimated from the values, only the same ones |
 | N5 | What is not kept? | Long texts, everything but reading and changing rows, and plans with native functions |
+| N6 | When may a `LEFT JOIN` go? | If each left row comes out exactly once. The index that proves this is checked again when a statement is executed, as for `DISTINCT` |
 
 ## What must not change
 
