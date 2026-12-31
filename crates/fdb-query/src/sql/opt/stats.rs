@@ -301,6 +301,8 @@ pub struct IndexProbe<'a> {
     pub eq_prefix: &'a [BoundExpr],
     pub range_lower: Option<&'a (BoundExpr, bool)>,
     pub range_upper: Option<&'a (BoundExpr, bool)>,
+    /// The key comes from the rows of a join. Then its parameters are not those of the statement.
+    pub is_lookup: bool,
 }
 
 /// Static in-memory stats provider for deterministic unit tests.

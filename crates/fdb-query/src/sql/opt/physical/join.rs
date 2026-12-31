@@ -195,6 +195,7 @@ fn unknown_key_matches(
         eq_prefix: &eq_prefix,
         range_lower: None,
         range_upper: None,
+        is_lookup: true,
     };
     let matches = provider.index_matches(candidate.index, &probe);
     matches.filter(|matches| matches.is_finite())

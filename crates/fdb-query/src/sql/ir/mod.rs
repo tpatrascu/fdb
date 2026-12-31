@@ -597,18 +597,36 @@ impl MirExpr {
     }
 
     pub fn substitute(&self, map: &BTreeMap<ColId, MirExpr>) -> MirExpr {
-        crate::stack::guarded(|| self.substitute_node(map))
+        self.replace_leaves(&|leaf| match leaf {
+            MirExpr::Col(c) => map.get(c).cloned(),
+            _ => None,
+        })
     }
 
-    fn substitute_node(&self, map: &BTreeMap<ColId, MirExpr>) -> MirExpr {
+    /// With the values of the parameters, as far as there are any.
+    #[doc(hidden)]
+    pub fn with_params(&self, params: &[Value]) -> MirExpr {
+        self.replace_leaves(&|leaf| match leaf {
+            MirExpr::Param { index, .. } => params.get(*index).cloned().map(MirExpr::Literal),
+            _ => None,
+        })
+    }
+
+    /// `replace` gets columns and parameters. `None` keeps one as it is.
+    fn replace_leaves(&self, replace: &dyn Fn(&MirExpr) -> Option<MirExpr>) -> MirExpr {
+        crate::stack::guarded(|| self.replace_node(replace))
+    }
+
+    fn replace_node(&self, replace: &dyn Fn(&MirExpr) -> Option<MirExpr>) -> MirExpr {
         match self {
-            MirExpr::Col(c) => map.get(c).cloned().unwrap_or(MirExpr::Col(*c)),
-            MirExpr::Param { .. } => self.clone(),
+            MirExpr::Col(_) | MirExpr::Param { .. } => {
+                replace(self).unwrap_or_else(|| self.clone())
+            }
             MirExpr::Literal(v) => MirExpr::Literal(v.clone()),
             MirExpr::Duration(us) => MirExpr::Duration(*us),
             MirExpr::Unary { op, expr } => MirExpr::Unary {
                 op: *op,
-                expr: Box::new(expr.substitute(map)),
+                expr: Box::new(expr.replace_leaves(replace)),
             },
             MirExpr::Binary {
                 left,
@@ -617,26 +635,26 @@ impl MirExpr {
             } => {
                 let items = collect_mir_chain(left, right, *op)
                     .into_iter()
-                    .map(|e| e.substitute(map))
+                    .map(|e| e.replace_leaves(replace))
                     .collect();
                 fold_balanced_mir(items, *op)
             }
             MirExpr::Binary { left, op, right } => MirExpr::Binary {
-                left: Box::new(left.substitute(map)),
+                left: Box::new(left.replace_leaves(replace)),
                 op: *op,
-                right: Box::new(right.substitute(map)),
+                right: Box::new(right.replace_leaves(replace)),
             },
-            MirExpr::IsNull(e) => MirExpr::IsNull(Box::new(e.substitute(map))),
-            MirExpr::IsNotNull(e) => MirExpr::IsNotNull(Box::new(e.substitute(map))),
+            MirExpr::IsNull(e) => MirExpr::IsNull(Box::new(e.replace_leaves(replace))),
+            MirExpr::IsNotNull(e) => MirExpr::IsNotNull(Box::new(e.replace_leaves(replace))),
             MirExpr::Between {
                 expr,
                 low,
                 high,
                 negated,
             } => MirExpr::Between {
-                expr: Box::new(expr.substitute(map)),
-                low: Box::new(low.substitute(map)),
-                high: Box::new(high.substitute(map)),
+                expr: Box::new(expr.replace_leaves(replace)),
+                low: Box::new(low.replace_leaves(replace)),
+                high: Box::new(high.replace_leaves(replace)),
                 negated: *negated,
             },
             MirExpr::InList {
@@ -644,8 +662,8 @@ impl MirExpr {
                 list,
                 negated,
             } => MirExpr::InList {
-                expr: Box::new(expr.substitute(map)),
-                list: list.iter().map(|e| e.substitute(map)).collect(),
+                expr: Box::new(expr.replace_leaves(replace)),
+                list: list.iter().map(|e| e.replace_leaves(replace)).collect(),
                 negated: *negated,
             },
             MirExpr::Like {
@@ -654,8 +672,8 @@ impl MirExpr {
                 negated,
                 case_insensitive,
             } => MirExpr::Like {
-                expr: Box::new(expr.substitute(map)),
-                pattern: Box::new(pattern.substitute(map)),
+                expr: Box::new(expr.replace_leaves(replace)),
+                pattern: Box::new(pattern.replace_leaves(replace)),
                 negated: *negated,
                 case_insensitive: *case_insensitive,
             },
@@ -664,24 +682,28 @@ impl MirExpr {
                 when_then,
                 else_expr,
             } => MirExpr::Case {
-                operand: operand.as_ref().map(|o| Box::new(o.substitute(map))),
+                operand: operand
+                    .as_ref()
+                    .map(|o| Box::new(o.replace_leaves(replace))),
                 when_then: when_then
                     .iter()
-                    .map(|(w, t)| (w.substitute(map), t.substitute(map)))
+                    .map(|(w, t)| (w.replace_leaves(replace), t.replace_leaves(replace)))
                     .collect(),
-                else_expr: else_expr.as_ref().map(|e| Box::new(e.substitute(map))),
+                else_expr: else_expr
+                    .as_ref()
+                    .map(|e| Box::new(e.replace_leaves(replace))),
             },
             MirExpr::Cast { expr, target } => MirExpr::Cast {
-                expr: Box::new(expr.substitute(map)),
+                expr: Box::new(expr.replace_leaves(replace)),
                 target: *target,
             },
             MirExpr::Udf { func, args } => MirExpr::Udf {
                 func: func.clone(),
-                args: args.iter().map(|a| a.substitute(map)).collect(),
+                args: args.iter().map(|a| a.replace_leaves(replace)).collect(),
             },
             MirExpr::ScalarFunc { func, args } => MirExpr::ScalarFunc {
                 func: *func,
-                args: args.iter().map(|a| a.substitute(map)).collect(),
+                args: args.iter().map(|a| a.replace_leaves(replace)).collect(),
             },
         }
     }

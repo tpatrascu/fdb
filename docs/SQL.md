@@ -1195,6 +1195,8 @@ For a costed parameterized index range, `EXPLAIN` marks the provisional choice w
 
 The statement is also planned again when one of its tables has become a different one, for example because it has twice as many rows, or because about as many rows were changed as there were. The database notices that by itself, usually within milliseconds, but at most every 10 seconds for a table that does not grow. Call `Database::refresh_statistics` if the next execution must have the best plan. If the statement reads a materialized view, it is also planned again once the view has twice as many rows, or half as many. **Statements with a recursive query do not follow the data.** If you prepared one while its tables were small or empty, prepare it again after they have grown a lot.
 
+**A statement with a join can have more than one plan.** If the parameters of an execution match more than 8 times as many rows in an index as usual, or fewer than an eighth, the statement is planned for them, and keeps up to four such plans next to the usual one. For example, a customer with 1,250 orders needs another plan than one with 5. All plans return the same rows. `execute_params` plans for its values from the start.
+
 ### Diagnosing prepared statement invalidation
 
 `execute_prepared` returns `Error::StatementInvalidated` for a stale table or view binding, or if `ON CONFLICT` has lost its unique index, `Error::RightsChanged` if the statement was prepared for another user or before a change of the rights that it depends on, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.

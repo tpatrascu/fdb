@@ -8,18 +8,24 @@ use std::time::Instant;
 
 use super::SqlSession;
 use super::statement_plan::{PhysicalPlan, PlannedStatement};
-use super::temp_store::SessionTempStore;
+use super::temp_store::{SessionCatalog, SessionTempStore};
 use crate::db::{Database, EDITION_DELAY, FEW_ROWS};
 use crate::error::{Error, Result};
 use crate::rights::Caller;
 use crate::sql::binder::StatementKind;
-use crate::types::{IndexId, TableId};
+use crate::sql::expr::BoundExpr;
+use crate::sql::opt::stats::IndexProbe;
+use crate::types::{DataType, IndexId, TableId, Value};
 
 /// A statement that was planned by [`SqlSession::prepare`].
 ///
 /// If an index of its tables is created or dropped, the next execution plans the statement again. So
 /// does one after a table has become much larger or smaller, or has other values, unless the statement
 /// has a recursion.
+///
+/// A statement with a join can have up to four more plans, for parameters that match far more or fewer
+/// rows than usual.
+///
 /// Clones share their plan, also between threads.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
@@ -55,6 +61,16 @@ impl PreparedStatement {
     /// The current plan. The next execution may replace it.
     pub fn plan(&self) -> Arc<PhysicalPlan> {
         Arc::clone(&self.planned().plan)
+    }
+
+    /// The plans for parameters that match far more or fewer rows than the current one expects.
+    #[doc(hidden)]
+    pub fn plans_for_other_values(&self) -> Vec<Arc<PhysicalPlan>> {
+        let planned = self.planned();
+        let variants = planned.variants.0.read();
+        let variants = variants.unwrap_or_else(PoisonError::into_inner);
+        let plans = variants.iter().filter_map(|(_, planned)| planned.as_ref());
+        plans.map(|planned| Arc::clone(&planned.plan)).collect()
     }
 
     /// What the statement does. `EXPLAIN` has the kind of the statement that it explains.
@@ -196,6 +212,59 @@ impl ViewRead {
     }
 }
 
+/// The key of an index with parameters, and how many entries a plan expects to have it.
+#[derive(Debug)]
+pub(crate) struct Probe {
+    index: IndexId,
+    key_col_types: Vec<DataType>,
+    eq_prefix: Vec<BoundExpr>,
+    range_lower: Option<(BoundExpr, bool)>,
+    range_upper: Option<(BoundExpr, bool)>,
+    matches: f64,
+}
+
+impl Probe {
+    pub(crate) fn new(index: IndexId, key: &IndexProbe<'_>, matches: f64) -> Self {
+        Self {
+            index,
+            key_col_types: key.key_col_types.to_vec(),
+            eq_prefix: key.eq_prefix.to_vec(),
+            range_lower: key.range_lower.cloned(),
+            range_upper: key.range_upper.cloned(),
+            matches,
+        }
+    }
+
+    /// How far the matches of these parameters are from the expected ones, in steps of 8 times as
+    /// many. 0 if they are within a factor of 8, or if they are unknown.
+    fn steps(&self, catalog: &SessionCatalog<'_>, params: &[Value]) -> i8 {
+        let key = IndexProbe {
+            key_col_types: &self.key_col_types,
+            eq_prefix: &self.eq_prefix,
+            range_lower: self.range_lower.as_ref(),
+            range_upper: self.range_upper.as_ref(),
+            is_lookup: false,
+        };
+        let few = FEW_ROWS as f64;
+        match catalog.matches_of_key(self.index, &key, params) {
+            Some(matches) => (matches.max(few) / self.matches.max(few)).log(8.0) as i8,
+            None => 0,
+        }
+    }
+}
+
+/// The plans of a statement for parameters that match far more or fewer rows than usual, by the
+/// [steps](Probe::steps) of its probes. `None` if the usual plan has to do.
+///
+/// They are part of that plan, so they are gone once another one replaces it.
+#[derive(Debug, Default)]
+pub(crate) struct Variants(RwLock<Vec<Variant>>);
+
+type Variant = (Vec<i8>, Option<Arc<PlannedStatement>>);
+
+/// More would hardly be used, and each needs memory and time to plan.
+const MAX_VARIANTS: usize = 4;
+
 /// Whether an index is gone that a plan for `reads` may read or rely on. Then its result could be
 /// wrong. An index that is new does no harm.
 pub(crate) fn has_lost_index(
@@ -223,14 +292,9 @@ impl SqlSession {
             self.validate_prepared(&planned, caller)?;
             if self.is_in_snapshot_before(planned.unique_from) {
                 // The others still need the plan that relies on the index.
-                return Ok(Arc::new(self.plan_again(stmt, &planned)?));
+                return Ok(Arc::new(self.plan_again(stmt, &planned, None)?));
             }
-            let is_current = |planned: &PlannedStatement| {
-                let (mut tables, mut views) = (planned.reads.iter(), planned.view_reads.iter());
-                tables.all(|read| read.now(&self.db, temp) == TableNow::Same)
-                    && views.all(|v| v.other_rows(&self.db, planned.planned_at).is_none())
-            };
-            if is_current(&planned) {
+            if self.is_current(&planned) {
                 return Ok(planned);
             }
             let _planning = match stmt.current.planning.try_lock() {
@@ -246,7 +310,7 @@ impl SqlSession {
                     planning.unwrap_or_else(PoisonError::into_inner)
                 }
             };
-            if !Arc::ptr_eq(&planned, &stmt.planned()) || is_current(&planned) {
+            if !Arc::ptr_eq(&planned, &stmt.planned()) || self.is_current(&planned) {
                 continue;
             }
             // Before planning, so that nothing that changes meanwhile is missed.
@@ -261,7 +325,7 @@ impl SqlSession {
                 // Others will plan again. This one would do it for each execution.
                 return Ok(planned);
             }
-            let new = match self.plan_again(stmt, &planned) {
+            let new = match self.plan_again(stmt, &planned, None) {
                 Ok(new) => Arc::new(new),
                 Err(Error::StatementInvalidated(_)) if !now.contains(&TableNow::IndexMissing) => {
                     self.validate_now(&planned)?;
@@ -287,6 +351,74 @@ impl SqlSession {
         }
     }
 
+    /// Whether no table of a plan has changed so much that another one may be better.
+    fn is_current(&self, planned: &PlannedStatement) -> bool {
+        let temp = self.temp.as_deref();
+        let (mut tables, mut views) = (planned.reads.iter(), planned.view_reads.iter());
+        tables.all(|read| read.now(&self.db, temp) == TableNow::Same)
+            && views.all(|v| v.other_rows(&self.db, planned.planned_at).is_none())
+    }
+
+    /// The plan to execute for these parameters. If they match far more or fewer rows than the
+    /// [current one](Self::current_plan) was made for, the statement gets another plan (ST-13).
+    pub(super) fn plan_for(
+        &self,
+        stmt: &PreparedStatement,
+        params: &[Value],
+        caller: Option<Caller<'_>>,
+    ) -> Result<Arc<PlannedStatement>> {
+        let usual = self.current_plan(stmt, caller)?;
+        if usual.probes.is_empty() {
+            return Ok(usual);
+        }
+        let catalog = SessionCatalog {
+            temp: self.temp.as_deref(),
+            ..SessionCatalog::permanent(&self.db)
+        };
+        let probes = usual.probes.iter();
+        let steps: Vec<i8> = probes.map(|probe| probe.steps(&catalog, params)).collect();
+        // A transaction that is older than a unique index cannot use all plans.
+        if steps.iter().all(|&steps| steps == 0)
+            || self.is_in_snapshot_before(self.db.unique_from())
+        {
+            return Ok(usual);
+        }
+        let known = |usual: &PlannedStatement| {
+            let variants = usual.variants.0.read();
+            let variants = variants.unwrap_or_else(PoisonError::into_inner);
+            let known = variants.iter().find(|(known, _)| *known == steps);
+            match known {
+                Some((_, None)) => Some(None),
+                Some((_, Some(plan))) if self.is_current(plan) => Some(Some(Arc::clone(plan))),
+                None if variants.len() >= MAX_VARIANTS => Some(None),
+                // An index that the plan reads can be gone, although the usual one does not need it.
+                _ => None,
+            }
+        };
+        if let Some(plan) = known(&usual) {
+            return Ok(plan.unwrap_or(usual));
+        }
+        let _planning = match stmt.current.planning.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(usual),
+        };
+        if let Some(plan) = known(&usual) {
+            return Ok(plan.unwrap_or(usual));
+        }
+        let new = match self.plan_again(stmt, &usual, Some(params)) {
+            Ok(new) => Some(Arc::new(new)),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            // Whatever is wrong, executing the usual plan shows it. Do not try again.
+            Err(_) => None,
+        };
+        let mut variants = (usual.variants.0.write()).unwrap_or_else(PoisonError::into_inner);
+        variants.retain(|(known, _)| *known != steps);
+        variants.push((steps, new.clone()));
+        drop(variants);
+        Ok(new.unwrap_or(usual))
+    }
+
     /// Whether the transaction of the session, if there is one, reads the state before a commit.
     fn is_in_snapshot_before(&self, commit_ts: u64) -> bool {
         (self.active_txn.as_ref()).is_some_and(|txn| txn.read_ts() < commit_ts)
@@ -300,8 +432,9 @@ impl SqlSession {
         &self,
         stmt: &PreparedStatement,
         old: &PlannedStatement,
+        params: Option<&[Value]>,
     ) -> Result<PlannedStatement> {
-        let reason = match self.prepare_inner(&stmt.sql, stmt.optimize, &Cell::new(false)) {
+        let reason = match self.prepare_inner(&stmt.sql, stmt.optimize, params, &Cell::new(false)) {
             Ok(new) if new.depends_on_same(old) => return Ok(new),
             Ok(_) => "something that it depends on was changed",
             Err(Error::Cancelled) => return Err(Error::Cancelled),

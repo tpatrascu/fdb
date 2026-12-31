@@ -332,10 +332,10 @@ The four tests that expect an error after `DROP INDEX` or in an old transaction 
 
 **Done when**
 
-- [ ] `plan-bench` with 100,000 orders: at most 1.5 times the best plan after C1, and no query more than twice as slow as before, unless it takes less than 1 ms
-- [ ] After C3, the items of a customer with 1,250 orders take at most 6 ms instead of 21.7, and those of one with 5 orders as long as before
-- [ ] Preparing a join takes at most 0.3 ms longer than before C1
-- [ ] The joins of FRT are measured before it removes [its workaround](../specs/frt_improvements_9.md#4-impact-on-frt)
+- [x] `plan-bench` with 100,000 orders: at most 1.5 times the best plan after C1, and no query more than twice as slow as before, unless it takes less than 1 ms
+- [x] After C3, the items of a customer with 1,250 orders take at most 6 ms instead of 21.7, and those of one with 5 orders as long as before
+- [x] Preparing a join takes at most 0.3 ms longer than before C1
+- [x] The joins of FRT are measured before it removes [its workaround](../specs/frt_improvements_9.md#4-impact-on-frt)
 
 ## 5. Checks after each step
 

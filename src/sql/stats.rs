@@ -15,11 +15,11 @@ use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
 };
 use crate::sql::planner::PlanCatalog;
-use crate::sql::prepared::{TableRead, ViewRead};
+use crate::sql::prepared::{Probe, TableRead, ViewRead};
 use crate::sql::temp_store::SessionCatalog;
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::view_columns;
-use crate::types::{IndexDef, IndexId, RowId, TableId, TableSchema};
+use crate::types::{IndexDef, IndexId, RowId, TableId, TableSchema, Value};
 
 /// Share of the key range assumed for a range over statement parameters, whose values are not
 /// known when the statement is planned: bounded on one side, and on both.
@@ -57,7 +57,12 @@ impl TableStatsProvider for Database {
 /// What the planner was told about each table while it makes one plan. It asks for the same numbers
 /// again and again, and others can write meanwhile. So each question is only answered once.
 #[derive(Default)]
-pub(crate) struct PlanAnswers {
+pub(crate) struct PlanAnswers<'a> {
+    /// The parameters that the plan is made for. Only estimates see them, so the plan is right for
+    /// all others too.
+    params: Option<&'a [Value]>,
+    /// The keys with parameters whose matches were estimated without their values.
+    probes: RefCell<Vec<Probe>>,
     tables: RefCell<BTreeMap<TableId, TableAnswers>>,
     /// Matches by index and key. The key is compared as its text.
     matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
@@ -79,7 +84,18 @@ struct TableAnswers {
     sample: Option<Option<Arc<KeptSample>>>,
 }
 
-impl PlanAnswers {
+impl<'a> PlanAnswers<'a> {
+    pub(crate) fn new(params: Option<&'a [Value]>) -> Self {
+        Self {
+            params,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn probes(&self) -> Vec<Probe> {
+        self.probes.take()
+    }
+
     /// The binder asks for the indexes too, so this also covers tables that the optimizer removes.
     pub(crate) fn indexes(
         &self,
@@ -178,7 +194,18 @@ impl SessionCatalog<'_> {
     fn read_filter_share(&self, table_id: TableId, scan: &ScanFilters<'_>) -> Option<f64> {
         let table = self.table_stats(table_id)?;
         let sample = self.sample(table_id)?;
-        (sample.rows() > 0).then(|| sample.filter_share(scan, &table, self))
+        if sample.rows() == 0 {
+            return None;
+        }
+        let Some(params) = self.answers.and_then(|answers| answers.params) else {
+            return Some(sample.filter_share(scan, &table, self));
+        };
+        let filters = scan.filters.iter().map(|filter| filter.with_params(params));
+        let scan = ScanFilters {
+            filters: &filters.collect::<Vec<_>>(),
+            ..*scan
+        };
+        Some(sample.filter_share(&scan, &table, self))
     }
 
     fn read_table_stats(&self, table_id: TableId) -> Option<TableStats> {
@@ -224,27 +251,17 @@ impl SessionCatalog<'_> {
     fn read_index_matches(&self, index: &IndexDef, probe: &IndexProbe<'_>) -> Option<f64> {
         asked(|| format!("matches {} {probe:?}", index.index_id.0));
         let ranges = [probe.range_lower, probe.range_upper];
-        let mut exprs = probe
-            .eq_prefix
-            .iter()
-            .chain(ranges.iter().flatten().map(|(expr, _)| expr));
+        let bounds = ranges.iter().flatten().map(|(expr, _)| expr);
+        let exprs = || probe.eq_prefix.iter().chain(bounds.clone());
         if index.unique && probe.eq_prefix.len() == index.column_indices.len() {
             return Some(1.0);
         }
-        if !exprs.any(BoundExpr::has_params) {
-            let bounds = index_key_bounds(
-                probe.key_col_types,
-                probe.eq_prefix,
-                probe.range_lower,
-                probe.range_upper,
-                &[],
-            );
-            return match bounds.ok()? {
-                None => Some(0.0),
-                Some((lower, upper)) => self
-                    .estimate_index_range(index.index_id, &lower, upper.as_deref())
-                    .ok(),
-            };
+        if !probe.is_lookup && !exprs().any(BoundExpr::has_params) {
+            return self.matches_of_key(index.index_id, probe, &[]);
+        }
+        let can_be_known = !probe.is_lookup && exprs().all(BoundExpr::needs_only_params);
+        if can_be_known && let Some(params) = self.answers.and_then(|answers| answers.params) {
+            return self.matches_of_key(index.index_id, probe, params);
         }
         let eq_types = &probe.key_col_types[..probe.eq_prefix.len()];
         let (entries, distinct) = self.estimate_index_ndv(index.index_id, eq_types).ok()?;
@@ -253,7 +270,34 @@ impl SessionCatalog<'_> {
             1 => OPEN_RANGE_SHARE,
             _ => CLOSED_RANGE_SHARE,
         };
-        Some(entries / distinct * share)
+        let matches = entries / distinct * share;
+        if can_be_known && let Some(answers) = self.answers {
+            let probe = Probe::new(index.index_id, probe, matches);
+            answers.probes.borrow_mut().push(probe);
+        }
+        Some(matches)
+    }
+
+    /// The entries of an index with a key whose values are known.
+    pub(crate) fn matches_of_key(
+        &self,
+        index: IndexId,
+        probe: &IndexProbe<'_>,
+        params: &[Value],
+    ) -> Option<f64> {
+        let bounds = index_key_bounds(
+            probe.key_col_types,
+            probe.eq_prefix,
+            probe.range_lower,
+            probe.range_upper,
+            params,
+        );
+        match bounds.ok()? {
+            None => Some(0.0),
+            Some((lower, upper)) => self
+                .estimate_index_range(index, &lower, upper.as_deref())
+                .ok(),
+        }
     }
 }
 

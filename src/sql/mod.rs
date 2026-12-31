@@ -276,7 +276,7 @@ impl SqlSession {
 
     /// Parse, bind, plan, and execute a single SQL statement with positional parameters (`$1`, `$2`, ...).
     pub fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult> {
-        let prepared = self.prepare(sql)?;
+        let prepared = self.prepare_mode(sql, true, Some(params))?;
         self.execute_prepared(&prepared, params)
     }
 
@@ -313,7 +313,7 @@ impl SqlSession {
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
-        let prepared = self.prepare(sql)?;
+        let prepared = self.prepare_mode(sql, true, Some(params))?;
         self.execute_prepared_stream_with_token(&prepared, params, cancel)
     }
 
@@ -334,14 +334,21 @@ impl SqlSession {
 
     /// Parse, bind, optimize, and plan a SQL statement once for repeated zero-replan execution.
     pub fn prepare(&self, sql: &str) -> Result<PreparedStatement> {
-        self.prepare_mode(sql, true)
+        self.prepare_mode(sql, true, None)
     }
 
     /// Internal testing hook: parse, bind, and plan a SQL statement using only decorrelation
     /// (no rewrite/join-order optimizations), for equivalence testing against [`Self::prepare`].
     #[doc(hidden)]
     pub fn prepare_unoptimized(&self, sql: &str) -> Result<PreparedStatement> {
-        self.prepare_mode(sql, false)
+        self.prepare_mode(sql, false, None)
+    }
+
+    /// Internal testing hook: a statement with the plan that [`Self::execute_params`] would use for
+    /// these parameters. It can be executed with others too.
+    #[doc(hidden)]
+    pub fn prepare_for_values(&self, sql: &str, params: &[Value]) -> Result<PreparedStatement> {
+        self.prepare_mode(sql, true, Some(params))
     }
 
     /// Internal testing hook: prepare later statements as if every ordinary view hid rows from
@@ -352,11 +359,17 @@ impl SqlSession {
         self.view_boundaries = on;
     }
 
-    fn prepare_mode(&self, sql: &str, optimize: bool) -> Result<PreparedStatement> {
+    /// With `params`, the plan is made for these values, but is right for all others.
+    fn prepare_mode(
+        &self,
+        sql: &str,
+        optimize: bool,
+        params: Option<&[Value]>,
+    ) -> Result<PreparedStatement> {
         self.clear_last_original_error();
         let reads_views = Cell::new(false);
         let statement = Self::cancellable(self.cancel.as_ref(), || {
-            self.prepare_inner(sql, optimize, &reads_views)
+            self.prepare_inner(sql, optimize, params, &reads_views)
         });
         // Planning only starts once `reads_views` is set.
         let call = match reads_views.get() {
@@ -378,11 +391,12 @@ impl SqlSession {
         &self,
         sql: &str,
         optimize: bool,
+        params: Option<&[Value]>,
         reads_views: &Cell<bool>,
     ) -> Result<PlannedStatement> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        let answers = stats::PlanAnswers::default();
+        let answers = stats::PlanAnswers::new(params);
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.visible_temp().map(Arc::as_ref),
@@ -623,7 +637,7 @@ impl SqlSession {
         self.allowed.check(stmt.kind())?;
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        let stmt = &*self.current_plan(stmt, caller)?;
+        let stmt = &*self.plan_for(stmt, params, caller)?;
         let _calls = stmt.start_functions(&self.db);
         let memory = self
             .settings
@@ -752,7 +766,7 @@ impl SqlSession {
         self.allowed.check(stmt.kind())?;
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        let stmt = &*self.current_plan(stmt, caller)?;
+        let stmt = &*self.plan_for(stmt, params, caller)?;
         let _calls = stmt.start_functions(&self.db);
         let memory = self
             .settings

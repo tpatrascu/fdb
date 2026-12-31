@@ -197,3 +197,52 @@ Only recursive queries still ignore the data. A plan also remembers how many row
 
 **Checks:** formatting, `clippy` with and without tests, 2,164 tests, and `concurrency_tests` in release mode (38), also for B3.
 
+
+## C3: commit `Plan a join again for values that are far more frequent or rare (ST-13)`
+
+A statement with a join keeps up to four more plans, for parameters that match more than 8 times as many rows as usual, or fewer than an eighth.
+
+| Test | What it shows |
+| --- | --- |
+| `a_frequent_value_gets_a_plan_of_its_own` | One customer has 20,000 orders, all others about 10. The plan is made once and used again, also by a stream. `execute_params` has it at once. The key of a join is not taken for a parameter |
+| `a_plan_for_one_value_is_right_for_all_others` | Four queries with four values, `NULL` included. Each plan runs with all values and returns the rows of the plan without optimization |
+| `a_statement_has_few_plans_and_loses_them_with_its_tables` | At most four. A new edition or a dropped index removes them |
+| `only_joins_have_plans_for_other_values` | Not queries of one table, unique keys or recursive queries. Wrong parameters give the same errors as before |
+
+**Measured** with `plan-bench` and 100,000 orders:
+
+| | With B4 | With C3 |
+| --- | --- | --- |
+| Over the best plan, average of 38 queries | 1.44 times | 1.21 times |
+| At worst | 6.7 times | 3.5 times |
+| More than 1.5 times | 11 queries | 5 queries |
+| Items of a customer with 1,250 orders | 31.2 ms | 3.1 ms |
+| 20 of these items | 25.6 ms | 1.2 ms |
+| Items of a customer with 5 orders | as with C1 | 0.2 ms |
+| Prepare the median query | 0.96 ms | 0.88 ms |
+
+No query took more than twice as long as with B4. 200,000 inserts, eight threads that insert, and opening a database take as long as before A2.
+
+**Joins of FRT,** in its store with 60,000 tasks in 3,000 lists, as a restricted app whose queries were prepared while the tables were empty. Medians of three turns, in milliseconds:
+
+| | FRT and fdb before | New fdb | New fdb, without the workaround |
+| --- | --- | --- | --- |
+| One task by its key | 0.2 | 0.1 | 0.2 |
+| Tasks of a list with its name | 0.3 | 0.5 | 0.5 |
+| All tasks of a space with their lists | 244 | 30 | 27 |
+| Number of tasks in each list | 124 | 19 | 25 |
+| Tasks with many votes and their lists | 9.0 | 8.6 | 12.4 |
+| The newest tasks, joined to themselves | 2.5 | 29 | 27 |
+
+- **The workaround makes no difference anymore,** so FRT can remove it.
+- **Tasks of a list** have the same plan as before. Without the store, both versions take 0.17 to 0.19 ms.
+- **The last query got slower.** Its filter is `a.id >= $1` without an index that begins with `id`. The statement does not know that the value matches only 20 rows, and joins as if it were a third of the table. `execute_params` knows it. The query is from a test, not from an app. An app names the space too, and then the key of the table shows how many rows match.
+
+**Deviations**
+
+- **The key of a plan is a list of steps,** one for each index key with a parameter, instead of bytes.
+- **If planning for values fails, the statement remembers that** and uses the usual plan, so that it does not try again at each execution.
+- **`IndexProbe` says whether its key comes from a join.** Such keys were written as parameters 1, 2 and so on, which would have been mixed up with those of the statement.
+
+**Checks:** formatting, `clippy` with and without tests, 2,167 of 2,168 tests, and `concurrency_tests` in release mode (38). The [test that fails now and then](#a3-commit-check-and-sample-tables-in-a-thread-st-7-st-14) failed again. All 43 tests of `recovery_tests` then passed three times in a row.
+

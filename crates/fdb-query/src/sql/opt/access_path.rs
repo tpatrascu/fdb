@@ -620,6 +620,7 @@ fn path_matches<E: KeyExpr>(
             eq_prefix: &eq_prefix,
             range_lower: lower.as_ref(),
             range_upper: upper.as_ref(),
+            is_lookup: false,
         },
     )
 }
@@ -967,6 +968,7 @@ fn pick_seed_index_plan(
                     eq_prefix: &probe.eq_prefix,
                     range_lower: probe.range_lower.as_ref(),
                     range_upper: probe.range_upper.as_ref(),
+                    is_lookup: false,
                 },
             ) else {
                 all_estimated = false;

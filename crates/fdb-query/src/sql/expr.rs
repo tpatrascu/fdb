@@ -388,6 +388,23 @@ impl BoundExpr {
         found
     }
 
+    /// Whether the value can be worked out before a statement runs, if its parameters are known.
+    /// That must not call a native function.
+    #[doc(hidden)]
+    pub fn needs_only_params(&self) -> bool {
+        let mut only_params = true;
+        self.visit_nodes(&mut |node| {
+            only_params &= match node {
+                BoundExpr::ColumnRef { .. }
+                | BoundExpr::Transition { .. }
+                | BoundExpr::Udf { .. } => false,
+                BoundExpr::ScalarFunc { func, .. } => !func.is_non_deterministic(),
+                _ => true,
+            };
+        });
+        only_params
+    }
+
     /// Visit scalar nodes, flattening AND/OR chains to avoid recursive descent.
     #[doc(hidden)]
     pub fn visit_nodes(&self, visit: &mut dyn FnMut(&BoundExpr)) {

@@ -559,3 +559,242 @@ fn a_join_follows_the_rows_of_a_view() {
     drop((small, large, join, s));
     db.close();
 }
+
+/// ST-13: customer 1 has 20,000 orders, all others about 5.
+fn orders_of_customers(name: &str) -> TestDb {
+    let db = TestDb::new(name);
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR);
+         CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, day BIGINT);
+         CREATE TABLE items (id BIGINT PRIMARY KEY, order_id BIGINT, quantity BIGINT);
+         INSERT INTO customers SELECT i, 'c' || i FROM generate_series(1, 4000) AS g(i);
+         INSERT INTO orders SELECT i, CASE WHEN i <= 20000 THEN 1 ELSE 2 + i % 3999 END, i % 1000
+             FROM generate_series(1, 40000) AS g(i);
+         INSERT INTO items SELECT i, 1 + i % 40000, i % 9 FROM generate_series(1, 80000) AS g(i);
+         CREATE INDEX orders_customer ON orders (customer);
+         CREATE INDEX orders_day ON orders (day);
+         CREATE INDEX items_order ON items (order_id);",
+    )
+    .unwrap();
+    for table in ["customers", "orders", "items"] {
+        db.db
+            .refresh_statistics(db.db.table_id(table).unwrap())
+            .unwrap();
+    }
+    db
+}
+
+fn sorted(mut rows: Vec<Vec<i64>>) -> Vec<Vec<i64>> {
+    rows.sort();
+    rows
+}
+
+const ITEMS_OF_CUSTOMER: &str =
+    "SELECT o.id, i.quantity FROM orders o JOIN items i ON i.order_id = o.id WHERE o.customer = $1";
+
+#[test]
+fn a_frequent_value_gets_a_plan_of_its_own() {
+    let db = orders_of_customers("frequent");
+    let mut s = db.session();
+    let items = s.prepare(ITEMS_OF_CUSTOMER).unwrap();
+    let usual = items.plan();
+    assert!(
+        usual.explain().contains("table=items, index=items_order"),
+        "{}",
+        usual.explain()
+    );
+    for customer in [2, 3, 4000, 5000] {
+        run(&mut s, &items, &[customer]);
+    }
+    assert!(items.plans_for_other_values().is_empty());
+
+    assert_eq!(run(&mut s, &items, &[1]).len(), 40_000);
+    let [other] = &items.plans_for_other_values()[..] else {
+        panic!("one more plan");
+    };
+    assert!(
+        !other.explain().contains("index=items_order"),
+        "{}",
+        other.explain()
+    );
+    // The key of a join is not the first parameter: a usual customer has few orders.
+    let one = "SELECT o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE c.id >= $1 AND c.name = $2";
+    let params = [Value::Int64(1), Value::VarChar("c5".into())];
+    let plan = s.prepare_for_values(one, &params).unwrap().plan().explain();
+    assert!(
+        plan.contains("table=orders, index=orders_customer"),
+        "{plan}"
+    );
+    // It is used again, and the usual one stays as it is.
+    run(&mut s, &items, &[1]);
+    run(&mut s, &items, &[2]);
+    assert!(Arc::ptr_eq(other, &items.plans_for_other_values()[0]));
+    assert!(Arc::ptr_eq(&usual, &items.plan()));
+
+    // Statements that know their values use them at once. A stream reads all orders of the customer
+    // without a look at the index of the items.
+    s.execute_params(ITEMS_OF_CUSTOMER, &[Value::Int64(1)])
+        .unwrap();
+    let as_text = s.last_exec_stats().rows_scanned;
+    run(&mut s, &items, &[1]);
+    assert_eq!(s.last_exec_stats().rows_scanned, as_text);
+    let stream = s
+        .execute_prepared_stream(&items, &[Value::Int64(1)])
+        .unwrap();
+    assert_eq!(
+        stream.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
+        40_000
+    );
+    drop((items, usual, s));
+    db.close();
+}
+
+/// Every plan returns the right rows for every value, whatever it was made for.
+#[test]
+fn a_plan_for_one_value_is_right_for_all_others() {
+    let db = orders_of_customers("every_value");
+    let mut s = db.session();
+    let queries = [
+        ITEMS_OF_CUSTOMER,
+        "SELECT c.name, o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE o.customer = $1",
+        "SELECT c.id, COUNT(o.id) FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.id >= $1 AND c.id < $1 + 2 GROUP BY c.id",
+        "SELECT o.id FROM orders o WHERE o.customer = $1 AND EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id AND i.quantity = 3)",
+    ];
+    let values = [
+        Value::Int64(1),
+        Value::Int64(2),
+        Value::Int64(9999),
+        Value::Null,
+    ];
+    for sql in queries {
+        let rows = |result: SqlResult| match result {
+            SqlResult::Query { mut rows, .. } => {
+                rows.sort_by_key(|row| format!("{row:?}"));
+                rows
+            }
+            other => panic!("{other:?}"),
+        };
+        let expected = values.each_ref().map(|value| {
+            let plain = s.prepare_unoptimized(sql).unwrap();
+            rows(
+                s.execute_prepared(&plain, std::slice::from_ref(value))
+                    .unwrap(),
+            )
+        });
+        for planned_for in &values {
+            // A statement keeps the plan that it was made with, so this runs it with other values.
+            let statement = s
+                .prepare_for_values(sql, std::slice::from_ref(planned_for))
+                .unwrap();
+            for (value, expected) in values.iter().zip(&expected) {
+                let found = s.execute_prepared(&statement, std::slice::from_ref(value));
+                assert_eq!(
+                    &rows(found.unwrap()),
+                    expected,
+                    "{sql} for {planned_for:?}: {value:?}"
+                );
+            }
+            assert!(statement.plans_for_other_values().is_empty());
+        }
+    }
+    drop(s);
+    db.close();
+}
+
+#[test]
+fn a_statement_has_few_plans_and_loses_them_with_its_tables() {
+    let db = TestDb::new("few_plans");
+    let mut s = db.session();
+    // Value k has 8^k rows or a few more, up to 32,768.
+    s.execute_batch(
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, x BIGINT, y BIGINT);
+         CREATE TABLE b (id BIGINT PRIMARY KEY, a BIGINT);
+         CREATE INDEX a_x ON a (x); CREATE INDEX a_y ON a (y);",
+    )
+    .unwrap();
+    let mut first = 1;
+    for (x, rows) in [(1, 10), (2, 700), (3, 6000), (4, 48_000)] {
+        s.execute(&format!(
+            "INSERT INTO a SELECT i, {x}, CASE WHEN i % 100 = 0 THEN i ELSE {x} END FROM generate_series({first}, {}) AS g(i)",
+            first + rows - 1
+        ))
+        .unwrap();
+        first += rows;
+    }
+    // Many values with one row, so that a usual one has few.
+    s.execute("INSERT INTO a SELECT i, i, i FROM generate_series(100000, 130000) AS g(i)")
+        .unwrap();
+    s.execute("INSERT INTO b SELECT i, i * 7 FROM generate_series(1, 5000) AS g(i)")
+        .unwrap();
+    for table in ["a", "b"] {
+        db.db
+            .refresh_statistics(db.db.table_id(table).unwrap())
+            .unwrap();
+    }
+    let join = s
+        .prepare("SELECT a.id FROM a JOIN b ON b.a = a.id WHERE a.x = $1 AND a.y <= $2")
+        .unwrap();
+    for x in [100_000, 1, 2, 3, 4, 3, 2, 1] {
+        for y in [0, 3, 1000, 100_100, 200_000] {
+            run(&mut s, &join, &[x, y]);
+            assert!(join.plans_for_other_values().len() <= 4);
+        }
+    }
+    assert_eq!(join.plans_for_other_values().len(), 4);
+
+    // A new edition replaces the usual plan, and removes the others.
+    s.execute("INSERT INTO a SELECT i, i, i FROM generate_series(200000, 400000) AS g(i)")
+        .unwrap();
+    db.db
+        .refresh_statistics(db.db.table_id("a").unwrap())
+        .unwrap();
+    run(&mut s, &join, &[300_000, 300_000]);
+    assert!(join.plans_for_other_values().len() <= 1);
+    // So does an index that comes or goes, also one that only such a plan reads.
+    run(&mut s, &join, &[4, 200_000]);
+    assert!(!join.plans_for_other_values().is_empty());
+    let rows = run(&mut s, &join, &[4, 200_000]);
+    for index in ["a_x", "a_y"] {
+        s.execute(&format!("DROP INDEX {index}")).unwrap();
+        assert_eq!(
+            sorted(run(&mut s, &join, &[4, 200_000])),
+            sorted(rows.clone()),
+            "{index}"
+        );
+    }
+    assert!(join.plans_for_other_values().is_empty());
+    drop((join, s));
+    db.close();
+}
+
+/// Without a join, a second plan would bring nothing. A recursive query keeps its plan.
+#[test]
+fn only_joins_have_plans_for_other_values() {
+    let db = orders_of_customers("only_joins");
+    let mut s = db.session();
+    for sql in [
+        "SELECT id FROM orders WHERE customer = $1",
+        "UPDATE orders SET day = day WHERE customer = $1",
+        "SELECT c.name FROM customers c JOIN orders o ON o.customer = c.id WHERE o.id = $1",
+        "WITH RECURSIVE r(n) AS (SELECT CAST($1 AS BIGINT) UNION SELECT o.day FROM r JOIN orders o ON o.customer = r.n WHERE r.n = $1) SELECT n FROM r",
+    ] {
+        let statement = s.prepare(sql).unwrap();
+        for customer in [2, 1] {
+            s.execute_prepared(&statement, &[Value::Int64(customer)])
+                .unwrap();
+        }
+        assert!(statement.plans_for_other_values().is_empty(), "{sql}");
+    }
+    // Wrong parameters give the same error as before.
+    let items = s.prepare(ITEMS_OF_CUSTOMER).unwrap();
+    for params in [vec![], vec![Value::VarChar("one".into())]] {
+        let error = s.execute_prepared(&items, &params).unwrap_err().to_string();
+        let plain = s.prepare_unoptimized(ITEMS_OF_CUSTOMER).unwrap();
+        let expected = s.execute_prepared(&plain, &params).unwrap_err().to_string();
+        assert_eq!(error, expected);
+        assert!(s.execute_params(ITEMS_OF_CUSTOMER, &params).is_err());
+    }
+    drop(s);
+    db.close();
+}

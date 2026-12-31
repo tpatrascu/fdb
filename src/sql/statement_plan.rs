@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use arrow_schema::{Field, Schema};
 
-use super::prepared::{TableRead, ViewRead};
+use super::prepared::{Probe, TableRead, Variants, ViewRead};
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -39,7 +39,7 @@ use crate::sql::views::explain_dbsp_query;
 use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
 
 /// A plan of a [`PreparedStatement`](super::prepared::PreparedStatement) with everything that it
-/// depends on. Never changes.
+/// depends on. Never changes, but can get more plans for some parameters.
 #[derive(Debug)]
 pub(crate) struct PlannedStatement {
     pub plan: Arc<PhysicalPlan>,
@@ -64,6 +64,10 @@ pub(crate) struct PlannedStatement {
     pub view_reads: Vec<ViewRead>,
     pub follows_data: bool,
     pub planned_at: Instant,
+    /// The keys with parameters that the plan was made for, if other values need another plan.
+    pub probes: Vec<Probe>,
+    /// The other plans.
+    pub variants: Variants,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
     pub plan_settings_stamp: u64,
     pub session_id: Option<u64>,
@@ -618,6 +622,11 @@ pub(crate) fn plan_statement(
         reads: vec![],
         view_reads: vec![],
         planned_at: Instant::now(),
+        probes: match db.answers {
+            Some(answers) if stamps.has_joins && !stamps.ignores_data => answers.probes(),
+            _ => vec![],
+        },
+        variants: Variants::default(),
         follows_data: !stamps.ignores_data,
         plan_settings_stamp: 0,
         database: None,

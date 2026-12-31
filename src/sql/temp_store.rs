@@ -619,7 +619,7 @@ pub(crate) struct SessionCatalog<'a> {
     /// The snapshot that the statement will read, if its transaction has already begun.
     pub read_ts: Option<u64>,
     /// Set while a statement is prepared.
-    pub answers: Option<&'a PlanAnswers>,
+    pub answers: Option<&'a PlanAnswers<'a>>,
 }
 impl Deref for SessionCatalog<'_> {
     type Target = Database;
