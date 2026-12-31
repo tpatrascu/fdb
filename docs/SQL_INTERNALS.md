@@ -328,13 +328,15 @@ For differential equivalence tests, [`opt::decorrelate_only`](../crates/fdb-quer
 
 ```mermaid
 flowchart LR
-    IN["Validated PlanGraph\n(may contain Apply)"] --> P1["Phase 1\nsimplify_exprs\n+ decorrelate"]
-    P1 --> P2["Phase 2 (<= 16 rounds)\nsimplify_exprs\n-> pushdown_predicates\n-> prune_columns\n-> eliminate_redundant"]
-    P2 --> P3["Phase 3\nreorder_joins (DPccp / greedy)\n+ 1 cleanup sweep"]
+    IN["Validated PlanGraph\n(may contain Apply)"] --> P1["Phase 1\nsimplify_exprs\n+ copy_simple_ctes\n+ decorrelate"]
+    P1 --> P2["Phase 2 (<= 16 rounds)\nsimplify_exprs\n-> factor_common_conditions\n-> pushdown_predicates\n-> prune_columns\n-> eliminate_redundant\n-> remove_unused_joins\n-> filters_enter"]
+    P2 --> P2A["Phase 2a, 2b\ngroup_by_keys_only\nextract_band_joins"]
+    P2A --> P3["Phase 3\nreorder_joins (DPccp / greedy)\n+ 1 cleanup sweep"]
     P3 --> P3C["Phase 3c\nselect_multiway_joins"]
     P3C --> P3D["Phase 3d\nderive_join_filters"]
-    P3D --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
-    P4 --> P4B["Phase 4b\nchoose_join_methods"]
+    P3D --> P3E["Phase 3e\npass_limits_down"]
+    P3E --> P4["Phase 4a\nextract_access_paths\n(_row_id + index_hint)"]
+    P4 --> P4B["Phase 4b\nsplit_or_joins\nchoose_join_methods"]
     P4B --> P4C["Phase 4c, 4d\nchoose_index_orders\nchoose_index_groups"]
     P4C --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
@@ -378,12 +380,15 @@ flowchart LR
 
 ### 5.2 Fixed-Point Logical Rewrites (`crates/fdb-query/src/sql/opt/rewrite.rs`)
 
-Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until a full pass makes zero changes. Each round executes four sub-passes in order:
+Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until no rewrite finds anything. Each round executes these in order, and leaves out those that have nothing to do since the last change:
 
 1. `simplify_exprs`
-2. `pushdown_predicates`
-3. `prune_columns`
-4. `eliminate_redundant`
+2. `factor_common_conditions`, only for queries
+3. `pushdown_predicates`
+4. `prune_columns`
+5. `eliminate_redundant`
+6. `remove_unused_joins`, see [rules for whole operators](#rules-for-whole-operators)
+7. `filters_enter`, only for queries: filters and depth limits [enter a recursion](#rules-for-whole-operators)
 
 #### Complete Rewrite Rules Catalog
 
@@ -564,7 +569,7 @@ Incremental views use this phase too. Since the filters are part of a circuit, a
 
 These belong to `PlanRule` too, so that tests can switch off each of them. Views do not use them, because their circuits must stay correct when an index is dropped.
 
-- **Unused joins ([`opt/unused_joins.rs`](../crates/fdb-query/src/sql/opt/unused_joins.rs), in Phase 2):** a `Left`, `Single`, `Mark` or `Asof` join whose own columns nobody uses is replaced by its left side, if each left row comes out exactly once. For `Left` and `Single`, that needs a unique key among the join columns or a side with at most one row. Columns that a filter fixes to one value count as part of the key. Key columns of another number type only count if both are integers. The join stays if it calls a native or volatile function. An unused expression can still name its columns, so `prune_columns` runs first.
+- **Unused joins ([`opt/unused_joins.rs`](../crates/fdb-query/src/sql/opt/unused_joins.rs), in Phase 2):** a `Left`, `Single`, `Mark` or `Asof` join whose own columns nobody uses is replaced by its left side, if each left row comes out exactly once. For `Left` and `Single`, that needs a unique key among the join columns or a side with at most one row. Columns that a filter fixes to one value count as part of the key. Key columns of another number type only count if both are integers. The join stays if it calls a native or volatile function. An unused expression can still name its columns, so `prune_columns` runs first. It is the only one of these rules that also applies to the circuits of materialized views. Those must stay correct if an index is dropped, so their statistics have no indexes, and only the query itself can prove that a key is unique, for example with `GROUP BY` or `DISTINCT`. The view still depends on the tables of the removed join.
 - **Key in `GROUP BY` ([`opt/group_key.rs`](../crates/fdb-query/src/sql/opt/group_key.rs), Phase 2a):** other columns of the same table leave the grouping, because the key decides them. Nobody needs some of them, and a left join over the key fetches the rest. It only does so for columns of variable length that are not also in an aggregate, and with at least 4 rows per group. Smaller columns are cheaper to carry. Because it is a left join, `LIMIT` moves below it, and it can use the index. Tables behind a `Boundary` are never read again.
 - **Copies of simple CTEs ([`opt/inline_cte.rs`](../crates/fdb-query/src/sql/opt/inline_cte.rs), Phase 1, before decorrelation):** a shared node that only has scans, filters and projections below it gets a copy for each reader that may need fewer rows, which is one below a filter, a join or a `LIMIT`. Readers that need all rows, for example `COUNT(*)`, share the original. Not for `MATERIALIZED`, functions that are volatile or native, and materialized views.
 - **Filters in recursions ([`opt/recursion.rs`](../crates/fdb-query/src/sql/opt/recursion.rs), in Phase 2 and after Phase 3d):** a filter directly above a recursion also enters it, if it has one reader and one member, the filter cannot fail, and each step reads the working table once.

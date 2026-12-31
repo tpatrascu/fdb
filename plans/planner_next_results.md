@@ -145,3 +145,18 @@ All three are fixed. 100,000 orders, 300,000 items, 2,000 products and 5,000 cus
 - **`joins_look_up_many_changed_keys_in_few_blocks`** compares all kinds of joins with a simple calculation and counts the blocks. The old version read 3 to 15 times as many.
 
 **PL-24 is not built.** Its purpose was to avoid orders of joins with many lookups. The worst order of the view over four tables now costs about 5 ms more per changed product than the best one, instead of 25 ms, and the sizes of the state differ by at most a fifth. In return, PL-24 would need estimates when a view is created and a new field in the catalog.
+
+## Phase 12: PL-23
+
+A view over 20,000 orders with a `LEFT JOIN` to the sum of 60,000 items, which nobody reads. Medians of 200 commits with `sync_on_commit = false`, median of three runs:
+
+| | Before | Now |
+| --- | --- | --- |
+| Create the view | 0.54 s | 0.13 s |
+| Saved state | 5.8 MB | 0.9 MB |
+| Change an order | 0.34 ms | 0.14 ms |
+| Change an item | 0.12 ms | 0.10 ms |
+
+- **The view still depends on the tables of the removed join.** They cannot be dropped, also after a restart.
+- **`valid_queries_give_the_same_rows_with_every_plan_and_as_views` now has joins that find at most one row,** next to similar ones that can find several. 40,000 random queries passed, 6,984 of them also as views that were compared after changes. With a rule that removes every left join, it finds wrong views within 4,000 queries.
+- **More views are possible.** A subquery in `SELECT` that nobody reads was an error in a view, and now goes away before that is checked.

@@ -5230,6 +5230,102 @@ fn an_index_has_the_order_of_every_type() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Views leave out unused joins too, but only if the query itself proves that they find at most one
+/// row. The removed tables still belong to the view.
+#[test]
+fn a_view_leaves_out_left_joins_that_nobody_needs() {
+    let dir = temp_dir("unused_view_joins");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config.clone()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, u BIGINT);
+         CREATE TABLE u (id BIGINT PRIMARY KEY, kind BIGINT, x BIGINT);
+         INSERT INTO t SELECT g, g % 7 FROM generate_series(1, 50) AS g;
+         INSERT INTO u SELECT g, g % 3, g FROM generate_series(1, 6) AS g;",
+    )
+    .unwrap();
+    let views = [
+        (
+            0,
+            "SELECT t.id FROM t LEFT JOIN (SELECT kind, SUM(x) AS n FROM u GROUP BY kind) c ON c.kind = t.u",
+        ),
+        (
+            0,
+            "SELECT t.u, COUNT(*) AS n FROM t LEFT JOIN (SELECT DISTINCT kind FROM u) c ON c.kind = t.u GROUP BY t.u",
+        ),
+        (
+            0,
+            "SELECT t.id FROM t LEFT JOIN (SELECT MAX(x) AS m FROM u) c ON TRUE",
+        ),
+        (
+            1,
+            "SELECT t.id, c.n FROM t LEFT JOIN (SELECT kind, SUM(x) AS n FROM u GROUP BY kind) c ON c.kind = t.u",
+        ),
+        // Two rows can match.
+        (1, "SELECT t.id FROM t LEFT JOIN u ON u.kind = t.u"),
+        // Only an index says that one row matches, and it could be dropped.
+        (1, "SELECT t.id FROM t LEFT JOIN u ON u.id = t.u"),
+    ];
+    let sorted_rows = |s: &mut SqlSession, sql: &str| {
+        canonicalize_rows(&query_rows(s.execute(sql).unwrap()), false)
+    };
+    let check = |s: &mut SqlSession, when: &str| {
+        for (i, (_, sql)) in views.iter().enumerate() {
+            let view = sorted_rows(s, &format!("SELECT * FROM v{i}"));
+            assert_eq!(view, sorted_rows(s, sql), "{when}: {sql}");
+        }
+    };
+    for (i, (joins, sql)) in views.iter().enumerate() {
+        let explain = format!(
+            "{:?}",
+            query_rows(s.execute(&format!("EXPLAIN DBSP {sql}")).unwrap())
+        );
+        assert_eq!(
+            explain.matches(": Join(").count(),
+            *joins,
+            "{sql}\n{explain}"
+        );
+        s.execute(&format!("CREATE MATERIALIZED VIEW v{i} AS {sql}"))
+            .unwrap();
+    }
+    check(&mut s, "created");
+    for sql in [
+        "INSERT INTO u VALUES (7, 1, 9), (8, 5, 9)",
+        "DELETE FROM u WHERE kind = 2",
+        "UPDATE t SET u = 5 WHERE id < 9",
+        "DELETE FROM u",
+        "INSERT INTO t VALUES (100, NULL), (101, 1)",
+    ] {
+        s.execute(sql).unwrap();
+        check(&mut s, sql);
+    }
+    // Without the other views, the removed join is all that still names `u`.
+    for i in 1..views.len() {
+        s.execute(&format!("DROP MATERIALIZED VIEW v{i}")).unwrap();
+    }
+    assert!(s.execute("DROP TABLE u").is_err());
+    drop(s);
+    drop(db);
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute("INSERT INTO u VALUES (1, 1, 1)").unwrap();
+    s.execute("INSERT INTO t VALUES (102, 1)").unwrap();
+    assert_eq!(
+        sorted_rows(&mut s, "SELECT * FROM v0"),
+        sorted_rows(&mut s, views[0].1)
+    );
+    assert!(s.execute("DROP TABLE u").is_err());
+    s.execute("DROP MATERIALIZED VIEW v0").unwrap();
+    s.execute("DROP TABLE u").unwrap();
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_left_join_goes_away_if_nobody_needs_it() {
     let dir = temp_dir("unused_joins");

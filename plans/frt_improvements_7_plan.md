@@ -61,9 +61,9 @@ Use a `TMPDIR` on the local disk, because `/tmp` is in memory here. The estimate
 
 **Done when**
 
-- [ ] `index rows=10000000`: no commit takes longer than 100 ms, during the build and the checkpoint, in three runs
-- [ ] The build is not slower than before, beyond the spread of the runs
-- [ ] `ingest-bench pages=256` is at most 10 % slower
+- [ ] `index rows=10000000`: no commit takes longer than 100 ms, during the build and the checkpoint, in three runs. *Open: some builds still have a burst of slow commits, in which the disk itself is slow. See the [results](frt_improvements_7_results.md#p1-writeback-of-evicted-pages-fi-41)*
+- [x] The build is not slower than before, beyond the spread of the runs
+- [x] `ingest-bench pages=256` is at most 10 % slower. *Not at first: deletions were 20 % slower. Reached with [improvements 8](frt_improvements_8_results.md#p4-early-sync-of-the-log)*
 
 ## 4. P2: Open in-memory views without a disk sync (FI-42)
 
@@ -118,9 +118,9 @@ volatile_complete_from: Vec<(TableId, u64)>,
 
 **Done when**
 
-- [ ] The first test passes: no sync and no write of the manifest
-- [ ] `open rows=10000000`: the p99 of creating is below 20 ms, except for the join without repeated filters (P3)
-- [ ] The p99 of the second app is the same with and without the first one, within the spread of the runs. If not, report how much the gate costs, see [risks](#8-risks)
+- [x] The first test passes: no sync and no write of the manifest
+- [x] `open rows=10000000`: the p99 of creating is below 20 ms, except for the join without repeated filters (P3)
+- [x] The p99 of the second app is the same with and without the first one, within the spread of the runs. If not, report how much the gate costs, see [risks](#8-risks)
 
 ## 5. P3: Derive filters through join keys (FI-43)
 
@@ -173,9 +173,9 @@ volatile_complete_from: Vec<(TableId, u64)>,
 
 **Done when**
 
-- [ ] `open rows=10000000`: the join takes as long and as much memory as with repeated filters
-- [ ] All random runs agree
-- [ ] No ordinary query has a worse plan
+- [x] `open rows=10000000`: the join takes as long and as much memory as with repeated filters
+- [x] All random runs agree
+- [x] No ordinary query has a worse plan
 
 ## 6. P4: Announce the end of filtered scans (FI-44)
 
@@ -220,8 +220,8 @@ The stream gets a field `kept: Option<ExecBatch>`:
 
 **Done when**
 
-- [ ] These tests pass, and index scans in `pax-bench` are not measurably slower
-- [ ] FRT works without `Begun::second` (P5)
+- [x] These tests pass, and index scans in `pax-bench` are not measurably slower. *`pax-bench` has no index scans, so `fdb-sql` measured them*
+- [x] FRT works without `Begun::second` (P5)
 
 ## 7. P5: Documentation and verification
 

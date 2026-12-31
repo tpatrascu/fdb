@@ -44,7 +44,8 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | N14 | When is `OR` split? | If the joins are cheaper than comparing all pairs, with 0.005 µs per pair, and all conditions are free of errors. In a recursion, the new rows of a round count ten times |
 | N15 | How do lookups in views get faster? | One cursor for all keys of a step instead of a new iterator for each, joined rows that are passed on together, and blocks of at most 128 KiB instead of 4,096 rows |
 | N16 | Is PL-24 still built? | No. The specification makes it depend on the cost of a lookup, and that fell from about 80 to about 7 µs. See the [results](planner_next_results.md#phase-11-lookups-in-views) |
+| N17 | Which of the new rules apply to views? | Only the one for unused joins, as the specification says. Without indexes in their statistics, only the query itself can prove a key |
 
 ## What must not change
 
-As in the [last plan](planner_access_paths_plan.md#what-must-not-change). Until phase 12, the circuits of views stay as they are.
+As in the [last plan](planner_access_paths_plan.md#what-must-not-change). Until phase 12, the plans of views stay as they are. From then on, only unused joins disappear from them.

@@ -175,8 +175,10 @@ impl Optimizer<'_> {
             Rewrite::Eliminate => {
                 return self.with_meta(|graph, meta, _| rewrite::eliminate_redundant(graph, meta));
             }
+            // Also for the circuits of views. What it needs to know about keys only comes from the
+            // query then, since their statistics have no indexes.
             Rewrite::UnusedJoins => {
-                return Ok(self.uses(PlanRule::UnusedJoins)
+                return Ok(!self.provider.is_off(PlanRule::UnusedJoins)
                     && unused_joins::has_candidates(&self.graph)
                     && self.with_meta(|graph, meta, _| {
                         unused_joins::remove_unused_joins(graph, meta)

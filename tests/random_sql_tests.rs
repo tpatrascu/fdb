@@ -927,11 +927,59 @@ impl Builder<'_> {
         }
     }
 
+    /// The right side of a `LEFT JOIN` that mostly finds at most one row, with its condition. If
+    /// nobody reads its columns, the join can go away.
+    fn one_row_each(&mut self, scope: &[Column]) -> (String, Vec<Column>, String) {
+        let alias = self.name("o");
+        let (table, columns) = self.rng.pick(&TABLES);
+        let (key, of) = self.rng.pick(columns);
+        let sql = self.rng.pick(&[
+            format!("SELECT {key} AS k, COUNT(*) AS n FROM {table} GROUP BY {key}"),
+            format!("SELECT {key} AS k, COUNT(*) AS n FROM {table} GROUP BY {key}, id"),
+            format!("SELECT DISTINCT {key} AS k, 7 AS n FROM {table}"),
+            format!("SELECT MAX({key}) AS k, COUNT(*) AS n FROM {table}"),
+            format!("SELECT {key} AS k, id AS n FROM {table} ORDER BY id LIMIT 1"),
+            format!("SELECT {key} AS k, id AS n FROM {table}"),
+        ]);
+        let of = if key == "m" && sql.contains("MAX") {
+            None
+        } else {
+            Some(of)
+        };
+        let same: Vec<_> = scope
+            .iter()
+            .filter(|column| Some(column.of) == of)
+            .collect();
+        let on = match same.is_empty() || self.one_in(4) {
+            true => "TRUE".into(),
+            false => {
+                let left = &self.rng.pick(&same).name;
+                let equal = self.rng.pick(&["=", "=", "IS NOT DISTINCT FROM"]);
+                format!("{alias}.k {equal} {left}")
+            }
+        };
+        let mut added = vec![Column {
+            name: format!("{alias}.n"),
+            of: Big,
+        }];
+        added.extend(of.map(|of| Column {
+            name: format!("{alias}.k"),
+            of,
+        }));
+        (format!("({sql}) AS {alias}"), added, on)
+    }
+
     fn from(&mut self, depth: usize) -> (String, Vec<Column>) {
         let (mut sql, mut columns) = self.source(depth);
         for _ in 0..[0, 0, 0, 1, 1, 2][self.rng.below(6)] {
             if self.fuel < 0 {
                 break;
+            }
+            if self.one_in(5) {
+                let (right, more, on) = self.one_row_each(&columns);
+                sql = format!("{sql} LEFT JOIN {right} ON {on}");
+                columns.extend(more);
+                continue;
             }
             let (right, more) = self.source(depth);
             let kind = self
