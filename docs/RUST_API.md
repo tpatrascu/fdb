@@ -930,7 +930,7 @@ See [EXECUTION.md](EXECUTION.md) for the full push-pipeline lifecycle and spill 
 | `settings` | `(&self) -> &SessionSettings` | Borrow the full `SessionSettings` state for this session. |
 | `last_exec_stats` | `(&self) -> ExecutionStats` | Telemetry from the most recent materialized call (`execute`, `execute_params`, `execute_prepared`, or the final statement of `execute_batch`). Streaming queries report stats via `SqlBatchStream::stats()`. |
 | `execute` | `(&mut self, sql: &str) -> Result<SqlResult>` | Parse, bind, plan, and execute one SQL statement. |
-| `execute_params` | `(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult>` | Execute one SQL statement with positional parameters (`$1`, `$2`, ...). |
+| `execute_params` | `(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult>` | Execute one SQL statement with positional parameters (`$1`, `$2`, ...). The session [keeps the plans](SQL.md#sql-text-that-comes-again) of the last 64 texts. |
 | `execute_batch` | `(&mut self, sql: &str) -> Result<Vec<SqlResult>>` | Split and execute one or more semicolon-separated SQL statements sequentially. |
 | `prepare` | `(&self, sql: &str) -> Result<PreparedStatement>` | Parse, bind, optimize, and plan once for zero-replan repeated execution. Remembers what the plan depends on, and binds to the originating `Database` handle. |
 | `execute_prepared` | `(&mut self, stmt: &PreparedStatement, params: &[Value]) -> Result<SqlResult>` | Re-validates database handle and catalog stamps, then executes `stmt` with `params`. Plans it again first if an index of its tables was created or dropped, or if [a table has become a different one](SQL.md#prepared-statements-sqlsessionprepare). |

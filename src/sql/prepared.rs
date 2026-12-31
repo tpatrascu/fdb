@@ -231,7 +231,7 @@ impl Probe {
 
     /// How far the matches of these parameters are from the expected ones, in steps of 8 times as
     /// many. 0 if they are within a factor of 8, or if they are unknown.
-    fn steps(&self, catalog: &SessionCatalog<'_>, params: &[Value]) -> i8 {
+    pub(super) fn steps(&self, catalog: &SessionCatalog<'_>, params: &[Value]) -> i8 {
         let few = FEW_ROWS as f64;
         match catalog.matches_of_keys(self.index, &self.keys, params) {
             Some(matches) => (matches.max(few) / self.matches.max(few)).log(8.0) as i8,
@@ -339,7 +339,7 @@ impl SqlSession {
     }
 
     /// Whether no table of a plan has changed so much that another one may be better.
-    fn is_current(&self, planned: &PlannedStatement) -> bool {
+    pub(super) fn is_current(&self, planned: &PlannedStatement) -> bool {
         let temp = self.temp.as_deref();
         let (mut tables, mut views) = (planned.reads.iter(), planned.view_reads.iter());
         tables.all(|read| read.now(&self.db, temp) == TableNow::Same)
@@ -407,7 +407,7 @@ impl SqlSession {
     }
 
     /// Whether the transaction of the session, if there is one, reads the state before a commit.
-    fn is_in_snapshot_before(&self, commit_ts: u64) -> bool {
+    pub(super) fn is_in_snapshot_before(&self, commit_ts: u64) -> bool {
         (self.active_txn.as_ref()).is_some_and(|txn| txn.read_ts() < commit_ts)
     }
 

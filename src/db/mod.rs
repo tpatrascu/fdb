@@ -523,6 +523,7 @@ pub struct Database {
     forced_join: Mutex<ForcedJoin>,
     /// See [`Self::switch_off_for_tests`].
     rule_off: Mutex<Option<PlanRule>>,
+    planner_switches: AtomicU64,
     /// Runs once before a statement takes a snapshot, after its plan was validated.
     #[cfg(test)]
     test_before_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1153,6 +1154,7 @@ impl Database {
             test_vacuum_prune_hook: Mutex::new(None),
             forced_join: Mutex::default(),
             rule_off: Mutex::default(),
+            planner_switches: AtomicU64::new(0),
             #[cfg(test)]
             test_before_snapshot_hook: Mutex::new(None),
             abandoned_index_builds: Mutex::default(),
@@ -1461,6 +1463,7 @@ impl Database {
     #[doc(hidden)]
     pub fn set_join_method_for_tests(&self, method: ForcedJoin) {
         *self.forced_join.lock().unwrap() = method;
+        self.planner_switches.fetch_add(1, AtomicOrdering::Release);
     }
 
     pub(crate) fn forced_join(&self) -> ForcedJoin {
@@ -1471,6 +1474,13 @@ impl Database {
     #[doc(hidden)]
     pub fn switch_off_for_tests(&self, rule: Option<PlanRule>) {
         *self.rule_off.lock().unwrap() = rule;
+        self.planner_switches.fetch_add(1, AtomicOrdering::Release);
+    }
+
+    /// How often a test has switched something in the planner. Plans from before that are not used
+    /// for SQL text.
+    pub(crate) fn planner_switches(&self) -> u64 {
+        self.planner_switches.load(AtomicOrdering::Acquire)
     }
 
     pub(crate) fn is_off(&self, rule: PlanRule) -> bool {

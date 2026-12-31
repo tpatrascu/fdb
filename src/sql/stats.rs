@@ -1,6 +1,6 @@
 //! What the optimizer and the planner learn about the tables of a database.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,6 +11,8 @@ use crate::error::Result;
 use crate::exec::storage::{KeyRange, index_key_ranges};
 use crate::sql::expr::BoundExpr;
 use crate::sql::index_keys::IndexKeys;
+use crate::sql::ir::MirExpr;
+use crate::sql::kept_plans::Values;
 use crate::sql::opt::sample::ScanFilters;
 use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, PlanRule, TableStats, TableStatsProvider,
@@ -67,6 +69,10 @@ pub(crate) struct PlanAnswers<'a> {
     params: Option<&'a [Value]>,
     /// The keys with parameters whose matches were estimated without their values.
     probes: RefCell<Vec<Probe>>,
+    /// The keys with parameters whose matches were looked up with their values.
+    known_probes: RefCell<Vec<Probe>>,
+    /// Something else than a number of matches depends on the values of the parameters.
+    uses_values: Cell<bool>,
     tables: RefCell<BTreeMap<TableId, TableAnswers>>,
     /// Matches by index and key. The key is compared as its text.
     matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
@@ -98,6 +104,16 @@ impl<'a> PlanAnswers<'a> {
 
     pub(crate) fn probes(&self) -> Vec<Probe> {
         self.probes.take()
+    }
+
+    /// The parameters that the plan is good for.
+    pub(crate) fn values(&self) -> Values {
+        let probes = self.known_probes.take();
+        match self.params {
+            Some(params) if self.uses_values.get() => Values::Only(params.to_vec()),
+            _ if probes.is_empty() => Values::All,
+            _ => Values::AboutAsMany(probes),
+        }
     }
 
     /// The binder asks for the indexes too, so this also covers tables that the optimizer removes.
@@ -200,7 +216,8 @@ impl SessionCatalog<'_> {
         if sample.rows() == 0 {
             return None;
         }
-        let Some(params) = self.answers.and_then(|answers| answers.params) else {
+        let with_params = scan.filters.iter().any(MirExpr::has_params);
+        let Some(params) = self.params().filter(|_| with_params) else {
             return Some(sample.filter_share(scan, &table, self));
         };
         let filters = scan.filters.iter().map(|filter| filter.with_params(params));
@@ -263,10 +280,15 @@ impl SessionCatalog<'_> {
         let can_be_known = !probe.is_lookup && keys.values().all(BoundExpr::needs_only_params);
         // `EXPLAIN` can come without values.
         if can_be_known
-            && let Some(params) = self.answers.and_then(|answers| answers.params)
-            && let Some(matches) = self.matches_of_keys(index.index_id, keys, params)
+            && let Some(answers) = self.answers
+            && let Some(params) = answers.params
         {
-            return Some(matches);
+            if let Some(matches) = self.matches_of_keys(index.index_id, keys, params) {
+                let probe = Probe::new(index.index_id, probe, matches);
+                answers.known_probes.borrow_mut().push(probe);
+                return Some(matches);
+            }
+            answers.uses_values.set(true);
         }
         let eq_types = &keys.types[..keys.columns.len()];
         let (entries, distinct) = self.estimate_index_ndv(index, eq_types).ok()?;
@@ -312,7 +334,10 @@ impl TableStatsProvider for SessionCatalog<'_> {
     }
 
     fn params(&self) -> Option<&[Value]> {
-        self.answers.and_then(|answers| answers.params)
+        let answers = self.answers?;
+        let params = answers.params?;
+        answers.uses_values.set(true);
+        Some(params)
     }
 
     fn is_off(&self, rule: PlanRule) -> bool {

@@ -728,7 +728,13 @@ Note that `ScanUpdate` and `ScanDelete` do not run through `PlanGraph` or `opt::
 
 ### Plan Caching and Catalog Stamp Validation
 
-`SqlSession` does **not** maintain an implicit SQL-string cache: `execute` and `execute_params` call `self.prepare(sql)?` on every invocation. Callers reuse compiled plans explicitly via `SqlSession::prepare` -> `PreparedStatement` + `SqlSession::execute_prepared` (or `execute_prepared_stream` / `execute_prepared_stream_with_token`).
+**Each session keeps the plans of the last 64 SQL texts** ([`kept_plans.rs`](../src/sql/kept_plans.rs)). `execute`, `execute_params` and `execute_stream*` look there first. `prepare` always plans.
+
+- **The key** has the text, the types of the parameters, the user, and whether views hide rows. Changed settings make a plan invalid.
+- **Every check of a prepared statement has to pass** (`SqlSession::is_still_right`), and also the comparison of indexes and editions below. If one fails, the text is planned as if it were new. So a kept plan never leads to an error like `StatementInvalidated`.
+- **`Values` says which parameters a plan is good for.** Text is planned for its values, and others may need another plan. `PlanAnswers` notes what the estimates used: nothing, only the matches in an index (then all values are fine that match about as many, by the steps of 8 below), or something else such as a sample or a `LIMIT $1` (then only the same values). If other values come, their plan replaces the kept one.
+- **Not kept:** statements that do not read or change rows, `EXPLAIN`, texts of more than 8 KiB, and plans with native functions, because the code of a function has to go when it is dropped.
+- **64 plans need about 0.4 MB.** They do not count toward `memory_limit_bytes`.
 
 A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `PlannedStatement` ([`statement_plan.rs`](../src/sql/statement_plan.rs)), and its clones share it. An execution takes that `Arc` once and uses it to the end. The `PlannedStatement` records what must not change. If it does, the statement fails with an error:
 

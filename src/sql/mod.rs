@@ -5,6 +5,7 @@
 //! -> [`executor`] (direct `OwnedTransaction` & parallel vectorized Arrow PAX pipelines).
 
 pub mod executor;
+mod kept_plans;
 pub mod prepared;
 mod statement;
 pub mod statement_plan;
@@ -56,6 +57,7 @@ use crate::sql::executor::{
     Execution, PreparedStamps, execute_session_plan, execute_session_stream, validate_stamps,
 };
 use crate::sql::expr::eval_predicate;
+use crate::sql::kept_plans::KeptPlans;
 use crate::sql::prepared::PreparedStatement;
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::statement_plan::{NameStamp, PhysicalPlan, PlannedStatement, plan_statement};
@@ -103,6 +105,7 @@ pub struct SqlSession {
     last_original_error: Arc<LastOriginalError>,
     cancel: Option<CancelToken>,
     allowed: AllowedKinds,
+    kept_plans: KeptPlans,
 }
 
 impl SqlSession {
@@ -122,6 +125,7 @@ impl SqlSession {
             last_original_error: Arc::default(),
             cancel: None,
             allowed: AllowedKinds::ALL,
+            kept_plans: KeptPlans::default(),
         }
     }
 
@@ -270,13 +274,16 @@ impl SqlSession {
     }
 
     /// Parse, bind, plan, and execute a single SQL statement.
+    ///
+    /// The session keeps the plans of the last 64 queries and changes of rows. The same text only runs
+    /// with a kept one if planning it again would lead to the same objects.
     pub fn execute(&mut self, sql: &str) -> Result<SqlResult> {
         self.execute_params(sql, &[])
     }
 
     /// Parse, bind, plan, and execute a single SQL statement with positional parameters (`$1`, `$2`, ...).
     pub fn execute_params(&mut self, sql: &str, params: &[Value]) -> Result<SqlResult> {
-        let prepared = self.prepare_mode(sql, true, Some(params))?;
+        let prepared = self.statement_for(sql, params)?;
         self.execute_prepared(&prepared, params)
     }
 
@@ -313,7 +320,7 @@ impl SqlSession {
         params: &[Value],
         cancel: CancelToken,
     ) -> Result<SqlBatchStream<'_>> {
-        let prepared = self.prepare_mode(sql, true, Some(params))?;
+        let prepared = self.statement_for(sql, params)?;
         self.execute_prepared_stream_with_token(&prepared, params, cancel)
     }
 

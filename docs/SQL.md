@@ -1197,6 +1197,12 @@ The statement is also planned again when one of its tables has become a differen
 
 **A statement with a join can have more than one plan.** If the parameters of an execution match more than 8 times as many rows in an index as usual, or fewer than an eighth, the statement is planned for them, and keeps up to four such plans next to the usual one. For example, a customer with 1,250 orders needs another plan than one with 5. All plans return the same rows. `execute_params` plans for its values from the start.
 
+### SQL text that comes again
+
+`execute`, `execute_params` and `execute_stream*` keep the plans of the last 64 texts of the session. The same text then runs almost as fast as a prepared statement: a read by key takes 8 µs instead of 100. You do not have to do anything for that, and rows and errors are the same as without. It only works if the text is really the same, so use parameters instead of writing values into it.
+
+After a change of the schema, the text is simply planned again, where a prepared statement can fail with `StatementInvalidated`.
+
 ### Diagnosing prepared statement invalidation
 
 `execute_prepared` returns `Error::StatementInvalidated` for a stale table or view binding, or if `ON CONFLICT` has lost its unique index, `Error::RightsChanged` if the statement was prepared for another user or before a change of the rights that it depends on, and `Error::SqlExec` with `prepared statement belongs to a different database handle` for another handle (including a database reopened at the same path). Re-prepare the SQL against the current catalog and adjust the query if the schema changed.

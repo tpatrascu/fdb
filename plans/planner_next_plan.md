@@ -30,6 +30,9 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | --- | --- | --- |
 | N1 | How do tests get the check after each pass? | From the feature `test-hooks`, which only builds of tests have. So no test has to ask for it. Tests are stricter than what users get, never the other way round |
 | N2 | When does a rewrite run again? | After any change since it last found nothing. Its own changes count too, unless one run does everything at once. Tests check at the end of phase 2 of the optimizer that nothing is left to do |
+| N3 | When is a kept plan used for SQL text? | If it passes everything that a prepared statement is checked for. Any doubt means planning again, never an error |
+| N4 | `execute_params` plans for its values. Which others may use that plan? | Those that match about as many entries of the same indexes. If anything else was estimated from the values, only the same ones |
+| N5 | What is not kept? | Long texts, everything but reading and changing rows, and plans with native functions |
 
 ## What must not change
 

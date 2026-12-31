@@ -40,3 +40,18 @@ Prepared while the tables were empty, then executed with 100,000 nodes and 250,0
 The exception was made when another plan could be worse than the first one. That is no longer so: since step 3 of the statistics, the steps of a recursion are planned with real numbers (PL-19), and a prepared statement now gets the plan that a new one would get.
 
 Recursive statements still have no extra plans for unusual parameters. They choose between index and hash in each round anyway.
+
+## Phase 4: PL-22
+
+Medians, SQL text with one parameter that is another number each time:
+
+| | Before | Now | Goal |
+| --- | --- | --- | --- |
+| Read by key | 100 µs | **8 µs** | nearly 8 |
+| Rows with one value of an index | 109 µs | 9 µs | |
+| Join of two tables for one key | 413 µs | 19 µs | |
+| Text that never comes again | 105 µs | 92 µs | |
+
+- **64 plans need about 0.4 MB** per session: 100 sessions with 64 different statements each, of four kinds.
+- **`kept_plans_never_change_an_answer`** compares a session that keeps plans with one that does not, over 2,400 random steps: 39 changes by others (rows, indexes, tables with other columns under an old name, views, triggers, rights), temporary tables, settings and users. Rows and errors are always the same. Without the checks of prepared statements, it fails in the first round.
+- **`execute_prepared` is not faster by this.** Its time for a read by key was 7.2 µs before phase 2 and is 7.5 now. The code that it runs is the same, so this is most likely where the compiler puts it.

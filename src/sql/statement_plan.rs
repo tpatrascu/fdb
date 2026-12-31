@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use arrow_schema::{Field, Schema};
 
+use super::kept_plans::Values;
 use super::prepared::{Probe, TableRead, Variants, ViewRead};
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
@@ -65,6 +66,8 @@ pub(crate) struct PlannedStatement {
     pub planned_at: Instant,
     /// The keys with parameters that the plan was made for, if other values need another plan.
     pub probes: Vec<Probe>,
+    /// The parameters that a plan for [kept text](super::kept_plans) is good for.
+    pub values: Values,
     /// The other plans.
     pub variants: Variants,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
@@ -626,6 +629,10 @@ pub(crate) fn plan_statement(
             Some(answers) if stamps.has_joins && !stamps.has_recursion => answers.probes(),
             _ => vec![],
         },
+        values: db
+            .answers
+            .map(|answers| answers.values())
+            .unwrap_or_default(),
         variants: Variants::default(),
         plan_settings_stamp: 0,
         database: None,
