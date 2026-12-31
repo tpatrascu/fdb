@@ -16,6 +16,7 @@ use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BinaryOp, UnaryOp};
 use crate::sql::ir::{ColId, ColInfo, MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::rewrite::{is_infallible_pred, pushdown_predicates};
+use crate::types::Value;
 
 /// Stands for the column in [`Condition::key`].
 const ANY_COL: ColId = ColId(u32::MAX);
@@ -89,8 +90,28 @@ fn push_down(graph: &mut PlanGraph) -> Result<()> {
     Ok(())
 }
 
+/// Different for expressions that are not equal. Every NaN is printed in the same way, but SQL tells
+/// them apart, so their bits follow.
 fn text(expr: &MirExpr) -> String {
-    format!("{expr:?}")
+    let mut text = format!("{expr:?}");
+    if text.contains("NaN") {
+        expr.any(|e| {
+            if let MirExpr::Literal(value) = e {
+                add_nan_bits(value, &mut text);
+            }
+            false
+        });
+    }
+    text
+}
+
+fn add_nan_bits(value: &Value, text: &mut String) {
+    match value {
+        Value::Float32(v) if v.is_nan() => *text += &format!(" {:x}", v.to_bits()),
+        Value::Float64(v) if v.is_nan() => *text += &format!(" {:x}", v.to_bits()),
+        Value::List { values, .. } => values.iter().for_each(|v| add_nan_bits(v, text)),
+        _ => {}
+    }
 }
 
 /// The conditions of all filters.
@@ -408,5 +429,43 @@ fn is_constant(expr: &MirExpr) -> bool {
             expr,
         } => matches!(**expr, MirExpr::Literal(_)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ScalarType;
+
+    #[test]
+    fn expressions_have_the_same_text_only_if_they_are_equal() {
+        let list = |value: f64| Value::List {
+            elem: ScalarType::Float64,
+            depth: std::num::NonZeroU8::MIN,
+            values: vec![Value::Float64(1.0), Value::Float64(value)],
+        };
+        let values = [
+            Value::Float64(f64::NAN),
+            Value::Float64(-f64::NAN),
+            Value::Float32(f32::NAN),
+            Value::Float32(-f32::NAN),
+            list(f64::NAN),
+            list(-f64::NAN),
+            Value::Float64(0.0),
+            Value::Float64(-0.0),
+            Value::VarChar("NaN".into()),
+            Value::Null,
+        ];
+        let equal_to = |value: &Value| MirExpr::Binary {
+            left: Box::new(MirExpr::Col(ANY_COL)),
+            op: BinaryOp::Eq,
+            right: Box::new(MirExpr::Literal(value.clone())),
+        };
+        for a in &values {
+            for b in &values {
+                let (a, b) = (equal_to(a), equal_to(b));
+                assert_eq!(text(&a) == text(&b), a == b, "{a:?}, {b:?}");
+            }
+        }
     }
 }

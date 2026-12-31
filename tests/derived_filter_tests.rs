@@ -411,6 +411,45 @@ fn a_derived_filter_changes_the_estimate_of_a_scan_and_not_of_a_join() {
 
 /// Queries of up to four tables with filters on their keys, and the values where equality is not
 /// obvious. `FDB_JOIN_STEPS` is the number of queries of each thread, and `FDB_JOIN_SEED` the first seed.
+/// `NaN` and `-NaN` are different values, so what holds for one branch of a union does not hold for
+/// the other.
+#[test]
+fn a_union_of_both_signs_of_nan_keeps_the_rows_of_both() {
+    let db = TestDb::new("derived_nan");
+    for (table, data_type) in [("d", "DOUBLE"), ("r", "REAL")] {
+        let [plus, minus] = ["NaN", "-NaN"].map(|value| format!("CAST('{value}' AS {data_type})"));
+        for side in ["a", "b"] {
+            db.sql(&format!(
+                "CREATE TABLE {table}{side} (id BIGINT PRIMARY KEY, f {data_type});
+                 INSERT INTO {table}{side} VALUES (1, {plus}), (2, {minus});"
+            ));
+        }
+        let mut session = session(&db);
+        for (first, second, rows) in [
+            (&plus, &minus, 2),
+            (&minus, &plus, 2),
+            (&plus, &plus, 2),
+            (&minus, &minus, 2),
+        ] {
+            let sql = format!(
+                "SELECT u.id, b.id FROM (SELECT * FROM {table}a WHERE f = {first} UNION ALL
+                                         SELECT * FROM {table}a WHERE f = {second}) u
+                 JOIN {table}b b ON b.f = u.f"
+            );
+            let with = run(&mut session, &sql, true);
+            assert_eq!(with.len(), rows, "{sql}\n{}", logical(&db, &sql));
+            assert_eq!(bag(with), bag(run(&mut session, &sql, false)), "{sql}");
+            // The same filter in both branches still holds for the other table.
+            let tables = tables_with_derived(&db, &sql);
+            assert_eq!(!tables.is_empty(), first == second, "{sql}: {tables:?}");
+            let view = (db.create_in_memory_view("v", &sql, ViewRefreshMode::Sync, None)).unwrap();
+            assert_eq!(view.materialize_rows().unwrap().len(), rows, "{sql}");
+            drop(view);
+            db.sql("DROP MATERIALIZED VIEW v");
+        }
+    }
+}
+
 #[test]
 fn random_joins_with_filters_on_keys_give_the_same_rows_with_every_plan_and_as_views() {
     let number = |name: &str, default: u64| -> u64 {
@@ -434,7 +473,14 @@ fn random_joins(seed: u64, steps: usize) {
         }
         match column {
             "f" => rng
-                .pick(&["0.0", "-0.0", "1.0", "2.0", "CAST('NaN' AS DOUBLE)"])
+                .pick(&[
+                    "0.0",
+                    "-0.0",
+                    "1.0",
+                    "2.0",
+                    "CAST('NaN' AS DOUBLE)",
+                    "CAST('-NaN' AS DOUBLE)",
+                ])
                 .into(),
             "s" => rng.pick(&["''", "'a'", "'b'"]).into(),
             _ => rng.below(4).to_string(),
