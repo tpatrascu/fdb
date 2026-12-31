@@ -12,11 +12,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
-use crate::sql::binder::JoinKind;
+use crate::sql::binder::{AggKind, JoinKind};
 use crate::sql::expr::{BinaryOp, eval_expr};
+use crate::sql::ir::inline::duplicate_subplan;
 use crate::sql::ir::{
-    ColId, ColInfo, FirstRows, IndexAccessPath, JoinChoice, JoinEqKey, MirExpr, NodeId, OrderKey,
-    PlanGraph, PlanStats, RelNode,
+    ColId, ColInfo, FirstRows, IndexAccessPath, JoinChoice, JoinEqKey, JoinMethod, MirAggExpr,
+    MirExpr, NodeId, OrderKey, PlanGraph, PlanStats, RelNode,
 };
 use crate::sql::opt::PositionalInputs;
 use crate::sql::opt::access_path::{OrderColumn, filters_cannot_fail, ordered_indexes};
@@ -36,10 +37,38 @@ pub fn choose_index_orders(
     if provider.is_off(PlanRule::IndexOrder) {
         return Ok(false);
     }
+    let positional = PositionalInputs::record(graph, &graph.compute_output_schemas()?);
+    let mut changed = read_ends(graph, provider)?;
+    let is_topk = |id: &NodeId| matches!(graph.node(*id), RelNode::TopK { .. });
+    let topks = (graph.topological_order()?.into_iter()).filter(is_topk);
+    // Those of `MIN` and `MAX` already read an index.
+    let topks: Vec<NodeId> = topks
+        .filter(|id| !graph.first_rows.contains_key(id))
+        .collect();
+    changed |= read_topks(graph, &topks, 1.0, provider)? > 0;
+    if changed {
+        positional.restore(graph)?;
+        graph.compact()?;
+    }
+    Ok(changed)
+}
+
+/// Let each of `topks` read an index in order if that is cheaper. Returns how many do.
+///
+/// `share` is the part of the usual cost that each of them may have.
+fn read_topks(
+    graph: &mut PlanGraph,
+    topks: &[NodeId],
+    share: f64,
+    provider: &dyn TableStatsProvider,
+) -> Result<usize> {
+    if topks.is_empty() {
+        return Ok(0);
+    }
     let refs = graph.compute_ref_counts();
     let schemas = graph.compute_output_schemas()?;
     let mut found = Vec::new();
-    for id in graph.topological_order()? {
+    for &id in topks {
         if let Some(rows) = first_rows_of(graph, id, &refs, &schemas)
             && !ordered_indexes(graph, rows.scan, &rows.order, provider).is_empty()
         {
@@ -47,18 +76,109 @@ pub fn choose_index_orders(
         }
     }
     if found.is_empty() {
-        return Ok(false);
+        return Ok(0);
     }
     // How many entries are needed depends on the filters, so guessing is not enough here.
     let stats = compute_meta_with(graph, provider, true)?.stats;
-    let positional = PositionalInputs::record(graph, &schemas);
-    let mut changed = false;
+    let mut changed = 0;
     for rows in found {
-        changed |= read_in_order(graph, rows, &schemas, &stats, provider).is_some();
+        let done = read_in_order(graph, rows, &schemas, &stats, share, provider);
+        changed += usize::from(done.is_some());
     }
-    if changed {
-        positional.restore(graph)?;
-        graph.compact()?;
+    Ok(changed)
+}
+
+/// `MIN` and `MAX` without `GROUP BY` need only one row, the first one in the order of their column
+/// that is not `NULL` (PL-7).
+///
+/// Several of them in one `SELECT` read the input several times. So all of them need an index, and
+/// together they have to be cheaper than reading the input once.
+fn read_ends(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
+    /// Each of them needs a copy of the input.
+    const MOST: usize = 4;
+    let mut changed = false;
+    for id in graph.topological_order()? {
+        let RelNode::Aggregate {
+            input,
+            group_by,
+            aggs,
+        } = graph.node(id)
+        else {
+            continue;
+        };
+        let column = |agg: &MirAggExpr| match (&agg.kind, &agg.args[..]) {
+            (AggKind::Min | AggKind::Max, [MirExpr::Col(column)]) if agg.filter.is_none() => {
+                Some((*column, agg.kind == AggKind::Min))
+            }
+            _ => None,
+        };
+        let ends: Option<Vec<_>> = aggs.iter().map(|(_, agg)| column(agg)).collect();
+        let Some(ends) = ends.filter(|ends| (1..=MOST).contains(&ends.len())) else {
+            continue;
+        };
+        if !group_by.is_empty() {
+            continue;
+        }
+        let (input, aggs) = (*input, aggs.clone());
+        let before = graph.clone();
+        let mut topks = Vec::new();
+        let mut parts = Vec::new();
+        for ((column, is_min), (out, mut agg)) in ends.into_iter().zip(aggs) {
+            let (mut input, column) = match parts.is_empty() {
+                true => (input, column),
+                false => {
+                    let (copy, columns) =
+                        duplicate_subplan(graph, input, &[column], &BTreeSet::new());
+                    (copy, columns[0])
+                }
+            };
+            if graph.col_info(column).nullable {
+                let predicates = vec![MirExpr::IsNotNull(Box::new(MirExpr::Col(column)))];
+                input = graph.add_node(RelNode::Filter { input, predicates });
+            }
+            let topk = graph.add_node(RelNode::TopK {
+                input,
+                order_by: vec![OrderKey {
+                    expr: MirExpr::Col(column),
+                    asc: is_min,
+                    nulls_first: !is_min,
+                }],
+                limit: Some(MirExpr::Literal(Value::Int64(1))),
+                offset: None,
+            });
+            agg.args = vec![MirExpr::Col(column)];
+            topks.push(topk);
+            parts.push(RelNode::Aggregate {
+                input: topk,
+                group_by: Vec::new(),
+                aggs: vec![(out, agg)],
+            });
+        }
+        // Each of them returns one row.
+        let mut parts = parts.into_iter();
+        let mut all = parts.next().expect("at least one");
+        for part in parts {
+            let (left, right) = (graph.add_node(all), graph.add_node(part));
+            all = RelNode::Join {
+                left,
+                right,
+                kind: JoinKind::Inner,
+                mark_col: None,
+                eq_keys: Vec::new(),
+                residual: Vec::new(),
+                range_pred: None,
+                method: Some(Box::new(JoinChoice {
+                    method: JoinMethod::NestedLoop,
+                    cost: None,
+                })),
+            };
+        }
+        *graph.node_mut(id) = all;
+        if read_topks(graph, &topks, 1.0 / topks.len() as f64, provider)? == topks.len() {
+            changed = true;
+        } else {
+            *graph = before;
+        }
     }
     Ok(changed)
 }
@@ -135,6 +255,15 @@ fn first_rows_of(
     for key in &mut keys {
         key.expr = without_offset(key.expr.clone(), &graph.cols);
     }
+    // Which of the keys cannot be `NULL`.
+    let mut not_null = vec![false; keys.len()];
+    let excludes_null = |filters: &[MirExpr], keys: &[OrderKey], not_null: &mut [bool]| {
+        for (key, not_null) in keys.iter().zip(not_null) {
+            let is_same =
+                |filter: &MirExpr| matches!(filter, MirExpr::IsNotNull(expr) if **expr == key.expr);
+            *not_null |= filters.iter().any(is_same);
+        }
+    };
     let mut at = *input;
     loop {
         if !is_free(at) {
@@ -175,6 +304,7 @@ fn first_rows_of(
                 at = *input;
             }
             RelNode::Filter { input, predicates } if cannot_fail(predicates) => {
+                excludes_null(predicates, &keys, &mut not_null);
                 wanted.steps.push(Step::Filter(predicates.clone()));
                 at = *input;
             }
@@ -205,9 +335,10 @@ fn first_rows_of(
                 wanted.steps.extend(steps);
                 at = first;
             }
-            RelNode::Scan { .. } => {
+            RelNode::Scan { pushed_filters, .. } => {
+                excludes_null(pushed_filters, &keys, &mut not_null);
                 wanted.scan = at;
-                for key in &keys {
+                for (key, not_null) in keys.iter().zip(not_null) {
                     let MirExpr::Col(column) = key.expr else {
                         return None;
                     };
@@ -215,6 +346,7 @@ fn first_rows_of(
                         column,
                         asc: key.asc,
                         nulls_first: key.nulls_first,
+                        not_null,
                     });
                 }
                 let is_safe = |step: &Step| match step {
@@ -369,6 +501,7 @@ fn read_in_order(
     wanted: Wanted,
     schemas: &[Vec<ColId>],
     stats: &[PlanStats],
+    share: f64,
     provider: &dyn TableStatsProvider,
 ) -> Option<()> {
     let rows_of = |id: NodeId| stats[id.0 as usize].est_rows.max(1.0);
@@ -384,7 +517,8 @@ fn read_in_order(
         _ => UNKNOWN_LIMIT,
     };
     let result = rows_of(wanted.input);
-    let other_cost = cost::of_plan(graph, wanted.input, provider)? + cost::SORTED_ROW * result;
+    let all_rows = cost::of_plan(graph, wanted.input, provider)? + cost::SORTED_ROW * result;
+    let other_cost = all_rows * share;
 
     // What an entry of the index costs after it was read.
     let mut lookups = Vec::new();

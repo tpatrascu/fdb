@@ -370,6 +370,8 @@ A scan reads its ranges with `OrderedKeys`, in the [`IndexOrder`](../crates/fdb-
 
 Rows that exist all the time are found exactly once, also if other threads split and remove pages meanwhile.
 
+With `groups`, a scan needs one row for each combination of values in the first columns. `OwnedTransaction::first_index_row` finds the first visible one in a range, and the next range begins at `prefix_successor` of its values.
+
 ### 3.4 Inspecting index trees on disk
 
 `pax-inspect` ([`src/bin/pax-inspect.rs`](../src/bin/pax-inspect.rs)) supports inspecting and verifying secondary index B+ trees directly on disk:

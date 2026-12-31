@@ -54,6 +54,8 @@ pub struct IndexKeys<E> {
     /// A pattern of `LIKE` for the next column, instead of bounds. The range has all texts that
     /// begin like the pattern does before its first wildcard.
     pub like: Option<E>,
+    /// The next column is not `NULL`. Only without bounds and pattern, which exclude it as well.
+    pub not_null: bool,
 }
 
 impl<E> IndexKeys<E> {
@@ -64,6 +66,7 @@ impl<E> IndexKeys<E> {
             lower: None,
             upper: None,
             like: None,
+            not_null: false,
         }
     }
 
@@ -73,7 +76,9 @@ impl<E> IndexKeys<E> {
 
     /// Whether these are all entries with one value for each column.
     pub fn is_one_value(&self) -> bool {
-        !self.has_range() && self.columns.iter().all(|c| matches!(c, KeyColumn::Is(_)))
+        !self.has_range()
+            && !self.not_null
+            && self.columns.iter().all(|c| matches!(c, KeyColumn::Is(_)))
     }
 
     fn bounds(&self) -> impl Iterator<Item = &E> {
@@ -120,6 +125,7 @@ impl<E> IndexKeys<E> {
                 bound(&keys.lower),
                 bound(&keys.upper),
                 keys.like.is_some(),
+                keys.not_null,
             )
         };
         shape(self) == shape(other)
@@ -146,6 +152,7 @@ impl<E> IndexKeys<E> {
             lower,
             upper,
             like: self.like.as_ref().map(map).transpose()?,
+            not_null: self.not_null,
         })
     }
 }
@@ -158,6 +165,10 @@ pub struct IndexOrder {
     /// The rows are ordered by the columns of the index after this many. Several ranges differ in the
     /// first ones, and are merged. With 0, they are read one after the other.
     pub after: usize,
+    /// If not 0, one row for each combination of values in so many of the first columns is enough.
+    pub groups: usize,
+    /// After so many entries, read the table instead of looking for more groups.
+    pub most: usize,
 }
 
 /// For `EXPLAIN`.
@@ -168,6 +179,13 @@ impl fmt::Display for IndexOrder {
         }
         if self.reverse {
             f.write_str(", backwards")?;
+        }
+        if self.groups > 0 {
+            write!(
+                f,
+                ", first of each group={}, most={}",
+                self.groups, self.most
+            )?;
         }
         Ok(())
     }
@@ -228,6 +246,8 @@ impl fmt::Display for IndexKeys<BoundExpr> {
                 }
                 None => f.write_str(",..)")?,
             }
+        } else if self.not_null {
+            write!(f, "{separator}range=NOT NULL")?;
         }
         Ok(())
     }

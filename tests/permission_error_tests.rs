@@ -204,6 +204,27 @@ fn statements() -> Vec<(String, Value)> {
             Value::Null,
         ));
     }
+    // Only some rows are read of an index, also of the hidden ones.
+    for relation in ["v", "t", "u"] {
+        for sql in [
+            "SELECT MIN(price), MAX(price) FROM r",
+            "SELECT MAX(title) FROM r WHERE 10 / (price - 5) < 100",
+            "SELECT MAX(id) FROM r WHERE CAST(title AS BIGINT) > 0",
+            "SELECT MIN(10 / (price - 5)) FROM r",
+            "SELECT MIN(id) FROM r WHERE price < 30",
+            "SELECT DISTINCT price FROM r",
+            "SELECT DISTINCT title FROM r WHERE price > 0",
+            "SELECT DISTINCT 10 / (price - 5) FROM r",
+            "SELECT DISTINCT price FROM r WHERE 10 / (price - 5) < 100",
+            "SELECT DISTINCT price FROM r WHERE 10 / (price - 50) < 100",
+            "SELECT title FROM r GROUP BY title",
+        ] {
+            all.push((
+                sql.replace("FROM r", &format!("FROM {relation}")),
+                Value::Null,
+            ));
+        }
+    }
     // Sorted by what fails for hidden rows, or for a visible one.
     for relation in ["o", "u", "v", "t"] {
         for key in [

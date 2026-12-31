@@ -5033,3 +5033,113 @@ fn reading_in_order_gives_up_if_it_needs_too_many_entries() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PL-7: `MIN` and `MAX` read one end of an index, and `DISTINCT` one row for each value.
+#[test]
+fn the_ends_and_the_values_of_an_index_are_read_without_the_others() {
+    let dir = temp_dir("index_ends");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, at BIGINT NOT NULL, b BIGINT, kind VARCHAR, f DOUBLE)",
+            // Every second `b` is `NULL`, and all of them in space 9.
+            "INSERT INTO t SELECT n, n % 10, n * 7919 % 20011,
+                CASE WHEN n % 2 = 0 OR n % 10 = 9 THEN NULL ELSE n * 31 % 997 END,
+                CASE WHEN n % 4 = 0 THEN 'rare' WHEN n % 4 = 1 THEN NULL ELSE 'usual' END,
+                CASE WHEN n % 3 = 0 THEN CAST('NaN' AS DOUBLE) WHEN n % 3 = 1 THEN CAST('-0.0' AS DOUBLE) ELSE 0.0 END
+                FROM generate_series(1, 20000) AS g(n)",
+            "CREATE INDEX t_at ON t (at)",
+            "CREATE INDEX t_space ON t (space, at)",
+            "CREATE INDEX t_b ON t (b)",
+            "CREATE INDEX t_space_b ON t (space, b)",
+            "CREATE INDEX t_kind ON t (kind, space)",
+            "CREATE INDEX t_f ON t (f)",
+            "CREATE TABLE none (id BIGINT PRIMARY KEY, a BIGINT)",
+            "CREATE INDEX none_a ON none (a)",
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, name VARCHAR)",
+            "INSERT INTO u VALUES (3, 'three'), (4, 'four')",
+        ] {
+            s.execute(sql).unwrap();
+        }
+        // How many scans read an index in order, and how many the first row of each group.
+        for (sql, ends, groups) in [
+            ("SELECT MIN(at) FROM t", 1, 0),
+            ("SELECT MAX(at) AS last FROM t", 1, 0),
+            ("SELECT MAX(at), MIN(at), MAX(b) FROM t", 3, 0),
+            ("SELECT MIN(b) FROM t", 1, 0),
+            ("SELECT MAX(b) FROM t WHERE b IS NOT NULL", 1, 0),
+            ("SELECT MIN(at), MAX(at) FROM t WHERE space = 3", 2, 0),
+            ("SELECT MAX(at) FROM t WHERE space IN (3, 4)", 1, 0),
+            ("SELECT MAX(b) FROM t WHERE space = 3", 1, 0),
+            ("SELECT MAX(at) + 1 FROM t WHERE at < 500", 1, 0),
+            ("SELECT MIN(f), MAX(f) FROM t", 2, 0),
+            (
+                "SELECT (SELECT MAX(at) FROM t), (SELECT MIN(at) FROM t)",
+                2,
+                0,
+            ),
+            // No row at all, or only `NULL`.
+            ("SELECT MAX(b), MIN(b) FROM t WHERE space = 9", 2, 0),
+            // Something else is needed of all rows.
+            ("SELECT MAX(at), COUNT(*) FROM t", 0, 0),
+            ("SELECT MAX(at) FILTER (WHERE space = 1) FROM t", 0, 0),
+            ("SELECT space, MAX(at) FROM t GROUP BY space", 0, 0),
+            ("SELECT MAX(at), MAX(id + at) FROM t", 0, 0),
+            ("SELECT DISTINCT space FROM t", 0, 1),
+            ("SELECT DISTINCT kind FROM t", 0, 1),
+            ("SELECT DISTINCT kind, space FROM t", 0, 1),
+            ("SELECT kind FROM t GROUP BY kind", 0, 1),
+            ("SELECT DISTINCT space FROM t WHERE kind = 'rare'", 0, 1),
+            ("SELECT DISTINCT space IS NULL FROM t", 0, 1),
+            ("SELECT DISTINCT f FROM t", 0, 1),
+            (
+                "SELECT COUNT(*) FROM (SELECT DISTINCT space FROM t) AS s",
+                0,
+                1,
+            ),
+            // Too many values, or a column that no index has.
+            ("SELECT DISTINCT at FROM t", 0, 0),
+            ("SELECT DISTINCT space FROM t WHERE id > 5", 0, 0),
+        ] {
+            let plan = s.prepare(sql).unwrap().plan().explain();
+            assert_eq!(plan.matches("sorted_keys=").count(), ends, "{sql}\n{plan}");
+            assert_eq!(
+                plan.matches("first of each group=").count(),
+                groups,
+                "{sql}\n{plan}"
+            );
+            let plain = s.prepare_unoptimized(sql).unwrap();
+            let sorted = |rows: SqlResult| {
+                let mut rows: Vec<_> = query_rows(rows)
+                    .iter()
+                    .map(|row| format!("{row:?}"))
+                    .collect();
+                rows.sort();
+                rows
+            };
+            let expected = sorted(s.execute_prepared(&plain, &[]).unwrap());
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(sorted(s.execute(sql).unwrap()), expected, "{sql}");
+        }
+        let empty = query_rows(s.execute("SELECT MIN(a), MAX(a) FROM none").unwrap());
+        assert_eq!(empty, [[Value::Null, Value::Null]]);
+
+        // Most entries belong to rows that are gone.
+        s.execute("DELETE FROM t WHERE at > 100 AND space <> 4")
+            .unwrap();
+        for (sql, expected) in [
+            (
+                "SELECT DISTINCT space FROM t WHERE space > 3 AND space < 5",
+                vec![vec![Value::Int64(4)]],
+            ),
+            (
+                "SELECT MIN(space) FROM t WHERE at > 100",
+                vec![vec![Value::Int64(4)]],
+            ),
+        ] {
+            assert_eq!(query_rows(s.execute(sql).unwrap()), expected, "{sql}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

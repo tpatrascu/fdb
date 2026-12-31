@@ -575,6 +575,14 @@ pub(crate) fn index_key_ranges(
             ))),
         };
     }
+    if keys.not_null {
+        let null = encode_key_prefix(&[Value::Null]);
+        let ranges = prefixes.into_iter().map(|prefix| {
+            let end = [prefix.as_slice(), &null].concat();
+            (prefix, Some(end))
+        });
+        return Ok(Some(in_order(ranges.collect())));
+    }
     let range_type = keys.types.get(keys.columns.len()).copied();
     let mut bounds = [None, None];
     for (slot, bound) in [&keys.lower, &keys.upper].into_iter().enumerate() {
@@ -1428,6 +1436,7 @@ mod tests {
             lower: Some((BoundExpr::Literal(Value::Int64(20)), true)),
             upper: Some((BoundExpr::Literal(Value::Int64(50)), false)),
             like: None,
+            not_null: false,
         };
         let lim = BoundExpr::Literal(Value::Int64(2));
         let src = IndexScanSource::new(
@@ -1878,6 +1887,7 @@ mod tests {
                 lower: Some((BoundExpr::Literal(int(5)), true)),
                 upper: None,
                 like: None,
+                not_null: false,
             };
             index_key_ranges(&keys, params)
         };

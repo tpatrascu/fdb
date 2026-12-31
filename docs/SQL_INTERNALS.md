@@ -28,7 +28,7 @@ flowchart TB
     OPT3C --> OPT3D["Phase 3d: Filters from join keys\nsrc/sql/opt/derive.rs"]
     OPT3D --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
     OPT4 --> OPT5["Phase 4b: Methods of joins\nsrc/sql/opt/physical/"]
-    OPT5 --> OPT6["Phase 4c: Indexes for ORDER BY … LIMIT\nsrc/sql/opt/physical/order.rs"]
+    OPT5 --> OPT6["Phase 4c, 4d: Order and groups of indexes\nsrc/sql/opt/physical/order.rs, groups.rs"]
     OPT6 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
 
     PLAN -- "PreparedStatement\n(schema / view / index stamps)" --> EXEC["Synchronous Executor\nsrc/sql/executor.rs (execute_plan / execute_plan_stream)"]
@@ -330,7 +330,7 @@ flowchart LR
     P3C --> P3D["Phase 3d\nderive_join_filters"]
     P3D --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
     P4 --> P4B["Phase 4b\nchoose_join_methods"]
-    P4B --> P4C["Phase 4c\nchoose_index_orders"]
+    P4B --> P4C["Phase 4c, 4d\nchoose_index_orders\nchoose_index_groups"]
     P4C --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
@@ -658,6 +658,21 @@ Pipeline #0 [topk_0]:
 ```
 
 Without statistics, nothing changes. Circuits and `prepare_unoptimized` do not run this phase.
+
+#### `MIN` and `MAX`
+
+Without `GROUP BY`, `MIN(x)` is the first row in the order of `x` that is not `NULL`, and `MAX(x)` the last one. So the phase tries `Aggregate(TopK(Filter(x IS NOT NULL)))` with a limit of 1, under the rules above. The range of the index then ends before the `NULL`s (`range=NOT NULL`), as it does for other queries with `x IS NOT NULL ORDER BY x DESC`.
+
+Up to four of them in one `SELECT` read a copy of the input each, and a nested loop joins their single rows. All of them need an index, and each may only cost its share of reading the input once. Otherwise the plan stays as it was. An aggregate with a `FILTER`, or over an expression, needs all rows.
+
+### 5.8 Indexes for `DISTINCT` (`crates/fdb-query/src/sql/opt/physical/groups.rs`)
+
+Phase 4d ([`choose_index_groups`](../crates/fdb-query/src/sql/opt/physical/groups.rs)) looks at each `Distinct`, and at each `Aggregate` with `GROUP BY` and no aggregates. Below it there may be projections, filters and a `Boundary` above one `Scan`, and none of them may fail. If the first columns of an index contain all columns that the output and the filters use, one row for each combination of their values is enough.
+
+- **Cost:** `20 + groups * 8`, compared with the path of the scan and `0.015` for each of its rows. The index knows about how many groups there are.
+- **When the statement runs,** the scan finds the first visible row of a group, and goes on at the [smallest key after the group](INDEXES.md). It does that before it returns anything.
+- **After too many entries** (`most` in `EXPLAIN`), it reads the table instead. That happens if there are more groups than estimated, or if most entries belong to deleted rows.
+- **The sink above stays,** so a value may come more than once.
 
 ---
 

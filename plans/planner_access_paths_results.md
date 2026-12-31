@@ -107,3 +107,18 @@ No query uses this yet. The planner always asks for the usual order until phase 
 - **`created + 1`** counts as the order of `created`, since an overflow is an error.
 - **Other than planned:** the specification keeps several paths for each set of tables while it orders the joins (PL-2). Here, the second plan is only made for a `TopK`, after the joins have been ordered: the table with the sort keys comes first, and all others are looked up, those with the most keys first. That covers `ORDER BY … LIMIT`, and planning other queries costs nothing more. A plan that uses hash joins above an index in order is not found.
 - **Found by the random queries:** a crash if the second plan has a hash join. It was not in any commit.
+
+## Phase 8: commit `Answer MIN, MAX and DISTINCT from an index (PL-7)`
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Time of the newest order (`MAX`) | 0.66 | 0.08 | 0.09 |
+| First and last task of a space | 0.95 | 0.16 | 0.14 |
+| All spaces with tasks (`DISTINCT`) | 1.42 | 0.25 | 0.17 |
+
+**All 18 queries now take at most twice as long as by hand.** At the start, 13 took longer.
+
+- **`MIN` and `MAX` use the same code as `ORDER BY … LIMIT 1`,** with the same budget. If all rows at one end of the index are gone or do not pass a filter, the table is read after that.
+- **`DISTINCT` first collects one row for each value.** If there are more values than estimated, it notices that before it has returned anything, and reads the table.
+- **A `DISTINCT` with filters** also works, if the index has the columns of the filters as well.
+- **Checked** with 15,120 random reads on tables with random indexes, deleted and changed rows, and with rights that hide rows.

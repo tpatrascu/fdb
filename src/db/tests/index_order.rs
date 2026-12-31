@@ -65,9 +65,13 @@ fn read(
 }
 
 fn every_order(columns: usize) -> impl Iterator<Item = IndexOrder> {
-    [false, true]
-        .into_iter()
-        .flat_map(move |reverse| (0..=columns).map(move |after| IndexOrder { reverse, after }))
+    [false, true].into_iter().flat_map(move |reverse| {
+        (0..=columns).map(move |after| IndexOrder {
+            reverse,
+            after,
+            ..IndexOrder::default()
+        })
+    })
 }
 
 #[test]

@@ -5245,11 +5245,16 @@ fn threads_read_an_index_in_order_while_others_change_it() {
         "SELECT id, at FROM t ORDER BY at, id DESC LIMIT 20",
         "SELECT id, at FROM t WHERE space IN (1, 3) ORDER BY at DESC, id LIMIT 20",
         "SELECT id, at FROM t WHERE space = 2 ORDER BY at, id LIMIT 20 OFFSET 5",
+        "SELECT MIN(at), MAX(at) FROM t",
+        "SELECT DISTINCT space FROM t ORDER BY space",
     ]
     .map(|sql| {
         let query = host.prepare(sql).unwrap();
         let plan = query.plan().explain();
-        assert!(plan.contains("sorted_keys=1"), "{plan}");
+        assert!(
+            plan.contains("sorted_keys=1") || plan.contains("first of each"),
+            "{plan}"
+        );
         (query, host.prepare_unoptimized(sql).unwrap())
     });
     let stop = AtomicBool::new(false);
@@ -5302,7 +5307,7 @@ fn threads_read_an_index_in_order_while_others_change_it() {
                         });
                         s.execute("COMMIT").unwrap();
                         assert_eq!(found, expected, "query {}", round % queries.len());
-                        assert_eq!(found.len(), 20);
+                        assert!(!found.is_empty());
                         read.fetch_add(1, Ordering::Relaxed);
                     }
                 })

@@ -328,13 +328,15 @@ pub enum PlanRule {
     LimitBelow,
     /// An index is read in the order of `ORDER BY … LIMIT` (PL-6).
     IndexOrder,
+    /// `DISTINCT` reads one row for each value in an index (PL-7).
+    IndexGroups,
     /// If this is off, an index is read in order also if that is expensive, and gives up after no
     /// more entries than expected (PL-6).
     EntryBudget,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -343,6 +345,7 @@ impl PlanRule {
         Self::CommonConditions,
         Self::LimitBelow,
         Self::IndexOrder,
+        Self::IndexGroups,
         Self::EntryBudget,
     ];
 }

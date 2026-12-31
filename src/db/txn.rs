@@ -1753,6 +1753,9 @@ enum IndexEntries {
     },
 }
 
+/// A row of a group in an index, and the encoded values that all rows of the group have.
+pub(crate) type FirstOfGroup = (RowId, Vec<u8>);
+
 /// Bytes that a batch of an index scan can still take.
 pub(crate) struct IndexBatchBudget {
     left: usize,
@@ -2047,6 +2050,41 @@ impl OwnedTransaction {
         };
         let rows: Result<Vec<_>> = keys.iter().map(|key| decode_entry_row_id(key)).collect();
         rows.map(Some)
+    }
+
+    /// The first row that is visible in a range of an index, and how many entries were read. The
+    /// group has the values of the first `columns` of the index. Gives up after more than `most`.
+    pub(crate) fn first_index_row(
+        &self,
+        table_id: TableId,
+        index_id: IndexId,
+        range: KeyRange,
+        columns: usize,
+        most: usize,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<(Option<FirstOfGroup>, usize)> {
+        let index = self.rows(index_id.is_temp()).1.get_index_handle(index_id)?;
+        let projection = &index.def.column_indices[..columns];
+        let order = IndexOrder::default();
+        let mut scan =
+            self.open_owned_index_scan(table_id, index_id, vec![range], order, projection)?;
+        // Mostly, the first one is visible.
+        let mut step = 1;
+        while scan.entries_read <= most && !is_cancelled() {
+            // Ends after one row.
+            let mut budget = IndexBatchBudget::new(1);
+            let Some(rows) =
+                self.next_owned_index_rows(&mut scan, step, &mut budget, &is_cancelled)?
+            else {
+                break;
+            };
+            if let Some(row) = rows.into_iter().next() {
+                let prefix = encode_key_prefix(&row.values);
+                return Ok((Some((row.row_id, prefix)), scan.entries_read));
+            }
+            step = (step * 2).min(256);
+        }
+        Ok((None, scan.entries_read))
     }
 
     /// Read the visible rows of up to `max_entries` entries, and stop earlier once `budget` is

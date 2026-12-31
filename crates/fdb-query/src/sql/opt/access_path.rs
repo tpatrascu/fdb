@@ -6,7 +6,7 @@
 //! index wins only for few matches, so [`pick_index`] compares both costs. Without an estimate
 //! it keeps the fixed ranking [`ScanScore`] and uses the best index.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc};
@@ -942,6 +942,8 @@ pub(super) struct OrderColumn {
     pub(super) column: ColId,
     pub(super) asc: bool,
     pub(super) nulls_first: bool,
+    /// A filter removes the rows that are `NULL` in it.
+    pub(super) not_null: bool,
 }
 
 /// An index that has the rows of a scan in the order of the first columns of an `ORDER BY`.
@@ -1021,7 +1023,7 @@ pub(super) fn ordered_indexes(
     let conditions = KeyConditions::new(pushed_filters, &table, provider);
     let found = tstats.indexes.iter().filter_map(|index| {
         let parts = &index.column_indices;
-        let keys = (conditions.keys(parts, table.types))
+        let mut keys = (conditions.keys(parts, table.types))
             .unwrap_or_else(|| IndexKeys::new(Vec::new(), Vec::new()));
         let has_one_value = |column: &usize| {
             let values = conditions.values.get(column);
@@ -1053,6 +1055,10 @@ pub(super) fn ordered_indexes(
                     if keys.columns[..place].iter().any(is_list) {
                         after = place;
                     }
+                    let is_nullable = graph.col_info(by.column).nullable;
+                    if by.not_null && is_nullable && place == keys.columns.len() {
+                        keys.not_null = !keys.has_range();
+                    }
                     place
                 }
                 Some(mut place) => {
@@ -1069,7 +1075,7 @@ pub(super) fn ordered_indexes(
                 }
             };
             let info = graph.col_info(by.column);
-            if info.nullable && by.asc == by.nulls_first {
+            if info.nullable && !by.not_null && by.asc == by.nulls_first {
                 break;
             }
             if *reverse.get_or_insert(!by.asc) == by.asc {
@@ -1080,21 +1086,13 @@ pub(super) fn ordered_indexes(
         }
         // Without any column of the index, its order does not matter.
         let used = next?;
-        let matches = match keys.types.is_empty() {
+        let matches = match keys.types.is_empty() && !keys.not_null {
             true => tstats.est_rows,
             false => key_matches(index, &keys, &graph.cols, provider)?,
         };
         let group = match sorted == order.len() {
             true => 0.0,
-            false => {
-                let types = parts[..used].iter().map(|&part| table.types[part]);
-                let values = (0..used).map(|index| KeyColumn::Is(BoundExpr::Param { index }));
-                let probe = IndexProbe {
-                    keys: &IndexKeys::new(types.collect(), values.collect()),
-                    is_lookup: true,
-                };
-                provider.index_matches(index, &probe)?
-            }
+            false => equal_entries(index, used, table.types, provider)?,
         };
         Some(OrderedIndex {
             path: IndexAccessPath {
@@ -1106,6 +1104,7 @@ pub(super) fn ordered_indexes(
                 order: Some(IndexOrder {
                     reverse: reverse?,
                     after,
+                    ..IndexOrder::default()
                 }),
                 cost: None,
             },
@@ -1113,6 +1112,82 @@ pub(super) fn ordered_indexes(
             matches,
             group,
         })
+    });
+    found.collect()
+}
+
+/// The entries of `index` that are equal in its first `columns`, on average.
+fn equal_entries(
+    index: &IndexDef,
+    columns: usize,
+    col_types: &[DataType],
+    provider: &dyn TableStatsProvider,
+) -> Option<f64> {
+    let types = index.column_indices[..columns].iter();
+    let values = (0..columns).map(|index| KeyColumn::Is(BoundExpr::Param { index }));
+    let probe = IndexProbe {
+        keys: &IndexKeys::new(
+            types.map(|&part| col_types[part]).collect(),
+            values.collect(),
+        ),
+        is_lookup: true,
+    };
+    provider.index_matches(index, &probe)
+}
+
+/// The indexes whose first columns contain all of `needed`. A scan of `scan` can read one row for each
+/// combination of their values. With the estimates of how many combinations and rows there are.
+pub(super) fn grouped_indexes(
+    graph: &PlanGraph,
+    scan: NodeId,
+    needed: &BTreeSet<ColId>,
+    provider: &dyn TableStatsProvider,
+) -> Vec<(IndexAccessPath, f64, f64)> {
+    let RelNode::Scan {
+        table_id,
+        cols,
+        pushed_filters,
+        ..
+    } = graph.node(scan)
+    else {
+        return Vec::new();
+    };
+    let columns = user_columns(cols);
+    let needed: Option<Vec<usize>> = needed.iter().map(|id| columns.get(id).copied()).collect();
+    let (Some(needed), Some(tstats)) = (needed, provider.table_stats(*table_id)) else {
+        return Vec::new();
+    };
+    let table = TableColumns {
+        col_to_user: &columns,
+        types: &tstats.col_types,
+        infos: &graph.cols,
+    };
+    let conditions = KeyConditions::new(pushed_filters, &table, provider);
+    let found = tstats.indexes.iter().filter_map(|index| {
+        let parts = &index.column_indices;
+        let place = |column: &usize| parts.iter().position(|part| part == column);
+        let places: Option<Vec<usize>> = needed.iter().map(place).collect();
+        let groups = 1 + places?.into_iter().max()?;
+        let keys = (conditions.keys(parts, table.types))
+            .unwrap_or_else(|| IndexKeys::new(Vec::new(), Vec::new()));
+        let matches = match keys.types.is_empty() {
+            true => tstats.est_rows,
+            false => key_matches(index, &keys, &graph.cols, provider)?,
+        };
+        let count = matches / equal_entries(index, groups, table.types, provider)?.max(1.0);
+        let path = IndexAccessPath {
+            index_id: index.index_id,
+            index_name: index.name.clone(),
+            is_unique: index.unique,
+            keys,
+            also: Vec::new(),
+            order: Some(IndexOrder {
+                groups,
+                ..IndexOrder::default()
+            }),
+            cost: None,
+        };
+        Some((path, count.max(1.0), matches))
     });
     found.collect()
 }

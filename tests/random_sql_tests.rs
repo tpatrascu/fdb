@@ -1746,7 +1746,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
             indexes.push("CREATE INDEX ll ON l (list)".into());
         }
         indexes.iter().for_each(|sql| db.sql(sql));
-        let rows = [30, 300, 1500, 1500][rng.below(4)];
+        let rows = [30, 300, 1500, 1500, 5000][rng.below(5)];
         let table = db.table_id("r").unwrap();
         let mut txn = db.begin_txn();
         for id in 1..=rows {
@@ -1765,8 +1765,14 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 seen.ran += 1;
                 let context = |how: String| format!("{params:?} {}\n    {how}", indexes.join("; "));
                 // Few of these small tables are large enough for an order of an index.
+                let has_groups = sql.contains("DISTINCT") || sql.contains("GROUP BY");
                 let rule = match rng.below(4) {
-                    0 => rng.pick(&[PlanRule::IndexOrder, PlanRule::EntryBudget]),
+                    0 | 1 if has_groups => PlanRule::IndexGroups,
+                    0 => rng.pick(&[
+                        PlanRule::IndexOrder,
+                        PlanRule::IndexGroups,
+                        PlanRule::EntryBudget,
+                    ]),
                     _ => rng.pick(&PlanRule::ALL),
                 };
                 if uses_rule(&db, &mut session, &sql, &params, rule) {

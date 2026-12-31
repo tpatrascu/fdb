@@ -24,6 +24,7 @@ use crate::exec::pipeline::{
 use crate::exec::spill::{MemoryManager, SpillManager, SpineSnapshot};
 use crate::exec::stop;
 use crate::index::IndexRangeCursor;
+use crate::index::key::prefix_successor;
 use crate::sql::executor::prepared_view;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{
@@ -136,6 +137,26 @@ impl TableAccess for OwnedTransaction {
         let Ok(Some(mut parts)) = parts else {
             return table_without_bounds();
         };
+        if scan.order.groups > 0 {
+            let mut source = IndexScanSource::new(
+                scan.table_id,
+                scan.index_id,
+                Arc::clone(scan.output_schema),
+                Vec::new(),
+                scan.projection.to_vec(),
+                scan.include_row_id,
+                scan.filters,
+                scan.limit_hint,
+                ctx.params,
+            )?;
+            return match self.find_groups(scan, &parts, ctx)? {
+                Some(rows) => {
+                    source.read_rows(rows);
+                    Ok(BoxedSource::new(source))
+                }
+                None => table_without_bounds(),
+            };
+        }
         let cost = self.index_cost(scan, &parts).or(scan.cost);
         if let Some((types, bounds)) = scan.range_scan
             && cost.is_some_and(|cost| !cost.prefers_index())
@@ -248,6 +269,55 @@ impl OwnedTransaction {
         }
         rows.sort_unstable();
         rows.dedup();
+        Ok(Some(FoundRows::new(rows, memory)))
+    }
+
+    /// The first row for each combination of values in the first columns of an index. `None` if that
+    /// needs more entries than the plan allows, or too much memory. Reading the table is better then.
+    fn find_groups(
+        &self,
+        scan: &IndexScan<'_>,
+        parts: &[(IndexId, Vec<KeyRange>)],
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<FoundRows>> {
+        let mut memory = ctx.reserve_memory("rows of the groups of an index");
+        let mut rows: Vec<RowId> = Vec::new();
+        let mut left = scan.order.most;
+        for (index_id, ranges) in parts {
+            for (lower, upper) in ranges {
+                let mut from = lower.clone();
+                while upper.as_ref().is_none_or(|upper| from < *upper) {
+                    if ctx.is_cancelled() {
+                        return Ok(Some(FoundRows::new(Vec::new(), memory)));
+                    }
+                    stop::check()?;
+                    let range = (from, upper.clone());
+                    let columns = scan.order.groups;
+                    let cancelled = || ctx.is_cancelled();
+                    let (first, read) = self.first_index_row(
+                        scan.table_id,
+                        *index_id,
+                        range,
+                        columns,
+                        left,
+                        cancelled,
+                    )?;
+                    if read > left || memory.try_grow(size_of::<RowId>()).is_err() {
+                        return Ok(None);
+                    }
+                    left -= read;
+                    let Some((row_id, prefix)) = first else {
+                        break;
+                    };
+                    rows.push(row_id);
+                    match prefix_successor(&prefix) {
+                        Some(next) => from = next,
+                        None => break,
+                    }
+                }
+            }
+        }
+        rows.sort_unstable();
         Ok(Some(FoundRows::new(rows, memory)))
     }
 }
