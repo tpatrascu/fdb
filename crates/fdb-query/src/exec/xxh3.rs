@@ -289,7 +289,7 @@ fn seed_from_f64(seed: f64) -> u64 {
 }
 
 #[inline]
-fn splitmix64_f64(seed: u64, idx: u64) -> f64 {
+pub(crate) fn splitmix64_f64(seed: u64, idx: u64) -> f64 {
     const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
     let mut z = seed.wrapping_add(idx.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);

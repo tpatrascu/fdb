@@ -440,10 +440,22 @@ While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanA
 
 - **Taking it** reads up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels, and counts the values of every live row on them (`btree::sample_leaf`). The checkpoint gate and the SMO lock are taken for each leaf anew, so writers wait for one leaf at most. The table is looked up again each time, and the sample ends if it was dropped or truncated meanwhile.
 - **Values are compared** by their canonical join-key encoding, so `3` and `3.0` are one value. Overflow pages are never read: the number of its first page stands for a long value, so planning needs little memory however long the values are. A long value that repeats therefore counts as several, and NDV is too high for such a column. That affects estimates only.
-- **What is kept** is a [`SampleSummary`](../crates/fdb-query/src/sql/opt/stats.rs) with a few numbers for each column. The statistics are worked out from them for the current number of rows, so a sample stays useful while the table grows.
+- **What is kept** is a [`SampleSummary`](../crates/fdb-query/src/sql/opt/stats.rs) with a few numbers for each column, and up to 512 rows to [try filters on](#sampled-rows). The statistics are worked out from them for the current number of rows, so a sample stays useful while the table grows.
 - **The estimates:** when the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. If the column is the first one of an index, the NDV comes from that index instead. It is read together with the sample, and grows with the table like the estimate of the sample.
 
 `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
+
+#### Sampled rows
+
+A plan that needs column statistics also asks `TableStatsProvider::filter_share` for the share of the rows that pass the filters of a scan ([`opt/sample.rs`](../crates/fdb-query/src/sql/opt/sample.rs)):
+
+1. **All filters without parameters are evaluated together** on the sampled rows, with the code that scans use. So conditions that belong together, such as a country and its language, are not counted twice. Only filters that cannot fail are tried, and none that calls a native function.
+2. **If no row passes,** the shares of the single filters are multiplied. For `column = value`, that is one of the distinct values. The result is at most half a row of the sample.
+3. **`column = $1`** counts as one of the distinct values.
+4. **If filters fix the first columns of an index,** the matches in the index count if they are fewer. So a rare value is recognized even if it is not in the sample.
+5. **Everything else** keeps the fixed share of `estimate_filter_selectivity`, and so do the circuits of views.
+
+The rows are chosen at random from the sampled leaves, but always the same ones for the same edition of a table. Values of more than 64 bytes are left out, and filters on such a column are not tried. The rows of a table have at most 256 KB, and those of all tables 16 MB. Above that, a new sample has none. They are never stored or shown.
 
 **Editions.** [`TableStatistics`](../src/db/statistics.rs) decides when a sample is out of date. It counts each row that is inserted, updated or deleted, also before its commit. Changes to a quarter of the rows, and at least 64, wake the thread `fdb-statistics`, which compares the table with the last *edition*:
 

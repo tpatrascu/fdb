@@ -7,7 +7,9 @@ use std::io::Read;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
+};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -1706,7 +1708,7 @@ pub use checkpoint::{CheckpointOutcome, VacuumStep};
 mod statistics;
 pub use statistics::StatisticsStats;
 use statistics::StatisticsThread;
-pub(crate) use statistics::{TablePages, TableStatistics};
+pub(crate) use statistics::{KeptSample, TablePages, TableStatistics};
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

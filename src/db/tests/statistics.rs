@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::SqlSession;
-use crate::db::statistics::{Checked, EDITION_DELAY, TablePages, TableStatistics};
+use crate::db::statistics::{Checked, EDITION_DELAY, KeptSample, TablePages, TableStatistics};
 use std::sync::atomic::AtomicBool;
 
 struct Fixture {
@@ -346,7 +346,7 @@ fn a_growing_joined_table_is_sampled_a_few_times() {
     assert!((5..=12).contains(&stats.samples_by_thread), "{stats:?}");
     assert_eq!(stats.samples_by_thread, stats.editions, "{stats:?}");
     assert_eq!((stats.failures, &stats.last_error), (0, &None));
-    assert!((1..4096).contains(&stats.sampled_bytes), "{stats:?}");
+    assert!((1..256 << 10).contains(&stats.sampled_bytes), "{stats:?}");
     // The kept sample keeps up with the table.
     let sample = fx.statistics().kept_sample().unwrap();
     assert_eq!(sample.column_stats(60_000.0)[1].ndv, Some(10.0));
@@ -496,5 +496,44 @@ fn tables_can_go_away_while_they_are_sampled() {
     // The sample is one of the table as it is now.
     fx.db.refresh_statistics(fx.table).unwrap();
     assert_eq!(fx.sampled_rows(), 1000);
+    fx.close();
+}
+
+/// The rows of all samples together have a limit. Above that, a sample only has its numbers.
+#[test]
+fn a_sample_without_room_has_no_rows() {
+    let fx = Fixture::new("room", 5000);
+    let counter = fx.db.sampled_rows();
+    let used = || counter.load(AtomicOrdering::Relaxed);
+    assert_eq!(used(), 0);
+    let sample = fx.statistics().sample(&fx.pages()).unwrap();
+    let bytes = sample.values_bytes();
+    assert!((4096..256 << 10).contains(&bytes), "{bytes}");
+    assert_eq!(used(), bytes);
+    let summary = || crate::sql::opt::stats::SampleSummary::clone(&sample);
+    let fits = KeptSample::new(summary(), &counter, bytes * 2);
+    assert_eq!((fits.values_bytes(), used()), (bytes, bytes * 2));
+    let too_much = KeptSample::new(summary(), &counter, bytes * 2);
+    assert_eq!((too_much.values_bytes(), used()), (0, bytes * 2));
+    assert_eq!(too_much.rows(), sample.rows());
+    drop((fits, too_much));
+    assert_eq!(used(), bytes);
+    drop(sample);
+    fx.sql("TRUNCATE t");
+    assert_eq!(used(), 0);
+    fx.close();
+}
+
+/// The same state of a table gives the same estimates, so that plans do not change by chance.
+#[test]
+fn a_sample_is_the_same_for_the_same_state() {
+    let fx = Fixture::new("same", 5000);
+    fx.edition();
+    let first = fx.statistics().sample(&fx.pages()).unwrap();
+    fx.statistics().remove_sample();
+    let second = fx.statistics().sample(&fx.pages()).unwrap();
+    assert!(!Arc::ptr_eq(&first, &second));
+    let summary = |s: &KeptSample| crate::sql::opt::stats::SampleSummary::clone(s);
+    assert_eq!(summary(&first), summary(&second));
     fx.close();
 }

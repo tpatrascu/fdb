@@ -502,7 +502,8 @@ fn join_fixture(limit_bytes: usize, threads: usize, ratio: f64, isolated: bool) 
     assert_clean_resources(&db_ram);
 
     // Keep both probe and build schemas distinct so the live runs identify their join stage.
-    let chained_sql = "SELECT a.id, b.id, c.k, b.pad, c.label FROM a INNER JOIN b ON a.k = b.k INNER JOIN c ON b.k = c.k WHERE b.tag <= 3";
+    // With a wide column of each table, no build fits in memory, whatever the join order.
+    let chained_sql = "SELECT a.id, a.pad, b.id, c.k, b.pad, c.label FROM a INNER JOIN b ON a.k = b.k INNER JOIN c ON b.k = c.k WHERE b.tag <= 3";
     let plan = query_plan(&s_spill, chained_sql);
     let builds: Vec<_> = plan
         .stages

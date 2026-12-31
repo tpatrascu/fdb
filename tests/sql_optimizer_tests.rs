@@ -4590,3 +4590,78 @@ fn a_recursive_step_looks_up_few_rows_before_it_joins_whole_tables() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// ST-12: filters are tried on sampled rows, and an index knows the values that are too rare for them.
+#[test]
+fn filters_are_estimated_from_sampled_rows() {
+    let dir = temp_dir("filter_shares");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    let schema = "CREATE TABLE people (id BIGINT PRIMARY KEY, country BIGINT NOT NULL,
+                                       language BIGINT NOT NULL, name VARCHAR, rare BIGINT NOT NULL);
+         CREATE TABLE countries (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
+         CREATE INDEX people_rare ON people (rare);";
+    s.execute_batch(schema).unwrap();
+    let of_circuit = |s: &mut SqlSession| {
+        let sql = "EXPLAIN DBSP SELECT p.id FROM people p JOIN countries c ON c.id = p.country
+                   WHERE p.language <> 3 AND c.name LIKE 'c1%'";
+        format!("{:?}", s.execute(sql).unwrap())
+    };
+    let empty_circuit = of_circuit(&mut s);
+    // 20,000 people. Half live in country 0, and each country has its own language. Every fifth has
+    // no name. One has the rare value 1.
+    s.execute_batch(
+        "INSERT INTO people
+             SELECT i, CASE WHEN i % 2 = 0 THEN 0 ELSE i % 20 END,
+                    CASE WHEN i % 2 = 0 THEN 0 ELSE i % 20 END + 100,
+                    CASE WHEN i % 5 = 0 THEN NULL ELSE 'n' || (i % 100) END,
+                    CASE WHEN i = 7777 THEN 1 ELSE 0 END
+             FROM generate_series(1, 20000) AS g(i);
+         INSERT INTO countries SELECT i, 'c' || i FROM generate_series(0, 19) AS g(i);",
+    )
+    .unwrap();
+    db.refresh_statistics(db.table_id("people").unwrap())
+        .unwrap();
+    for (filter, share) in [
+        ("p.country = 0", 0.5),
+        ("p.country <> 0", 0.5),
+        // These belong together. Independent, they would be a quarter.
+        ("p.country = 0 AND p.language = 100", 0.5),
+        ("p.name IS NULL", 0.2),
+        ("p.name LIKE 'n1%'", 0.09),
+        ("p.id < 5000", 0.25),
+        ("p.country IN (0, 1, 3)", 0.6),
+        // Never both. The table may still have a few.
+        ("p.country = 0 AND p.language = 101", 0.0),
+        // Only the index knows that there is one.
+        ("p.rare = 1", 0.0),
+    ] {
+        let sql = format!(
+            "SELECT p.id FROM people p JOIN countries c ON c.id = p.country WHERE {filter}"
+        );
+        let plan = explain_logical(&mut s, &sql);
+        let found = est_of(&plan, "table=people") / 20_000.0;
+        assert!((found - share).abs() < 0.08, "{filter}: {found}\n{plan}");
+        assert_opt_equiv(&mut s, &sql, false);
+        if filter.contains("rare") {
+            assert!(found * 20_000.0 < 3.0, "{plan}");
+        }
+    }
+    assert_eq!(of_circuit(&mut s), empty_circuit);
+
+    // A filter that fails for some rows is not tried. The statement can be prepared, and fails or
+    // not as without an estimate.
+    let failing = "SELECT p.id FROM people p JOIN countries c ON c.id = p.country
+                   WHERE 10 / (p.rare - 1) < 0 AND p.id < $1";
+    let failing = s.prepare(failing).unwrap();
+    s.execute_prepared(&failing, &[Value::Int64(7777)]).unwrap();
+    let error = s.execute_prepared(&failing, &[Value::Int64(8000)]);
+    assert!(error.is_err(), "{error:?}");
+
+    // All filters of a query are answered from one sample.
+    let before = db.stats().statistics;
+    assert!(before.sampled_bytes > 1000, "{before:?}");
+    assert!(before.samples_by_statements <= 3, "{before:?}");
+    drop((failing, s, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}

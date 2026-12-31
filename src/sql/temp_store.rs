@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, Range};
 use std::sync::{
     Arc, Mutex, RwLock,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use std::time::Instant;
 
@@ -140,6 +140,8 @@ pub(crate) struct SessionTempStore {
     deferred: Mutex<Vec<Retired>>,
     ids: Arc<TempIds>,
     budget: u32,
+    /// Memory of the rows in all samples of the database.
+    pub sampled_rows: Arc<AtomicUsize>,
 }
 
 impl SessionTempStore {
@@ -159,6 +161,7 @@ impl SessionTempStore {
             deferred: Mutex::new(Vec::new()),
             ids,
             budget: db.config().avg_varlen_budget,
+            sampled_rows: db.sampled_rows(),
         }))
     }
 

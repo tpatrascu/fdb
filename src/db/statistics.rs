@@ -13,6 +13,10 @@ use crate::sql::opt::stats::{STATS_SAMPLE_LEAVES, SampleSummary, TableSample};
 use crate::sql::prepared::{TableNow, TableRead};
 use crate::sql::temp_store::SessionTempStore;
 
+/// Memory for the rows of all samples of a database. Above that, a new one has only its numbers for
+/// each column.
+const MAX_SAMPLED_BYTES: usize = 16 << 20;
+
 /// Any plan is fast for a table with fewer rows, so it counts as one with this many.
 const FEW_ROWS: u64 = 64;
 
@@ -41,7 +45,7 @@ pub(crate) struct TableStatistics {
     /// What the edition was made for. Held during a check, so that only one runs at a time.
     basis: Mutex<Basis>,
     /// Only locked to take or replace the `Arc`, never while pages are read.
-    sample: Mutex<Option<Arc<SampleSummary>>>,
+    sample: Mutex<Option<Arc<KeptSample>>>,
     /// A statement has used the sample since the last edition.
     sample_used: AtomicBool,
     /// Held while a statement takes the first sample, so that others wait for it.
@@ -262,7 +266,7 @@ impl TableStatistics {
 
     /// The sample of the table. The first statement that needs one takes it, and others wait for it.
     /// `None` if a page cannot be read.
-    pub(crate) fn sample(&self, pages: &TablePages<'_>) -> Option<Arc<SampleSummary>> {
+    pub(crate) fn sample(&self, pages: &TablePages<'_>) -> Option<Arc<KeptSample>> {
         let kept = || {
             let columns = pages.table().ok()?.schema.read().unwrap().columns.len();
             // `ALTER TABLE` may have added a column while the sample was taken.
@@ -306,7 +310,7 @@ impl TableStatistics {
         self.edition.load(AtomicOrdering::Relaxed)
     }
 
-    pub(crate) fn kept_sample(&self) -> Option<Arc<SampleSummary>> {
+    pub(crate) fn kept_sample(&self) -> Option<Arc<KeptSample>> {
         lock(&self.sample).clone()
     }
 
@@ -315,9 +319,60 @@ impl TableStatistics {
     }
 }
 
+/// A sample that counts in the memory for all of them.
+#[derive(Debug)]
+pub(crate) struct KeptSample {
+    summary: SampleSummary,
+    _memory: SampledMemory,
+}
+
+impl std::ops::Deref for KeptSample {
+    type Target = SampleSummary;
+    fn deref(&self) -> &SampleSummary {
+        &self.summary
+    }
+}
+
+/// Bytes of a counter, until this is dropped.
+#[derive(Debug)]
+struct SampledMemory {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for SampledMemory {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
+}
+
+impl KeptSample {
+    /// Counts its rows in `counter`, or removes them if there is no more room.
+    pub(super) fn new(
+        mut summary: SampleSummary,
+        counter: &Arc<AtomicUsize>,
+        limit: usize,
+    ) -> Self {
+        let mut bytes = summary.values_bytes();
+        let add = |used: usize| used.checked_add(bytes).filter(|&sum| sum <= limit);
+        let relaxed = AtomicOrdering::Relaxed;
+        if counter.try_update(relaxed, relaxed, add).is_err() {
+            summary.remove_values();
+            bytes = 0;
+        }
+        Self {
+            summary,
+            _memory: SampledMemory {
+                counter: Arc::clone(counter),
+                bytes,
+            },
+        }
+    }
+}
+
 struct Sampled {
     table: Arc<TableHandle>,
-    sample: Arc<SampleSummary>,
+    sample: Arc<KeptSample>,
 }
 
 /// Where a table can be found. While its pages are read, it can be dropped or truncated and its
@@ -434,13 +489,16 @@ impl<'a> TablePages<'a> {
             split_table_morsels(bp, &table, all, STATS_SAMPLE_LEAVES)
         })?;
         let mut leaves = std::collections::HashSet::new();
-        let mut sample = TableSample::new(types.len());
+        // The same rows each time for the same state of the table.
+        let seed =
+            (self.id.0 as u64) << 32 ^ table.statistics.edition.load(AtomicOrdering::Relaxed);
+        let mut sample = TableSample::new(types.len(), seed);
         for morsel in plan.morsels.iter().take(STATS_SAMPLE_LEAVES) {
             self.read(&table, |bp| {
                 sample_leaf(bp, &table, morsel.start, &mut leaves, &mut sample)
             })?;
         }
-        let mut sample = sample.summary();
+        let mut sample = sample.summary(&types);
         let rows = (plan.est_row_count as f64).max(1.0);
         if (sample.rows() as f64) < rows {
             for index in self.indexes() {
@@ -466,9 +524,13 @@ impl<'a> TablePages<'a> {
                 }
             }
         }
+        let memory = match self.place {
+            Place::Database { counters, .. } => &counters.sampled_rows,
+            Place::Session(store) => &store.sampled_rows,
+        };
         Ok(Sampled {
             table,
-            sample: Arc::new(sample),
+            sample: Arc::new(KeptSample::new(sample, memory, MAX_SAMPLED_BYTES)),
         })
     }
 }
@@ -514,6 +576,8 @@ struct Counters {
     editions: AtomicU64,
     failures: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// Memory of the rows in all samples, also of temporary tables.
+    sampled_rows: Arc<AtomicUsize>,
     plans_renewed_for_indexes: AtomicU64,
     plans_renewed_for_data: AtomicU64,
 }
@@ -763,6 +827,11 @@ impl Database {
         self.statistics
             .check(table_id, Instant::now(), true, false)?;
         Ok(())
+    }
+
+    /// The memory that the rows of all samples need, for [`SessionTempStore`].
+    pub(crate) fn sampled_rows(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.statistics.counters.sampled_rows)
     }
 
     /// Count a prepared statement that got a new plan.

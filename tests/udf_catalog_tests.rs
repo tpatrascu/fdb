@@ -1504,3 +1504,34 @@ fn native_nullable_logic_and_aggregate_filters_keep_active_lanes() {
         );
     }
 }
+
+/// ST-12: filters are tried on sampled rows while a statement is planned, but never those that call
+/// a native function.
+#[test]
+fn planning_a_filter_calls_no_native_function() {
+    let dir = TestDir::new("planning");
+    let db = Arc::new(Database::open(dir.path(), enabled_cfg(8192)).unwrap());
+    let mut sql = SqlSession::new(Arc::clone(&db));
+    let mut spec = FunctionSpec::new(
+        "gross",
+        vec![DataType::Int64, DataType::Int64],
+        DataType::Int64,
+    );
+    spec.export = Some("gross".into());
+    db.create_function(&spec, &fixtures().rust).unwrap();
+    sql.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT NOT NULL);
+         CREATE TABLE u (id BIGINT PRIMARY KEY);
+         INSERT INTO t SELECT i, i % 10 FROM generate_series(1, 1000) AS g(i);
+         INSERT INTO u SELECT i FROM generate_series(0, 9) AS g(i);",
+    )
+    .unwrap();
+    let before = db.stats().udf.calls;
+    let query = sql
+        .prepare("SELECT COUNT(*) FROM t JOIN u ON u.id = t.n WHERE gross(t.n, 5) > 3 AND t.n < 7")
+        .unwrap();
+    assert_eq!(db.stats().udf.calls, before);
+    assert!(db.stats().statistics.samples_by_statements > 0);
+    sql.execute_prepared(&query, &[]).unwrap();
+    assert!(db.stats().udf.calls > before);
+}

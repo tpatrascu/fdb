@@ -6,6 +6,7 @@ pub mod derive;
 pub mod join_order;
 pub mod physical;
 pub mod rewrite;
+pub mod sample;
 pub mod stats;
 pub mod wcoj;
 

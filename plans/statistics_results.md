@@ -153,3 +153,34 @@ A plan remembers the edition of each table whose size the planner asked for. Sta
 
 **Checks:** formatting, `clippy` with and without tests, and 2,153 of 2,154 tests. The [test that fails now and then](#a3-commit-check-and-sample-tables-in-a-thread-st-7-st-14) failed again. All 43 tests of `recovery_tests` then passed three times in a row.
 
+
+## C1: commit `Try filters on sampled rows (ST-12)`
+
+A sample keeps up to 512 rows, chosen at random. A plan that needs column statistics evaluates the filters of a scan on them.
+
+| Test | What it shows |
+| --- | --- |
+| `filters_are_estimated_from_sampled_rows` | Nine filters on 20,000 rows with known shares: `=`, `<>`, `LIKE`, a range, `IS NULL`, `IN`, and two conditions that belong together or exclude each other. A rare value is known from the index. The circuit of a view is the same with an empty and a full table. `10 / (rare - 1)` fails at execution, for the same rows as before |
+| `planning_a_filter_calls_no_native_function` | The function is only called at execution |
+| `a_sample_without_room_has_no_rows`, `a_sample_is_the_same_for_the_same_state` | The limit for all samples together, that memory is given back, and that plans do not change by chance |
+| Unit tests in `opt/sample.rs` | Parameters, values that the sample does not have, filters that cannot be tried, long values, and that late rows are chosen as often as early ones |
+
+**Measured** with `plan-bench` and 100,000 orders, in a release build without LTO:
+
+| | With B4 | With C1, two runs |
+| --- | --- | --- |
+| Over the best plan, average of 38 queries | 1.44 times | 1.38 and 1.48 times |
+| Customers in a rare country without orders | 4.5 ms | 0.5 ms |
+| Products in a rare country | 6.8 ms | 2.2 and 4.9 ms |
+| Prepare the median query | 0.96 ms | 0.76 and 0.74 ms |
+
+Single queries differed by a factor of 2 to 5 between the runs with the same plan, because other programs used the computer. In each run, one or two took more than twice as long as before. Their plans were those of the fastest method, with good estimates: 18 rows for about 20, and 5,273 for 5,000.
+
+**Deviations**
+
+- **The rows are kept as a batch with compact texts.** Without that, each column with texts kept a buffer that was mostly empty: 1.7 MB for a table with 100 columns.
+- **A test in `spill_tests` had to change.** It joins three tables with little memory, and expects that both builds are written to disk. C1 knows that `tag <= 3` keeps 1,600 rows and not 535, and chooses a join order that writes 0.75 instead of 3.7 MB, so that one build fits in memory. The query now returns a wide column of each table, and no build fits in any order.
+- **A lookup by a complete unique key does not try its filters.** It has at most one row anyway.
+
+**Checks:** formatting, `clippy` with and without tests, and 2,162 tests. In the full run, only the test in `spill_tests` failed that is mentioned above. After its change, all tests of that program passed again, and it passed 15 more times.
+

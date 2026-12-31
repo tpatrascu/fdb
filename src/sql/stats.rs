@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::db::Database;
+use crate::db::{Database, KeptSample};
 use crate::dbsp::view_plan::view_table_stats;
 use crate::error::Result;
 use crate::exec::storage::index_key_bounds;
 use crate::sql::expr::BoundExpr;
+use crate::sql::opt::sample::ScanFilters;
 use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
 };
@@ -47,6 +48,8 @@ pub(crate) struct PlanAnswers {
     tables: RefCell<BTreeMap<TableId, TableAnswers>>,
     /// Matches by index and key. The key is compared as its text.
     matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
+    /// Shares of filters by table. The filters and their columns are compared as text.
+    shares: RefCell<HashMap<(TableId, String), Option<f64>>>,
     /// Rows by the registration of a view.
     views: RefCell<HashMap<u64, Option<f64>>>,
 }
@@ -60,6 +63,7 @@ struct TableAnswers {
     /// `None` inside if there is no answer, which is remembered too.
     stats: Option<Option<TableStats>>,
     columns: Option<Option<Arc<Vec<ColumnStats>>>>,
+    sample: Option<Option<Arc<KeptSample>>>,
 }
 
 impl PlanAnswers {
@@ -133,14 +137,25 @@ impl SessionCatalog<'_> {
         Some(statistics.edition(&pages, Instant::now()))
     }
 
-    /// Column distributions of a table of `rows` rows, from the sample that is kept with the table.
-    fn read_column_stats(&self, table_id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
-        asked(|| format!("sample {}", table_id.0));
-        // May replace the sample.
-        self.edition(table_id)?;
-        let (statistics, pages) = self.statistics(table_id).ok()?;
-        let sample = statistics.sample(&pages)?;
-        Some(Arc::new(sample.column_stats(rows)))
+    /// The sample that is kept with the table, or a new one.
+    fn sample(&self, table_id: TableId) -> Option<Arc<KeptSample>> {
+        let ask = || {
+            asked(|| format!("sample {}", table_id.0));
+            // May replace the sample.
+            self.edition(table_id)?;
+            let (statistics, pages) = self.statistics(table_id).ok()?;
+            statistics.sample(&pages)
+        };
+        match self.answers {
+            Some(answers) => answers.of_table(table_id, |table| &mut table.sample, ask),
+            None => ask(),
+        }
+    }
+
+    fn read_filter_share(&self, table_id: TableId, scan: &ScanFilters<'_>) -> Option<f64> {
+        let table = self.table_stats(table_id)?;
+        let sample = self.sample(table_id)?;
+        (sample.rows() > 0).then(|| sample.filter_share(scan, &table, self))
     }
 
     fn read_table_stats(&self, table_id: TableId) -> Option<TableStats> {
@@ -245,7 +260,7 @@ impl TableStatsProvider for SessionCatalog<'_> {
     }
 
     fn column_stats(&self, table_id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
-        let ask = || self.read_column_stats(table_id, rows);
+        let ask = || Some(Arc::new(self.sample(table_id)?.column_stats(rows)));
         match self.answers {
             Some(answers) => answers.of_table(table_id, |table| &mut table.columns, ask),
             None => ask(),
@@ -258,6 +273,20 @@ impl TableStatsProvider for SessionCatalog<'_> {
             Some(answers) => answers.matches(index, probe, ask),
             None => ask(),
         }
+    }
+
+    fn filter_share(&self, table_id: TableId, scan: &ScanFilters<'_>) -> Option<f64> {
+        let ask = || self.read_filter_share(table_id, scan);
+        let Some(answers) = self.answers else {
+            return ask();
+        };
+        let key = (table_id, scan.key());
+        let known = answers.shares.borrow().get(&key).copied();
+        known.unwrap_or_else(|| {
+            let share = ask();
+            answers.shares.borrow_mut().insert(key, share);
+            share
+        })
     }
 
     /// The rows of all runs of the view, which are known without reading them. A row that a later

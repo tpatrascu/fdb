@@ -12,6 +12,7 @@ use crate::sql::ir::{
     ColId, ColumnEstimate, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RecMember,
     RecursiveMode, RelNode, TableColRef,
 };
+use crate::sql::opt::sample::{RowReservoir, SampleRows, ScanFilters, filter_share};
 use crate::types::{DataType, IndexDef, TableId, Value};
 
 /// Lightweight catalog & row-count metadata for a base table (zero leaf I/O for B+ trees of height >= 2).
@@ -53,9 +54,10 @@ pub(super) const SELF_REF_EST_ROWS: f64 = 100.0;
 
 /// How often each value occurs in each column of a sample of rows. Keeps every distinct value
 /// once, so the caller can drop a value as soon as it is counted.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct TableSample {
     rows: usize,
+    chosen: RowReservoir,
     columns: Vec<ColumnSample>,
     key: Vec<u8>,
 }
@@ -67,9 +69,11 @@ struct ColumnSample {
 }
 
 impl TableSample {
-    pub fn new(columns: usize) -> Self {
+    /// The same `seed` chooses the same rows, to try filters on them.
+    pub fn new(columns: usize, seed: u64) -> Self {
         Self {
             rows: 0,
+            chosen: RowReservoir::new(columns, seed),
             columns: vec![ColumnSample::default(); columns],
             key: Vec::new(),
         }
@@ -83,10 +87,14 @@ impl TableSample {
     /// Begin a row. A column that gets no value in it counts as NULL.
     pub fn add_row(&mut self) {
         self.rows += 1;
+        self.chosen.begin_row(self.columns.len());
     }
 
     /// Count the value of `column` in the current row.
+    ///
+    /// A number instead of a text, bytes or a list stands for a long value that was not read.
     pub fn add_value(&mut self, column: usize, value: &Value) {
+        self.chosen.add_value(column, value);
         self.key.clear();
         if !crate::exec::join_core::encode_join_key_value(value, false, &mut self.key, true) {
             return;
@@ -101,8 +109,9 @@ impl TableSample {
         }
     }
 
-    /// What is worth keeping. The values themselves are not.
-    pub fn summary(&self) -> SampleSummary {
+    /// What is worth keeping of a table with columns of these types: a few numbers for each, and some
+    /// rows.
+    pub fn summary(self, types: &[DataType]) -> SampleSummary {
         let summary = |column: &ColumnSample| ColumnSummary {
             non_null: column.non_null as u64,
             distinct: column.counts.len() as u64,
@@ -113,16 +122,19 @@ impl TableSample {
         SampleSummary {
             rows: self.rows as u64,
             columns: self.columns.iter().map(summary).collect(),
+            values: self.chosen.into_rows(types),
         }
     }
 }
 
-/// A sample of a table that is kept (ST-3): a few numbers for each column. The estimates are worked
-/// out for the rows that the table has now, so a sample stays useful while the table grows.
+/// A sample of a table that is kept (ST-3): a few numbers for each column, and some rows. The
+/// estimates are worked out for the rows that the table has now, so a sample stays useful while the
+/// table grows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SampleSummary {
     rows: u64,
     columns: Vec<ColumnSummary>,
+    values: Option<SampleRows>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -145,7 +157,32 @@ impl SampleSummary {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        size_of::<Self>() + self.columns.capacity() * size_of::<ColumnSummary>()
+        let columns = self.columns.capacity() * size_of::<ColumnSummary>();
+        size_of::<Self>() + columns + self.values_bytes()
+    }
+
+    /// Memory of the rows.
+    pub fn values_bytes(&self) -> usize {
+        self.values
+            .as_ref()
+            .map_or(0, |values| values.memory_bytes())
+    }
+
+    /// Keep only the numbers of the columns.
+    pub fn remove_values(&mut self) {
+        self.values = None;
+    }
+
+    /// The share of the rows of `table` that pass the filters of a scan (ST-12). The conditions are
+    /// tried on the rows of the sample. An index of the table can know better.
+    pub fn filter_share(
+        &self,
+        scan: &ScanFilters<'_>,
+        table: &TableStats,
+        provider: &dyn TableStatsProvider,
+    ) -> f64 {
+        let columns = self.column_stats(table.est_rows);
+        filter_share(scan, self.values.as_ref(), &columns, table, provider)
     }
 
     /// The number of columns that the table had.
@@ -217,6 +254,12 @@ pub trait TableStatsProvider {
     /// Estimated entries that an index scan of `probe` visits. `None` when there is no usable
     /// estimate, which makes the access path fall back to its fixed ranking.
     fn index_matches(&self, _index: &IndexDef, _probe: &IndexProbe<'_>) -> Option<f64> {
+        None
+    }
+
+    /// The share of the rows of a table that pass the filters of a scan (ST-12). `None` without a
+    /// sample.
+    fn filter_share(&self, _table_id: TableId, _scan: &ScanFilters<'_>) -> Option<f64> {
         None
     }
 
@@ -417,7 +460,20 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                     }
                 }
 
-                let sel = estimate_filter_selectivity(pushed_filters, base_rows, &ukeys);
+                let is_one_row = fixes_unique_key(pushed_filters, &ukeys);
+                let tried = (needs_columns && !pushed_filters.is_empty() && !is_one_row)
+                    .then(|| {
+                        let scan = ScanFilters {
+                            filters: pushed_filters,
+                            cols,
+                            col_infos: &graph.cols,
+                        };
+                        provider.filter_share(*table_id, &scan)
+                    })
+                    .flatten();
+                let sel = tried.unwrap_or_else(|| {
+                    estimate_filter_selectivity(pushed_filters, base_rows, &ukeys)
+                });
                 let est_rows = (base_rows * sel).max(1.0);
                 let columns = (tstats.as_ref().filter(|_| needs_columns))
                     .and_then(|stats| provider.column_stats(*table_id, stats.est_rows));
@@ -1401,6 +1457,13 @@ pub fn estimate_join_rows(
     (base * res_sel).max(1.0)
 }
 
+/// Whether at most one row can match, because all columns of a unique key have one value.
+fn fixes_unique_key(predicates: &[MirExpr], unique_keys: &[Vec<ColId>]) -> bool {
+    let fixed = eq_constrained_cols(predicates);
+    let is_fixed = |key: &Vec<ColId>| !key.is_empty() && key.iter().all(|c| fixed.contains(c));
+    unique_keys.iter().any(is_fixed)
+}
+
 pub fn estimate_filter_selectivity(
     predicates: &[MirExpr],
     base_rows: f64,
@@ -1409,8 +1472,6 @@ pub fn estimate_filter_selectivity(
     if predicates.is_empty() {
         return 1.0;
     }
-    // Track equality-constrained columns to recognize full unique-key point lookups.
-    let mut eq_cols = BTreeSet::new();
     let mut sel = 1.0f64;
     for p in predicates {
         match p {
@@ -1419,21 +1480,9 @@ pub fn estimate_filter_selectivity(
             }
             MirExpr::Literal(crate::types::Value::Bool(true)) => {}
             MirExpr::Binary {
-                left,
                 op: BinaryOp::Eq | BinaryOp::IsNotDistinctFrom,
-                right,
+                ..
             } => {
-                if let MirExpr::Col(c) = left.as_ref()
-                    && !right.has_cols()
-                    && !right.has_udf()
-                {
-                    eq_cols.insert(*c);
-                } else if let MirExpr::Col(c) = right.as_ref()
-                    && !left.has_cols()
-                    && !left.has_udf()
-                {
-                    eq_cols.insert(*c);
-                }
                 sel *= 0.1;
             }
             MirExpr::Binary {
@@ -1470,10 +1519,7 @@ pub fn estimate_filter_selectivity(
             }
         }
     }
-    if unique_keys
-        .iter()
-        .any(|uk| !uk.is_empty() && uk.iter().all(|c| eq_cols.contains(c)))
-    {
+    if fixes_unique_key(predicates, unique_keys) {
         return (1.0 / base_rows.max(1.0)).min(sel);
     }
     sel.clamp(1.0 / base_rows.max(1000.0), 1.0)
@@ -1656,14 +1702,16 @@ mod tests {
         columns: usize,
         est_rows: f64,
     ) -> Vec<ColumnStats> {
-        let mut sample = TableSample::new(columns);
+        let mut sample = TableSample::new(columns, 0);
         for row in rows {
             sample.add_row();
             for (column, value) in row.iter().enumerate() {
                 sample.add_value(column, value);
             }
         }
-        sample.summary().column_stats(est_rows)
+        sample
+            .summary(&vec![DataType::Int64; columns])
+            .column_stats(est_rows)
     }
 
     #[test]
@@ -1700,12 +1748,12 @@ mod tests {
 
     #[test]
     fn distinct_values_of_an_index_grow_like_those_of_the_sample() {
-        let mut sample = TableSample::new(2);
+        let mut sample = TableSample::new(2, 0);
         for value in 0..100 {
             sample.add_row();
             sample.add_value(0, &Value::Int64(value));
         }
-        let mut summary = sample.summary();
+        let mut summary = sample.summary(&[DataType::Int64; 2]);
         // From the sample alone: sqrt(10,000 / 100) * 100.
         assert_eq!(summary.column_stats(10_000.0)[0].ndv, Some(1000.0));
         summary.use_index(0, 5000.0, 10_000.0);

@@ -460,6 +460,19 @@ impl KeyExpr for BoundExpr {
     }
 }
 
+/// Rows that match the conditions on the first columns of an index, for each index that has some and
+/// an estimate for them.
+pub(super) fn filter_matches(
+    stats: &TableStats,
+    col_to_user: &HashMap<ColId, usize>,
+    filters: &[MirExpr],
+    col_infos: &[ColInfo],
+    provider: &dyn TableStatsProvider,
+) -> Vec<f64> {
+    let candidates = index_candidates(stats, col_to_user, filters, col_infos, provider);
+    candidates.into_iter().filter_map(|c| c.matches).collect()
+}
+
 /// Every index whose leading key columns are constrained by `filters`.
 fn index_candidates<E: KeyExpr>(
     tstats: &TableStats,
