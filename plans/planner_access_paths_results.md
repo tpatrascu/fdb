@@ -75,3 +75,13 @@ No query uses this yet. The planner always asks for the usual order until phase 
 - **Checked while the index changes:** three threads read all ranges in every order. Three others insert and delete keys next to each other, so that pages are split, and a vacuum removes entries and pages. All 1,200 rows that stay were found once and in order in each read.
 - **The tests notice errors:** with a cursor that skips a leaf now and then, both fail.
 - **Two tests failed once in the full run,** while another test run kept the computer busy: `a_failing_async_view_is_evicted_with_the_reason` and `dropping_one_of_two_view_slots_wakes_its_blocked_reader`, which allows 500 ms. Neither uses what this phase changes. Both programs then passed completely on their own, and each of the two tests passed 30 more times.
+
+## Phase 6: commit `Pass LIMIT below left joins and into unions (PL-9)`
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Newest 20 rows of a view with customers | 9.47 | 1.90 | 0.48 |
+| Newest 20 of two kinds (`UNION ALL`) | 7.30 | 6.62 | 0.41 |
+
+- **The branches still read the whole table.** They only stop after 20 rows once an index has the order, in phase 7.
+- **Limits in parameters** are passed down as well. `$1` has no type of its own, so it is converted like the limit itself. Wrong values give the same errors as before.

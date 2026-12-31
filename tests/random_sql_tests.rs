@@ -1658,7 +1658,8 @@ impl Reads<'_> {
                         // Each row of `r` has none, one or several in `l`.
                         let keyed = columns.starts_with("id");
                         let join = self.rng.pick(&["LEFT JOIN", "LEFT JOIN", "JOIN"]);
-                        let (more, last) = match keyed {
+                        // Sorted by the left side only, equal rows have to look the same.
+                        let (more, last) = match keyed && self.rng.below(2) == 0 {
                             true => (", name", ", name"),
                             false => ("", ""),
                         };

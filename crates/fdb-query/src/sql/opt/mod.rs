@@ -4,6 +4,7 @@ pub mod access_path;
 pub mod decorrelate;
 pub mod derive;
 pub mod join_order;
+pub mod limit;
 pub mod physical;
 pub mod rewrite;
 pub mod sample;
@@ -150,6 +151,15 @@ pub fn optimize_with_config(
     // Phase 3d: Filters that follow from join keys. Not earlier, because a join that they reduce
     // on both sides returns as many rows as before, and the estimates above would not know that.
     if cfg.derive_join_filters && derive::derive_join_filters(&mut graph)? && cfg.validate_each_pass
+    {
+        validate(&graph, false)?;
+    }
+
+    // Phase 3e: `ORDER BY … LIMIT` below left joins and unions
+    if cfg.enable_access_paths
+        && !provider.is_off(PlanRule::LimitBelow)
+        && limit::pass_limits_down(&mut graph, provider)?
+        && cfg.validate_each_pass
     {
         validate(&graph, false)?;
     }

@@ -319,16 +319,19 @@ pub enum PlanRule {
     SeveralIndexes,
     /// `(a AND b) OR (a AND c)` becomes `a AND (b OR c)` (PL-4).
     CommonConditions,
+    /// The first rows of a left join or a union need few rows of its inputs (PL-9).
+    LimitBelow,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
         Self::RowComparison,
         Self::SeveralIndexes,
         Self::CommonConditions,
+        Self::LimitBelow,
     ];
 }
 

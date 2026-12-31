@@ -2199,7 +2199,7 @@ fn is_negatable_literal(expr: &MirExpr) -> bool {
 }
 
 /// Like [`is_infallible_pred`], for an operand of any type.
-fn is_infallible_value(expr: &MirExpr, cols: &[ColInfo]) -> bool {
+pub(super) fn is_infallible_value(expr: &MirExpr, cols: &[ColInfo]) -> bool {
     let comparable = |l: &MirExpr, r: &MirExpr| {
         matches!(
             resolve_join_key_pair(l.inferred_type(cols), r.inferred_type(cols)),

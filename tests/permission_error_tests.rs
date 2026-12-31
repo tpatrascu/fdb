@@ -19,10 +19,14 @@ const SETUP: &str = "
     CREATE USER app;
     CREATE VIEW v AS SELECT id, title, price, at FROM t;
     CREATE VIEW j AS SELECT t.id, t.title, t.price, l.n FROM t JOIN l ON l.title = t.title;
+    CREATE VIEW o AS SELECT t.id, t.title, t.price, l.n FROM t LEFT JOIN l ON l.title = t.title;
+    CREATE VIEW u AS SELECT id, title, price FROM t UNION ALL SELECT id, title, price FROM t;
     GRANT SELECT ON l TO app;
     GRANT SELECT, UPDATE, DELETE ON t TO app WHERE price > 10;
     GRANT SELECT, UPDATE, DELETE ON v TO app WHERE price > 10;
-    GRANT SELECT ON j TO app WHERE price > 10;";
+    GRANT SELECT ON j TO app WHERE price > 10;
+    GRANT SELECT ON o TO app WHERE price > 10;
+    GRANT SELECT ON u TO app WHERE price > 10;";
 
 const INDEXES: [&str; 5] = [
     "",
@@ -158,8 +162,27 @@ fn statements() -> Vec<(String, Value)> {
         ] {
             all.push((sql, param.clone()));
         }
-        if !condition.contains("at ") {
-            all.push((format!("SELECT id, n FROM j WHERE {condition}"), param));
+        if !condition.contains("at ") && !condition.contains("(at,") {
+            // `LIMIT` below a join and in the branches of a union.
+            for sql in [
+                format!("SELECT id FROM o WHERE {condition} ORDER BY price, id LIMIT 1"),
+                format!("SELECT id FROM u WHERE {condition} ORDER BY price, id LIMIT 1"),
+                format!("SELECT id FROM o WHERE {condition} ORDER BY 10 / (price - 5), id LIMIT 1"),
+                format!("SELECT id, n FROM j WHERE {condition}"),
+            ] {
+                all.push((sql, param.clone()));
+            }
+        }
+    }
+    // Sorted by what fails for hidden rows, or for a visible one.
+    for relation in ["o", "u", "v", "t"] {
+        for key in [
+            "10 / (price - 5)",
+            "10 / (price - 50)",
+            "CAST(title AS BIGINT)",
+        ] {
+            let sql = format!("SELECT id FROM {relation} ORDER BY {key}, id LIMIT 1");
+            all.push((sql, Value::Null));
         }
     }
     // The key of an index join comes from the other side.

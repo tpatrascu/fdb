@@ -552,6 +552,16 @@ The phase repeats until nothing is new, so a filter gets through a chain of join
 
 Incremental views use this phase too. Since the filters are part of a circuit, a stored view with such a join is [computed again](OPERATIONS.md#restore-or-rebuild-a-materialized-view) from its tables at the first open after an update from before this phase.
 
+#### Phase 3e · `LIMIT` below joins and unions
+
+[`pass_limits_down`](../crates/fdb-query/src/sql/opt/limit.rs) adds a `TopK` with `limit + offset` further down, for queries only. The one above stays, because joins do not keep the order and only it has the `OFFSET`.
+
+- **Below a `Left`, `Single` or `Mark` join,** on the left side, if the `ORDER BY` uses only columns of that side. Each of its rows returns at least one row, so the first `limit + offset` ones are enough.
+- **Into each branch of a `UnionAll`.** Not if a branch subtracts rows, as for `EXCEPT`.
+- **What may be in between:** projections, and a `Boundary` if the sort keys cannot fail. A filter above the join prevents it, because it could remove all rows that the first ones return.
+- **Not if others read the join or union as well,** and not for a limit above 1,000 if the input has less than about twice as many rows.
+- **With parameters,** the limit is `LEAST(…, GREATEST(0, $1)) + …`, which cannot fail. A negative or missing value is reported by the `TopK` above.
+
 ---
 
 ### 5.5 Access Path Selection (`crates/fdb-query/src/sql/opt/access_path.rs`)

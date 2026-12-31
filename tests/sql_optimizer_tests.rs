@@ -4545,9 +4545,10 @@ fn the_method_of_a_join_follows_its_cost() {
         cost[..cost.find(']').unwrap()].parse().unwrap()
     };
     assert!(cost(&format!("{all} LIMIT 10")) * 4.0 < cost(all));
-    // But not if they are sorted first.
-    let sorted = format!("{all} ORDER BY o.total LIMIT 10");
-    assert_eq!(cost(&sorted), cost(all));
+    // Also if they are sorted first, but not if that needs the customers.
+    let sorted = |by: &str| cost(&format!("{all} ORDER BY {by} LIMIT 10"));
+    assert!(sorted("o.total") * 4.0 < cost(all));
+    assert_eq!(sorted("c.name, o.total"), cost(all));
     drop(s);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4699,5 +4700,129 @@ fn filters_are_estimated_from_sampled_rows() {
     assert!(before.sampled_bytes > 1000, "{before:?}");
     assert!(before.samples_by_statements <= 3, "{before:?}");
     drop((failing, s, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PL-9: the first rows of a left join or of `UNION ALL` need no other rows of its inputs than their
+/// first ones.
+#[test]
+fn a_limit_moves_below_left_joins_and_into_unions() {
+    let dir = temp_dir("limit_below");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, b BIGINT)",
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, a BIGINT, name VARCHAR)",
+            "INSERT INTO t SELECT n, n % 10, NULLIF(n % 7, 3) FROM generate_series(1, 300) AS g(n)",
+            // Each `a` below 8 has two rows in `u`.
+            "INSERT INTO u SELECT n, n % 8, 'n' || (n % 5) FROM generate_series(1, 16) AS g(n)",
+            "CREATE VIEW v AS SELECT t.id, t.a + 1 AS next, t.b, u.name FROM t LEFT JOIN u ON u.a = t.a",
+        ] {
+            s.execute(sql).unwrap();
+        }
+        // The number of `TopK` in the plan. One is always there.
+        for (sql, count) in [
+            (
+                "SELECT t.id, u.id FROM t LEFT JOIN u ON u.a = t.a ORDER BY t.b, t.id, u.id LIMIT 7",
+                1,
+            ),
+            (
+                "SELECT t.id FROM t LEFT JOIN u ON u.a = t.a ORDER BY t.b, t.id LIMIT 7",
+                2,
+            ),
+            (
+                "SELECT t.id FROM t LEFT JOIN u ON u.a = t.a ORDER BY t.b, t.id LIMIT 7 OFFSET 30",
+                2,
+            ),
+            (
+                "SELECT t.id FROM u RIGHT JOIN t ON u.a = t.a ORDER BY t.b DESC, t.id LIMIT 7",
+                2,
+            ),
+            ("SELECT id, next FROM v ORDER BY next DESC, id LIMIT 9", 2),
+            // The subquery reads the rows of the view too, so its join stays as it is.
+            (
+                "SELECT id, (SELECT MAX(u.id) FROM u WHERE u.a = v.next) FROM v ORDER BY next, id LIMIT 9",
+                2,
+            ),
+            (
+                "SELECT id FROM v WHERE name = 'n1' ORDER BY next, id LIMIT 9",
+                1,
+            ),
+            (
+                "SELECT id FROM v WHERE name IS NULL ORDER BY next, id LIMIT 9",
+                1,
+            ),
+            (
+                "SELECT t.id FROM t JOIN u ON u.a = t.a ORDER BY t.b, t.id LIMIT 7",
+                1,
+            ),
+            (
+                "SELECT t.id FROM t FULL JOIN u ON u.a = t.a ORDER BY t.b, t.id LIMIT 7",
+                1,
+            ),
+            (
+                "SELECT id, a FROM t UNION ALL SELECT id, a FROM u ORDER BY a, id LIMIT 6 OFFSET 2",
+                3,
+            ),
+            (
+                "SELECT id, a FROM t UNION SELECT id, a FROM u ORDER BY a, id LIMIT 6",
+                1,
+            ),
+            (
+                "SELECT id, a FROM t EXCEPT SELECT id, a FROM u ORDER BY a, id LIMIT 6",
+                1,
+            ),
+            (
+                "SELECT id, next FROM v UNION ALL SELECT id, a FROM u ORDER BY next, id LIMIT 6",
+                4,
+            ),
+        ] {
+            let plan = explain_logical(&mut s, sql);
+            assert_eq!(plan.matches(": TopK [").count(), count, "{sql}\n{plan}");
+            let plain = s.prepare_unoptimized(sql).unwrap();
+            let expected = query_rows(s.execute_prepared(&plain, &[]).unwrap());
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(query_rows(s.execute(sql).unwrap()), expected, "{sql}");
+        }
+
+        // Limits that are only known when the query runs, also the wrong ones.
+        let sql =
+            "SELECT t.id FROM t LEFT JOIN u ON u.a = t.a ORDER BY t.b, t.id LIMIT $1 OFFSET $2";
+        assert_eq!(
+            explain_logical(&mut s, sql).matches(": TopK [").count(),
+            2,
+            "{sql}"
+        );
+        let (query, plain) = (s.prepare(sql).unwrap(), s.prepare_unoptimized(sql).unwrap());
+        let outcome = |result: fdb::Result<SqlResult>| match result {
+            Ok(rows) => Ok(query_rows(rows)),
+            Err(error) => Err(error.to_string()),
+        };
+        let n = Value::Int64;
+        for params in [
+            [n(7), n(0)],
+            [n(7), n(30)],
+            [n(0), n(5)],
+            [n(i64::MAX), n(500)],
+            [n(3), n(i64::MAX)],
+            [n(i64::MAX), n(i64::MAX)],
+            [n(-1), n(5)],
+            [n(5), n(-1)],
+            [Value::Null, n(1)],
+            [n(1), Value::Null],
+            [Value::UInt64(4), Value::Int32(2)],
+            [Value::Float64(2.5), n(0)],
+            [Value::VarChar("3".into()), n(1)],
+            [Value::VarChar("x".into()), n(1)],
+        ] {
+            let found = outcome(s.execute_prepared(&query, &params));
+            assert_eq!(
+                found,
+                outcome(s.execute_prepared(&plain, &params)),
+                "{params:?}"
+            );
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
