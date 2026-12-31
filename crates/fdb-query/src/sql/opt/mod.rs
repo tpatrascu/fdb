@@ -3,6 +3,7 @@
 pub mod access_path;
 pub mod decorrelate;
 pub mod derive;
+mod group_key;
 pub mod join_order;
 pub mod limit;
 pub mod physical;
@@ -229,6 +230,12 @@ impl Optimizer<'_> {
 
         // Phase 2: Fixed-point logical rewrites
         self.rewrite_all()?;
+
+        // Phase 2a: Columns that a key in `GROUP BY` decides leave it. Then they do not have to come
+        // out of the inputs either.
+        if self.uses(PlanRule::GroupByKey) && self.with_meta(group_key::group_by_keys_only)? {
+            self.rewrite_all()?;
+        }
 
         // Phase 2b: Temporal band join recognition before join reordering can split predicates.
         if rewrite::extract_band_joins(&mut self.graph)? {

@@ -1661,11 +1661,59 @@ impl Reads<'_> {
         }
     }
 
+    /// `GROUP BY` with several columns, often with a key and others of its table.
+    fn key_groups(&mut self, filter: &str) -> String {
+        let filter = filter.replace(" id ", " r.id ").replace("(id ", "(r.id ");
+        let from = self.rng.pick(&[
+            "l JOIN r ON l.number = r.a",
+            "l JOIN r ON l.list = r.a",
+            "r LEFT JOIN l ON l.number = r.a",
+            "r FULL JOIN l ON l.number = r.a",
+            "(SELECT number, list, name || 'x' AS name FROM l) AS l JOIN r ON l.number = r.b",
+            "(SELECT number, name, list AS n, name AS list FROM l) AS l JOIN r ON l.number = r.b",
+            "l JOIN r ON l.number = r.a JOIN l AS m ON m.number = r.b",
+            "r JOIN (SELECT number, list, name FROM l UNION ALL SELECT 2, 7, 'b') AS l ON l.number = r.a",
+            "l, r",
+        ]);
+        let groups = self.rng.pick(&[
+            "l.number, l.name",
+            "l.number, l.name, l.list",
+            "l.name, r.b, l.number",
+            "l.number, l.list",
+            "l.name, l.list",
+            "r.id, r.s, r.f, r.a",
+            "l.number, l.name, r.id, r.s",
+        ]);
+        let columns = match self.rng.below(4) {
+            0 => "l.number",
+            1 => "MAX(r.x)",
+            _ => groups,
+        };
+        // Only what is grouped can be selected alone.
+        let columns = match groups.contains(columns) {
+            true => columns,
+            false => "MAX(r.x)",
+        };
+        let having = self
+            .rng
+            .pick(&["", "", " HAVING COUNT(*) > 2", " HAVING MIN(l.name) < 'p'"]);
+        let sql = format!(
+            "SELECT {columns}, COUNT(*), SUM(r.x), MIN(l.name) FROM {from}{filter} GROUP BY {groups}{having}"
+        );
+        match self.rng.below(5) {
+            0 => format!("SELECT COUNT(*) FROM ({sql}) AS g"),
+            1 => format!("{sql} UNION ALL {sql}"),
+            2 => sql.replace(", MIN(l.name) FROM", " FROM"),
+            _ => sql.replace(", SUM(r.x), MIN(l.name) FROM", " FROM"),
+        }
+    }
+
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(14);
+        let kind = self.rng.below(16);
         let filter = self.filter();
         match kind {
+            14.. => (self.key_groups(&filter), false),
             12.. => (self.unused_join(&filter), false),
             0 | 1 => (format!("SELECT * FROM r{filter}"), false),
             2 => {
@@ -1824,6 +1872,9 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 let has_groups = sql.contains("DISTINCT") || sql.contains("GROUP BY");
                 let rule = match rng.below(4) {
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
+                    0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
+                        PlanRule::GroupByKey
+                    }
                     0 | 1 if has_groups => PlanRule::IndexGroups,
                     0 => rng.pick(&[
                         PlanRule::IndexOrder,

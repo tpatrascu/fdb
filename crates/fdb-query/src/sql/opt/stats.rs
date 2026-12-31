@@ -335,10 +335,12 @@ pub enum PlanRule {
     EntryBudget,
     /// A left join goes away if nobody needs its right side (PL-8).
     UnusedJoins,
+    /// `GROUP BY` with a key leaves out other columns of the table (PL-12).
+    GroupByKey,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -350,6 +352,7 @@ impl PlanRule {
         Self::IndexGroups,
         Self::EntryBudget,
         Self::UnusedJoins,
+        Self::GroupByKey,
     ];
 }
 
@@ -1179,7 +1182,7 @@ fn eq_constrained_cols(predicates: &[MirExpr]) -> BTreeSet<ColId> {
 
 /// Distinct combinations of `cols` among `rows` rows: the product of their NDVs, when every
 /// column has one.
-fn distinct_combinations(
+pub(super) fn distinct_combinations(
     cols: &[ColId],
     rows: f64,
     col_stats: &BTreeMap<ColId, ColumnEstimate>,

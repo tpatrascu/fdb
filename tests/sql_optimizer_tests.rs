@@ -5359,3 +5359,110 @@ fn a_left_join_goes_away_if_nobody_needs_it() {
     drop((prepared, s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_key_in_group_by_decides_the_other_columns_of_its_table() {
+    let dir = temp_dir("group_key");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, name VARCHAR, country VARCHAR, code BIGINT NOT NULL, size INT);
+         CREATE TABLE o (id BIGINT PRIMARY KEY, c BIGINT, x BIGINT, note VARCHAR);
+         CREATE TABLE kinds (id BIGINT PRIMARY KEY, name VARCHAR);
+         INSERT INTO kinds VALUES (1, 'a'), (2, 'b'), (3, 'c');
+         CREATE TABLE floats (f DOUBLE PRIMARY KEY, name VARCHAR);
+         CREATE UNIQUE INDEX c_code ON c (code);
+         INSERT INTO c SELECT g, 'n' || g % 40, 'k' || g % 7, g + 1000, g % 3 FROM generate_series(1, 60) AS g;
+         INSERT INTO o SELECT g, g % 70, g % 11, 'o' || g FROM generate_series(1, 3000) AS g;
+         INSERT INTO floats VALUES (0.0, 'plus'), (-0.0, 'minus')",
+    )
+    .unwrap();
+    // The group columns that are left, and how many joins there are.
+    for (groups, joins, sql) in [
+        (
+            1,
+            2,
+            "SELECT c.id, c.name, c.country, COUNT(*) FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.name, c.country",
+        ),
+        (
+            1,
+            2,
+            "SELECT c.name, SUM(o.x) FROM c JOIN o ON o.c = c.id GROUP BY c.code, c.name",
+        ),
+        // Nobody needs these.
+        (
+            1,
+            1,
+            "SELECT c.id, COUNT(*) FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.name, c.country, c.size",
+        ),
+        (1, 0, "SELECT id, MAX(x) FROM o GROUP BY id, note"),
+        // Rows without a partner are one group, and all columns of `c` are `NULL` in it.
+        (
+            1,
+            2,
+            "SELECT c.id, c.name, COUNT(*) FROM o LEFT JOIN c ON o.c = c.id GROUP BY c.id, c.name",
+        ),
+        // Two tables with their keys.
+        (
+            2,
+            4,
+            "SELECT a.name, b.name, COUNT(*) FROM kinds a JOIN o ON o.x = a.id CROSS JOIN kinds b GROUP BY a.id, a.name, b.id, b.name",
+        ),
+        // About one row per group.
+        (
+            4,
+            2,
+            "SELECT c.name, d.name, COUNT(*) FROM c JOIN o ON o.c = c.id JOIN c d ON d.id = o.x GROUP BY c.id, c.name, d.id, d.name",
+        ),
+        // A small column is carried along, and so is one that an aggregate reads anyway.
+        (
+            2,
+            1,
+            "SELECT c.id, c.size, COUNT(*) FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.size",
+        ),
+        (
+            2,
+            1,
+            "SELECT c.id, c.name, COUNT(c.name) FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.name",
+        ),
+        // One row per group.
+        (2, 0, "SELECT id, note, COUNT(*) FROM o GROUP BY id, note"),
+        // No key, or not a whole one.
+        (
+            2,
+            1,
+            "SELECT c.name, c.country, COUNT(*) FROM c JOIN o ON o.c = c.id GROUP BY c.name, c.country",
+        ),
+        // Both zeros are different keys.
+        (
+            2,
+            1,
+            "SELECT f, name, COUNT(*) FROM floats JOIN o ON o.x > f GROUP BY f, name",
+        ),
+    ] {
+        assert_opt_equiv(&mut s, sql, false);
+        let plan = explain_logical(&mut s, sql);
+        let list = plan
+            .split("group_by=[")
+            .nth(1)
+            .unwrap()
+            .split(']')
+            .next()
+            .unwrap();
+        let found = (list.split(", ").count(), plan.matches("Join [").count());
+        assert_eq!(found, (groups, joins), "{sql}\n{plan}");
+    }
+    // Only the groups that are returned are looked up.
+    let sql = "SELECT c.id, c.name, SUM(o.x) AS n FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.name
+               ORDER BY n DESC, c.id LIMIT 3";
+    assert_opt_equiv(&mut s, sql, true);
+    let plan = explain_logical(&mut s, sql);
+    let [join, limit] = ["Join [kind=Left", "TopK"].map(|node| plan.rfind(node));
+    assert!(join.unwrap() < limit.unwrap(), "{plan}");
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

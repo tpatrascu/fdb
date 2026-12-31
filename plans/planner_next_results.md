@@ -56,7 +56,7 @@ Medians, SQL text with one parameter that is another number each time:
 - **`kept_plans_never_change_an_answer`** compares a session that keeps plans with one that does not, over 2,400 random steps: 39 changes by others (rows, indexes, tables with other columns under an old name, views, triggers, rights), temporary tables, settings and users. Rows and errors are always the same. Without the checks of prepared statements, it fails in the first round.
 - **`execute_prepared` is not faster by this.** Its time for a read by key was 7.2 µs before phase 2 and is 7.5 now. The code that it runs is the same, so this is most likely where the compiler puts it.
 
-## Phase 5: PL-8
+## Phases 5 and 6: PL-8 and PL-12
 
 With 100,000 orders and 10,000 customers. Medians:
 
@@ -65,6 +65,10 @@ With 100,000 orders and 10,000 customers. Medians:
 | Count the rows of a view with a `LEFT JOIN` | 1.51 ms | 0.49 ms |
 | A sum for each status from the same view | 2.67 ms | 1.39 ms |
 | One row of the view by its key | 0.015 ms | 0.008 ms |
+| Orders by customer: key, name and country | 18.1 ms | 8.9 ms |
+| The best ten customers with their names | 13.1 ms | 5.0 ms |
+| Name in the `GROUP BY`, but only the key is selected | 17.3 ms | 5.0 ms |
 
 - **More goes away than the specification asks for:** also subqueries in `SELECT` whose column nobody reads, because they become the same kind of join.
-- **Random queries:** `reads_through_an_index_give_the_rows_of_a_scan` now also has views with joins that nobody needs. It found two mistakes in the first version of PL-8. It had to become stricter first: an invalid plan was only counted as an error, and is now a failure.
+- **Only texts are fetched again.** Carrying numbers along costs less than the join. With few rows per group, texts are carried too.
+- **Random queries:** `reads_through_an_index_give_the_rows_of_a_scan` now also has views with joins that nobody needs, keys in `GROUP BY`. It found two mistakes in the first version of PL-8. It had to become stricter first: an invalid plan was only counted as an error, and is now a failure.

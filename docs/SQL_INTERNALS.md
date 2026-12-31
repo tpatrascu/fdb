@@ -565,7 +565,7 @@ Incremental views use this phase too. Since the filters are part of a circuit, a
 These belong to `PlanRule` too, so that tests can switch off each of them. Views do not use them, because their circuits must stay correct when an index is dropped.
 
 - **Unused joins ([`opt/unused_joins.rs`](../crates/fdb-query/src/sql/opt/unused_joins.rs), in Phase 2):** a `Left`, `Single`, `Mark` or `Asof` join whose own columns nobody uses is replaced by its left side, if each left row comes out exactly once. For `Left` and `Single`, that needs a unique key among the join columns or a side with at most one row. Columns that a filter fixes to one value count as part of the key. Key columns of another number type only count if both are integers. The join stays if it calls a native or volatile function. An unused expression can still name its columns, so `prune_columns` runs first.
-
+- **Key in `GROUP BY` ([`opt/group_key.rs`](../crates/fdb-query/src/sql/opt/group_key.rs), Phase 2a):** other columns of the same table leave the grouping, because the key decides them. Nobody needs some of them, and a left join over the key fetches the rest. It only does so for columns of variable length that are not also in an aggregate, and with at least 4 rows per group. Smaller columns are cheaper to carry. Because it is a left join, `LIMIT` moves below it, and it can use the index. Tables behind a `Boundary` are never read again.
 
 #### Phase 3e · `LIMIT` below joins and unions
 
