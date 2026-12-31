@@ -18,10 +18,10 @@ use crate::sql::temp_store::SessionTempStore;
 const MAX_SAMPLED_BYTES: usize = 16 << 20;
 
 /// Any plan is fast for a table with fewer rows, so it counts as one with this many.
-const FEW_ROWS: u64 = 64;
+pub(crate) const FEW_ROWS: u64 = 64;
 
 /// Editions have to be this far apart, unless the table has doubled.
-pub(super) const EDITION_DELAY: Duration = Duration::from_secs(10);
+pub(crate) const EDITION_DELAY: Duration = Duration::from_secs(10);
 
 /// Belongs to a table for as long as the table exists: `TRUNCATE` replaces the handle of a table, and
 /// the new one takes these numbers over. If they began again, they could reach a number that an old

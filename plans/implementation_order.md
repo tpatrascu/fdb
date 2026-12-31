@@ -22,7 +22,7 @@ Two plans have parts A and B. So "planner B4" and "statistics B2" below name the
 | 4 | [Planner B1 to B6](planner_plan.md#3-part-b-one-stage-for-reading-and-joining) | Joins: from 6.2 to about 1.7 times the time of the best plan | 1 | [x] |
 | 5 | [Statistics A2, A3](statistics_plan.md#a2-count-check-and-keep) | The service with its thread. Samples are kept, and statements hardly pause for them | 2 | [x] |
 | 6 | [Statistics B3](statistics_plan.md#b3-follow-the-data) | Prepared statements on one table keep up with its growth | 2, 5 | [x] |
-| 7 | [Statistics C1, C2](statistics_plan.md#c1-try-filters-on-sampled-rows) | Joins: to about 1.35 times the best plan. Prepared joins keep up as well | 4, 5, 6 | [ ] |
+| 7 | [Statistics C1, C2](statistics_plan.md#c1-try-filters-on-sampled-rows) | Joins: to about 1.35 times the best plan. Prepared joins keep up as well | 4, 5, 6 | [x] |
 | 8 | [Statistics C3](statistics_plan.md#c3-plans-for-frequent-and-rare-values) | Parameters with very different frequencies: to about 1.26 times | 7 | [ ] |
 | 9 | FRT: measure the joins of its apps, then remove [the workaround](../specs/frt_improvements_9.md#4-impact-on-frt) | FRT no longer has to prepare its statements again | 7 | [ ] |
 

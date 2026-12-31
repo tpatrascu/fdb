@@ -4,11 +4,12 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
+use std::time::Instant;
 
 use super::SqlSession;
 use super::statement_plan::{PhysicalPlan, PlannedStatement};
 use super::temp_store::SessionTempStore;
-use crate::db::Database;
+use crate::db::{Database, EDITION_DELAY, FEW_ROWS};
 use crate::error::{Error, Result};
 use crate::rights::Caller;
 use crate::sql::binder::StatementKind;
@@ -18,7 +19,7 @@ use crate::types::{IndexId, TableId};
 ///
 /// If an index of its tables is created or dropped, the next execution plans the statement again. So
 /// does one after a table has become much larger or smaller, or has other values, unless the statement
-/// has a join or a recursion.
+/// has a recursion.
 /// Clones share their plan, also between threads.
 #[derive(Debug, Clone)]
 pub struct PreparedStatement {
@@ -164,6 +165,37 @@ impl TableRead {
     }
 }
 
+/// A materialized view that a plan was made for, with the rows that it had then. A view has no
+/// edition, because its rows are always known.
+#[derive(Debug)]
+pub(crate) struct ViewRead {
+    name: String,
+    registration_id: u64,
+    /// The bits of an `f64`. Another number if the statement could not be planned again.
+    rows: AtomicU64,
+}
+
+impl ViewRead {
+    pub(crate) fn new(name: String, registration_id: u64, rows: f64) -> Self {
+        Self {
+            name,
+            registration_id,
+            rows: AtomicU64::new(rows.to_bits()),
+        }
+    }
+
+    /// The rows that it has now, if another plan may be better. The same rule as for the edition of a
+    /// table: twice as many at once, and half as many not too soon after the last plan.
+    fn other_rows(&self, db: &Database, planned_at: Instant) -> Option<f64> {
+        let few = FEW_ROWS as f64;
+        let now = db.rows_of_view(&self.name, self.registration_id)?;
+        let then = f64::from_bits(self.rows.load(Ordering::Relaxed)).max(few);
+        let has_grown = now >= then * 2.0;
+        let has_shrunk = now.max(few) * 2.0 <= then && planned_at.elapsed() >= EDITION_DELAY;
+        (has_grown || has_shrunk).then_some(now)
+    }
+}
+
 /// Whether an index is gone that a plan for `reads` may read or rely on. Then its result could be
 /// wrong. An index that is new does no harm.
 pub(crate) fn has_lost_index(
@@ -194,8 +226,9 @@ impl SqlSession {
                 return Ok(Arc::new(self.plan_again(stmt, &planned)?));
             }
             let is_current = |planned: &PlannedStatement| {
-                let mut reads = planned.reads.iter();
-                reads.all(|read| read.now(&self.db, temp) == TableNow::Same)
+                let (mut tables, mut views) = (planned.reads.iter(), planned.view_reads.iter());
+                tables.all(|read| read.now(&self.db, temp) == TableNow::Same)
+                    && views.all(|v| v.other_rows(&self.db, planned.planned_at).is_none())
             };
             if is_current(&planned) {
                 return Ok(planned);
@@ -235,6 +268,11 @@ impl SqlSession {
                     // Do not try it again before something else changes.
                     for (read, now) in planned.reads.iter().zip(now) {
                         read.accept(now);
+                    }
+                    for view in &planned.view_reads {
+                        if let Some(rows) = view.other_rows(&self.db, planned.planned_at) {
+                            view.rows.store(rows.to_bits(), Ordering::Relaxed);
+                        }
                     }
                     return Ok(planned);
                 }

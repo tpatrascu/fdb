@@ -5,10 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use arrow_schema::{Field, Schema};
 
-use super::prepared::TableRead;
+use super::prepared::{TableRead, ViewRead};
 use super::temp_store::SessionCatalog;
 use crate::db::Database;
 use crate::error::{Error, Result};
@@ -59,7 +60,10 @@ pub(crate) struct PlannedStatement {
     /// The tables that the plan was made for. Another plan is made if their indexes change, or their
     /// data if the plan `follows_data`.
     pub reads: Vec<TableRead>,
+    /// The same for materialized views, if the plan `follows_data`.
+    pub view_reads: Vec<ViewRead>,
     pub follows_data: bool,
+    pub planned_at: Instant,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
     pub plan_settings_stamp: u64,
     pub session_id: Option<u64>,
@@ -612,6 +616,8 @@ pub(crate) fn plan_statement(
         view_stamps: stamps.views,
         index_stamps: stamps.indexes,
         reads: vec![],
+        view_reads: vec![],
+        planned_at: Instant::now(),
         follows_data: !stamps.ignores_data,
         plan_settings_stamp: 0,
         database: None,

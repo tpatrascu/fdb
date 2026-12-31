@@ -398,13 +398,12 @@ fn a_growing_table_gives_one_plan_for_each_doubling_at_most() {
     .unwrap();
     let insert = s.prepare("INSERT INTO t VALUES ($1, $2)").unwrap();
     let read = s.prepare("SELECT v FROM t WHERE id = $1").unwrap();
-    // These keep their plan for now.
+    // These keep their plan.
     let others = [
-        "SELECT t.id FROM t JOIN u ON u.v = t.v WHERE t.id = $1",
         "WITH RECURSIVE r(n) AS (SELECT CAST($1 AS BIGINT) UNION SELECT t.v FROM t JOIN r ON t.id = r.n) SELECT n FROM r",
     ]
     .map(|sql| s.prepare(sql).unwrap());
-    let first = [&insert, &others[0], &others[1]].map(|statement| statement.plan());
+    let first = [&insert, &others[0]].map(|statement| statement.plan());
     let mut plans = 0;
     let mut last = read.plan();
     s.execute("BEGIN").unwrap();
@@ -417,16 +416,146 @@ fn a_growing_table_gives_one_plan_for_each_doubling_at_most() {
         }
         if id % 100 == 0 {
             run(&mut s, &others[0], &[id]);
-            run(&mut s, &others[1], &[id]);
         }
     }
     s.execute("COMMIT").unwrap();
     // The thread can be late, but does not give two editions for one doubling.
     assert!((1..=8).contains(&plans), "{plans}");
-    for (statement, first) in [&insert, &others[0], &others[1]].iter().zip(&first) {
+    for (statement, first) in [&insert, &others[0]].iter().zip(&first) {
         assert!(Arc::ptr_eq(&statement.plan(), first));
     }
     assert_eq!(db.db.stats().statistics.plans_renewed_for_data, plans);
     drop(s);
+    db.close();
+}
+
+/// FI-52 for joins: from empty tables to 100,000 tasks, 5,000 lists and 33,000 notes, the plan is
+/// always that of a statement prepared at that moment.
+#[test]
+fn joins_follow_tables_that_grow() {
+    let db = TestDb::new("joins");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE lists (id BIGINT PRIMARY KEY, owner BIGINT);
+         CREATE TABLE tasks (id BIGINT PRIMARY KEY, list BIGINT, state BIGINT);
+         CREATE TABLE notes (id BIGINT PRIMARY KEY, task BIGINT);
+         CREATE INDEX lists_owner ON lists (owner);
+         CREATE INDEX tasks_list ON tasks (list);
+         CREATE INDEX tasks_state ON tasks (state);
+         CREATE INDEX notes_task ON notes (task);
+         CREATE MATERIALIZED VIEW open AS SELECT id AS task FROM tasks WHERE state = 2;",
+    )
+    .unwrap();
+    let cases = [
+        (
+            "SELECT t.id FROM lists l JOIN tasks t ON t.list = l.id WHERE l.owner = $1 AND t.state = $2",
+            vec![7, 1],
+        ),
+        (
+            "SELECT t.id, n.id FROM tasks t JOIN notes n ON n.task = t.id WHERE t.list = $1",
+            vec![3],
+        ),
+        (
+            "SELECT t.id, n.id FROM lists l JOIN tasks t ON t.list = l.id JOIN notes n ON n.task = t.id WHERE l.owner = $1",
+            vec![7],
+        ),
+        (
+            "SELECT t.id FROM tasks t WHERE t.state = $1 AND EXISTS (SELECT 1 FROM notes n WHERE n.task = t.id)",
+            vec![2],
+        ),
+        (
+            "SELECT l.owner, COUNT(*) FROM lists l JOIN tasks t ON t.list = l.id GROUP BY l.owner",
+            vec![],
+        ),
+        (
+            "SELECT t.id FROM open JOIN tasks t ON t.id = open.task WHERE t.list = $1",
+            vec![3],
+        ),
+    ];
+    let early = cases.map(|(sql, params)| (sql, s.prepare(sql).unwrap(), params));
+    let first = early.each_ref().map(|(_, statement, _)| statement.plan());
+    let mut tasks = 0;
+    for size in [400, 1600, 6400, 25_600, 100_000] {
+        s.execute_batch(&format!(
+            "INSERT INTO lists SELECT i, i % 500 FROM generate_series({} + 1, {}) AS g(i);
+             INSERT INTO tasks SELECT i, i / 20, CASE WHEN i % 50 = 3 THEN 2 ELSE 1 END
+                 FROM generate_series({tasks} + 1, {size}) AS g(i);
+             INSERT INTO notes SELECT i, i * 3 FROM generate_series({tasks} / 3 + 1, {size} / 3) AS g(i);",
+            tasks / 20,
+            size / 20,
+        ))
+        .unwrap();
+        tasks = size;
+        for table in ["lists", "tasks", "notes"] {
+            let id = db.db.table_id(table).unwrap();
+            db.db.refresh_statistics(id).unwrap();
+        }
+        for (sql, early, params) in &early {
+            let expected = {
+                let new = s.prepare(sql).unwrap();
+                let rows = run(&mut s, &new, params);
+                (new.plan().explain(), rows, s.last_exec_stats().rows_scanned)
+            };
+            let found = run(&mut s, early, params);
+            let scanned = s.last_exec_stats().rows_scanned;
+            let found = (early.plan().explain(), found, scanned);
+            assert_eq!(found, expected, "{size} tasks: {sql}");
+        }
+    }
+    for ((sql, statement, _), first) in early.iter().zip(&first) {
+        assert!(!Arc::ptr_eq(&statement.plan(), first), "{sql}");
+    }
+    // Tasks of one list: no table is read as a whole.
+    run(&mut s, &early[0].1, &[7, 1]);
+    assert!(s.last_exec_stats().rows_scanned < 1000);
+    drop((early, first, s));
+    db.close();
+}
+
+/// Views have no edition, so a plan remembers how many rows they had.
+#[test]
+fn a_join_follows_the_rows_of_a_view() {
+    let db = TestDb::new("view_rows");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT);
+         CREATE TABLE source (id BIGINT PRIMARY KEY);
+         INSERT INTO t SELECT i, i FROM generate_series(1, 20000) AS g(i);
+         INSERT INTO source SELECT i FROM generate_series(1, 100) AS g(i);
+         CREATE MATERIALIZED VIEW picked AS SELECT id FROM source;",
+    )
+    .unwrap();
+    db.db
+        .refresh_statistics(db.db.table_id("t").unwrap())
+        .unwrap();
+    let join = s
+        .prepare("SELECT t.v FROM picked p JOIN t ON t.id = p.id")
+        .unwrap();
+    let small = join.plan();
+    assert_eq!(run(&mut s, &join, &[]).len(), 100);
+    assert!(Arc::ptr_eq(&small, &join.plan()));
+    assert!(
+        small.explain().contains("IndexNestedLoopJoin"),
+        "{}",
+        small.explain()
+    );
+    // Only the view has another size: `t` stays as it is.
+    s.execute("INSERT INTO source SELECT i FROM generate_series(101, 20000) AS g(i)")
+        .unwrap();
+    assert_eq!(run(&mut s, &join, &[]).len(), 20_000);
+    let large = join.plan();
+    assert!(
+        !large.explain().contains("IndexNestedLoopJoin"),
+        "{}",
+        large.explain()
+    );
+    // It is not planned again without a reason.
+    assert_eq!(run(&mut s, &join, &[]).len(), 20_000);
+    assert!(Arc::ptr_eq(&large, &join.plan()));
+    // A smaller view has to wait.
+    s.execute("DELETE FROM source WHERE id > 100").unwrap();
+    assert_eq!(run(&mut s, &join, &[]).len(), 100);
+    assert!(Arc::ptr_eq(&large, &join.plan()));
+    drop((small, large, join, s));
     db.close();
 }

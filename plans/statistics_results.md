@@ -184,3 +184,16 @@ Single queries differed by a factor of 2 to 5 between the runs with the same pla
 
 **Checks:** formatting, `clippy` with and without tests, and 2,162 tests. In the full run, only the test in `spill_tests` failed that is mentioned above. After its change, all tests of that program passed again, and it passed 15 more times.
 
+
+## C2: commit `Plan prepared joins again when their tables have changed (FI-52)`
+
+Only recursive queries still ignore the data. A plan also remembers how many rows its views had.
+
+| Test | What it shows |
+| --- | --- |
+| `joins_follow_tables_that_grow` | Five joins and one with a view, prepared for empty tables, up to 100,000 tasks, 5,000 lists and 33,000 notes. After each step, plan, rows and `rows_scanned` are those of a new statement |
+| `a_join_follows_the_rows_of_a_view` | Only the view grows, from 100 to 20,000 rows. The join goes from the index to a hash table, and is planned once. A smaller view has to wait |
+
+
+**Checks:** formatting, `clippy` with and without tests, 2,164 tests, and `concurrency_tests` in release mode (38), also for B3.
+

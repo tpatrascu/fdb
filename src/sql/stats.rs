@@ -15,7 +15,7 @@ use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
 };
 use crate::sql::planner::PlanCatalog;
-use crate::sql::prepared::TableRead;
+use crate::sql::prepared::{TableRead, ViewRead};
 use crate::sql::temp_store::SessionCatalog;
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::view_columns;
@@ -25,6 +25,19 @@ use crate::types::{IndexDef, IndexId, RowId, TableId, TableSchema};
 /// known when the statement is planned: bounded on one side, and on both.
 const OPEN_RANGE_SHARE: f64 = 1.0 / 3.0;
 const CLOSED_RANGE_SHARE: f64 = 0.005;
+
+impl Database {
+    /// The rows of all runs of a view, which are known without reading them. A row that a later run
+    /// removes counts twice until the runs are merged.
+    pub(crate) fn rows_of_view(&self, name: &str, registration_id: u64) -> Option<f64> {
+        let view = self.get_view(name)?;
+        if view.registration_id() != registration_id {
+            return None;
+        }
+        let output = view.snapshot_uncounted().ok()?;
+        Some(output.runs().iter().map(|run| run.row_count() as f64).sum())
+    }
+}
 
 impl TableStatsProvider for Database {
     fn table_stats(&self, id: TableId) -> Option<TableStats> {
@@ -94,6 +107,16 @@ impl PlanAnswers {
             let ids = indexes.iter().map(|index| index.index_id).collect();
             let edition = table.edition.filter(|_| follows_data);
             Some(TableRead::new(id, *epoch, edition, ids))
+        });
+        reads.collect()
+    }
+
+    /// The rows of those views that the planner asked about.
+    pub(crate) fn view_reads(&self, views: &[(String, u64)]) -> Vec<ViewRead> {
+        let rows = self.views.borrow();
+        let reads = views.iter().filter_map(|(name, registration_id)| {
+            let rows = (*rows.get(registration_id)?)?;
+            Some(ViewRead::new(name.clone(), *registration_id, rows))
         });
         reads.collect()
     }
@@ -289,17 +312,8 @@ impl TableStatsProvider for SessionCatalog<'_> {
         })
     }
 
-    /// The rows of all runs of the view, which are known without reading them. A row that a later
-    /// run removes counts twice until the runs are merged.
     fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
-        let ask = || {
-            let view = self.get_view(name)?;
-            if view.registration_id() != registration_id {
-                return None;
-            }
-            let output = view.snapshot_uncounted().ok()?;
-            Some(output.runs().iter().map(|run| run.row_count() as f64).sum())
-        };
+        let ask = || self.rows_of_view(name, registration_id);
         match self.answers {
             Some(answers) => {
                 let known = answers.views.borrow().get(&registration_id).copied();

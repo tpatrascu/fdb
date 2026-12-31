@@ -1708,7 +1708,7 @@ pub use checkpoint::{CheckpointOutcome, VacuumStep};
 mod statistics;
 pub use statistics::StatisticsStats;
 use statistics::StatisticsThread;
-pub(crate) use statistics::{KeptSample, TablePages, TableStatistics};
+pub(crate) use statistics::{EDITION_DELAY, FEW_ROWS, KeptSample, TablePages, TableStatistics};
 mod subscriptions;
 use crate::sql::ir::inline::inline_single_view_scan;
 #[cfg(test)]

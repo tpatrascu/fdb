@@ -206,15 +206,11 @@ pub fn optimize_query(
         opt::decorrelate_only(raw)?
     };
     stamps.add_graph(&graph);
-    // The filters of a join and the steps of a recursion are not estimated well enough.
+    // The methods of joins in the steps of a recursion are chosen without all statistics.
     stamps.ignores_data = graph.topological_order()?.into_iter().any(|id| {
         matches!(
             graph.node(id),
-            RelNode::Join { .. }
-                | RelNode::MultiwayJoin { .. }
-                | RelNode::Apply { .. }
-                | RelNode::RecursiveGroup { .. }
-                | RelNode::RecursiveOutput { .. }
+            RelNode::RecursiveGroup { .. } | RelNode::RecursiveOutput { .. }
         )
     });
     if let Some(bindings) = &query.bindings {

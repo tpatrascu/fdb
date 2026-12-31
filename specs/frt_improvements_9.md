@@ -1,6 +1,6 @@
 # Improvements for FRT, part 9: the right index for a table that is still empty, and plans that keep up with it
 
-**Status:** proposed on 2026-12-30. FI-52 was added on the same day, and then rewritten for the [statistics service](statistics.md). It now includes joins. FI-51 is implemented ([results](../plans/frt_improvements_9_results.md)), FI-52 follows indexes, and the data for statements without joins ([results](../plans/statistics_results.md)). [The order of all steps](../plans/implementation_order.md) has the plans. The numbers continue those of [part 8](frt_improvements_8.md).
+**Status:** proposed on 2026-12-30. FI-52 was added on the same day, and then rewritten for the [statistics service](statistics.md). It now includes joins. FI-51 is implemented ([results](../plans/frt_improvements_9_results.md)), FI-52 too, except for recursive queries ([results](../plans/statistics_results.md)). [The order of all steps](../plans/implementation_order.md) has the plans. The numbers continue those of [part 8](frt_improvements_8.md).
 **Based on:** fdb `ef91c6e`, plus trials with a changed copy of it ([appendix A](#appendix-a-trials)). Nothing else in this repository has been changed.
 
 ## 1. Summary
