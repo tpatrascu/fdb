@@ -5,6 +5,8 @@
 //! - **Valid queries:** built from the types of the columns. Each one runs without the optimizer, with
 //!   it and each method for its joins, and as a view in memory, which then follows some commits. All
 //!   must give the same rows.
+//! - **Reads:** conditions, orders and limits that an index can answer, with literals and parameters.
+//!   They must give the rows that a scan gives.
 //!
 //! `FDB_SQL_STEPS` is the number of statements of each kind, `FDB_SQL_SEED` the first seed, and
 //! `FDB_SQL_THREADS` the number of threads. Each thread has a seed and a database of its own. With
@@ -21,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fdb::sql::opt::stats::ForcedJoin;
-use fdb::{CancelToken, Database, Error, SqlResult, SqlSession};
+use fdb::{CancelToken, Database, Error, SqlResult, SqlSession, Value};
 use support::{Rng, TestDb, config};
 
 fn number(name: &str, default: u64) -> u64 {
@@ -1415,6 +1417,444 @@ fn valid_queries_give_the_same_rows_with_every_plan_and_as_views() {
 }
 
 // ============================================================================
+// Reads that an index can answer
+// ============================================================================
+
+/// Builds conditions and orders over the columns of `r` and `l`, as an index can use them.
+struct Reads<'a> {
+    rng: &'a mut Rng,
+    /// Values that are parameters instead of literals.
+    params: Vec<Value>,
+}
+
+/// The columns of `r`, without its key `id`.
+const READ_COLUMNS: [(&str, Type); 6] = [
+    ("a", Big),
+    ("b", Int),
+    ("f", Double),
+    ("s", Text),
+    ("d", Time),
+    ("x", Big),
+];
+
+impl Reads<'_> {
+    fn one_in(&mut self, n: usize) -> bool {
+        self.rng.below(n) == 0
+    }
+
+    fn column(&mut self) -> (&'static str, Type) {
+        self.rng.pick(&READ_COLUMNS)
+    }
+
+    /// A value as in the rows of `r`, and rarely one that is in none of them.
+    fn raw(&mut self, of: Type) -> (String, Value) {
+        let small = self.rng.below(9) as i64 - 1;
+        match of {
+            // Numbers of other types can be compared as well.
+            Big | Int | Double if self.one_in(6) => {
+                let half = small as f64 + self.rng.pick(&[0.0, 0.5]);
+                (format!("CAST({half} AS DOUBLE)"), Value::Float64(half))
+            }
+            Big | Int => (format!("({small})"), Value::Int64(small)),
+            Double => {
+                let value = self
+                    .rng
+                    .pick(&[0.0, -0.0, 1.5, 2.0, f64::NAN, f64::INFINITY]);
+                let text = match value {
+                    v if v.is_nan() => "CAST('NaN' AS DOUBLE)".into(),
+                    v if v.is_infinite() => "CAST('Infinity' AS DOUBLE)".into(),
+                    v => format!("CAST('{v:?}' AS DOUBLE)"),
+                };
+                (text, Value::Float64(value))
+            }
+            Text => {
+                let text = self.rng.pick(&READ_TEXTS);
+                (format!("'{text}'"), Value::VarChar(text.into()))
+            }
+            Bool => unreachable!("not a column of r"),
+            Time => {
+                let text = format!("2026-01-0{} 12:00:00", 1 + self.rng.below(6));
+                (format!("TIMESTAMP '{text}'"), Value::VarChar(text))
+            }
+        }
+    }
+
+    fn value(&mut self, of: Type) -> String {
+        let (mut text, mut value) = self.raw(of);
+        if self.one_in(15) {
+            (text, value) = (format!("CAST(NULL AS {})", of.name()), Value::Null);
+        }
+        if self.one_in(3) {
+            self.params.push(value);
+            return format!("${}", self.params.len());
+        }
+        text
+    }
+
+    /// One condition over a single column, or over two for rows.
+    fn simple(&mut self) -> String {
+        let (name, of) = self.column();
+        match self.rng.below(11) {
+            0..=2 => format!("{name} = {}", self.value(of)),
+            3 | 4 => {
+                let op = self.rng.pick(&["<", "<=", ">", ">="]);
+                format!("{name} {op} {}", self.value(of))
+            }
+            5 => {
+                let (low, high) = (self.value(of), self.value(of));
+                format!("{name} BETWEEN {low} AND {high}")
+            }
+            6 | 7 => {
+                let count = 1 + self.rng.below(5);
+                let list: Vec<_> = (0..count).map(|_| self.value(of)).collect();
+                match of {
+                    // An array has values of one type.
+                    Big if self.one_in(3) => {
+                        let list: Vec<_> = (0..count)
+                            .map(|_| format!("CAST({} AS BIGINT)", self.rng.below(9)))
+                            .collect();
+                        format!("{name} = ANY(ARRAY[{}])", list.join(", "))
+                    }
+                    _ => format!("{name} IN ({})", list.join(", ")),
+                }
+            }
+            8 => {
+                let not = self.rng.pick(&["", "", "NOT "]);
+                format!("{name} IS {not}NULL")
+            }
+            9 => {
+                let pattern = self.rng.pick(&[
+                    "a%", "ab%", "%", "", "ab", "a_c%", "a\\%%", "é%", "zz%", "%b",
+                ]);
+                let not = self.rng.pick(&["", "", "", "NOT "]);
+                if self.one_in(3) {
+                    self.params.push(Value::VarChar(pattern.into()));
+                    return format!("s {not}LIKE ${}", self.params.len());
+                }
+                format!("s {not}LIKE '{pattern}'")
+            }
+            _ => {
+                let (other, second) = self.column();
+                let op = self.rng.pick(&["<", "<=", ">", ">=", "="]);
+                format!(
+                    "({name}, {other}) {op} ({}, {})",
+                    self.value(of),
+                    self.value(second)
+                )
+            }
+        }
+    }
+
+    fn condition(&mut self) -> String {
+        match self.rng.below(8) {
+            0 => format!("({} OR {})", self.simple(), self.simple()),
+            1 => {
+                let common = self.simple();
+                format!(
+                    "(({common} AND {}) OR ({} AND {common}))",
+                    self.simple(),
+                    self.simple()
+                )
+            }
+            2 => {
+                let parts: Vec<_> = (0..3).map(|_| self.simple()).collect();
+                format!("({} OR ({} AND {}))", parts[0], parts[1], parts[2])
+            }
+            // Can fail, but only where `x` is 0.
+            3 if self.one_in(3) => "10 / x < 5".into(),
+            _ => self.simple(),
+        }
+    }
+
+    fn filter(&mut self) -> String {
+        let conditions: Vec<_> = (0..self.rng.below(4)).map(|_| self.condition()).collect();
+        match conditions.is_empty() {
+            true => String::new(),
+            false => format!(" WHERE {}", conditions.join(" AND ")),
+        }
+    }
+
+    /// Some columns to sort by, and their directions.
+    fn order(&mut self) -> Vec<(String, String)> {
+        let directions = ["", "", " DESC", " DESC", " NULLS FIRST", " DESC NULLS LAST"];
+        let one = self.rng.pick(&directions);
+        (0..1 + self.rng.below(3))
+            .map(|_| {
+                let direction = match self.one_in(4) {
+                    true => self.rng.pick(&directions),
+                    false => one,
+                };
+                (self.column().0.to_string(), direction.to_string())
+            })
+            .collect()
+    }
+
+    fn limit(&mut self) -> String {
+        let limit = [0, 1, 1, 3, 10, 40, 1000][self.rng.below(7)];
+        let mut sql = match self.one_in(4) {
+            true => {
+                self.params.push(Value::Int64(limit));
+                format!(" LIMIT ${}", self.params.len())
+            }
+            false => format!(" LIMIT {limit}"),
+        };
+        if self.one_in(3) {
+            sql += &format!(" OFFSET {}", self.rng.below(30));
+        }
+        sql
+    }
+
+    /// A query, and whether the order of its rows is fixed.
+    fn query(&mut self) -> (String, bool) {
+        let kind = self.rng.below(12);
+        let filter = self.filter();
+        match kind {
+            0 | 1 => (format!("SELECT * FROM r{filter}"), false),
+            2 => {
+                let values: Vec<_> = (0..1 + self.rng.below(3))
+                    .map(|_| {
+                        let function = self.rng.pick(&["MIN", "MAX"]);
+                        format!("{function}({})", self.column().0)
+                    })
+                    .collect();
+                (format!("SELECT {} FROM r{filter}", values.join(", ")), true)
+            }
+            3 => {
+                let columns: Vec<_> = (0..1 + self.rng.below(2))
+                    .map(|_| self.column().0)
+                    .collect();
+                let columns = columns.join(", ");
+                match self.one_in(2) {
+                    true => (format!("SELECT DISTINCT {columns} FROM r{filter}"), false),
+                    false => (
+                        format!("SELECT {columns} FROM r{filter} GROUP BY {columns}"),
+                        false,
+                    ),
+                }
+            }
+            _ => {
+                let order = self.order();
+                let limit = match self.one_in(6) {
+                    true => String::new(),
+                    false => self.limit(),
+                };
+                let keys: Vec<_> = order.iter().map(|(c, d)| format!("{c}{d}")).collect();
+                let keys = keys.join(", ");
+                let columns: Vec<_> = order.iter().map(|(c, _)| c.as_str()).collect();
+                let columns = columns.join(", ");
+                // Either the key decides between equal rows, or only what they are sorted by is
+                // compared.
+                let (columns, keys) = match self.one_in(3) {
+                    true => (columns, keys),
+                    false => {
+                        let direction = self.rng.pick(&["", " DESC"]);
+                        (format!("id, {columns}"), format!("{keys}, id{direction}"))
+                    }
+                };
+                match kind {
+                    4 | 5 => {
+                        // Each row of `r` has none, one or several in `l`.
+                        let keyed = columns.starts_with("id");
+                        let join = self.rng.pick(&["LEFT JOIN", "LEFT JOIN", "JOIN"]);
+                        let (more, last) = match keyed {
+                            true => (", name", ", name"),
+                            false => ("", ""),
+                        };
+                        let sql = format!(
+                            "SELECT {columns}{more} FROM r {join} l ON l.list = r.a{filter}
+                             ORDER BY {keys}{last}{limit}"
+                        );
+                        (sql, true)
+                    }
+                    6 => {
+                        let other = self.filter();
+                        let sql = format!(
+                            "SELECT * FROM (SELECT {columns} FROM r{filter} UNION ALL
+                             SELECT {columns} FROM r{other}) AS both ORDER BY {keys}{limit}"
+                        );
+                        (sql, true)
+                    }
+                    _ => (
+                        format!("SELECT {columns} FROM r{filter} ORDER BY {keys}{limit}"),
+                        true,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Some start alike, and one has a zero byte.
+const READ_TEXTS: [&str; 10] = ["", "a", "ab", "abc", "abd", "a%", "b", "é", "a\0b", "a\0"];
+
+/// One row of `r`. The values are few, so that many rows are equal in a column.
+fn row_of_r(rng: &mut Rng, id: usize) -> Vec<Value> {
+    let mut value = |of: usize| {
+        if rng.below(7) == 0 {
+            return Value::Null;
+        }
+        match of {
+            0 => Value::Int64(rng.below(8) as i64),
+            1 => Value::Int32(rng.below(5) as i32 - 1),
+            2 => Value::Float64(rng.pick(&[0.0, -0.0, 1.5, 2.0, f64::NAN, f64::NEG_INFINITY])),
+            3 => Value::VarChar(rng.pick(&READ_TEXTS).into()),
+            4 => Value::Timestamp(1_767_268_800_000_000 + rng.below(6) as i64 * 86_400_000_000),
+            _ => Value::Int64(rng.below(400) as i64),
+        }
+    };
+    let id = Value::Int64(id as i64);
+    std::iter::once(id).chain((0..6).map(&mut value)).collect()
+}
+
+fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
+    const LIMIT: Duration = Duration::from_millis(2000);
+    const INDEXES: [&str; 13] = [
+        "a", "a, b", "a, x", "b, a, id", "s", "s, a", "f", "f, id", "d", "d, id", "x", "a, s",
+        "a, d",
+    ];
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut seen = Valid::default();
+    let mut round = 0;
+    while seen.ran < steps && seen.wrong.len() < 20 {
+        round += 1;
+        let mut config = config();
+        config.exec.worker_threads = 1 + round % 2;
+        let db = TestDb::with_config(&format!("reads_{seed}_{}", round % 2), config);
+        db.sql(
+            "CREATE TABLE r (id BIGINT PRIMARY KEY, a BIGINT, b INT, f DOUBLE, s VARCHAR, d TIMESTAMP, x BIGINT);
+             CREATE TABLE l (number BIGINT PRIMARY KEY, list BIGINT, name VARCHAR);
+             INSERT INTO l VALUES (1, 1, 'one'), (2, 2, 'two'), (3, 2, 'too'), (4, NULL, 'none'), (5, 9, 'nine')",
+        );
+        let mut indexes = Vec::new();
+        for columns in INDEXES {
+            if rng.below(3) == 0 {
+                let number = indexes.len();
+                indexes.push(format!("CREATE INDEX r{number} ON r ({columns})"));
+            }
+        }
+        if rng.below(2) == 0 {
+            indexes.push("CREATE INDEX ll ON l (list)".into());
+        }
+        indexes.iter().for_each(|sql| db.sql(sql));
+        let rows = [30, 300, 1500][rng.below(3)];
+        let table = db.table_id("r").unwrap();
+        let mut txn = db.begin_txn();
+        for id in 1..=rows {
+            txn.insert(table, row_of_r(&mut rng, id)).unwrap();
+        }
+        txn.commit().unwrap();
+        let mut session = SqlSession::new(Arc::clone(&db));
+        for turn in 0..3 {
+            for _ in 0..60 {
+                let mut builder = Reads {
+                    rng: &mut rng,
+                    params: Vec::new(),
+                };
+                let (sql, ordered) = builder.query();
+                let params = builder.params;
+                seen.ran += 1;
+                let context = |how: String| format!("{params:?} {}\n    {how}", indexes.join("; "));
+                match reads_alike(runner, &mut session, &sql, &params, ordered, LIMIT) {
+                    Ok(Ok(())) => seen.succeeded += 1,
+                    Ok(Err(error)) => {
+                        let text: String = error.to_string().chars().take(70).collect();
+                        *seen.errors.entry(text).or_default() += 1;
+                    }
+                    Err(wrong) => {
+                        seen.wrong.push((sql, context(wrong)));
+                        session = SqlSession::new(Arc::clone(&db));
+                    }
+                }
+            }
+            // Leaves entries in the indexes that belong to no visible row.
+            let part = 2 + rng.below(3);
+            db.sql(&format!(
+                "UPDATE r SET a = (a + 1) % 8, s = 'ab' WHERE id % {part} = {}; DELETE FROM r WHERE id % 5 = {turn}",
+                turn % part,
+            ));
+        }
+    }
+    seen
+}
+
+/// Compare the rows of `sql` with and without the optimizer, and with those that a `DELETE` with the
+/// same conditions returns. If only one of them fails, that is allowed.
+fn reads_alike(
+    runner: &mut Runner<'_>,
+    session: &mut SqlSession,
+    sql: &str,
+    params: &[Value],
+    ordered: bool,
+    limit: Duration,
+) -> Result<Result<(), Error>, String> {
+    let mut run = |work: &dyn Fn(&mut SqlSession) -> Result<SqlResult, Error>| {
+        let result = runner.run(session, sql, limit, |session| {
+            let SqlResult::Query { rows, .. } = work(session)? else {
+                panic!("expected rows")
+            };
+            let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+            if !ordered {
+                rows.sort();
+            }
+            Ok(rows)
+        });
+        result.map_err(|panic| format!("PANIC {panic}"))
+    };
+    let plain = run(&|session| {
+        let plan = session.prepare_unoptimized(sql)?;
+        session.execute_prepared(&plan, params)
+    })?;
+    let prepared = run(&|session| {
+        let plan = session.prepare(sql)?;
+        session.execute_prepared(&plan, params)
+    })?;
+    let direct = run(&|session| session.execute_params(sql, params))?;
+    let mut all = vec![("prepared", prepared), ("direct", direct)];
+    if let Some(filter) = sql.strip_prefix("SELECT * FROM r WHERE") {
+        let deleted = run(&|session| {
+            session.execute("BEGIN")?;
+            let rows =
+                session.execute_params(&format!("DELETE FROM r WHERE{filter} RETURNING *"), params);
+            session.execute("ROLLBACK")?;
+            rows
+        })?;
+        all.push(("deleted", deleted));
+    }
+    for (name, rows) in &all {
+        if let (Ok(rows), Ok(plain)) = (rows, &plain)
+            && rows != plain
+        {
+            return Err(format!("{name} {rows:?}\n    plain {plain:?}"));
+        }
+    }
+    let results = all.into_iter().map(|(_, rows)| rows).chain([plain]);
+    Ok(results.collect::<Result<Vec<_>, _>>().map(|_| ()))
+}
+
+#[test]
+fn reads_through_an_index_give_the_rows_of_a_scan() {
+    let results = in_threads(6000, reads);
+    let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+    let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
+    let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));
+    println!("reads: {ran}, {succeeded} succeeded");
+    for seen in &seen {
+        println!("  {:?}", seen.errors);
+    }
+    report("reads", cancelled);
+    let mut wrong: Vec<_> = seen.iter().flat_map(|seen| &seen.wrong).collect();
+    wrong.sort_by_key(|(sql, _)| sql.len());
+    for (sql, how) in wrong.iter().take(8) {
+        println!(
+            "WRONG {sql}\n  {}",
+            how.chars().take(1500).collect::<String>()
+        );
+    }
+    assert!(wrong.is_empty(), "{} queries", wrong.len());
+    assert!(succeeded * 10 > ran * 8, "{succeeded} of {ran}");
+}
+
+// ============================================================================
 // What these tests have found
 // ============================================================================
 
@@ -1429,7 +1869,7 @@ fn expect(db: &TestDb, sql: &str, rows: &[&str]) {
         else {
             panic!("expected rows")
         };
-        let text = |row: &Vec<fdb::Value>| {
+        let text = |row: &Vec<Value>| {
             let values: Vec<_> = row.iter().map(fdb::sql::types::format_value).collect();
             values.join(" ")
         };

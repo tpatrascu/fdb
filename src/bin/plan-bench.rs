@@ -3,12 +3,15 @@
 //! one side in an index. Prints how many times longer the chosen plan takes than the fastest one.
 //! A better plan with another order of the joins may exist.
 //!
+//! A second table has queries that read one table through an index, or only the first rows. Each one
+//! also runs as somebody would write it by hand, to get the best plan that fdb can execute.
+//!
 //! ```text
-//! cargo run --release --bin plan-bench -- [--orders 100000] [--only TEXT] [--explain]
+//! cargo run --release --bin plan-bench -- [--orders 100000] [--only TEXT] [--reads] [--explain]
 //! ```
 //!
-//! `--only` runs the queries whose name contains the text, and `--explain` also prints their plans.
-//! With 100,000 orders it takes about a minute, and about 300 MiB in a directory of its own under
+//! `--only` runs the queries whose name contains the text, `--reads` only those of the second table,
+//! and `--explain` also prints their plans. With 100,000 orders it takes about 100 seconds, and about 300 MiB in a directory of its own under
 //! `$TMPDIR`, which has to be on a local disk.
 
 use std::path::Path;
@@ -16,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fdb::sql::opt::stats::ForcedJoin;
-use fdb::{Database, DbConfig, PreparedStatement, Result, SqlSession, Value};
+use fdb::{Database, DbConfig, PreparedStatement, Result, SqlResult, SqlSession, Value};
 
 mod bench_tmp;
 
@@ -27,6 +30,8 @@ const RAM_PER_ORDER: u64 = 4 << 10;
 /// The first 20 customers have a quarter of all orders.
 const LARGE_CUSTOMERS: i64 = 20;
 const SPACES: i64 = 20;
+/// Orders are created before this.
+const NEWEST: i64 = 1 << 40;
 const COUNTRIES: [&str; 8] = ["at", "ch", "es", "fr", "it", "nl", "pl", "se"];
 
 const INT: fn(i64) -> Value = Value::Int64;
@@ -129,9 +134,81 @@ fn queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
     ]
 }
 
+/// Name, SQL, the same query by hand, and parameters. `{newest}` is a value of `created` that only
+/// about 60 orders exceed.
+fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
+    let text = |s: &str| Value::VarChar(s.into());
+    vec![
+        // Several ranges of an index.
+        ("orders of three customers",
+         "SELECT id, total FROM orders WHERE customer IN (777, 888, 999)",
+         "SELECT id, total FROM orders WHERE customer = 777 UNION ALL SELECT id, total FROM orders WHERE customer = 888
+          UNION ALL SELECT id, total FROM orders WHERE customer = 999", vec![]),
+        ("orders of the customers $1, $2 and $3",
+         "SELECT id, total FROM orders WHERE customer IN ($1, $2, $3)",
+         "SELECT id, total FROM orders WHERE customer = $1 UNION ALL SELECT id, total FROM orders WHERE customer = $2
+          UNION ALL SELECT id, total FROM orders WHERE customer = $3", vec![INT(777), INT(888), INT(999)]),
+        ("a list in two spaces",
+         "SELECT id, title FROM tasks WHERE space IN (3, 4) AND list = 3",
+         "SELECT id, title FROM tasks WHERE space = 3 AND list = 3 UNION ALL SELECT id, title FROM tasks WHERE space = 4 AND list = 3", vec![]),
+        // Several indexes, and conditions that are ranges.
+        ("orders of a customer or of a time",
+         "SELECT id, total FROM orders WHERE customer = 777 OR created = 5000",
+         "SELECT id, total FROM orders WHERE customer = 777 UNION SELECT id, total FROM orders WHERE created = 5000", vec![]),
+        ("two kinds of orders of a customer",
+         "SELECT id, total FROM orders WHERE (customer = 777 AND status = 'done') OR (customer = 777 AND total > 500)",
+         "SELECT id, total FROM orders WHERE customer = 777 AND (status = 'done' OR total > 500)", vec![]),
+        ("customers by the start $1 of a name",
+         "SELECT id, name FROM customers WHERE name LIKE $1",
+         "SELECT id, name FROM customers WHERE name >= 'customer 777' AND name < 'customer 778'", vec![text("customer 777%")]),
+        ("the page after an order",
+         "SELECT id, created FROM orders WHERE (created, id) > ({newest}, 5) ORDER BY created, id LIMIT 20",
+         "SELECT id, created FROM orders WHERE created >= {newest} AND (created > {newest} OR id > 5) ORDER BY created, id LIMIT 20", vec![]),
+        // The first rows, and one row.
+        ("the newest 20 orders",
+         "SELECT id, created FROM orders ORDER BY created DESC LIMIT 20",
+         "SELECT id, created FROM orders WHERE created > {newest} ORDER BY created DESC LIMIT 20", vec![]),
+        ("the newest 20 orders, then by id",
+         "SELECT id, created FROM orders ORDER BY created DESC, id DESC LIMIT 20",
+         "SELECT id, created FROM orders WHERE created > {newest} ORDER BY created DESC, id DESC LIMIT 20", vec![]),
+        ("the last 20 tasks of two spaces",
+         "SELECT space, id, title FROM tasks WHERE space IN (3, 4) ORDER BY id DESC LIMIT 20",
+         "SELECT * FROM (SELECT space, id, title FROM tasks WHERE space = 3 AND id > {tasks}
+          UNION ALL SELECT space, id, title FROM tasks WHERE space = 4 AND id > {tasks}) AS t ORDER BY id DESC LIMIT 20", vec![]),
+        ("the newest 20 failed orders, spread evenly",
+         "SELECT id, created FROM orders WHERE status = 'failed' ORDER BY created DESC LIMIT 20",
+         "SELECT id, created FROM (SELECT id, created, status FROM orders) AS o WHERE status = 'failed' ORDER BY created + 0 DESC LIMIT 20", vec![]),
+        ("the newest 20 of the oldest orders",
+         "SELECT id, created FROM orders WHERE note = 'old' ORDER BY created DESC LIMIT 20",
+         "SELECT id, created FROM orders WHERE note = 'old' ORDER BY created + 0 DESC LIMIT 20", vec![]),
+        ("the time of the newest order",
+         "SELECT MAX(created) FROM orders",
+         "SELECT MAX(created) FROM orders WHERE created > {newest}", vec![]),
+        ("the first and the last task of a space",
+         "SELECT MIN(id), MAX(id) FROM tasks WHERE space = 3",
+         "SELECT (SELECT id FROM tasks WHERE space = 3 AND id = 1), (SELECT MAX(id) FROM tasks WHERE space = 3 AND id > {tasks})", vec![]),
+        ("all spaces with tasks",
+         "SELECT DISTINCT space FROM tasks",
+         "SELECT s FROM generate_series(0, 19) AS g(s) WHERE EXISTS (SELECT 1 FROM tasks WHERE space = s AND id = 1)", vec![]),
+        // Views and unions.
+        ("the newest 20 rows of a view with customers",
+         "SELECT id, name FROM named ORDER BY created DESC LIMIT 20",
+         "SELECT o.id, c.name FROM (SELECT id, customer, created FROM orders WHERE created > {newest} ORDER BY created DESC LIMIT 20) AS o
+          LEFT JOIN customers c ON c.id = o.customer ORDER BY o.created DESC", vec![]),
+        ("the newest 20 orders with an inner join",
+         "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer ORDER BY o.created DESC LIMIT 20",
+         "SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer WHERE o.created > {newest} ORDER BY o.created DESC LIMIT 20", vec![]),
+        ("the newest 20 of two kinds",
+         "SELECT * FROM (SELECT id, created FROM orders UNION ALL SELECT id, created + 1 FROM orders) AS o ORDER BY created DESC LIMIT 20",
+         "SELECT * FROM (SELECT id, created FROM orders WHERE created > {newest} UNION ALL
+          SELECT id, created + 1 FROM orders WHERE created > {newest}) AS o ORDER BY created DESC LIMIT 20", vec![]),
+    ]
+}
+
 struct Options {
     orders: i64,
     only: String,
+    reads: bool,
     explain: bool,
 }
 
@@ -139,6 +216,7 @@ fn options() -> std::result::Result<Options, String> {
     let mut options = Options {
         orders: 100_000,
         only: String::new(),
+        reads: false,
         explain: false,
     };
     let mut args = std::env::args().skip(1);
@@ -149,6 +227,7 @@ fn options() -> std::result::Result<Options, String> {
                 options.orders = value()?.parse().map_err(|e| format!("--orders: {e}"))?
             }
             "--only" => options.only = value()?,
+            "--reads" => options.reads = true,
             "--explain" => options.explain = true,
             _ => return Err(format!("unknown argument {arg}")),
         }
@@ -161,7 +240,7 @@ fn options() -> std::result::Result<Options, String> {
 
 fn main() -> Result<()> {
     let options = options().unwrap_or_else(|error| {
-        eprintln!("{error}\nusage: plan-bench [--orders N] [--only TEXT] [--explain]");
+        eprintln!("{error}\nusage: plan-bench [--orders N] [--only TEXT] [--reads] [--explain]");
         std::process::exit(2);
     });
     let orders = options.orders as u64;
@@ -194,11 +273,13 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
     for sql in [
         "CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, country VARCHAR NOT NULL, language VARCHAR NOT NULL, tier VARCHAR NOT NULL)",
         "CREATE TABLE products (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL, category BIGINT NOT NULL, price DOUBLE NOT NULL)",
-        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL, status VARCHAR NOT NULL, created BIGINT NOT NULL, total DOUBLE NOT NULL)",
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL, status VARCHAR NOT NULL, created BIGINT NOT NULL, total DOUBLE NOT NULL, note VARCHAR)",
         "CREATE TABLE items (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, product BIGINT NOT NULL, quantity BIGINT NOT NULL)",
         "CREATE TABLE lists (space BIGINT NOT NULL, id BIGINT NOT NULL, name VARCHAR NOT NULL, active BIGINT NOT NULL)",
         "CREATE TABLE tasks (space BIGINT NOT NULL, id BIGINT NOT NULL, list BIGINT NOT NULL, title VARCHAR NOT NULL, done BIGINT NOT NULL)",
         "CREATE INDEX orders_customer ON orders (customer)",
+        "CREATE INDEX orders_created ON orders (created)",
+        "CREATE INDEX customers_name ON customers (name)",
         "CREATE INDEX items_order ON items (order_id)",
         "CREATE INDEX items_product ON items (product)",
         "CREATE UNIQUE INDEX lists_key ON lists (space, id)",
@@ -259,12 +340,19 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             20..50 => "open",
             _ => "done",
         };
+        let created = random.below(NEWEST);
+        // Twenty times as many as one query returns, so the planner expects to find them soon.
+        let note = match created < NEWEST / 250 {
+            true => text("old".into()),
+            false => Value::Null,
+        };
         vec![
             INT(id),
             INT(customer),
             text(status.into()),
-            INT(random.below(1 << 40)),
+            INT(created),
             Value::Float64(random.below(1000) as f64),
+            note,
         ]
     })?;
     insert("items", orders * 3, &mut |id| {
@@ -298,6 +386,7 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             INT((random.below(10) != 0) as i64),
         ]
     })?;
+    s.execute("CREATE VIEW named AS SELECT o.id, o.created, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer")?;
     s.execute("CREATE MATERIALIZED VIEW spent AS SELECT customer, SUM(total) AS total, COUNT(*) AS n FROM orders GROUP BY customer")?;
     Ok(())
 }
@@ -365,7 +454,7 @@ fn run(dir: &Path, options: &Options) -> Result<()> {
     println!("| --- | --- | --- | --- | --- | --- | --- |");
     let (mut logarithms, mut over, mut worst) = (0.0, 0, 0.0f64);
     let queries: Vec<_> = (queries().into_iter())
-        .filter(|(name, ..)| name.contains(&options.only))
+        .filter(|(name, ..)| !options.reads && name.contains(&options.only))
         .collect();
     let mut explained = String::new();
     for (name, sql, params) in &queries {
@@ -407,6 +496,62 @@ fn run(dir: &Path, options: &Options) -> Result<()> {
             queries.len()
         );
     }
+    compare_reads(&mut s, options, &mut explained)?;
     println!("{explained}");
+    Ok(())
+}
+
+/// Each query of [`reads`] against its version by hand.
+fn compare_reads(s: &mut SqlSession, options: &Options, explained: &mut String) -> Result<()> {
+    println!("\n| Query | As written | By hand | Ratio | Prepare |");
+    println!("| --- | --- | --- | --- | --- |");
+    let ms = |time: Duration| time.as_secs_f64() * 1e3;
+    // About 60 orders are newer, and about 250 of the tasks of a small space have a larger number.
+    let newest = NEWEST - NEWEST / options.orders * 60;
+    let tasks = (options.orders * 2 / 3 / SPACES - 250).max(0);
+    let (mut count, mut over) = (0, 0);
+    for (name, sql, by_hand, params) in reads() {
+        if !name.contains(&options.only) {
+            continue;
+        }
+        let fill = |sql: &str| {
+            let sql = sql.replace("{newest}", &newest.to_string());
+            sql.replace("{tasks}", &tasks.to_string())
+        };
+        let (sql, by_hand) = (fill(sql), fill(by_hand));
+        let plans = [s.prepare(&sql)?, s.prepare(&by_hand)?];
+        let mut rows = Vec::new();
+        for plan in &plans {
+            let SqlResult::Query { rows: found, .. } = s.execute_prepared(plan, &params)? else {
+                panic!("{name} returns no rows")
+            };
+            let mut found: Vec<_> = found.iter().map(|row| format!("{row:?}")).collect();
+            found.sort();
+            rows.push(found);
+        }
+        assert_eq!(rows[0], rows[1], "{name}");
+        let mut prepare = Vec::new();
+        for _ in 0..21 {
+            let start = Instant::now();
+            s.prepare(&sql)?;
+            prepare.push(start.elapsed());
+        }
+        prepare.sort();
+        let times = measure(s, &plans, &params)?;
+        let ratio = ms(times[0]) / ms(times[1]);
+        count += 1;
+        // The goal of the planner's specification.
+        over += (ratio > 2.0 && ms(times[0]) >= 0.1) as usize;
+        println!(
+            "| {name} | {:.3} | {:.3} | {ratio:.2} | {:.3} |",
+            ms(times[0]),
+            ms(times[1]),
+            ms(prepare[10])
+        );
+        if options.explain {
+            *explained += &format!("\n## {name}\n\n{}\n", plans[0].plan().explain());
+        }
+    }
+    println!("\nMore than twice the time by hand, and more than 0.1 ms: {over} of {count} queries");
     Ok(())
 }
