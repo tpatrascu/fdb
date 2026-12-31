@@ -15,6 +15,7 @@ use crate::error::Result;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BinaryOp, UnaryOp};
 use crate::sql::ir::{ColId, ColInfo, MirExpr, NodeId, PlanGraph, RelNode};
+use crate::sql::opt::recursion;
 use crate::sql::opt::rewrite::{is_infallible_pred, pushdown_predicates};
 use crate::types::Value;
 
@@ -364,13 +365,13 @@ fn reaches_source(
                 (inputs.iter()).all(|input| below(*input, schemas[input.0 as usize][at]))
             })
         }
+        RelNode::RecursiveOutput { .. } => recursion::passes_on(graph, uses, id, col),
         RelNode::Values { .. }
         | RelNode::Empty { .. }
         | RelNode::TableFunc { .. }
         | RelNode::TopK { .. }
         | RelNode::MultiwayJoin { .. }
         | RelNode::RecursiveGroup { .. }
-        | RelNode::RecursiveOutput { .. }
         | RelNode::RecursiveSelfRef { .. }
         | RelNode::Apply { .. } => false,
     }

@@ -8,6 +8,7 @@ mod inline_cte;
 pub mod join_order;
 pub mod limit;
 pub mod physical;
+mod recursion;
 pub mod rewrite;
 pub mod sample;
 pub mod stats;
@@ -69,6 +70,7 @@ pub fn optimize_with_config(
         cfg,
         changes: 0,
         meta: None,
+        entered: Vec::new(),
     };
     validate(&plan.graph, true)?;
     plan.run()?;
@@ -85,17 +87,19 @@ enum Rewrite {
     Prune,
     Eliminate,
     UnusedJoins,
+    EnterRecursions,
 }
 
 impl Rewrite {
     /// In the order in which they run.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Simplify,
         Self::CommonConditions,
         Self::PushDown,
         Self::Prune,
         Self::Eliminate,
         Self::UnusedJoins,
+        Self::EnterRecursions,
     ];
 
     /// Whether one run does all that there is to do, so that it only has to run again after another
@@ -114,6 +118,7 @@ struct Optimizer<'a> {
     changes: usize,
     /// The estimates for the plan as it is now, if a pass needed them since the last change.
     meta: Option<PlanMeta>,
+    entered: recursion::Entered,
 }
 
 impl Optimizer<'_> {
@@ -161,7 +166,12 @@ impl Optimizer<'_> {
             }
             Rewrite::PushDown => rewrite::pushdown_predicates(graph)?,
             Rewrite::Prune => rewrite::prune_columns(graph)?,
-            // The last two count their changes themselves.
+            Rewrite::EnterRecursions => {
+                self.uses(PlanRule::EnterRecursion)
+                    && recursion::has_recursion(&self.graph)
+                    && recursion::filters_enter(&mut self.graph, &mut self.entered)
+            }
+            // The other two count their changes themselves.
             Rewrite::Eliminate => {
                 return self.with_meta(|graph, meta, _| rewrite::eliminate_redundant(graph, meta));
             }
@@ -271,6 +281,9 @@ impl Optimizer<'_> {
         // on both sides returns as many rows as before, and the estimates above would not know that.
         if self.cfg.derive_join_filters && derive::derive_join_filters(&mut self.graph)? {
             self.changed()?;
+            if self.rewrite(Rewrite::EnterRecursions)? {
+                self.rewrite(Rewrite::PushDown)?;
+            }
         }
 
         // Phase 3e: `ORDER BY … LIMIT` below left joins and unions

@@ -5531,3 +5531,93 @@ fn each_reader_of_a_simple_cte_gets_its_own_copy() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn filters_enter_a_recursion_if_that_changes_nothing() {
+    let dir = temp_dir("enter_recursion");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    // A long chain with some short cuts.
+    s.execute_batch(
+        "CREATE TABLE nodes (id BIGINT PRIMARY KEY, parent BIGINT);
+         CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL, maybe BIGINT, w BIGINT NOT NULL);
+         CREATE INDEX edges_src ON edges (src);
+         INSERT INTO nodes SELECT g, CASE WHEN g > 1 THEN g - 1 END FROM generate_series(1, 30) AS g;
+         INSERT INTO edges SELECT g, g + 1, g + 1, 1 FROM generate_series(1, 29) AS g;
+         INSERT INTO edges VALUES (3, 9, NULL, 1), (9, 3, 3, 1), (5, 5, 5, 1);
+         CREATE VIEW subtrees AS WITH RECURSIVE s(root, id, d) AS (
+             SELECT id, id, 0 FROM nodes UNION ALL
+             SELECT s.root, n.id, s.d + 1 FROM s JOIN nodes n ON n.parent = s.id) SELECT * FROM s;
+         CREATE VIEW distances AS WITH RECURSIVE r(root, v, d) USING KEY (root, v) AS (
+             SELECT id, id, 0 FROM nodes UNION
+             SELECT r.root, e.dst, MIN(r.d) + 1 FROM r JOIN edges e ON e.src = r.v
+             WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.root = r.root AND k.v = e.dst)
+             GROUP BY r.root, e.dst) SELECT * FROM r",
+    )
+    .unwrap();
+    let keyed = |start: &str, more: &str, column: &str, exclude: &str, filter: &str| {
+        format!(
+            "WITH RECURSIVE r(v, d) USING KEY (v) AS ({start} UNION
+             SELECT {column}, MIN(r.d) + {more} FROM r JOIN edges e ON e.src = r.v {exclude}
+             GROUP BY {column}) SELECT * FROM r WHERE {filter}"
+        )
+    };
+    let one = "SELECT 1, 0";
+    let exists = "WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.dst)";
+    let joined = "LEFT JOIN recurring.r k ON k.v = e.dst WHERE k.v IS NULL";
+    let maybe = "WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.maybe)";
+    let maybe_same =
+        "WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v IS NOT DISTINCT FROM e.maybe)";
+    let shallow =
+        "WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.dst AND k.d > 3) AND r.d < 25";
+    let bag = |more: &str, filter: &str| {
+        format!(
+            "WITH RECURSIVE s(id, d) AS (SELECT id, id % 3 FROM nodes UNION ALL
+             SELECT n.id, s.d + {more} FROM s JOIN nodes n ON n.parent = s.id)
+             SELECT * FROM s WHERE {filter}"
+        )
+    };
+    let all = usize::MAX;
+    // At most this many rounds are left, or the filter changes nothing.
+    for (rounds, sql) in [
+        (24, "SELECT * FROM subtrees WHERE root = 8".to_string()),
+        (4, "SELECT * FROM subtrees WHERE d <= 2".into()),
+        (4, "SELECT * FROM subtrees WHERE d BETWEEN 1 AND 2 AND root < 9".into()),
+        (3, "SELECT * FROM subtrees WHERE 2 > d AND id > 3".into()),
+        (24, "SELECT s.id FROM nodes n JOIN subtrees s ON s.root = n.id WHERE n.id = 8".into()),
+        (4, "SELECT * FROM distances WHERE root = 5 AND d <= 2".into()),
+        (4, "SELECT * FROM distances WHERE d = 2".into()),
+        (4, bag("1", "d <= 2")),
+        (4, bag("2", "d < 5")),
+        (4, keyed(one, "1", "e.dst", exists, "d <= 2")),
+        (4, keyed(one, "1", "e.dst", joined, "d <= 2")),
+        (4, keyed(one, "5", "e.dst", exists, "d <= 10")),
+        (4, keyed(one, "1", "e.maybe", maybe_same, "d <= 2")),
+        // The depth can shrink, or grows by another number for each edge.
+        (all, bag("-1", "d <= 2")),
+        (all, "WITH RECURSIVE s(id, d) AS (SELECT 1, CAST(0 AS BIGINT) UNION SELECT e.dst, s.d + e.w FROM s JOIN edges e ON e.src = s.id WHERE s.d < 20) SELECT * FROM s WHERE d <= 2".into()),
+        // Different starts, replaced rows, and a key that is found again because it is `NULL`.
+        (all, keyed("SELECT id, id - 1 FROM nodes WHERE id < 3", "1", "e.dst", exists, "d <= 2")),
+        (all, keyed(one, "1", "e.dst", shallow, "d <= 2")),
+        (all, keyed(one, "1", "e.maybe", &format!("{maybe} AND r.d < 25"), "d <= 2")),
+        // A lower limit says nothing about what follows.
+        (all, "SELECT * FROM subtrees WHERE d >= 2".into()),
+        // The other reader needs all rows.
+        (all, "WITH w AS (SELECT * FROM subtrees) SELECT (SELECT COUNT(*) FROM w WHERE d <= 2), (SELECT COUNT(*) FROM w)".into()),
+    ] {
+        assert_opt_equiv(&mut s, &sql, false);
+        let found = s.last_exec_stats().recursive_rounds as usize;
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::EnterRecursion));
+        let without = explain_logical(&mut s, &sql);
+        db.switch_off_for_tests(None);
+        let plan = explain_logical(&mut s, &sql);
+        assert_eq!(plan == without, rounds == all, "{sql}\n{plan}");
+        assert!(found <= rounds, "{found} rounds: {sql}\n{plan}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

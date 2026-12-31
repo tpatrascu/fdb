@@ -339,10 +339,12 @@ pub enum PlanRule {
     GroupByKey,
     /// Each reader of a simple CTE gets its own copy (PL-13).
     CopyCte,
+    /// Filters enter a recursion (PL-15).
+    EnterRecursion,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -356,6 +358,7 @@ impl PlanRule {
         Self::UnusedJoins,
         Self::GroupByKey,
         Self::CopyCte,
+        Self::EnterRecursion,
     ];
 }
 

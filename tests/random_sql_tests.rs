@@ -2051,9 +2051,265 @@ fn reads_through_an_index_give_the_rows_of_a_scan() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 8, "{succeeded} of {ran}");
     for rule in PlanRule::ALL {
+        if rule == PlanRule::EnterRecursion {
+            // See `filters_in_recursions_give_the_same_rows`.
+            continue;
+        }
         let count = rules.get(&format!("{rule:?}")).copied().unwrap_or(0);
         assert!(count > 20, "{rule:?}: {count}");
     }
+}
+
+/// A recursion over a small graph, and a query on it with filters that may enter it.
+fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
+    let nodes = 14;
+    let keyed = rng.below(5) < 3;
+    let union = match keyed || rng.below(3) > 0 {
+        true => "UNION",
+        false => "UNION ALL",
+    };
+    // `UNION ALL` only ends without cycles.
+    let edges = match union {
+        "UNION" => rng.pick(&["edges", "edges", "dag", "holes"]),
+        _ => rng.pick(&["dag", "dag", "tree"]),
+    };
+    let with_root = rng.below(3) > 0;
+    let start = rng.pick(&["0", "0", "0", "2", "n.id % 3", "0 + 0", "n.depth"]);
+    let more = rng.pick(&["1", "1", "1", "2", "0", "e.w", "-1"]);
+    let cap = rng.pick(&["", "", " AND r.d < 5", " AND r.d < 5"]);
+    // Only limits in the step end a cycle of rows that all differ.
+    let cap = match union == "UNION" && !keyed {
+        true => " AND r.d < 5 AND r.d > -4",
+        false => cap,
+    };
+    let (root, passed, key) = match with_root {
+        true => ("root, ", "r.root, ", rng.pick(&["root, v", "root, v", "v"])),
+        false => ("", "", "v"),
+    };
+    let first = rng.pick(&[
+        "",
+        " WHERE n.id < 5",
+        " WHERE n.id = 3",
+        " WHERE n.id IN (2, 7)",
+    ]);
+    let of_root = if with_root { "n.id, " } else { "" };
+    let mut anchor = format!("SELECT {of_root}n.id, {start} FROM nodes n{first}");
+    if rng.below(5) == 0 {
+        let other = rng.pick(&["0", "0", "1"]);
+        let zero = if with_root { "20, " } else { "" };
+        anchor = format!("SELECT * FROM ({anchor} UNION ALL SELECT {zero}20, {other}) AS a");
+    }
+    let step = |rng: &mut Rng, more: &str| {
+        let same_root = match (with_root, rng.below(8)) {
+            (true, 0) => "",
+            (true, _) => " AND k.root = r.root",
+            (false, _) => "",
+        };
+        let known = rng.pick(&[
+            "exists",
+            "exists",
+            "exists",
+            "left join",
+            "left join",
+            "part",
+            "nothing",
+            "distinct",
+        ]);
+        let (join, exclude) = match keyed {
+            false => (String::new(), String::new()),
+            true => match known {
+                "exists" => (
+                    String::new(),
+                    format!(
+                        " AND NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.dst{same_root})"
+                    ),
+                ),
+                "left join" => (
+                    format!(" LEFT JOIN recurring.r k ON k.v = e.dst{same_root}"),
+                    " AND k.v IS NULL".into(),
+                ),
+                // Rows below some depth are replaced.
+                "part" => (
+                    String::new(),
+                    format!(
+                        " AND NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.dst{same_root} AND k.d < 2) AND r.d < 6"
+                    ),
+                ),
+                "distinct" => (
+                    String::new(),
+                    format!(
+                        " AND NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v IS NOT DISTINCT FROM e.dst{same_root})"
+                    ),
+                ),
+                _ => (String::new(), " AND r.d < 5 AND r.d > -4".into()),
+            },
+        };
+        let source =
+            format!("r JOIN {edges} e ON e.src = r.v{join} WHERE e.src >= 0{cap}{exclude}");
+        if !keyed {
+            return format!("SELECT {passed}e.dst, r.d + {more} FROM {source}");
+        }
+        // Each key once.
+        let extreme = rng.pick(&["MIN", "MIN", "MAX"]);
+        match rng.below(3) {
+            0 => format!("SELECT DISTINCT {passed}e.dst, r.d + {more} FROM {source}"),
+            1 if more != "e.w" => format!(
+                "SELECT {passed}e.dst, {extreme}(r.d) + {more} FROM {source} GROUP BY {passed}e.dst"
+            ),
+            _ => format!(
+                "SELECT {passed}e.dst, {extreme}(r.d + {more}) FROM {source} GROUP BY {passed}e.dst"
+            ),
+        }
+    };
+    let mut steps = step(rng, more);
+    if !keyed && rng.below(4) == 0 {
+        let other = rng.pick(&[more, "1", "3"]);
+        steps = format!("{steps} {union} {}", step(rng, other));
+    }
+    let using = match keyed {
+        true => format!(" USING KEY ({key})"),
+        false => String::new(),
+    };
+    let mut value = |rng: &mut Rng, of: usize| {
+        let number = rng.below(of) as i64;
+        if rng.below(4) == 0 {
+            params.push(Value::Int64(number));
+            return format!("${}", params.len());
+        }
+        number.to_string()
+    };
+    let mut filters = Vec::new();
+    for _ in 0..1 + rng.below(3) {
+        filters.push(match rng.below(9) {
+            0 | 1 if with_root => format!("root = {}", value(rng, nodes)),
+            2 if with_root => format!("root < {}", value(rng, nodes)),
+            0..=2 => format!("d <= {}", value(rng, 5)),
+            3 => format!("d < {}", value(rng, 5)),
+            4 => format!("{} >= d", value(rng, 5)),
+            5 => format!("d = {}", value(rng, 5)),
+            6 => format!("d BETWEEN 1 AND {}", value(rng, 5)),
+            7 => format!("v = {}", value(rng, nodes)),
+            _ => format!("d >= {}", value(rng, 5)),
+        });
+    }
+    let filters = filters.join(" AND ");
+    let query = match rng.below(8) {
+        0 => format!("SELECT COUNT(*) FROM r WHERE {filters}"),
+        1 => format!(
+            "SELECT n.id, r.v, r.d FROM nodes n JOIN r ON r.v = n.id WHERE {filters} AND n.id < 9"
+        ),
+        2 if with_root => format!(
+            "SELECT n.id, r.v, r.d FROM nodes n JOIN r ON r.root = n.id WHERE {filters} AND n.id = 4"
+        ),
+        3 => format!(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM r WHERE {filters} LIMIT {}) AS f",
+            rng.below(3)
+        ),
+        4 => format!("SELECT EXISTS (SELECT 1 FROM r WHERE {filters}), 1"),
+        5 => format!(
+            "SELECT id FROM nodes WHERE id < 3 AND EXISTS (SELECT 1 FROM r WHERE {filters})"
+        ),
+        6 => format!("SELECT * FROM r WHERE {filters} UNION ALL SELECT * FROM r WHERE d = 1"),
+        _ => format!("SELECT * FROM r WHERE {filters}"),
+    };
+    format!("WITH RECURSIVE r({root}v, d){using} AS ({anchor} {union} {steps}) {query}")
+}
+
+fn recursions(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
+    const LIMIT: Duration = Duration::from_millis(3000);
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut seen = Valid::default();
+    let mut round = 0;
+    while seen.ran < steps && seen.wrong.len() < 20 {
+        round += 1;
+        let mut config = config();
+        config.exec.worker_threads = 1 + round % 2;
+        let db = TestDb::with_config(&format!("recursions_{seed}_{}", round % 2), config);
+        db.sql(
+            "CREATE TABLE nodes (id BIGINT PRIMARY KEY, depth BIGINT);
+             CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL, w BIGINT);
+             CREATE TABLE dag (src BIGINT NOT NULL, dst BIGINT NOT NULL, w BIGINT);
+             CREATE TABLE tree (src BIGINT NOT NULL, dst BIGINT PRIMARY KEY, w BIGINT);
+             CREATE TABLE holes (src BIGINT, dst BIGINT, w BIGINT);
+             INSERT INTO nodes SELECT g, g % 4 FROM generate_series(0, 13) AS g",
+        );
+        for _ in 0..rng.below(30) {
+            let (a, b) = (rng.below(14), rng.below(14));
+            let w = rng.below(3);
+            db.sql(&format!("INSERT INTO edges VALUES ({a}, {b}, {w})"));
+            let hole = rng.pick(&["NULL", "3", "5"]);
+            db.sql(&format!(
+                "INSERT INTO holes VALUES ({a}, {b}, {w}), ({b}, {hole}, {w})"
+            ));
+            if a < b && b < 9 {
+                db.sql(&format!("INSERT INTO dag VALUES ({a}, {b}, {w})"));
+            }
+        }
+        db.sql("INSERT INTO tree SELECT (g - 1) / 2, g, 1 FROM generate_series(1, 13) AS g");
+        if rng.below(2) == 0 {
+            db.sql("CREATE INDEX edges_src ON edges (src); CREATE INDEX dag_src ON dag (src)");
+        }
+        let mut session = SqlSession::new(Arc::clone(&db));
+        for _ in 0..80 {
+            let mut params = Vec::new();
+            let sql = recursion(&mut rng, &mut params);
+            seen.ran += 1;
+            let rule = PlanRule::EnterRecursion;
+            if uses_rule(&db, &mut session, &sql, &params, rule) {
+                *seen.rules.entry(format!("{rule:?}")).or_default() += 1;
+            }
+            match reads_alike(
+                runner,
+                (&db, &mut session),
+                &sql,
+                &params,
+                false,
+                rule,
+                LIMIT,
+            ) {
+                Ok(Ok(())) => seen.succeeded += 1,
+                Ok(Err(error)) => {
+                    let text: String = error.to_string().chars().take(70).collect();
+                    *seen.errors.entry(text).or_default() += 1;
+                }
+                Err(wrong) => {
+                    seen.wrong.push((sql, format!("{params:?}\n    {wrong}")));
+                    session = SqlSession::new(Arc::clone(&db));
+                }
+            }
+        }
+    }
+    seen
+}
+
+#[test]
+fn filters_in_recursions_give_the_same_rows() {
+    let results = in_threads(8000, recursions);
+    let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
+    let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
+    let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));
+    println!("recursions: {ran}, {succeeded} succeeded");
+    let mut rules = BTreeMap::new();
+    for seen in &seen {
+        println!("  {:?}", seen.errors);
+        for (rule, count) in &seen.rules {
+            *rules.entry(rule).or_insert(0) += count;
+        }
+    }
+    println!("plans that depend on a rule: {rules:?}");
+    report("recursions", cancelled);
+    let mut wrong: Vec<_> = seen.iter().flat_map(|seen| &seen.wrong).collect();
+    wrong.sort_by_key(|(sql, _)| sql.len());
+    for (sql, how) in wrong.iter().take(8) {
+        let how: String = how.chars().take(900).collect();
+        println!("WRONG {sql}\n  {how}");
+    }
+    assert!(wrong.is_empty(), "{} queries", wrong.len());
+    assert!(succeeded * 10 > ran * 6, "{succeeded} of {ran}");
+    assert!(
+        rules.values().all(|count| *count > ran / 10) && !rules.is_empty(),
+        "{rules:?}"
+    );
 }
 
 // ============================================================================

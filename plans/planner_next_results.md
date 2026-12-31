@@ -76,3 +76,18 @@ With 100,000 orders and 10,000 customers. Medians:
 - **Not every reader of a CTE gets a copy.** At first they all did, and a slow condition over the whole table took 2.6 ms instead of 1.4, because it ran twice.
 - **CTEs with joins are still computed once.** The specification leaves them out too.
 - **Random queries:** `reads_through_an_index_give_the_rows_of_a_scan` now also has views with joins that nobody needs, keys in `GROUP BY`, and CTEs with several readers. It found two mistakes in the first version of PL-8. It had to become stricter first: an invalid plan was only counted as an error, and is now a failure.
+
+## Phase 8: PL-15
+
+With 2,000 nodes and 10,000 edges. The view with all distances was too slow to measure before at this size, so its first number is from 300 nodes and 1,500 edges. Medians:
+
+| | Before | Now |
+| --- | --- | --- |
+| Nodes within 2 steps of one node, from a view with all distances | (498 ms) | 0.26 ms |
+| The same from a view with all walks of up to 3 steps | 745 ms | 0.21 ms |
+| A subtree, from a view with all subtrees | 1.11 ms | 0.19 ms |
+| Two levels of all subtrees | 1.10 ms | 0.56 ms |
+| Nodes within 2 steps, own recursion with `USING KEY` | 5.28 ms | 0.27 ms |
+
+- **Each rule has a proof in the head of `recursion.rs`.** `filters_in_recursions_give_the_same_rows` checks it with 8,000 random recursions, of which every third has another plan because of the rule: depths that shrink or start differently, rows that are replaced, keys that are `NULL`, and exclusions that miss a part of the key.
+- **It found one mistake.** For `d = 2`, the first rows were filtered with `d = 2` instead of `d <= 2`.
