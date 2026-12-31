@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicBool;
 use arrow_array::builder::BinaryViewBuilder;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt32Array, new_null_array};
 use arrow_schema::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 
 use crate::dbsp::ops::{DeltaConsolidator, SlotRole, SpineFactory, StateSlots, take_rows_compact};
@@ -23,15 +24,19 @@ use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, compact_owned_byte_view_record_batch, zero_col_record_batch};
 use crate::exec::block::EncodedKeys;
 use crate::exec::join_core::conjuncts;
-use crate::exec::keys::JoinLayout;
+use crate::exec::keys::{EncodedKeyRange, JoinLayout};
 use crate::exec::spill::run_file::spill_gather_row_bytes;
+use crate::exec::spill::spine::SpineRangeCursor;
 use crate::exec::spill::{
-    BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, PreparedSpineUpdate,
-    ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineRunStager,
-    SpineSnapshot, SpineStats, SpineWeightProbe, record_batch_memory_bytes,
+    BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, MemoryReservation,
+    OwnedEncodedKeys, PreparedSpineUpdate, ReservationKind, RetiredSpineResources, SortKeyDir,
+    SpineKeySpec, SpineRunStager, SpineScanIter, SpineSnapshot, SpineStats, SpineWeightProbe,
+    record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
-use crate::index::key::{TAG_NON_NULL, encode_ordered_bytes, encode_row_key_columns};
+use crate::index::key::{
+    TAG_NON_NULL, encode_ordered_bytes, encode_row_key_columns, prefix_successor,
+};
 use crate::sql::binder::JoinKind;
 
 use super::temporal::TemporalSpec;
@@ -437,11 +442,22 @@ pub(crate) fn emit_inner_join_probe(
         2 * size_of::<u32>() + size_of::<i128>(),
         tile_limit.min(4096),
     )?;
-    let tile_limit = tile_limit.min(cand_cap.max(1));
-    let mut left_idx_buf: Vec<u32> = Vec::with_capacity(cand_cap);
-    let mut right_idx_buf: Vec<u32> = Vec::with_capacity(cand_cap);
-    let mut weight_buf: Vec<i128> = Vec::with_capacity(cand_cap);
-    let mut tile_est_bytes = 0usize;
+    let mut tile = JoinTile {
+        max_pairs: tile_limit.min(cand_cap.max(1)),
+        max_bytes: tile_byte_cap,
+        probe_is_left,
+        residual,
+        output_schema,
+        memory,
+        found: Vec::new(),
+        found_rows: 0,
+        found_bytes: 0,
+        probe_idx: Vec::with_capacity(cand_cap),
+        build_idx: Vec::with_capacity(cand_cap),
+        weights: Vec::with_capacity(cand_cap),
+        est_bytes: 0,
+    };
+    let mut lookups = Lookups::new(build_snap, target_batch_size, memory, cancelled);
 
     while let Some((pb, pkeys)) = probe_iter.next_batch()? {
         let pn = pb.num_rows();
@@ -488,124 +504,314 @@ pub(crate) fn emit_inner_join_probe(
                 .map(Some)
                 .chain(band.is_none().then_some(None))
             {
-                let mut build_iter = if let Some(range) = range {
-                    build_snap.seek_range_iter_with_bloom(
-                        &range.lo,
-                        range.hi.as_deref(),
-                        range.bloom_prefix.as_deref(),
-                        cancelled,
-                    )?
-                } else if keys.is_empty() {
-                    build_snap.scan_all(cancelled)?
-                } else {
-                    build_snap.seek_prefix_iter(prefix, cancelled)?
-                };
-                while let Some(bb) = build_iter.next_payload_batch()? {
-                    let bn = bb.num_rows();
-                    if bn == 0 {
-                        continue;
-                    }
-                    let bws = bb.weights_slice();
-                    let build_row_bytes: Vec<usize> = (0..bn)
-                        .map(|r| spill_gather_row_bytes(&bb.batch, r).max(8))
-                        .collect();
-                    let (left_rb, right_rb) = if probe_is_left {
-                        (&pb.batch, &bb.batch)
-                    } else {
-                        (&bb.batch, &pb.batch)
-                    };
-
-                    for p_row in group_start..group_end {
-                        let pw = i128::from(pws.map_or(1i64, |s| s[p_row]));
-                        if pw == 0 {
-                            continue;
-                        }
-                        let prb = probe_row_bytes[p_row];
-                        for b_row in 0..bn {
-                            let bw = i128::from(bws.map_or(1i64, |s| s[b_row]));
-                            if bw == 0 {
-                                continue;
-                            }
-                            let prod = pw
-                                .checked_mul(bw)
-                                .ok_or_else(|| Error::SqlExec("JOIN weight overflow".into()))?;
-                            let pair_bytes = prb
-                                .saturating_add(build_row_bytes[b_row])
-                                .saturating_add(24);
-                            if !weight_buf.is_empty()
-                                && tile_est_bytes.saturating_add(pair_bytes) > tile_byte_cap
-                            {
-                                flush_join_tile(
-                                    output_schema,
-                                    left_rb,
-                                    right_rb,
-                                    &left_idx_buf,
-                                    &right_idx_buf,
-                                    &weight_buf,
-                                    tile_est_bytes,
-                                    residual,
-                                    memory,
-                                    consolidator,
-                                )?;
-                                left_idx_buf.clear();
-                                right_idx_buf.clear();
-                                weight_buf.clear();
-                                tile_est_bytes = 0;
-                            }
-                            if probe_is_left {
-                                left_idx_buf.push(p_row as u32);
-                                right_idx_buf.push(b_row as u32);
-                            } else {
-                                left_idx_buf.push(b_row as u32);
-                                right_idx_buf.push(p_row as u32);
-                            }
-                            weight_buf.push(prod);
-                            tile_est_bytes = tile_est_bytes.saturating_add(pair_bytes);
-
-                            if weight_buf.len() >= tile_limit || tile_est_bytes >= tile_byte_cap {
-                                flush_join_tile(
-                                    output_schema,
-                                    left_rb,
-                                    right_rb,
-                                    &left_idx_buf,
-                                    &right_idx_buf,
-                                    &weight_buf,
-                                    tile_est_bytes,
-                                    residual,
-                                    memory,
-                                    consolidator,
-                                )?;
-                                left_idx_buf.clear();
-                                right_idx_buf.clear();
-                                weight_buf.clear();
-                                tile_est_bytes = 0;
-                            }
-                        }
-                    }
-                    if !weight_buf.is_empty() {
-                        flush_join_tile(
-                            output_schema,
-                            left_rb,
-                            right_rb,
-                            &left_idx_buf,
-                            &right_idx_buf,
-                            &weight_buf,
-                            tile_est_bytes,
-                            residual,
-                            memory,
-                            consolidator,
-                        )?;
-                        left_idx_buf.clear();
-                        right_idx_buf.clear();
-                        weight_buf.clear();
-                        tile_est_bytes = 0;
-                    }
+                match range {
+                    Some(range) => lookups.seek_range(range)?,
+                    None => lookups.seek_prefix(prefix)?,
+                }
+                while let Some(bb) = lookups.next_payload_batch()? {
+                    let rows = group_start..group_end;
+                    tile.add(&pb.batch, pws, rows, &probe_row_bytes, bb, consolidator)?;
                 }
             }
             group_start = group_end;
         }
+        // The pairs name rows of this batch.
+        tile.flush(&pb.batch, consolidator)?;
     }
     Ok(())
+}
+
+/// Looks up the rows of many keys in a snapshot, usually in the order of the keys.
+///
+/// The first lookup opens only the runs that can have its key. If more follow, one cursor stays open
+/// for them and keeps the blocks that it has read: opening all runs and reading a block for each
+/// key would take most of the time of a commit that changes many rows.
+struct Lookups<'a> {
+    snap: &'a SpineSnapshot,
+    batch_size: usize,
+    memory: &'a MemoryManager,
+    cancelled: &'a AtomicBool,
+    /// Rows of the first lookup.
+    first: Option<SpineScanIter<'a>>,
+    used: bool,
+    cursor: Option<SpineRangeCursor>,
+}
+
+impl<'a> Lookups<'a> {
+    fn new(
+        snap: &'a SpineSnapshot,
+        batch_size: usize,
+        memory: &'a MemoryManager,
+        cancelled: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            snap,
+            batch_size,
+            memory,
+            cancelled,
+            first: None,
+            used: false,
+            cursor: None,
+        }
+    }
+
+    /// Go to the rows whose key starts with `prefix`. An empty prefix finds all rows.
+    fn seek_prefix(&mut self, prefix: &[u8]) -> Result<()> {
+        self.first = None;
+        if prefix.is_empty() {
+            self.first = Some(self.snap.scan_all(self.cancelled)?);
+            return Ok(());
+        }
+        if !std::mem::replace(&mut self.used, true) {
+            self.first = Some(self.snap.seek_prefix_iter(prefix, self.cancelled)?);
+            return Ok(());
+        }
+        let end = prefix_successor(prefix);
+        self.seek(prefix, end.as_deref(), Some(prefix))
+    }
+
+    fn seek_range(&mut self, range: &EncodedKeyRange) -> Result<()> {
+        self.first = None;
+        let (end, bloom) = (range.hi.as_deref(), range.bloom_prefix.as_deref());
+        if !std::mem::replace(&mut self.used, true) {
+            let found =
+                (self.snap).seek_range_iter_with_bloom(&range.lo, end, bloom, self.cancelled)?;
+            self.first = Some(found);
+            return Ok(());
+        }
+        self.seek(&range.lo, end, bloom)
+    }
+
+    fn seek(&mut self, start: &[u8], end: Option<&[u8]>, bloom: Option<&[u8]>) -> Result<()> {
+        let cursor = match &mut self.cursor {
+            Some(cursor) => cursor,
+            None => (self.cursor).insert(self.snap.reusable_range_cursor(self.batch_size)?),
+        };
+        cursor.seek_range(start, end, bloom, self.cancelled)
+    }
+
+    fn next_payload_batch(&mut self) -> Result<Option<ExecBatch>> {
+        let found = match (&mut self.first, &mut self.cursor) {
+            (Some(first), _) => first.next_payload_batch()?,
+            (None, Some(cursor)) => cursor.next_payload_batch(self.cancelled)?,
+            (None, None) => None,
+        };
+        if found.is_none() {
+            self.end();
+        }
+        Ok(found)
+    }
+
+    fn next_batch(&mut self) -> Result<Option<(ExecBatch, OwnedEncodedKeys)>> {
+        let found = match (&mut self.first, &mut self.cursor) {
+            (Some(first), _) => first.next_batch()?,
+            (None, Some(cursor)) => cursor.next_batch(self.cancelled)?,
+            (None, None) => None,
+        };
+        if found.is_none() {
+            self.end();
+        }
+        Ok(found)
+    }
+
+    /// Give up the rest of the rows.
+    fn finish(&mut self) -> Result<()> {
+        if let (None, Some(cursor)) = (&self.first, &mut self.cursor) {
+            cursor.seek_range(&[], Some(&[]), None, self.cancelled)?;
+        }
+        self.end();
+        Ok(())
+    }
+
+    fn end(&mut self) {
+        self.first = None;
+        if is_short(self.memory) {
+            self.cursor = None;
+            self.used = false;
+        }
+    }
+}
+
+/// Whether so little memory is free that joins keep nothing between two lookups.
+fn is_short(memory: &MemoryManager) -> bool {
+    memory.available_bytes() < memory.limit_bytes() / 2
+}
+
+/// Pairs of rows that a join has found and not passed on yet. Each lookup finds few rows, and passing
+/// on a batch for each of them would cost more than finding them.
+struct JoinTile<'a> {
+    max_pairs: usize,
+    max_bytes: usize,
+    probe_is_left: bool,
+    residual: &'a [VecExpr],
+    output_schema: &'a SchemaRef,
+    memory: &'a Arc<MemoryManager>,
+    /// What the lookups have returned, with the position of the first pair of each. `build_idx`
+    /// counts their rows one after the other.
+    found: Vec<(ExecBatch, usize)>,
+    found_rows: usize,
+    found_bytes: usize,
+    probe_idx: Vec<u32>,
+    build_idx: Vec<u32>,
+    weights: Vec<i128>,
+    est_bytes: usize,
+}
+
+impl JoinTile<'_> {
+    /// Add all pairs of `probe_rows` with the rows of `found`.
+    fn add(
+        &mut self,
+        probe: &RecordBatch,
+        probe_weights: Option<&[i64]>,
+        probe_rows: std::ops::Range<usize>,
+        probe_row_bytes: &[usize],
+        found: ExecBatch,
+        out: &mut DeltaConsolidator,
+    ) -> Result<()> {
+        let rows = found.num_rows();
+        if rows == 0 {
+            return Ok(());
+        }
+        let row_bytes: Vec<usize> = (0..rows)
+            .map(|r| spill_gather_row_bytes(&found.batch, r).max(8))
+            .collect();
+        // A small batch takes more memory than its rows.
+        let bytes = row_bytes.iter().sum::<usize>() + 256 + 128 * found.batch.num_columns();
+        // Rows of several lookups are only copied together while they are few.
+        let is_full = self.found_bytes.saturating_add(bytes) > self.max_bytes / 2
+            || self.found_rows.saturating_add(rows) > self.max_pairs;
+        if is_full {
+            self.flush(probe, out)?;
+        }
+        let mut first_row = self.found_rows;
+        self.found.push((found.clone(), self.weights.len()));
+        self.found_rows += rows;
+        self.found_bytes = self.found_bytes.saturating_add(bytes);
+        let weights = found.weights_slice();
+        for p_row in probe_rows {
+            let pw = i128::from(probe_weights.map_or(1i64, |s| s[p_row]));
+            if pw == 0 {
+                continue;
+            }
+            for (b_row, &b_bytes) in row_bytes.iter().enumerate() {
+                let bw = i128::from(weights.map_or(1i64, |s| s[b_row]));
+                if bw == 0 {
+                    continue;
+                }
+                let weight = pw
+                    .checked_mul(bw)
+                    .ok_or_else(|| Error::SqlExec("JOIN weight overflow".into()))?;
+                let pair_bytes = probe_row_bytes[p_row]
+                    .saturating_add(b_bytes)
+                    .saturating_add(24);
+                let is_full = self.weights.len() >= self.max_pairs
+                    || self.est_bytes.saturating_add(pair_bytes) > self.max_bytes;
+                if is_full && !self.weights.is_empty() {
+                    self.flush(probe, out)?;
+                    first_row = 0;
+                    self.found.push((found.clone(), 0));
+                    self.found_rows = rows;
+                    self.found_bytes = bytes;
+                }
+                self.probe_idx.push(p_row as u32);
+                self.build_idx.push((first_row + b_row) as u32);
+                self.weights.push(weight);
+                self.est_bytes = self.est_bytes.saturating_add(pair_bytes);
+            }
+        }
+        if is_short(self.memory) {
+            self.flush(probe, out)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, probe: &RecordBatch, out: &mut DeltaConsolidator) -> Result<()> {
+        let result = self.pass_on(probe, out);
+        self.found.clear();
+        self.found_rows = 0;
+        self.found_bytes = 0;
+        self.probe_idx.clear();
+        self.build_idx.clear();
+        self.weights.clear();
+        self.est_bytes = 0;
+        result
+    }
+
+    fn pass_on(&mut self, probe: &RecordBatch, out: &mut DeltaConsolidator) -> Result<()> {
+        if self.weights.is_empty() {
+            return Ok(());
+        }
+        if let [(found, _)] = self.found.as_slice() {
+            return self.pass_on_pairs(probe, &found.batch, 0..self.weights.len(), out);
+        }
+        if let Some((all, _charge)) = self.found_together()? {
+            return self.pass_on_pairs(probe, &all, 0..self.weights.len(), out);
+        }
+        // Without memory for the copy, each lookup is passed on alone.
+        let mut first_row = 0;
+        for at in 0..self.found.len() {
+            let (found, start) = self.found[at].clone();
+            let end = (self.found.get(at + 1)).map_or(self.weights.len(), |next| next.1);
+            for row in &mut self.build_idx[start..end] {
+                *row -= first_row;
+            }
+            self.pass_on_pairs(probe, &found.batch, start..end, out)?;
+            first_row += found.num_rows() as u32;
+        }
+        Ok(())
+    }
+
+    /// The rows of all lookups in one batch, or `None` if there is no memory for the copy.
+    fn found_together(&self) -> Result<Option<(RecordBatch, MemoryReservation)>> {
+        let mut charge =
+            (self.memory).reserve_with_kind("dbsp_join_found", ReservationKind::Spine, None);
+        match charge.try_grow(self.found_bytes) {
+            Ok(_) => {}
+            Err(Error::MemoryLimitExceeded { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        let batches = self.found.iter().map(|(found, _)| &found.batch);
+        let all = concat_batches(&self.found[0].0.batch.schema(), batches)?;
+        match charge.resize(record_batch_memory_bytes(&all)) {
+            Ok(_) => Ok(Some((all, charge))),
+            Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn pass_on_pairs(
+        &self,
+        probe: &RecordBatch,
+        build: &RecordBatch,
+        pairs: std::ops::Range<usize>,
+        out: &mut DeltaConsolidator,
+    ) -> Result<()> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let probe_idx = &self.probe_idx[pairs.clone()];
+        let build_idx = &self.build_idx[pairs.clone()];
+        let (left, right, left_idx, right_idx) = if self.probe_is_left {
+            (probe, build, probe_idx, build_idx)
+        } else {
+            (build, probe, build_idx, probe_idx)
+        };
+        flush_join_tile(
+            self.output_schema,
+            left,
+            right,
+            left_idx,
+            right_idx,
+            &self.weights[pairs.clone()],
+            match pairs.len() == self.weights.len() {
+                true => self.est_bytes,
+                false => joined_pair_bytes(left, right, left_idx, right_idx),
+            },
+            self.residual,
+            self.memory,
+            out,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -967,9 +1173,8 @@ fn eval_residual_tile_matches(
 fn compute_left_batch_residual_matches(
     reverse: bool,
     left_rb: &RecordBatch,
-    right_snap: &SpineSnapshot,
+    right: &mut Lookups<'_>,
     prefix: &[u8],
-    is_empty_keys: bool,
     residual: &[VecExpr],
     joined_schema: &SchemaRef,
     target_batch_size: usize,
@@ -978,15 +1183,11 @@ fn compute_left_batch_residual_matches(
 ) -> Result<Vec<bool>> {
     let ln = left_rb.num_rows();
     let mut matched = vec![false; ln];
-    if ln == 0 || right_snap.is_physically_empty() {
+    if ln == 0 || right.snap.is_physically_empty() {
         return Ok(matched);
     }
     let mut remaining = ln;
-    let mut right_iter = if is_empty_keys {
-        right_snap.scan_all(cancelled)?
-    } else {
-        right_snap.seek_prefix_iter(prefix, cancelled)?
-    };
+    right.seek_prefix(prefix)?;
     let tile_limit = target_batch_size.max(1);
     let tile_byte_cap = (memory.limit_bytes() / 16)
         .clamp(16 * 1024, 256 * 1024)
@@ -1003,7 +1204,7 @@ fn compute_left_batch_residual_matches(
     let mut tile_est_bytes = 0usize;
 
     while remaining > 0
-        && let Some(rb) = right_iter.next_payload_batch()?
+        && let Some(rb) = right.next_payload_batch()?
     {
         let rn = rb.num_rows();
         if rn == 0 {
@@ -1098,6 +1299,7 @@ fn compute_left_batch_residual_matches(
             tile_est_bytes = 0;
         }
     }
+    right.finish()?;
     Ok(matched)
 }
 
@@ -1415,6 +1617,21 @@ pub(super) fn emit_feedback_matches(
         JoinKind::Anti => LeftTransitionMode::Anti,
         _ => unreachable!(),
     };
+    type Side<'a> = (&'a SpineSnapshot, Option<&'a SpineSnapshot>);
+    fn lookups<'a>(
+        (side, counts): Side<'a>,
+        factory: &'a SpineFactory,
+    ) -> (Lookups<'a>, Option<SpineWeightProbe>) {
+        let side = Lookups::new(
+            side,
+            factory.target_batch_size,
+            &factory.memory,
+            factory.cancelled(),
+        );
+        (side, counts.map(SpineSnapshot::weight_probe))
+    }
+    let right_schema = new.0.schema();
+    let (mut new, mut old) = (lookups(new, factory), old.map(|old| lookups(old, factory)));
     let mut start = 0;
     let mut count_key = Vec::new();
     let mut weights = Vec::with_capacity(batch.num_rows());
@@ -1427,23 +1644,19 @@ pub(super) fn emit_feedback_matches(
         }
         let rows = batch.batch.slice(start, end - start);
         let mut matches =
-            |(side, counts): (&SpineSnapshot, Option<&SpineSnapshot>)| -> Result<Vec<bool>> {
+            |(side, counts): &mut (Lookups<'_>, Option<SpineWeightProbe>)| -> Result<Vec<bool>> {
                 if !keys.is_empty() && prefix == [JOIN_NULL_SENTINEL] {
                     return Ok(vec![false; end - start]);
                 }
                 if let Some(counts) = counts {
                     encode_right_count_key(prefix, &mut count_key);
-                    return Ok(vec![
-                        counts.weight_probe().get_weight(&count_key)? > 0;
-                        end - start
-                    ]);
+                    return Ok(vec![counts.get_weight(&count_key)? > 0; end - start]);
                 }
                 compute_left_batch_residual_matches(
                     false,
                     &rows,
                     side,
                     prefix,
-                    keys.is_empty(),
                     residual,
                     joined,
                     factory.target_batch_size,
@@ -1451,8 +1664,8 @@ pub(super) fn emit_feedback_matches(
                     factory.cancelled(),
                 )
             };
-        let after = matches(new)?;
-        let before = old.map(matches).transpose()?;
+        let after = matches(&mut new)?;
+        let before = old.as_mut().map(matches).transpose()?;
         for (i, &hit) in after.iter().enumerate() {
             let emit = mode.emit_when_matched();
             let sign =
@@ -1462,7 +1675,7 @@ pub(super) fn emit_feedback_matches(
         start = end;
     }
     if weights.iter().any(|&w| w != 0) {
-        push_left_rows_delta(mode, &batch.batch, &weights, joined, new.0.schema(), cons)?;
+        push_left_rows_delta(mode, &batch.batch, &weights, joined, right_schema, cons)?;
     }
     Ok(())
 }
@@ -1629,6 +1842,10 @@ fn emit_transitions(
     let mut old_left_probe = old_left_snap.weight_probe();
     let mut old_rc_probe = old_rc_snap.as_ref().map(SpineSnapshot::weight_probe);
     let mut new_rc_probe = new_rc_snap.as_ref().map(SpineSnapshot::weight_probe);
+    let of = |snap| Lookups::new(snap, factory.target_batch_size, &factory.memory, cancelled);
+    let mut staged_left = of(staged_left_snap);
+    let (mut old_left, mut new_left) = (of(old_left_snap), of(new_left_snap));
+    let (mut old_right, mut new_right) = (of(old_right_snap), of(new_right_snap));
     let mut rc_key_buf = Vec::new();
 
     while next_lp.is_some() || next_rp.is_some() {
@@ -1657,14 +1874,12 @@ fn emit_transitions(
             if !emit_when_matched {
                 emit_left_delta_exact_positive_change(
                     mode,
-                    staged_left_snap,
+                    &mut staged_left,
                     &mut old_left_probe,
                     &prefix,
-                    false,
                     output_schema,
                     right_schema,
                     consolidator,
-                    factory.cancelled(),
                 )?;
             }
             continue;
@@ -1693,53 +1908,43 @@ fn emit_transitions(
                 if left_touched && new_matched == emit_when_matched {
                     emit_left_delta_exact_positive_change(
                         mode,
-                        staged_left_snap,
+                        &mut staged_left,
                         &mut old_left_probe,
                         &prefix,
-                        keys.is_empty(),
                         output_schema,
                         right_schema,
                         consolidator,
-                        factory.cancelled(),
                     )?;
                 }
             } else if new_matched == emit_when_matched {
                 // Transitioned from not-emitting -> emitting: emit +w for all positive rows in new_left[prefix].
                 emit_all_positive_left_under_prefix(
                     mode,
-                    new_left_snap,
+                    &mut new_left,
                     &prefix,
-                    keys.is_empty(),
                     1,
                     output_schema,
                     right_schema,
                     consolidator,
-                    factory.cancelled(),
                 )?;
             } else {
                 // Transitioned from emitting -> not-emitting: emit -w for all positive rows in old_left[prefix].
                 emit_all_positive_left_under_prefix(
                     mode,
-                    old_left_snap,
+                    &mut old_left,
                     &prefix,
-                    keys.is_empty(),
                     -1,
                     output_schema,
                     right_schema,
                     consolidator,
-                    factory.cancelled(),
                 )?;
             }
         } else {
             // General path with residual predicate.
             if !right_touched {
                 // Only `staged_left[prefix]` rows changed; right state is unchanged (`old_right_snap`).
-                let mut iter = if keys.is_empty() {
-                    staged_left_snap.scan_all(cancelled)?
-                } else {
-                    staged_left_snap.seek_prefix_iter(&prefix, cancelled)?
-                };
-                while let Some((eb, enc)) = iter.next_batch()? {
+                staged_left.seek_prefix(&prefix)?;
+                while let Some((eb, enc)) = staged_left.next_batch()? {
                     let n = eb.num_rows();
                     if n == 0 {
                         continue;
@@ -1747,9 +1952,8 @@ fn emit_transitions(
                     let matched = compute_left_batch_residual_matches(
                         mode == LeftTransitionMode::RightOuter,
                         &eb.batch,
-                        old_right_snap,
+                        &mut old_right,
                         &prefix,
-                        keys.is_empty(),
                         residual,
                         joined_schema,
                         factory.target_batch_size,
@@ -1788,19 +1992,15 @@ fn emit_transitions(
                 }
             } else {
                 // Both old and new right sets may differ: retract old emitting rows, insert new emitting rows.
-                for (sign, left_snap, right_snap) in [
-                    (-1i128, old_left_snap, old_right_snap),
-                    (1i128, new_left_snap, new_right_snap),
+                for (sign, left, right) in [
+                    (-1i128, &mut old_left, &mut old_right),
+                    (1i128, &mut new_left, &mut new_right),
                 ] {
-                    if left_snap.is_physically_empty() {
+                    if left.snap.is_physically_empty() {
                         continue;
                     }
-                    let mut iter = if keys.is_empty() {
-                        left_snap.scan_all(cancelled)?
-                    } else {
-                        left_snap.seek_prefix_iter(&prefix, cancelled)?
-                    };
-                    while let Some(eb) = iter.next_payload_batch()? {
+                    left.seek_prefix(&prefix)?;
+                    while let Some(eb) = left.next_payload_batch()? {
                         let n = eb.num_rows();
                         if n == 0 {
                             continue;
@@ -1808,9 +2008,8 @@ fn emit_transitions(
                         let matched = compute_left_batch_residual_matches(
                             mode == LeftTransitionMode::RightOuter,
                             &eb.batch,
-                            right_snap,
+                            right,
                             &prefix,
-                            keys.is_empty(),
                             residual,
                             joined_schema,
                             factory.target_batch_size,
@@ -1857,21 +2056,15 @@ fn emit_transitions(
 #[allow(clippy::too_many_arguments)]
 fn emit_left_delta_exact_positive_change(
     mode: LeftTransitionMode,
-    staged_left_snap: &SpineSnapshot,
+    staged_left: &mut Lookups<'_>,
     old_left_probe: &mut SpineWeightProbe,
     prefix: &[u8],
-    is_empty_keys: bool,
     output_schema: &SchemaRef,
     right_schema: &SchemaRef,
     consolidator: &mut DeltaConsolidator,
-    cancelled: &AtomicBool,
 ) -> Result<()> {
-    let mut iter = if is_empty_keys {
-        staged_left_snap.scan_all(cancelled)?
-    } else {
-        staged_left_snap.seek_prefix_iter(prefix, cancelled)?
-    };
-    while let Some((eb, enc)) = iter.next_batch()? {
+    staged_left.seek_prefix(prefix)?;
+    while let Some((eb, enc)) = staged_left.next_batch()? {
         let n = eb.num_rows();
         if n == 0 {
             continue;
@@ -1908,24 +2101,18 @@ fn emit_left_delta_exact_positive_change(
 #[allow(clippy::too_many_arguments)]
 fn emit_all_positive_left_under_prefix(
     mode: LeftTransitionMode,
-    left_snap: &SpineSnapshot,
+    left: &mut Lookups<'_>,
     prefix: &[u8],
-    is_empty_keys: bool,
     sign: i128,
     output_schema: &SchemaRef,
     right_schema: &SchemaRef,
     consolidator: &mut DeltaConsolidator,
-    cancelled: &AtomicBool,
 ) -> Result<()> {
-    if left_snap.is_physically_empty() {
+    if left.snap.is_physically_empty() {
         return Ok(());
     }
-    let mut iter = if is_empty_keys {
-        left_snap.scan_all(cancelled)?
-    } else {
-        left_snap.seek_prefix_iter(prefix, cancelled)?
-    };
-    while let Some(eb) = iter.next_payload_batch()? {
+    left.seek_prefix(prefix)?;
+    while let Some(eb) = left.next_payload_batch()? {
         let n = eb.num_rows();
         if n == 0 {
             continue;

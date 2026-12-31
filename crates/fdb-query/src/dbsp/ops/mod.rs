@@ -696,6 +696,7 @@ fn package_sorted_consolidated_ram(
         sort_dirs: Vec::new(),
         bloom_extractor: BloomKeyExtractor::FullKey,
         expected_rows: 0,
+        block_bytes: usize::MAX,
     };
     let mut writer = RunFileWriter::create_spine(
         spill,
@@ -1065,6 +1066,7 @@ impl DeltaConsolidator {
             sort_dirs: Vec::new(),
             bloom_extractor: BloomKeyExtractor::FullKey,
             expected_rows: 0,
+            block_bytes: usize::MAX,
         };
         let mut writer = RunFileWriter::create_spine(
             &self.spill,
@@ -1266,6 +1268,7 @@ impl DeltaConsolidator {
                     sort_dirs: Vec::new(),
                     bloom_extractor: BloomKeyExtractor::FullKey,
                     expected_rows: 0,
+                    block_bytes: usize::MAX,
                 };
                 let mut w = RunFileWriter::create_spine(
                     spill,

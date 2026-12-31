@@ -42,6 +42,8 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | N12 | Which keys can a filter fix? | Integers, texts, timestamps and `BOOL`, compared with a value of the same type. Two different keys can be equal as floating-point numbers |
 | N13 | Where do the joins for an `OR` go in a recursion? | With `USING KEY`, a `UNION ALL` within the step. With `UNION` and `UNION ALL`, each becomes a step, because a step that reads the new rows twice would mean something else there |
 | N14 | When is `OR` split? | If the joins are cheaper than comparing all pairs, with 0.005 µs per pair, and all conditions are free of errors. In a recursion, the new rows of a round count ten times |
+| N15 | How do lookups in views get faster? | One cursor for all keys of a step instead of a new iterator for each, joined rows that are passed on together, and blocks of at most 128 KiB instead of 4,096 rows |
+| N16 | Is PL-24 still built? | No. The specification makes it depend on the cost of a lookup, and that fell from about 80 to about 7 µs. See the [results](planner_next_results.md#phase-11-lookups-in-views) |
 
 ## What must not change
 

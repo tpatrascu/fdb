@@ -2216,3 +2216,161 @@ fn p7_5_fixed_point_cancellation_and_budget_leave_live_state_untouched() {
         BTreeMap::from([(vec![crate::types::OrdValue(Value::Int64(4))], 1)])
     );
 }
+
+/// A step that changes many keys must find the same rows as a join of all rows, whatever the
+/// kind of join and however little memory there is. Its lookups may not read a block again for
+/// each key.
+#[test]
+fn joins_look_up_many_changed_keys_in_few_blocks() {
+    type Row = (i64, i64);
+    let schema = |id: &str| {
+        Arc::new(Schema::new(vec![
+            Field::new("k", ArrowDataType::Int64, false),
+            Field::new(id, ArrowDataType::Int64, false),
+        ]))
+    };
+    let column = |index: usize, name: &str| VecExpr::Column {
+        index,
+        name: name.into(),
+        data_type: DataType::Int64,
+    };
+    let is_match = |l: Row, r: Row, has_residual: bool| l.0 == r.0 && (!has_residual || l.1 < r.1);
+    let (left, right) = (schema("l"), schema("r"));
+    for (limit, max_blocks) in [(64 << 20, 250), (128 << 10, usize::MAX)] {
+        for (kind, has_residual) in [
+            (JoinKind::Inner, false),
+            (JoinKind::Inner, true),
+            (JoinKind::Left, false),
+            (JoinKind::Left, true),
+            (JoinKind::Semi, true),
+            (JoinKind::Anti, true),
+        ] {
+            let (_dir, factory) = make_factory(limit, 32 * 1024);
+            let mut residual = Vec::new();
+            if has_residual {
+                residual.push(VecExpr::Binary {
+                    left: Box::new(column(1, "l")),
+                    op: BinaryOp::Lt,
+                    right: Box::new(column(3, "r")),
+                });
+            }
+            let keys = JoinKeySpec {
+                left_exprs: vec![column(0, "k")],
+                right_exprs: vec![column(0, "k")],
+                null_safe: vec![false],
+                bloom_types: Some(vec![DataType::Int64]),
+            };
+            #[allow(clippy::large_enum_variant)]
+            enum Op {
+                Inner(SpineBilinearJoinOp),
+                Left(SpineOuterJoinOp),
+                Semi(SpineSemiJoinOp),
+            }
+            let (l, r) = (Arc::clone(&left), Arc::clone(&right));
+            let mut op = match kind {
+                JoinKind::Inner => Op::Inner(
+                    SpineBilinearJoinOp::new(kind, l, r, keys, residual, None, &factory).unwrap(),
+                ),
+                JoinKind::Left => Op::Left(SpineOuterJoinOp::new(l, r, keys, residual, &factory)),
+                _ => Op::Semi(SpineSemiJoinOp::new(kind, l, r, keys, residual, &factory).unwrap()),
+            };
+            let mut rows: [std::collections::BTreeSet<Row>; 2] = Default::default();
+            let mut output = BTreeMap::new();
+            for step in 0..4i64 {
+                // First all rows, then changes of many keys, about ten in each block.
+                let changes: [Vec<(Row, i64)>; 2] = std::array::from_fn(|side| {
+                    let side = side as i64;
+                    match step {
+                        0 => (0..12_000)
+                            .map(|i| ((i % 4000, i * (7 - side) % 50), 1))
+                            .collect(),
+                        _ if step == 3 && side == 0 => Vec::new(),
+                        _ => (0..200)
+                            .flat_map(|i| {
+                                let key = i * 2 + step * (300 + side);
+                                let old = rows[side as usize].range((key, 0)..).next();
+                                [(*old.unwrap(), -1), ((key, 60 - step * 20 - side), 1)]
+                            })
+                            .collect(),
+                    }
+                });
+                let deltas = std::array::from_fn::<_, 2, _>(|side| {
+                    let mut net = BTreeMap::new();
+                    for &(row, weight) in &changes[side] {
+                        // Each table holds a row once.
+                        let is_new = match weight {
+                            1 => rows[side].insert(row),
+                            _ => rows[side].remove(&row),
+                        };
+                        *net.entry(row).or_insert(0) += if is_new { weight } else { 0 };
+                    }
+                    let values: Vec<_> = net
+                        .into_iter()
+                        .filter(|(_, weight)| *weight != 0)
+                        .map(|((k, v), weight)| (vec![Value::Int64(k), Value::Int64(v)], weight))
+                        .collect();
+                    batch_to_snap(&factory, &make_batch([&left, &right][side], &values))
+                });
+                let before = factory.spill.blocks_decoded();
+                let step_output = match &mut op {
+                    Op::Inner(op) => {
+                        let step = op.prepare_step(&deltas[0], &deltas[1], &factory).unwrap();
+                        op.apply_prepared(step).0
+                    }
+                    Op::Left(op) => {
+                        let step = op.prepare_step(&deltas[0], &deltas[1], &factory).unwrap();
+                        op.apply_prepared(step).0
+                    }
+                    Op::Semi(op) => {
+                        let step = op.prepare_step(&deltas[0], &deltas[1], &factory).unwrap();
+                        op.apply_prepared(step).0
+                    }
+                };
+                let blocks = factory.spill.blocks_decoded() - before;
+                for (row, weight) in snap_to_multiset(&step_output) {
+                    *output.entry(row).or_insert(0) += weight;
+                }
+                output.retain(|_, weight| *weight != 0);
+                let mut expected = BTreeMap::new();
+                for &l in &rows[0] {
+                    let found: Vec<Row> = (rows[1].range((l.0, i64::MIN)..=(l.0, i64::MAX)))
+                        .copied()
+                        .filter(|&r| is_match(l, r, has_residual))
+                        .collect();
+                    let l = [Value::Int64(l.0), Value::Int64(l.1)];
+                    let mut add = |more: &[Value]| {
+                        let row = l.iter().chain(more).cloned();
+                        *expected
+                            .entry(row.map(crate::types::OrdValue).collect::<Vec<_>>())
+                            .or_insert(0) += 1;
+                    };
+                    match kind {
+                        JoinKind::Semi if !found.is_empty() => add(&[]),
+                        JoinKind::Anti if found.is_empty() => add(&[]),
+                        JoinKind::Semi | JoinKind::Anti => {}
+                        JoinKind::Left if found.is_empty() => add(&[Value::Null, Value::Null]),
+                        _ => {
+                            for r in found {
+                                add(&[Value::Int64(r.0), Value::Int64(r.1)]);
+                            }
+                        }
+                    }
+                }
+                let what = format!("{kind:?}, residual {has_residual}, limit {limit}, step {step}");
+                assert!(output == expected, "{what}: wrong rows");
+                if step == 0 {
+                    match &mut op {
+                        Op::Inner(op) => op.flush_to_disk(false).unwrap(),
+                        Op::Left(op) => op.flush_to_disk(false).unwrap(),
+                        Op::Semi(op) => op.flush_to_disk(false).unwrap(),
+                    }
+                } else {
+                    assert!(
+                        blocks as usize <= max_blocks,
+                        "{what}: read {blocks} blocks"
+                    );
+                }
+            }
+        }
+    }
+}

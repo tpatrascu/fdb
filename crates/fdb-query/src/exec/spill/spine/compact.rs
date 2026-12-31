@@ -1,5 +1,10 @@
 use super::*;
 
+/// Largest size of a block in a run on disk. A lookup reads and decodes a whole block, and a commit
+/// with many changed rows does many lookups. With still smaller blocks, reading all rows of a view
+/// takes longer.
+const MAX_DISK_BLOCK: usize = 128 * 1024;
+
 impl ColumnarSpine {
     /// Upper bound on the distinct Bloom keys in `runs`, used to size a replacement run's
     /// filter. Many rows sharing one join/sort prefix need only one filter entry, so sizing by
@@ -41,7 +46,7 @@ impl ColumnarSpine {
     }
 
     fn max_disk_block_bytes(&self) -> usize {
-        (self.memory.limit_bytes() / 32).clamp(64 * 1024, 256 * 1024)
+        (self.memory.limit_bytes() / 32).clamp(64 * 1024, MAX_DISK_BLOCK)
     }
 
     pub(super) fn write_single_mem_run_to_disk(
@@ -49,6 +54,7 @@ impl ColumnarSpine {
         mem_run: Arc<MemSpineRun>,
     ) -> Result<Option<Arc<RunFileReader>>> {
         let mut opts = RunWriteOptions::sorted(self.key_spec.sort_dirs(&self.schema), true);
+        opts.block_bytes = MAX_DISK_BLOCK;
         opts.enable_bloom = self.enable_bloom;
         opts.expected_rows = self.mem_run_bloom_keys(&mem_run);
         opts.bloom_extractor = self.key_spec.bloom_extractor();
@@ -491,6 +497,7 @@ impl ColumnarSpine {
         )?;
 
         let mut opts = RunWriteOptions::sorted(self.key_spec.sort_dirs(&self.schema), true);
+        opts.block_bytes = MAX_DISK_BLOCK;
         opts.enable_bloom = self.enable_bloom;
         opts.expected_rows = est_keys;
         opts.bloom_extractor = self.key_spec.bloom_extractor();

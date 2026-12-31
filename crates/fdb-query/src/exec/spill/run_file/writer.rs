@@ -588,10 +588,12 @@ impl RunFileWriter {
                 "RunFileWriter is poisoned after a prior write error".into(),
             ));
         }
-        let Some(reservation) = &self.reservation else {
+        let block_target = (self.reservation.as_ref())
+            .map_or(usize::MAX, |memory| memory.limit_bytes() / divisor)
+            .min(self.options.block_bytes);
+        if block_target == usize::MAX {
             return self.append_range(batch, keys, rows.start, rows.len(), stats);
-        };
-        let block_target = reservation.limit_bytes() / divisor;
+        }
         if let Some(keys) = keys {
             keys.validate_for_rows(batch.num_rows())?;
         }

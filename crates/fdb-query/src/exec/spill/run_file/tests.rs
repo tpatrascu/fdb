@@ -864,6 +864,7 @@ fn run_file_reports_crc_failures_for_each_damaged_region() {
         enable_bloom: true,
         expected_rows: 3,
         bloom_extractor: BloomKeyExtractor::FullKey,
+        block_bytes: usize::MAX,
     };
     let mut w = RunFileWriter::create_spill(&mgr, 1, Arc::clone(&schema), opts, &stats).unwrap();
     w.append_block(&eb, Some(&keys), Some(&stats)).unwrap();

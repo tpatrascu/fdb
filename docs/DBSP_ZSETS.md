@@ -100,6 +100,8 @@ A view with `REFRESH SYNC` and a `LIMIT` keeps only the first `OFFSET + LIMIT` r
 
 Join keys use the [shared comparison rules](../crates/fdb-query/src/exec/join_core.rs). Ordinary NULL components exclude candidates before timestamp parsing. The two bilinear terms consolidate simultaneous changes before a fallible residual runs. An empty TopK limit skips key evaluation and staging.
 
+**Many changed rows.** The changed rows of a step come in the order of their keys. The first one looks up its rows with an iterator of its own. From the second one on, a cursor stays open for each side and keeps the blocks that it has read, and the pairs of several keys are passed on together. If less than half of the memory limit is free, nothing is kept between two lookups. Blocks of runs on disk hold at most 128 KiB of rows, because a lookup decodes a whole block.
+
 ---
 
 ## Check spine and durable run status

@@ -120,3 +120,28 @@ The same data. The near node is one step away. For a node that is not near, the 
 - **Few rows stay one join.** Two hash tables cost about 0.6 ms, as much as comparing 120,000 pairs.
 - **The random queries split at every `OR`,** with the switch `OrJoinCost`, because their tables are small. 1,455 recursions and 355 other queries then had another plan, and the same rows.
 - **Outer joins and `EXISTS` with `OR` stay as they are.** The specification only asks for inner joins.
+
+## Phase 11: lookups in views
+
+**Why a lookup took 80 µs:**
+
+1. **Each key opened all runs again** and decoded a block of each, even if the key before it had just read the same block.
+2. **Each key passed on its own small batch** of joined rows, which costs about as much as a large one.
+3. **Blocks were large.** They held up to 4,096 rows. In the view with `EXISTS`, a block had about 180 KB, and one commit read 36 MB to find 150 rows.
+
+All three are fixed. 100,000 orders, 300,000 items, 2,000 products and 5,000 customers. One changed product is in 150 items. Medians of 40 commits, `sync_on_commit` as by default. About 2.7 ms of each number is the commit without any lookups:
+
+| | Before | Now | Creating the view before | Now |
+| --- | --- | --- | --- | --- |
+| Four tables, written as `FROM customers …` | 29.6 ms | 8.6 ms | 28.3 s | 10.8 s |
+| Three tables with a `LEFT JOIN` | 44.2 ms | 14.5 ms | 47.7 s | 9.8 s |
+| Three tables with `EXISTS` | 51.6 ms | 23.9 ms | 32.8 s | 10.7 s |
+| Four tables, written as `FROM products …` | 4.3 ms | 3.9 ms | 28.5 s | 8.8 s |
+| Two tables | 4.0 ms | 3.7 ms | 3.3 s | 3.1 s |
+
+- **Reading a whole view takes as long as before,** and the files have the same size. With blocks of 32 KiB, `EXISTS` would take about 18 ms, but reading everything would take about 8 % longer.
+- **What is left in the first view:** its 300 lookups take about 2 ms. Most of the rest merges the state on disk, which every order of the joins has to do.
+- **No more memory is needed.** With the first version, a join in a unit test failed at a limit of 128 KiB, where it had worked before. Now nothing is kept if less than half of the memory is free, and the smallest limit is the same as before.
+- **`joins_look_up_many_changed_keys_in_few_blocks`** compares all kinds of joins with a simple calculation and counts the blocks. The old version read 3 to 15 times as many.
+
+**PL-24 is not built.** Its purpose was to avoid orders of joins with many lookups. The worst order of the view over four tables now costs about 5 ms more per changed product than the best one, instead of 25 ms, and the sizes of the state differ by at most a fifth. In return, PL-24 would need estimates when a view is created and a new field in the catalog.

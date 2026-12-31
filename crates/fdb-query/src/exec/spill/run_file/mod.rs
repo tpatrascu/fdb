@@ -337,6 +337,9 @@ pub struct RunWriteOptions {
     /// [`BloomKeyExtractor`]) the run will hold; sizes the filter at ~10 bits per key.
     pub expected_rows: usize,
     pub bloom_extractor: BloomKeyExtractor,
+    /// Largest size of a block with several rows, by the bytes that its rows take in memory.
+    /// Limits only the methods of the writer that divide a batch into blocks.
+    pub block_bytes: usize,
 }
 
 impl RunWriteOptions {
@@ -348,6 +351,7 @@ impl RunWriteOptions {
             enable_bloom: false,
             expected_rows: 0,
             bloom_extractor: BloomKeyExtractor::FullKey,
+            block_bytes: usize::MAX,
         }
     }
 
@@ -359,6 +363,7 @@ impl RunWriteOptions {
             enable_bloom: false,
             expected_rows: 0,
             bloom_extractor: BloomKeyExtractor::FullKey,
+            block_bytes: usize::MAX,
         }
     }
 }
