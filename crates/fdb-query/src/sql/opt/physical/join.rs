@@ -96,36 +96,10 @@ fn by_cost(
     let (left, right) = (input(sides.left)?, input(sides.right)?);
     // `None` inside if no index can do it.
     let look_up = |possible: bool, inner: NodeId, outer: JoinSide, keys: &[JoinEqKey]| {
-        let RelNode::Scan {
-            table_id,
-            index_hint,
-            ..
-        } = graph.node(inner)
-        else {
-            return Some(None);
-        };
         if !possible {
             return Some(None);
         }
-        let table = provider.table_stats(*table_id)?;
-        let mut best: Option<(f64, Candidate<'_>)> = None;
-        for candidate in lookup_candidates(graph, inner, keys, &table.indexes) {
-            let matches = match candidate.is_complete {
-                true => None,
-                false => Some(match known_key_matches(&candidate, index_hint.as_deref()) {
-                    Some(matches) => matches,
-                    None => unknown_key_matches(&candidate, &table, provider)?,
-                }),
-            };
-            let probe = cost::probe(matches, &table);
-            let is_better = |(cost, other): &(f64, Candidate<'_>)| {
-                probe < *cost || (probe == *cost && candidate.score() > other.score())
-            };
-            if best.as_ref().is_none_or(is_better) {
-                best = Some((probe, candidate));
-            }
-        }
-        Some(best.map(|(probe, candidate)| (probe, candidate.method(outer))))
+        look_up_from(graph, inner, outer, keys, provider)
     };
     let left_index = look_up(
         sides.look_up_left,
@@ -166,6 +140,54 @@ fn by_cost(
         method,
         cost: Some(cost),
     })
+}
+
+/// The cheapest way to look up the rows of `inner` for each row of the left side, and what one lookup
+/// costs. `None` inside if no index can do it, and outside if the cost is not known.
+pub(super) fn look_up(
+    graph: &PlanGraph,
+    inner: NodeId,
+    keys: &[JoinEqKey],
+    provider: &dyn TableStatsProvider,
+) -> Option<Option<(f64, JoinMethod)>> {
+    look_up_from(graph, inner, JoinSide::Left, keys, provider)
+}
+
+/// The right sides of `keys` belong to `inner`.
+fn look_up_from(
+    graph: &PlanGraph,
+    inner: NodeId,
+    outer: JoinSide,
+    keys: &[JoinEqKey],
+    provider: &dyn TableStatsProvider,
+) -> Option<Option<(f64, JoinMethod)>> {
+    let RelNode::Scan {
+        table_id,
+        index_hint,
+        ..
+    } = graph.node(inner)
+    else {
+        return Some(None);
+    };
+    let table = provider.table_stats(*table_id)?;
+    let mut best: Option<(f64, Candidate<'_>)> = None;
+    for candidate in lookup_candidates(graph, inner, keys, &table.indexes) {
+        let matches = match candidate.is_complete {
+            true => None,
+            false => Some(match known_key_matches(&candidate, index_hint.as_deref()) {
+                Some(matches) => matches,
+                None => unknown_key_matches(&candidate, &table, provider)?,
+            }),
+        };
+        let probe = cost::probe(matches, &table);
+        let is_better = |(cost, other): &(f64, Candidate<'_>)| {
+            probe < *cost || (probe == *cost && candidate.score() > other.score())
+        };
+        if best.as_ref().is_none_or(is_better) {
+            best = Some((probe, candidate));
+        }
+    }
+    Some(best.map(|(probe, candidate)| (probe, candidate.method(outer))))
 }
 
 /// Entries of an index for one key, if filters of the scan have the values of all its columns. Then

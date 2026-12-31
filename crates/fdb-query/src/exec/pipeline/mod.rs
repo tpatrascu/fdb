@@ -38,7 +38,7 @@ use crate::exec::{
 use crate::sql::settings::SessionExecSettings;
 use crate::types::Value;
 
-pub use access::{ExecResources, IndexJoin, IndexScan, TableAccess, TableScan};
+pub use access::{EntryBudget, ExecResources, IndexJoin, IndexScan, TableAccess, TableScan};
 pub use agg::{DistinctSink, HashAggregateSink, VecAggSpec};
 pub use join::{
     BandBounds, HashJoinBuildSink, HashJoinProbeOp, HashJoinState, NestedLoopJoinBuildSink,
@@ -46,8 +46,8 @@ pub use join::{
     TemporalJoinProbeOp, TemporalJoinState,
 };
 pub use plan::{
-    OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc, SourceDesc,
-    StreamingStageDesc, execute_pipeline_plan, open_pipeline_plan_stream,
+    FirstRowsDesc, OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc,
+    SourceDesc, StreamingStageDesc, execute_pipeline_plan, open_pipeline_plan_stream,
 };
 pub use pool::{EnterHelper, ExecThreadPool};
 pub use recursive::{

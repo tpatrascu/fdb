@@ -1677,10 +1677,17 @@ impl Reads<'_> {
                         );
                         (sql, true)
                     }
-                    _ => (
-                        format!("SELECT {columns} FROM r{filter} ORDER BY {keys}{limit}"),
-                        true,
-                    ),
+                    _ => {
+                        // `x + 1` has the order of `x`.
+                        let first = match columns.starts_with("id") && self.one_in(5) {
+                            true => self.rng.pick(&["x + 1, ", "a - 3 DESC, ", "2 - x, "]),
+                            false => "",
+                        };
+                        let sql = format!(
+                            "SELECT {columns} FROM r{filter} ORDER BY {first}{keys}{limit}"
+                        );
+                        (sql, true)
+                    }
                 }
             }
         }
@@ -1739,7 +1746,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
             indexes.push("CREATE INDEX ll ON l (list)".into());
         }
         indexes.iter().for_each(|sql| db.sql(sql));
-        let rows = [30, 300, 1500][rng.below(3)];
+        let rows = [30, 300, 1500, 1500][rng.below(4)];
         let table = db.table_id("r").unwrap();
         let mut txn = db.begin_txn();
         for id in 1..=rows {
@@ -1757,7 +1764,11 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 let params = builder.params;
                 seen.ran += 1;
                 let context = |how: String| format!("{params:?} {}\n    {how}", indexes.join("; "));
-                let rule = rng.pick(&PlanRule::ALL);
+                // Few of these small tables are large enough for an order of an index.
+                let rule = match rng.below(4) {
+                    0 => rng.pick(&[PlanRule::IndexOrder, PlanRule::EntryBudget]),
+                    _ => rng.pick(&PlanRule::ALL),
+                };
                 if uses_rule(&db, &mut session, &sql, &params, rule) {
                     *seen.rules.entry(format!("{rule:?}")).or_default() += 1;
                 }
@@ -1869,7 +1880,7 @@ fn reads_alike(
 
 #[test]
 fn reads_through_an_index_give_the_rows_of_a_scan() {
-    let results = in_threads(6000, reads);
+    let results = in_threads(15000, reads);
     let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));

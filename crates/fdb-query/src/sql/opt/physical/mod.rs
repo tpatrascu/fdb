@@ -2,10 +2,12 @@
 //!
 //! The pass writes a [`JoinMethod`](crate::sql::ir::JoinMethod) with its [cost](cost) into each join,
 //! and the planner builds what it says. It runs last, because the choice depends on the order of the
-//! joins, and on the filters and indexes of their inputs. Circuits do not run it.
+//! joins, and on the filters and indexes of their inputs. Circuits do not run it. After it,
+//! [`order`] lets a `TopK` read an index in order.
 
 pub mod cost;
 pub mod join;
+pub mod order;
 
 use std::collections::BTreeSet;
 

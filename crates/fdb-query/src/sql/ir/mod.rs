@@ -16,7 +16,7 @@ use crate::sql::binder::{
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
-use crate::sql::index_keys::{IndexKeys, IndexPart};
+use crate::sql::index_keys::{IndexKeys, IndexOrder, IndexPart};
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::physical::cost::JoinCost;
 use crate::sql::types::{
@@ -1300,6 +1300,8 @@ pub struct IndexAccessPath<E = MirExpr> {
     pub keys: IndexKeys<E>,
     /// If there are any, the scan returns all rows that are found with `keys` or with one of these.
     pub also: Vec<IndexPart<E>>,
+    /// The scan has to return its rows in this order (PL-6). Then it never reads the table instead.
+    pub order: Option<IndexOrder>,
     /// Cost comparison with a PAX scan, when the statistics allow one.
     pub cost: Option<AccessCost>,
 }
@@ -1308,13 +1310,14 @@ impl<E> IndexAccessPath<E> {
     /// Whether the scan should use this index. A costlier index stays on the node only to
     /// explain the choice.
     pub fn is_chosen(&self) -> bool {
-        self.cost.is_none_or(|cost| cost.prefers_index())
+        self.order.is_some() || self.cost.is_none_or(|cost| cost.prefers_index())
     }
 
     /// Whether the scan compares the costs again when the statement runs, because only then the
     /// values are known that they depend on. `has_params` says that of a value.
     pub fn is_rechecked(&self, has_params: impl Fn(&E) -> bool) -> bool {
         self.cost.is_some()
+            && self.order.is_none()
             && self
                 .all_keys()
                 .flat_map(IndexKeys::open_values)
@@ -1726,6 +1729,36 @@ pub struct PlanGraph {
     /// Those conditions in filters that `opt::derive` has added. They follow from others and from
     /// the keys of joins, so a join returns no fewer rows because of them.
     pub(crate) derived_filters: Vec<MirExpr>,
+    /// By the `TopK` whose input comes in the order of an index.
+    pub(crate) first_rows: BTreeMap<NodeId, FirstRows>,
+}
+
+/// The input of a `TopK` has its rows in the order of an index, so only the first ones are read
+/// (PL-6). `opt::physical::order` adds it in the last phase.
+#[derive(Debug, Clone)]
+pub struct FirstRows {
+    /// So many of the first keys of the `TopK` are already in order.
+    pub sorted: usize,
+    /// Entries of the index for each row of the result.
+    pub per_row: f64,
+    /// Entries that are equal in the sorted keys. They are read to the end. 0 if all are sorted.
+    pub group: f64,
+    /// After so many entries, `instead` runs.
+    pub budget: f64,
+    pub cost: f64,
+    pub other_cost: f64,
+    /// The plan for the input that costs the least if all of its rows are needed.
+    pub instead: PlanGraph,
+}
+
+impl fmt::Display for FirstRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "sorted_keys={}, cost={:.0}, other_cost={:.0}, most_entries={:.0}",
+            self.sorted, self.cost, self.other_cost, self.budget
+        )
+    }
 }
 
 impl PlanGraph {
@@ -1739,6 +1772,7 @@ impl PlanGraph {
             correlation_domains: BTreeSet::new(),
             materialized: BTreeSet::new(),
             derived_filters: Vec::new(),
+            first_rows: BTreeMap::new(),
         }
     }
 
@@ -2008,6 +2042,10 @@ impl PlanGraph {
         for ids in [&mut self.correlation_domains, &mut self.materialized] {
             *ids = ids.iter().filter_map(|n| id_map[n.0 as usize]).collect();
         }
+        let first_rows = std::mem::take(&mut self.first_rows).into_iter();
+        self.first_rows = first_rows
+            .filter_map(|(id, first)| Some((id_map[id.0 as usize]?, first)))
+            .collect();
         self.nodes = new_nodes;
         Ok(())
     }
@@ -2450,6 +2488,9 @@ impl PlanGraph {
                 }
                 if let Some(o) = offset {
                     let _ = write!(out, ", offset={}", o.fmt_with_cols(&self.cols));
+                }
+                if let Some(first) = self.first_rows.get(&id) {
+                    let _ = write!(out, ", {first}");
                 }
                 let _ = writeln!(out, "{rc_str}{est_str}]");
                 self.fmt_node(out, *input, indent + 1, meta, ref_counts, printed_shared);

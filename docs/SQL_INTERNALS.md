@@ -28,7 +28,8 @@ flowchart TB
     OPT3C --> OPT3D["Phase 3d: Filters from join keys\nsrc/sql/opt/derive.rs"]
     OPT3D --> OPT4["Phase 4: Access-path extraction\nsrc/sql/opt/access_path.rs"]
     OPT4 --> OPT5["Phase 4b: Methods of joins\nsrc/sql/opt/physical/"]
-    OPT5 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
+    OPT5 --> OPT6["Phase 4c: Indexes for ORDER BY … LIMIT\nsrc/sql/opt/physical/order.rs"]
+    OPT6 --> PLAN["Target Lowering\nsrc/sql/planner.rs (PipelinePlan)\nsrc/sql/statement_plan.rs (PhysicalPlan)"]
 
     PLAN -- "PreparedStatement\n(schema / view / index stamps)" --> EXEC["Synchronous Executor\nsrc/sql/executor.rs (execute_plan / execute_plan_stream)"]
     EXEC --> OLTP["OLTP Fast Paths\nPointGet / ValuesInsert / PointUpdate / PointDelete"]
@@ -329,7 +330,8 @@ flowchart LR
     P3C --> P3D["Phase 3d\nderive_join_filters"]
     P3D --> P4["Phase 4\nextract_access_paths\n(_row_id + index_hint)"]
     P4 --> P4B["Phase 4b\nchoose_join_methods"]
-    P4B --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
+    P4B --> P4C["Phase 4c\nchoose_index_orders"]
+    P4C --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
 ### 5.1 Subquery Decorrelation (`crates/fdb-query/src/sql/opt/decorrelate.rs`)
@@ -624,6 +626,38 @@ A join with a key has up to three methods, and the one with the lowest cost wins
 - **The best index** has the cheapest lookup. If that is equal or not known, it is a complete unique key, then the one with the most known columns, then a unique one, then one with fewer columns.
 - **Selective,** for the rule without statistics, is a side with a filter, `Values`, `Empty`, `Aggregate`, `Distinct`, `TopK` with a limit, a `Semi` or `Anti` join, or a `Project`, `Window` or `Negate` above one of these. A `UnionAll` is if all of its branches are.
 - **`validate` checks** that a method is possible for its join. That the index exists is checked when the planner builds the operator.
+
+### 5.7 Indexes for `ORDER BY … LIMIT` (`crates/fdb-query/src/sql/opt/physical/order.rs`)
+
+An index has its rows in order, so the first ones are found without reading the others. Phase 4c ([`choose_index_orders`](../crates/fdb-query/src/sql/opt/physical/order.rs)) looks for each `TopK` with a limit at the way down to one `Scan`, and compares two plans for it: the one of the phases before, and one that reads an index in order.
+
+- **On the way** may be filters, projections, a `Boundary`, `Semi` and `Anti` joins, and trees of `Inner` joins. The scan with the sort keys comes first, and all other tables are looked up through an index, one after the other. The side with the most keys goes first. A `Left` join does not keep the order, but [phase 3e](#phase-3e--limit-below-joins-and-unions) puts a `TopK` below it.
+- **Which indexes:** the columns of the `ORDER BY`, one after the other, must be the next ones of the index. All columns before them need a value from a filter. With a list, as in `space IN (3, 4) ORDER BY created`, the ranges are [merged](INDEXES.md). Columns with a single value do not matter at all. `created + 1` counts as `created`.
+- **Directions:** forwards for `ASC NULLS LAST`, and backwards for `DESC NULLS FIRST`. For columns without `NULL`, the place of `NULL` does not matter. All keys need the same direction.
+- **Only the first keys** may be in the index. Rows that are equal in them are read to the end and sorted. `sorted_keys` says how many are in order.
+- **Nothing on the way may fail,** because how far the index is read depends on rows that the user cannot see. A projection that can fail runs only for the first rows, with a `TopK` of its own below it.
+
+| Plan | Cost |
+| :--- | :--- |
+| In order | `20 + entries * (1.5 + missing * 70 + passing * lookups)` |
+| All rows | `read + joins + 0.015 * rows` |
+
+- **`entries`** is `(limit + offset) * matches / rows`, and the entries of one group if only some keys are in order. `matches` are the entries in the ranges, and `rows` those that come out at the top. That depends on the filters, so they are tried on a sample here, also without a join. A limit in a parameter counts with its value, or as 100 rows without one.
+- **`passing`** is the share of the entries that pass the filters of the scan, and `lookups` the cost of the other tables for one row.
+
+**The budget.** The estimate is far off if the newest rows that pass a filter are all old. So the scan may only read as many entries as cost the same as the other plan (`most_entries`). Then everything it has found is dropped, and the other plan runs. It is a complete plan in `FirstRows::instead`, and in the worst case both together take about twice as long as the other one alone. The other plan also runs if the limit in a parameter is too large, or if the keys give too many ranges.
+
+`EXPLAIN` shows both:
+
+```text
+Pipeline #0 [topk_0]:
+  IndexScan [table=orders, index=orders_created, unique=false, backwards, projection=[0, 3], row_id=false]
+  => TopK [spool=#0, keys=2, limit=5, sorted_keys=1]
+     After 433 entries instead:
+      PaxMorselSource [table=orders, projection=[0, 3], row_id=false]
+```
+
+Without statistics, nothing changes. Circuits and `prepare_unoptimized` do not run this phase.
 
 ---
 

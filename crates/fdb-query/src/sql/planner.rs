@@ -12,8 +12,8 @@ use crate::exec::join_core::{Comparison, resolve_join_key_pair};
 use crate::exec::pipeline::agg::VecAggSpec;
 use crate::exec::pipeline::join::{BandBounds, TemporalJoinMode};
 use crate::exec::pipeline::plan::{
-    OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc, SourceDesc,
-    StreamingStageDesc,
+    FirstRowsDesc, OpDesc, PipelinePlan, PipelineStageDesc, RecursiveLookupTarget, SinkDesc,
+    SourceDesc, StreamingStageDesc,
 };
 use crate::exec::pipeline::recursive::{
     AdaptiveInnerTable, AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc,
@@ -25,7 +25,6 @@ use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{AggKind, BoundQuery, CteId, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
-use crate::sql::index_keys::IndexOrder;
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
     ColId, JoinChoice, JoinEqKey, JoinMethod, JoinSide, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
@@ -976,7 +975,7 @@ impl<'a> PhysicalLowerer<'a> {
                         is_unique: idx.is_unique,
                         keys,
                         also,
-                        order: IndexOrder::default(),
+                        order: idx.order.unwrap_or_default(),
                         projection,
                         include_row_id,
                         output_schema,
@@ -1364,6 +1363,26 @@ impl<'a> PhysicalLowerer<'a> {
                     let schema = self.schema_for_cols(&cols);
                     let spool_id = self.alloc_spool();
                     if let Some(lim) = bound_limit {
+                        let first_rows = match self.graph.first_rows.get(&id) {
+                            None => None,
+                            Some(first) => {
+                                let (instead, indexes) = lower_graph_to_pipeline_plan(
+                                    self.catalog,
+                                    &first.instead,
+                                    self.optimize_enabled,
+                                )?;
+                                for (index, table) in indexes {
+                                    push_index_stamp(self.index_stamps, index, table);
+                                }
+                                Some(Box::new(FirstRowsDesc {
+                                    sorted: first.sorted,
+                                    per_row: first.per_row,
+                                    group: first.group,
+                                    budget: first.budget,
+                                    instead,
+                                }))
+                            }
+                        };
                         self.stages.push(PipelineStageDesc {
                             name: format!("topk_{spool_id}"),
                             stage: in_stage,
@@ -1373,6 +1392,7 @@ impl<'a> PhysicalLowerer<'a> {
                                 order_by: sort_keys,
                                 limit: lim,
                                 offset: bound_offset,
+                                first_rows,
                             },
                         });
                         Ok((

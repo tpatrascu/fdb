@@ -312,6 +312,10 @@ impl TableStatsProvider for SessionCatalog<'_> {
         self.db.forced_join()
     }
 
+    fn params(&self) -> Option<&[Value]> {
+        self.answers.and_then(|answers| answers.params)
+    }
+
     fn is_off(&self, rule: PlanRule) -> bool {
         self.db.is_off(rule)
     }
@@ -665,7 +669,7 @@ mod tests {
 
     /// ST-4 and ST-6: the planner gets one answer to each question, and samples only what it needs.
     #[test]
-    fn each_question_is_answered_once_and_only_joins_and_groups_take_samples() {
+    fn each_question_is_answered_once_and_only_plans_that_need_samples_take_them() {
         let dir = std::env::temp_dir().join(format!("fdb_plan_answers_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let asked = |s: &mut SqlSession, work: &dyn Fn(&mut SqlSession)| {
@@ -689,15 +693,24 @@ mod tests {
         }
         let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
         let mut s = SqlSession::new(Arc::clone(&db));
-        for sql in [
-            "SELECT * FROM tasks WHERE id = 5",
-            "SELECT id FROM tasks WHERE votes < 10 ORDER BY id LIMIT 3",
-            "UPDATE tasks SET votes = 1 WHERE id = 5",
-            "DELETE FROM tasks WHERE id = 6",
+        for (sql, count) in [
+            ("SELECT * FROM tasks WHERE id = 5", 0),
+            // An index has the order. How far it has to be read depends on the filter.
+            (
+                "SELECT id FROM tasks WHERE votes < 10 ORDER BY id LIMIT 3",
+                1,
+            ),
+            ("SELECT id FROM tasks ORDER BY id LIMIT 3", 0),
+            (
+                "SELECT id FROM tasks WHERE votes < 10 ORDER BY id % 5 LIMIT 3",
+                0,
+            ),
+            ("UPDATE tasks SET votes = 1 WHERE id = 5", 0),
+            ("DELETE FROM tasks WHERE id = 6", 0),
         ] {
             let asked = asked(&mut s, &|s| drop(s.execute(sql).unwrap()));
             assert!(!asked.is_empty(), "{sql}");
-            assert_eq!(samples(&asked), 0, "{sql}: {asked:?}");
+            assert_eq!(samples(&asked), count, "{sql}: {asked:?}");
         }
         let asked_by_range = asked(&mut s, &|s| {
             let range = s.prepare("SELECT id FROM tasks WHERE votes > $1").unwrap();

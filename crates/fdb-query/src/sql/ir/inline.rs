@@ -203,6 +203,7 @@ fn clone_node(
                         .map(|part| part.try_map(|e| Ok::<_, Infallible>(e.remap_cols(col_map))))
                         .collect::<std::result::Result<_, Infallible>>()
                         .unwrap_or_else(|never| match never {}),
+                    order: h.order,
                     cost: h.cost,
                 })
             }),

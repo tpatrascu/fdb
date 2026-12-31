@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_schema::SchemaRef;
 
@@ -89,6 +90,54 @@ pub struct IndexScan<'a> {
     pub range_scan: Option<(&'a [DataType], &'a RowIdBounds)>,
     /// The estimate that chose the index.
     pub cost: Option<AccessCost>,
+    /// If there is one, the scan must read the index in `order`. It fails once it has read all of the
+    /// entries, or if the index cannot be used.
+    pub entries: Option<&'a Arc<EntryBudget>>,
+}
+
+/// The entries of an index that a scan may read before another plan takes over (PL-6).
+#[derive(Debug)]
+pub struct EntryBudget {
+    /// As many are expected to be enough. More are read in larger and larger steps.
+    pub expected: usize,
+    left: AtomicUsize,
+    used_up: AtomicBool,
+}
+
+impl EntryBudget {
+    pub fn new(expected: usize, most: usize) -> Self {
+        Self {
+            expected,
+            left: AtomicUsize::new(most),
+            used_up: AtomicBool::new(false),
+        }
+    }
+
+    /// Entries that may still be read. At least one, so that a scan notices when there are more.
+    pub fn left(&self) -> usize {
+        self.left.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Count entries that were read. Fails if there were too many.
+    pub fn take(&self, entries: usize) -> Result<()> {
+        let left = self.left.load(Ordering::Relaxed);
+        self.left
+            .store(left.saturating_sub(entries), Ordering::Relaxed);
+        match entries > left {
+            true => Err(self.give_up()),
+            false => Ok(()),
+        }
+    }
+
+    /// The error tells the stage that it has to run the other plan. Nobody else sees it.
+    pub fn give_up(&self) -> Error {
+        self.used_up.store(true, Ordering::Relaxed);
+        Error::SqlExec("internal error: a scan has read too many entries of an index".into())
+    }
+
+    pub fn is_used_up(&self) -> bool {
+        self.used_up.load(Ordering::Relaxed)
+    }
 }
 
 /// The join that [`TableAccess::index_join`] runs. The table with the index is on the right.

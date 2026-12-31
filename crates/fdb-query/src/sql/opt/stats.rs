@@ -276,6 +276,11 @@ pub trait TableStatsProvider {
         crate::sql::settings::MultiwayJoinMode::Auto
     }
 
+    /// The values of the parameters, if the plan is made for them.
+    fn params(&self) -> Option<&[crate::types::Value]> {
+        None
+    }
+
     /// Whether a test has switched off a rule.
     #[doc(hidden)]
     fn is_off(&self, _rule: PlanRule) -> bool {
@@ -321,10 +326,15 @@ pub enum PlanRule {
     CommonConditions,
     /// The first rows of a left join or a union need few rows of its inputs (PL-9).
     LimitBelow,
+    /// An index is read in the order of `ORDER BY … LIMIT` (PL-6).
+    IndexOrder,
+    /// If this is off, an index is read in order also if that is expensive, and gives up after no
+    /// more entries than expected (PL-6).
+    EntryBudget,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -332,6 +342,8 @@ impl PlanRule {
         Self::SeveralIndexes,
         Self::CommonConditions,
         Self::LimitBelow,
+        Self::IndexOrder,
+        Self::EntryBudget,
     ];
 }
 
@@ -378,6 +390,16 @@ pub fn estimate_type_bytes(dt: DataType) -> usize {
 /// Compute `PlanMeta` (`output_schema`, `ref_counts`, `unique_keys`, `stats`, `dbsp_compat`)
 /// in a single bottom-up topological pass over `graph`.
 pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Result<PlanMeta> {
+    compute_meta_with(graph, provider, false)
+}
+
+/// Like [`compute_meta`]. With `samples`, the filters of all tables are tried on a sample of their
+/// rows, also if the plan has no join or group that needs it.
+pub(crate) fn compute_meta_with(
+    graph: &PlanGraph,
+    provider: &dyn TableStatsProvider,
+    samples: bool,
+) -> Result<PlanMeta> {
     // Filters that follow from a join make its inputs smaller, but not its result.
     let joins = if graph.derived_filters.is_empty() {
         None
@@ -397,7 +419,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 filters.retain(|filter| !derived.contains(filter));
             }
         }
-        Some(compute_meta(&own, provider)?.stats)
+        Some(compute_meta_with(&own, provider, samples)?.stats)
     };
     let of_join = |id: usize, est_rows: f64| match &joins {
         Some(stats) => stats[id].est_rows,
@@ -420,6 +442,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 | RelNode::Boundary { .. }
         )
     });
+    let tries_filters = needs_columns || samples;
 
     let mut unique_keys: Vec<Vec<Vec<ColId>>> = vec![Vec::new(); n];
     let mut stats: Vec<PlanStats> = vec![
@@ -501,7 +524,7 @@ pub fn compute_meta(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Res
                 }
 
                 let is_one_row = fixes_unique_key(pushed_filters, &ukeys);
-                let tried = (needs_columns && !pushed_filters.is_empty() && !is_one_row)
+                let tried = (tries_filters && !pushed_filters.is_empty() && !is_one_row)
                     .then(|| {
                         let scan = ScanFilters {
                             filters: pushed_filters,

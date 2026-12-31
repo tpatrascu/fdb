@@ -16,7 +16,7 @@ use crate::exec::ColumnPredicate;
 use crate::exec::batch::{ExecBatch, arrow_type_to_fdb, rows_to_record_batch};
 use crate::exec::cursor::OwnedPaxCursor;
 use crate::exec::pipeline::scan::{RowIdBounds, eval_row_id_range, eval_usize_limit};
-use crate::exec::pipeline::{ExecContext, PipelineSource};
+use crate::exec::pipeline::{EntryBudget, ExecContext, PipelineSource};
 use crate::exec::spill::MemoryReservation;
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::{encode_bounds_after, encode_key_prefix, encode_text_start};
@@ -638,6 +638,8 @@ pub struct IndexScanSource {
     output_schema: SchemaRef,
     ranges: Vec<KeyRange>,
     order: IndexOrder,
+    /// The entries that may be read, if another plan takes over after them.
+    budget: Option<Arc<EntryBudget>>,
     /// Read instead of `ranges`.
     found: Option<FoundRows>,
     projection: Vec<usize>,
@@ -653,8 +655,10 @@ pub struct IndexScanLocal {
 enum IndexScanState {
     Start,
     Reading {
-        scan: OwnedIndexScan,
+        scan: Box<OwnedIndexScan>,
         remaining: Option<usize>,
+        /// The size of the next batch, if the first rows are probably enough.
+        step: usize,
     },
     Finished,
     Failed,
@@ -703,6 +707,7 @@ impl IndexScanSource {
             output_schema,
             ranges,
             order: IndexOrder::default(),
+            budget: None,
             found: None,
             projection,
             include_row_id,
@@ -718,6 +723,10 @@ impl IndexScanSource {
 
     pub(crate) fn set_order(&mut self, order: IndexOrder) {
         self.order = order;
+    }
+
+    pub(crate) fn set_budget(&mut self, budget: Arc<EntryBudget>) {
+        self.budget = Some(budget);
     }
 
     /// Read these rows, and no ranges of the index.
@@ -755,16 +764,25 @@ impl IndexScanSource {
                 ),
             };
             local.state = IndexScanState::Reading {
-                scan: scan?,
+                scan: Box::new(scan?),
                 remaining: self.limit_hint,
+                step: (self.budget.as_ref()).map_or(usize::MAX, |budget| budget.expected.max(8)),
             };
         }
-        let IndexScanState::Reading { scan, remaining } = &mut local.state else {
+        let IndexScanState::Reading {
+            scan,
+            remaining,
+            step,
+        } = &mut local.state
+        else {
             return Ok(None);
         };
         let batch_cap = ctx
             .target_batch_size()
-            .min(self.limit_hint.unwrap_or(usize::MAX));
+            .min(self.limit_hint.unwrap_or(usize::MAX))
+            .min(*step)
+            .min((self.budget.as_ref()).map_or(usize::MAX, |budget| budget.left()));
+        *step = step.saturating_mul(2);
         let byte_budget = ctx.op_context().chunk_budget_bytes(4);
         let mut rows = Vec::with_capacity(batch_cap.min(4096));
 
@@ -777,9 +795,13 @@ impl IndexScanSource {
                 } else {
                     (batch_cap - rows.len()).min(64)
                 };
-                let Some(chunk) =
-                    txn.next_owned_index_rows(scan, pull_cap, &mut budget, || ctx.is_cancelled())?
-                else {
+                let before = scan.entries_read;
+                let chunk =
+                    txn.next_owned_index_rows(scan, pull_cap, &mut budget, || ctx.is_cancelled())?;
+                if let Some(entries) = &self.budget {
+                    entries.take(scan.entries_read - before)?;
+                }
+                let Some(chunk) = chunk else {
                     source_exhausted = true;
                     break;
                 };

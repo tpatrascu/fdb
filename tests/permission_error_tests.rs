@@ -174,6 +174,36 @@ fn statements() -> Vec<(String, Value)> {
             }
         }
     }
+    // An index has the order, and what is computed for its rows can fail for hidden ones.
+    for relation in ["v", "t"] {
+        for (columns, condition) in [
+            ("id", "id > 0"),
+            ("id, 10 / (price - 5)", "id > 0"),
+            ("id, CAST(title AS BIGINT)", "id > 0"),
+            ("id", "10 / (price - 5) < 100"),
+            ("id", "10 / (price - 50) < 100"),
+            ("id", "CAST(title AS BIGINT) > 0"),
+            ("id", "title <> 'a'"),
+            ("id", "price IN (5, 20, 50)"),
+        ] {
+            for order in [
+                "price",
+                "price DESC",
+                "price + 1 DESC, id",
+                "at, id",
+                "title DESC, id",
+            ] {
+                let sql = format!(
+                    "SELECT {columns} FROM {relation} WHERE {condition} ORDER BY {order} LIMIT 1"
+                );
+                all.push((sql, Value::Null));
+            }
+        }
+        all.push((
+            format!("SELECT l.id, 10 / (r.price - 5) FROM l JOIN {relation} r ON r.id = l.id ORDER BY r.price, r.id LIMIT 1"),
+            Value::Null,
+        ));
+    }
     // Sorted by what fails for hidden rows, or for a visible one.
     for relation in ["o", "u", "v", "t"] {
         for key in [

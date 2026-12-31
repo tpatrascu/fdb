@@ -1737,6 +1737,8 @@ pub(crate) struct OwnedIndexScan {
     entries: IndexEntries,
     projection: Vec<usize>,
     output_width: usize,
+    /// Entries of the index so far. Some are counted again after a full batch.
+    pub(crate) entries_read: usize,
 }
 
 enum IndexEntries {
@@ -2002,6 +2004,7 @@ impl OwnedTransaction {
             },
             projection: fetch_projection,
             output_width: projection.len(),
+            entries_read: 0,
         })
     }
 
@@ -2023,6 +2026,7 @@ impl OwnedTransaction {
             entries: IndexEntries::Rows { rows, next: 0 },
             projection: projection.to_vec(),
             output_width: projection.len(),
+            entries_read: 0,
         })
     }
 
@@ -2106,6 +2110,7 @@ impl OwnedTransaction {
         let Some(keys) = ordered.next_keys(db.bp, index, max_entries)? else {
             return Ok(None);
         };
+        scan.entries_read += keys.len();
 
         let mut rows = Vec::with_capacity(keys.len());
         let mut keys = keys.into_iter();

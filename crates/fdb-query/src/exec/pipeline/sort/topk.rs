@@ -281,6 +281,8 @@ pub struct TopKSink {
     limit: usize,
     offset: usize,
     pub(super) heap_cap: usize,
+    /// The input is already ordered by so many of the first keys.
+    sorted_keys: usize,
     order_families: Mutex<SpillKeyFamilies>,
     pub(super) spill_gate: SpillGate,
     pub(super) shared: Mutex<SortShared>,
@@ -307,10 +309,42 @@ impl TopKSink {
             limit,
             offset,
             heap_cap,
+            sorted_keys: 0,
             spill_gate: SpillGate::default(),
             shared: Mutex::new(SortShared::new()),
             output,
         }
+    }
+
+    /// The input comes from one thread, ordered by the first `count` keys. Then it ends as soon as no
+    /// later row can be among the first ones.
+    pub fn with_sorted_keys(mut self, count: usize) -> Self {
+        self.sorted_keys = count;
+        self
+    }
+
+    /// Whether all rows after `batch` come after those of the heap.
+    fn is_complete(
+        &self,
+        batch: &ExecBatch,
+        local: &TopKLocal,
+        ctx: &ExecContext<'_>,
+    ) -> Result<bool> {
+        if self.sorted_keys == 0 || local.heap.len() < self.heap_cap {
+            return Ok(false);
+        }
+        let Some(worst) = local.heap.peek() else {
+            return Ok(false);
+        };
+        if self.sorted_keys == self.order_by.len() {
+            return Ok(true);
+        }
+        // No encoded key is the beginning of another one. So if the worst row is equal to the last one
+        // in these keys, its complete key is larger than this one.
+        let last = batch.slice(batch.num_rows() - 1, 1);
+        let sorted = &self.order_by[..self.sorted_keys];
+        let last = encode_order_keys(&last.batch, sorted, ctx.params, None)?;
+        Ok(worst.key.as_slice() < last.key_at(0))
     }
 
     /// Switch using the workspace already held for retained rows, then hand the still
@@ -407,8 +441,9 @@ impl PipelineSink for TopKSink {
             && let Some(worst) = local.heap.peek()
             && (0..n).all(|row| row_keys.key_at(row) >= worst.key.as_slice())
         {
-            return Ok(true);
+            return Ok(!self.is_complete(&batch, local, ctx)?);
         }
+        let last = (self.sorted_keys > 0).then(|| batch.slice(n - 1, 1));
         drop(stage);
         let keys = self.keys();
         // Candidate scratch is admitted above and a losing batch retains nothing. From
@@ -529,8 +564,10 @@ impl PipelineSink for TopKSink {
         if needs_spill {
             local.switch_to_spilled_mode(&self.schema, &self.keys(), &self.spill_gate, ctx)?;
         }
-
-        Ok(true)
+        match last {
+            Some(last) => Ok(!self.is_complete(&last, local, ctx)?),
+            None => Ok(true),
+        }
     }
 
     fn relievable_bytes(&self, local: &Self::LocalState) -> usize {

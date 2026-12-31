@@ -4826,3 +4826,210 @@ fn a_limit_moves_below_left_joins_and_into_unions() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PL-6: the first rows in the order of an index are read through it, forwards or backwards. The
+/// rest of the order is sorted, and other tables are looked up.
+#[test]
+fn the_first_rows_are_read_in_the_order_of_an_index() {
+    let dir = temp_dir("index_order");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, at BIGINT NOT NULL, b BIGINT, kind VARCHAR)",
+            "CREATE TABLE u (id BIGINT PRIMARY KEY, name VARCHAR)",
+            "INSERT INTO t SELECT n, n % 10, n * 7919 % 20011 / 3, NULLIF(n * 31 % 997, 5),
+                CASE WHEN n % 4 = 0 THEN 'rare' ELSE 'usual' END FROM generate_series(1, 20000) AS g(n)",
+            "INSERT INTO u SELECT n, 'n' || n FROM generate_series(0, 8) AS g(n)",
+            "CREATE INDEX t_at ON t (at)",
+            "CREATE INDEX t_space ON t (space, at)",
+            "CREATE INDEX t_b ON t (b)",
+            "CREATE VIEW v AS SELECT id, at + 1 AS next, 10 / (at + 1) AS part FROM t",
+        ] {
+            s.execute(sql).unwrap();
+        }
+        // What the plan says about the index and the order, or nothing if it sorts.
+        for (sql, parts) in [
+            (
+                "SELECT id, at FROM t ORDER BY at DESC, id LIMIT 5",
+                &["index=t_at", "backwards", "sorted_keys=1"][..],
+            ),
+            (
+                "SELECT at FROM t ORDER BY at LIMIT 5",
+                &["index=t_at", "sorted_keys=1"],
+            ),
+            (
+                "SELECT id, at FROM t ORDER BY at, id DESC LIMIT 5 OFFSET 11",
+                &["index=t_at", "sorted_keys=1"],
+            ),
+            (
+                "SELECT id FROM t WHERE space = 3 ORDER BY at DESC, id LIMIT 5",
+                &["index=t_space", "backwards"],
+            ),
+            (
+                "SELECT id FROM t WHERE space = 3 ORDER BY space, at DESC, id LIMIT 5",
+                &["index=t_space", "sorted_keys=2"],
+            ),
+            (
+                "SELECT id FROM t WHERE space IN (3, 4, 3) ORDER BY at DESC, id LIMIT 5",
+                &["index=t_space", "merged, backwards"],
+            ),
+            (
+                "SELECT id FROM t WHERE space IN (3, 4) ORDER BY space DESC, at DESC, id LIMIT 5",
+                &["index=t_space", "sorted_keys=2"],
+            ),
+            (
+                "SELECT id FROM t WHERE kind = 'rare' ORDER BY at, id LIMIT 5",
+                &["index=t_at"],
+            ),
+            (
+                "SELECT id FROM t WHERE at > 500 ORDER BY at, id LIMIT 5",
+                &["index=t_at"],
+            ),
+            ("SELECT id, b FROM t ORDER BY b, id LIMIT 5", &["index=t_b"]),
+            (
+                "SELECT id, b FROM t ORDER BY b DESC, id LIMIT 40",
+                &["index=t_b", "backwards"],
+            ),
+            (
+                "SELECT id, part FROM v ORDER BY next DESC, id LIMIT 5",
+                &["index=t_at", "backwards"],
+            ),
+            (
+                "SELECT t.id, u.name FROM t JOIN u ON u.id = t.space ORDER BY t.at, t.id LIMIT 5",
+                &["index=t_at", "IndexNestedLoopJoin"],
+            ),
+            (
+                "SELECT t.id, u.name FROM u JOIN t ON u.id = t.space ORDER BY t.at, t.id LIMIT 5",
+                &["index=t_at", "IndexNestedLoopJoin"],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.space) ORDER BY t.at DESC, t.id LIMIT 5",
+                &["index=t_at", "IndexNestedLoopJoin"],
+            ),
+            (
+                "SELECT t.id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.id = t.space) ORDER BY t.at, t.id LIMIT 5",
+                &["index=t_at", "IndexNestedLoopJoin"],
+            ),
+            (
+                "SELECT t.id, u.name FROM t LEFT JOIN u ON u.id = t.space ORDER BY t.at, t.id LIMIT 5",
+                &["index=t_at"],
+            ),
+            // Other orders than the index has.
+            (
+                "SELECT id, b FROM t ORDER BY b NULLS FIRST, id LIMIT 5",
+                &[],
+            ),
+            (
+                "SELECT id, b FROM t ORDER BY b DESC NULLS LAST, id LIMIT 5",
+                &[],
+            ),
+            (
+                "SELECT id FROM t WHERE space IN (3, 4) ORDER BY space, at DESC, id LIMIT 5",
+                &[],
+            ),
+            ("SELECT id FROM t ORDER BY 5 - at, id LIMIT 5", &[]),
+            ("SELECT id FROM t ORDER BY kind, at, id LIMIT 5", &[]),
+            // Nearly all rows, or conditions that can fail.
+            ("SELECT id FROM t ORDER BY at, id LIMIT 15000", &[]),
+            (
+                "SELECT id FROM t WHERE 10 / (at + 1) = 0 ORDER BY at, id LIMIT 5",
+                &[],
+            ),
+        ] {
+            let plan = s.prepare(sql).unwrap().plan().explain();
+            for part in parts {
+                assert!(plan.contains(part), "{part}: {sql}\n{plan}");
+            }
+            assert_eq!(
+                plan.contains("sorted_keys="),
+                !parts.is_empty(),
+                "{sql}\n{plan}"
+            );
+            let plain = s.prepare_unoptimized(sql).unwrap();
+            let expected = query_rows(s.execute_prepared(&plain, &[]).unwrap());
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(query_rows(s.execute(sql).unwrap()), expected, "{sql}");
+        }
+
+        // The same plan has to do for all limits. After too many entries, the other one runs.
+        for sql in [
+            "SELECT id, at FROM t ORDER BY at DESC, id LIMIT $1 OFFSET $2",
+            "SELECT t.id, u.name FROM t JOIN u ON u.id = t.space ORDER BY t.at, t.id LIMIT $1 OFFSET $2",
+        ] {
+            let (query, plain) = (s.prepare(sql).unwrap(), s.prepare_unoptimized(sql).unwrap());
+            assert!(query.plan().explain().contains("sorted_keys=1"));
+            let n = Value::Int64;
+            for params in [
+                [n(1), n(0)],
+                [n(5), n(200)],
+                [n(0), n(3)],
+                [n(300), n(1000)],
+                [n(30_000), n(0)],
+                [n(5), n(17_990)],
+                [n(i64::MAX), n(i64::MAX)],
+                [n(-1), n(0)],
+                [Value::Null, n(0)],
+            ] {
+                let mut run = |query| match s.execute_prepared(query, &params) {
+                    Ok(rows) => Ok(query_rows(rows)),
+                    Err(error) => Err(error.to_string()),
+                };
+                assert_eq!(run(&query), run(&plain), "{sql} {params:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PL-6: all rows that pass the filter are at the wrong end of the index. The planner cannot know
+/// that, so reading in order gives up after its budget.
+#[test]
+fn reading_in_order_gives_up_if_it_needs_too_many_entries() {
+    let dir = temp_dir("index_order_budget");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, at BIGINT NOT NULL, old BOOLEAN NOT NULL, space BIGINT)",
+            "INSERT INTO t SELECT n, n * 7919 % 20011, n * 7919 % 20011 < 2000, n % 10 FROM generate_series(1, 20000) AS g(n)",
+            "CREATE INDEX t_at ON t (at)",
+        ] {
+            s.execute(sql).unwrap();
+        }
+        let sql = "SELECT id, at FROM t WHERE old ORDER BY at DESC LIMIT 5";
+        let explain = query_rows(s.execute(&format!("EXPLAIN ANALYZE {sql}")).unwrap());
+        let explain = format!("{explain:?}");
+        assert!(explain.contains("entries instead"), "{explain}");
+        let plain = s.prepare_unoptimized(sql).unwrap();
+        let expected = query_rows(s.execute_prepared(&plain, &[]).unwrap());
+        assert_eq!(expected[0][1], Value::Int64(1999));
+        assert_eq!(expected.len(), 5);
+        let query = s.prepare(sql).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                query_rows(s.execute_prepared(&query, &[]).unwrap()),
+                expected
+            );
+        }
+        // Also in a transaction that has changed the rows, and next to another part of the query.
+        s.execute("BEGIN").unwrap();
+        s.execute("UPDATE t SET at = 50000 WHERE at = 1000")
+            .unwrap();
+        let rows = query_rows(s.execute_prepared(&query, &[]).unwrap());
+        assert_eq!(rows[0][1], Value::Int64(50_000));
+        assert_eq!(rows[1..], expected[..4]);
+        s.execute("ROLLBACK").unwrap();
+        let both = format!(
+            "SELECT a.id FROM ({sql}) AS a JOIN ({}) AS b ON b.id = a.id ORDER BY a.at DESC",
+            sql.replace("LIMIT 5", "LIMIT 3")
+        );
+        let ids = query_rows(s.execute(&both).unwrap());
+        let expected: Vec<_> = expected[..3]
+            .iter()
+            .map(|row| vec![row[0].clone()])
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

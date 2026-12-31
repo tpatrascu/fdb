@@ -46,7 +46,8 @@ impl Default for OptimizeConfig {
 /// 1. Expression simplification + Neumann & Kemper `Apply` decorrelation
 /// 2. Fixed-point logical rewrites (CNF predicate pushdown, `ColId` pruning, redundant elimination)
 /// 3. Cost-based DPccp/greedy join ordering + build-side orientation
-/// 4. Access-path extraction (`_row_id` bounds & secondary index hints), and the method of each join
+/// 4. Access-path extraction (`_row_id` bounds & secondary index hints), the method of each join, and
+///    indexes for `ORDER BY … LIMIT`
 pub fn optimize(graph: PlanGraph, provider: &dyn TableStatsProvider) -> Result<PlanGraph> {
     optimize_with_config(graph, provider, &OptimizeConfig::default())
 }
@@ -174,6 +175,11 @@ pub fn optimize_with_config(
         // Phase 4b: The method of each join
         physical::choose_join_methods(&mut graph, provider)?;
         if cfg.validate_each_pass {
+            validate(&graph, false)?;
+        }
+
+        // Phase 4c: `ORDER BY … LIMIT` through the order of an index
+        if physical::order::choose_index_orders(&mut graph, provider)? && cfg.validate_each_pass {
             validate(&graph, false)?;
         }
     }

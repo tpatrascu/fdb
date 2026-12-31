@@ -5,7 +5,7 @@
 use std::fmt;
 
 use crate::exec::DEFAULT_TARGET_BATCH_SIZE;
-use crate::sql::ir::{PlanGraph, RelNode};
+use crate::sql::ir::{JoinMethod, JoinSide, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::access_path::{AccessCost, FETCH_MISS};
 use crate::sql::opt::stats::{TableStats, TableStatsProvider, estimate_type_bytes};
 
@@ -19,6 +19,12 @@ const UNIQUE_LOOKUP: f64 = 1.5;
 /// Looking up all rows with other keys, and each match.
 const LOOKUP: f64 = 8.0;
 const LOOKUP_MATCH: f64 = 2.5;
+/// Starting to read an index in order.
+pub(super) const INDEX_STARTUP: f64 = 20.0;
+/// Reading an entry and its row in that order. The rows are all over the table.
+const ORDERED_ENTRY: f64 = 1.5;
+/// Reading a row and comparing it with the rows that a `TopK` keeps.
+pub(super) const SORTED_ROW: f64 = 0.015;
 /// A `LIMIT` stops a join between two batches, and the next one is under way already.
 const MIN_OUTER_ROWS: f64 = 2.0 * DEFAULT_TARGET_BATCH_SIZE as f64;
 
@@ -127,4 +133,51 @@ pub(super) fn read(
         Some(_) => cost.index.min(cost.scan),
         None => cost.scan,
     })
+}
+
+/// Reading an entry of an index, and the row that it belongs to.
+pub(super) fn index_entry(stats: &TableStats) -> f64 {
+    ORDERED_ENTRY + (1.0 - stats.cached_share) * FETCH_MISS
+}
+
+/// The cost of all rows of a plan that consists of scans, filters, projections and joins. `None` if it
+/// is not known.
+pub(super) fn of_plan(
+    graph: &PlanGraph,
+    id: NodeId,
+    provider: &dyn TableStatsProvider,
+) -> Option<f64> {
+    let node = graph.node(id);
+    match node {
+        RelNode::Scan { .. } => read(graph, node, provider),
+        RelNode::Filter { input, .. }
+        | RelNode::Project { input, .. }
+        | RelNode::Boundary { input } => of_plan(graph, *input, provider),
+        RelNode::Join {
+            left,
+            right,
+            method: Some(choice),
+            ..
+        } => {
+            let cost = choice.cost?;
+            let own = match choice.method {
+                JoinMethod::IndexLookup {
+                    outer: JoinSide::Left,
+                    ..
+                } => cost.look_up_right?,
+                JoinMethod::IndexLookup {
+                    outer: JoinSide::Right,
+                    ..
+                } => cost.look_up_left?,
+                _ => cost.hash,
+            };
+            // The cost of a join contains reading its inputs if they are scans.
+            let below = |id: NodeId| match graph.node(id) {
+                RelNode::Scan { .. } => Some(0.0),
+                _ => of_plan(graph, id, provider),
+            };
+            Some(own + below(*left)? + below(*right)?)
+        }
+        _ => None,
+    }
 }

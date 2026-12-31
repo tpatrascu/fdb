@@ -5218,6 +5218,108 @@ fn threads_share_a_statement_while_indexes_change() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// PL-6: the first rows are read through an index, forwards, backwards and from several ranges, while
+/// others insert, move and delete rows at its ends. Each transaction has to find the rows of its
+/// snapshot, as a plan without the index finds them.
+#[test]
+fn threads_read_an_index_in_order_while_others_change_it() {
+    use fdb::{SqlResult, SqlSession};
+
+    let dir = test_dir("index_order_threads");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT NOT NULL, at BIGINT NOT NULL);
+         INSERT INTO t SELECT g, g % 5, g * 7919 % 10007 FROM generate_series(1, 10000) AS g;
+         CREATE INDEX t_at ON t (at);
+         CREATE INDEX t_space ON t (space, at);",
+    )
+    .unwrap();
+    let queries = [
+        "SELECT id, at FROM t ORDER BY at DESC, id LIMIT 20",
+        "SELECT id, at FROM t ORDER BY at, id DESC LIMIT 20",
+        "SELECT id, at FROM t WHERE space IN (1, 3) ORDER BY at DESC, id LIMIT 20",
+        "SELECT id, at FROM t WHERE space = 2 ORDER BY at, id LIMIT 20 OFFSET 5",
+    ]
+    .map(|sql| {
+        let query = host.prepare(sql).unwrap();
+        let plan = query.plan().explain();
+        assert!(plan.contains("sorted_keys=1"), "{plan}");
+        (query, host.prepare_unoptimized(sql).unwrap())
+    });
+    let stop = AtomicBool::new(false);
+    let (read, written) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for n in 0..3_i64 {
+            let (db, stop, written) = (&db, &stop, &written);
+            scope.spawn(move || {
+                let mut s = SqlSession::new(Arc::clone(db));
+                let mut round = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    // Rows of its own: one of three ids. Half of them go to one end of the index.
+                    let first = 100_000 * (n + 1) + round % 20 * 100;
+                    let at = if round % 2 == 0 { 20_000 + round } else { -round };
+                    for sql in [
+                        format!("DELETE FROM t WHERE id >= {first} AND id < {first} + 100"),
+                        format!(
+                            "INSERT INTO t SELECT {first} + g, g % 5, {at} + g % 9 FROM generate_series(0, 99) AS g"
+                        ),
+                        format!(
+                            "UPDATE t SET at = at + 1 - {} WHERE id <= 10000 AND id % 3 = {n} AND id % 101 = {}",
+                            round % 3,
+                            round % 101
+                        ),
+                    ] {
+                        s.execute(&sql).unwrap();
+                        written.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        let readers: Vec<_> = (0..5)
+            .map(|n| {
+                let (db, stop, read, queries) = (&db, &stop, &read, &queries);
+                scope.spawn(move || {
+                    let _stop = StopOnDrop(stop);
+                    let mut s = SqlSession::new(Arc::clone(db));
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut round = n;
+                    while std::time::Instant::now() < end {
+                        round += 1;
+                        let (query, plain) = &queries[round % queries.len()];
+                        s.execute("BEGIN").unwrap();
+                        let [found, expected] = [query, plain].map(|query| {
+                            match s.execute_prepared(query, &[]).unwrap() {
+                                SqlResult::Query { rows, .. } => rows,
+                                other => panic!("{other:?}"),
+                            }
+                        });
+                        s.execute("COMMIT").unwrap();
+                        assert_eq!(found, expected, "query {}", round % queries.len());
+                        assert_eq!(found.len(), 20);
+                        read.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
+    let (read, written) = (read.into_inner(), written.into_inner());
+    println!("{read} reads, {written} writes");
+    assert!(read > 50 && written > 50, "{read} reads, {written} writes");
+    drop((host, queries));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ST-14: the statistics thread checks and samples tables next to writers, readers, and statements
 /// that replace, change and drop tables. A deadlock would make this test hang.
 #[test]

@@ -85,3 +85,25 @@ No query uses this yet. The planner always asks for the usual order until phase 
 
 - **The branches still read the whole table.** They only stop after 20 rows once an index has the order, in phase 7.
 - **Limits in parameters** are passed down as well. `$1` has no type of its own, so it is converted like the limit itself. Wrong values give the same errors as before.
+
+## Phase 7: commit `Read the first rows in the order of an index (PL-6)`
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Newest 20 orders | 2.07 | 0.08 | 0.08 |
+| Newest 20 orders, then by id | 1.89 | 0.09 | 0.10 |
+| Last 20 tasks of two spaces | 2.86 | 0.17 | 0.67 |
+| Page after an order | 0.21 | 0.11 | 0.11 |
+| Newest 20 rows of a view with customers | 1.90 | 0.28 | 0.27 |
+| Newest 20 orders with an inner join | 8.10 | 0.26 | 0.27 |
+| Newest 20 of two kinds (`UNION ALL`) | 6.62 | 0.21 | 0.22 |
+
+"By hand" is the same query with a condition that leaves only the newest rows. The last query above 2 times by hand is `SELECT DISTINCT`, for phase 8.
+
+- **If the estimate is wrong:** the 20 newest rows with a condition that only the oldest tenth of the orders fulfils take 3.7 to 4.6 ms, and 2.2 to 2.6 with a scan. That is 1.6 to 1.8 times as long. The goal is 2.5 times at most.
+- **Joins** take as long as before. `products in a rare country` was 1.8 times slower in one run, but repeated four times with both versions, both vary between 2.0 and 3.9 ms.
+- **The estimate needs a sample.** Without one, each condition counted as 7 % of the rows, so 20 rows of a kind that only 1 of 1,000 orders has were looked for in the index first. The sample is only read if an index has the order.
+- **An entry costs 1.5,** and not 1 as for other index scans, because the rows are all over the table. Measured are 1.3 to 3 µs, depending on the columns.
+- **`created + 1`** counts as the order of `created`, since an overflow is an error.
+- **Other than planned:** the specification keeps several paths for each set of tables while it orders the joins (PL-2). Here, the second plan is only made for a `TopK`, after the joins have been ordered: the table with the sort keys comes first, and all others are looked up, those with the most keys first. That covers `ORDER BY … LIMIT`, and planning other queries costs nothing more. A plan that uses hash joins above an index in order is not found.
+- **Found by the random queries:** a crash if the second plan has a hash join. It was not in any commit.

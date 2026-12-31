@@ -177,10 +177,10 @@ fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
           UNION ALL SELECT space, id, title FROM tasks WHERE space = 4 AND id > {tasks}) AS t ORDER BY id DESC LIMIT 20", vec![]),
         ("the newest 20 failed orders, spread evenly",
          "SELECT id, created FROM orders WHERE status = 'failed' ORDER BY created DESC LIMIT 20",
-         "SELECT id, created FROM (SELECT id, created, status FROM orders) AS o WHERE status = 'failed' ORDER BY created + 0 DESC LIMIT 20", vec![]),
+         "SELECT id, created FROM (SELECT id, created, status FROM orders) AS o WHERE status = 'failed' ORDER BY 0 - created LIMIT 20", vec![]),
         ("the newest 20 of the oldest orders",
          "SELECT id, created FROM orders WHERE note = 'old' ORDER BY created DESC LIMIT 20",
-         "SELECT id, created FROM orders WHERE note = 'old' ORDER BY created + 0 DESC LIMIT 20", vec![]),
+         "SELECT id, created FROM orders WHERE note = 'old' ORDER BY 0 - created LIMIT 20", vec![]),
         ("the time of the newest order",
          "SELECT MAX(created) FROM orders",
          "SELECT MAX(created) FROM orders WHERE created > {newest}", vec![]),
@@ -341,8 +341,8 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             _ => "done",
         };
         let created = random.below(NEWEST);
-        // Twenty times as many as one query returns, so the planner expects to find them soon.
-        let note = match created < NEWEST / 250 {
+        // So many that the planner expects to find 20 of them soon.
+        let note = match created < NEWEST / 10 {
             true => text("old".into()),
             false => Value::Null,
         };

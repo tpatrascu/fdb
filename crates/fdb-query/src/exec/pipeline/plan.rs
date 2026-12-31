@@ -38,7 +38,7 @@ use crate::exec::pipeline::spool::{
 use crate::exec::pipeline::table_func::{TableFuncOp, TableFuncSource};
 use crate::exec::pipeline::window::{VecWindowFunc, WindowSink};
 use crate::exec::pipeline::{
-    BoxedOp, BoxedSink, BoxedSource, ExecContext, IndexJoin, IndexScan, PipelineSink,
+    BoxedOp, BoxedSink, BoxedSource, EntryBudget, ExecContext, IndexJoin, IndexScan, PipelineSink,
     PipelineSource, TableScan, VectorizedOp,
 };
 use crate::exec::spill::MemoryReservation;
@@ -297,6 +297,21 @@ impl OpDesc {
     }
 }
 
+/// What a [`SinkDesc::TopK`] knows about an input that reads an index in order (PL-6). The input is an
+/// index scan with filters, projections and lookups, all of which keep the order.
+#[derive(Debug, Clone)]
+pub struct FirstRowsDesc {
+    /// So many of the first sort keys are already in order.
+    pub sorted: usize,
+    /// Entries of the index for each row of the result.
+    pub per_row: f64,
+    /// Entries that are equal in the sorted keys.
+    pub group: f64,
+    /// If the scan needs more entries, `instead` returns the input and the scan is forgotten.
+    pub budget: f64,
+    pub instead: PipelinePlan,
+}
+
 #[derive(Debug, Clone)]
 pub enum SinkDesc {
     CteSpool {
@@ -343,6 +358,8 @@ pub enum SinkDesc {
         order_by: Vec<SortKeySpec>,
         limit: BoundExpr,
         offset: Option<BoundExpr>,
+        /// The input comes in the order of an index.
+        first_rows: Option<Box<FirstRowsDesc>>,
     },
     Window {
         spool_id: usize,
@@ -1406,6 +1423,14 @@ impl RuntimeState {
         Self::with_spools(plan, spools)
     }
 
+    /// The state of a plan inside a stage of another one, but not in a recursion.
+    fn nested(plan: &PipelinePlan) -> Self {
+        let mut rt = Self::new(plan);
+        rt.top_level = false;
+        rt.round_builds = vec![false; plan.num_hash_joins];
+        rt
+    }
+
     /// Construct a fresh isolated `RuntimeState` for a nested recursive step variant, injecting
     /// pre-populated external spools in `0..external.len()` and attaching shared lookup indexes.
     fn new_variant(
@@ -1773,36 +1798,8 @@ impl RuntimeState {
                 }
                 source
             }
-            SourceDesc::IndexScan {
-                table_id,
-                index_id,
-                output_schema,
-                keys,
-                also,
-                order,
-                projection,
-                include_row_id,
-                filters,
-                limit_hint,
-                range_scan,
-                cost,
-                ..
-            } => {
-                let scan = IndexScan {
-                    table_id: *table_id,
-                    index_id: *index_id,
-                    keys,
-                    also,
-                    order: *order,
-                    projection,
-                    include_row_id: *include_row_id,
-                    output_schema,
-                    filters,
-                    limit_hint: limit_hint.as_ref(),
-                    range_scan: (range_scan.as_deref())
-                        .map(|(types, bounds)| (types.as_slice(), bounds)),
-                    cost: *cost,
-                };
+            SourceDesc::IndexScan { .. } => {
+                let scan = desc.index_scan(None).expect("an index scan");
                 ctx.tables()?.index_scan(&scan, ctx)?
             }
             SourceDesc::ViewScan {
@@ -2125,6 +2122,7 @@ impl RuntimeState {
                 order_by,
                 limit,
                 offset,
+                ..
             } => {
                 let (lim, off) = eval_topk_bounds(limit, offset.as_ref(), ctx)?;
                 let sink = BoxedSink::new(TopKSink::new(
@@ -2285,6 +2283,19 @@ impl RuntimeState {
             )
             .map(Some);
         }
+        if let SinkDesc::TopK {
+            first_rows: Some(first),
+            limit,
+            offset,
+            ..
+        } = &st.sink
+        {
+            let (limit, offset) = eval_topk_bounds(limit, offset.as_ref(), ctx)?;
+            if limit > 0 {
+                let count = limit.saturating_add(offset);
+                return self.run_first_rows(st, first, count, serial, rows, ctx);
+            }
+        }
         let (sink, zero_limit) = self.build_sink(&st.sink, required, ctx)?;
         let (source, mut ops) = match zero_limit {
             Some(limit) => empty_input(limit),
@@ -2295,6 +2306,77 @@ impl RuntimeState {
         }
         let pipe = Pipeline::new(st.name.clone(), source, ops, sink).with_serial(serial);
         execute_pipeline(&pipe, ctx)?;
+        Ok(None)
+    }
+}
+
+impl RuntimeState {
+    /// Run a `TopK` for the first `count` rows whose input reads an index in order. If it needs more
+    /// entries than its budget, forget what it has found and run the other plan.
+    fn run_first_rows(
+        &self,
+        st: &PipelineStageDesc,
+        first: &FirstRowsDesc,
+        count: usize,
+        serial: bool,
+        rows: Option<&Arc<AtomicU64>>,
+        ctx: &ExecContext<'_>,
+    ) -> Result<Option<RecursiveTelemetry>> {
+        let SinkDesc::TopK {
+            spool_id,
+            schema,
+            order_by,
+            limit,
+            offset,
+            ..
+        } = &st.sink
+        else {
+            unreachable!("only for the sink of a TopK");
+        };
+        let (limit, offset) = eval_topk_bounds(limit, offset.as_ref(), ctx)?;
+        let sink = |sorted: usize| {
+            BoxedSink::new(
+                TopKSink::new(
+                    Arc::clone(schema),
+                    order_by.clone(),
+                    limit,
+                    offset,
+                    Arc::clone(&self.spools[*spool_id]),
+                )
+                .with_sorted_keys(sorted),
+            )
+        };
+        let run = |source, mut ops: Vec<BoxedOp>, sink| {
+            if let Some(rows) = rows {
+                rows.store(0, AtomicOrdering::Relaxed);
+                ops.push(BoxedOp::new(RowCountOp(Arc::clone(rows))));
+            }
+            let pipe = Pipeline::new(st.name.clone(), source, ops, sink).with_serial(serial);
+            execute_pipeline(&pipe, ctx)
+        };
+        // The limit can be a parameter, and larger than the plan was made for.
+        let expected = count as f64 * first.per_row + first.group;
+        if expected <= first.budget {
+            let entries = Arc::new(EntryBudget::new(
+                expected.ceil() as usize,
+                first.budget as usize,
+            ));
+            let scan = st.stage.source.index_scan(Some(&entries));
+            let scan = scan.ok_or_else(|| {
+                Error::SqlPlan("internal error: a sorted input reads no index".into())
+            })?;
+            let result = ctx.tables()?.index_scan(&scan, ctx).and_then(|source| {
+                let ops = self.build_ops(&st.stage.source, &st.stage.ops, Vec::new(), ctx)?;
+                run(source, ops, sink(first.sorted))
+            });
+            match result {
+                Err(_) if entries.is_used_up() && !ctx.is_cancelled() => {}
+                result => return result.map(|()| None),
+            }
+        }
+        let runtime = RuntimeState::nested(&first.instead);
+        let (source, ops) = runtime.prepare_final_stage(&first.instead, false, ctx)?;
+        run(source, ops, sink(0))?;
         Ok(None)
     }
 }
@@ -2549,6 +2631,43 @@ fn fmt_bound_interval(
 }
 
 impl SourceDesc {
+    /// `None` if it is another source.
+    fn index_scan<'a>(&'a self, entries: Option<&'a Arc<EntryBudget>>) -> Option<IndexScan<'a>> {
+        let SourceDesc::IndexScan {
+            table_id,
+            index_id,
+            output_schema,
+            keys,
+            also,
+            order,
+            projection,
+            include_row_id,
+            filters,
+            limit_hint,
+            range_scan,
+            cost,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(IndexScan {
+            table_id: *table_id,
+            index_id: *index_id,
+            keys,
+            also,
+            order: *order,
+            projection,
+            include_row_id: *include_row_id,
+            output_schema,
+            filters,
+            limit_hint: limit_hint.as_ref(),
+            range_scan: (range_scan.as_deref()).map(|(types, bounds)| (types.as_slice(), bounds)),
+            cost: *cost,
+            entries,
+        })
+    }
+
     /// Collect the spools a pull on this source can read, through every `Concat` branch.
     /// Returns whether it can also read anything else.
     fn collect_spools(&self, out: &mut Vec<usize>) -> bool {
@@ -2664,7 +2783,10 @@ impl SourceDesc {
                     out,
                     "{pad}IndexScan [table={table_name}, index={index_name}, unique={is_unique}"
                 );
-                let _ = write!(out, ", {keys}");
+                let keys = keys.to_string();
+                if !keys.is_empty() {
+                    let _ = write!(out, ", {keys}");
+                }
                 for part in also {
                     let _ = write!(out, ", or index={}, {}", part.index_name, part.keys);
                 }
@@ -2928,6 +3050,7 @@ impl SinkDesc {
                 order_by,
                 limit,
                 offset,
+                first_rows,
                 ..
             } => {
                 let _ = write!(
@@ -2938,7 +3061,15 @@ impl SinkDesc {
                 if let Some(offset) = offset {
                     let _ = write!(out, ", offset={offset}");
                 }
-                out.push(']');
+                if let Some(first) = first_rows {
+                    let _ = writeln!(out, ", sorted_keys={}]", first.sorted);
+                    let _ = writeln!(out, "{pad}   After {:.0} entries instead:", first.budget);
+                    let mut other = String::new();
+                    first.instead.fmt_explain(&mut other, indent + 2);
+                    out.push_str(other.trim_end());
+                } else {
+                    out.push(']');
+                }
             }
             SinkDesc::Window {
                 spool_id,

@@ -10,11 +10,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc};
-use crate::sql::index_keys::{IndexKeys, IndexPart, KeyColumn, MAX_KEY_RANGES};
+use crate::sql::index_keys::{IndexKeys, IndexOrder, IndexPart, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::ir::{
     ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode,
     TableColRef,
 };
+use crate::sql::opt::rewrite::is_infallible_pred;
 use crate::sql::opt::stats::{
     IndexProbe, PlanRule, TableStats, TableStatsProvider, estimate_type_bytes,
 };
@@ -918,6 +919,7 @@ fn index_candidates<E: KeyExpr>(
                 is_unique: index.unique,
                 keys,
                 also: Vec::new(),
+                order: None,
                 cost: None,
             },
             score,
@@ -932,6 +934,187 @@ fn index_candidates<E: KeyExpr>(
         candidates.extend(unions);
     }
     candidates
+}
+
+/// A plain column of an `ORDER BY`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct OrderColumn {
+    pub(super) column: ColId,
+    pub(super) asc: bool,
+    pub(super) nulls_first: bool,
+}
+
+/// An index that has the rows of a scan in the order of the first columns of an `ORDER BY`.
+pub(super) struct OrderedIndex {
+    pub(super) path: IndexAccessPath,
+    /// How many of the columns.
+    pub(super) sorted: usize,
+    /// Entries in the ranges that the filters leave.
+    pub(super) matches: f64,
+    /// Entries that are equal in the sorted columns. 0 if all are sorted.
+    pub(super) group: f64,
+}
+
+/// The columns of the table that `scan` reads, by their id.
+fn user_columns(cols: &[(TableColRef, ColId)]) -> HashMap<ColId, usize> {
+    let user = |&(place, id): &(TableColRef, ColId)| match place {
+        TableColRef::User(number) => Some((id, number)),
+        TableColRef::RowId => None,
+    };
+    cols.iter().filter_map(user).collect()
+}
+
+/// Whether no filter of a scan can fail for any row.
+pub(super) fn filters_cannot_fail(graph: &PlanGraph, scan: NodeId) -> bool {
+    let RelNode::Scan {
+        cols,
+        pushed_filters,
+        ..
+    } = graph.node(scan)
+    else {
+        return false;
+    };
+    let columns = user_columns(cols);
+    // The types by the number of the column in the table.
+    let count = columns.values().max().map_or(0, |last| last + 1);
+    let mut types = vec![DataType::Int64; count];
+    for (id, &number) in &columns {
+        types[number] = graph.col_info(*id).data_type;
+    }
+    let table = TableColumns {
+        col_to_user: &columns,
+        types: &types,
+        infos: &graph.cols,
+    };
+    (pushed_filters.iter())
+        .all(|filter| table.cannot_fail(filter) || is_infallible_pred(filter, &graph.cols))
+}
+
+/// The indexes that `scan` can read for `order`, forwards or backwards.
+///
+/// An index over `(space, created)` fits `space = 1 ORDER BY created`, and also `space IN (1, 2)`,
+/// where two ranges are merged. Forwards is `ASC NULLS LAST` and backwards is `DESC NULLS FIRST`.
+pub(super) fn ordered_indexes(
+    graph: &PlanGraph,
+    scan: NodeId,
+    order: &[OrderColumn],
+    provider: &dyn TableStatsProvider,
+) -> Vec<OrderedIndex> {
+    let RelNode::Scan {
+        table_id,
+        cols,
+        pushed_filters,
+        ..
+    } = graph.node(scan)
+    else {
+        return Vec::new();
+    };
+    let Some(tstats) = provider.table_stats(*table_id) else {
+        return Vec::new();
+    };
+    let columns = user_columns(cols);
+    let table = TableColumns {
+        col_to_user: &columns,
+        types: &tstats.col_types,
+        infos: &graph.cols,
+    };
+    let conditions = KeyConditions::new(pushed_filters, &table, provider);
+    let found = tstats.indexes.iter().filter_map(|index| {
+        let parts = &index.column_indices;
+        let keys = (conditions.keys(parts, table.types))
+            .unwrap_or_else(|| IndexKeys::new(Vec::new(), Vec::new()));
+        let has_one_value = |column: &usize| {
+            let values = conditions.values.get(column);
+            matches!(values, Some(KeyColumn::Is(_) | KeyColumn::Null))
+        };
+        let mut sorted = 0;
+        let mut after = 0;
+        let mut reverse = None;
+        // The part of the index that comes next in the order.
+        let mut next: Option<usize> = None;
+        for by in order {
+            let Some(column) = columns.get(&by.column) else {
+                break;
+            };
+            // All rows are equal in it.
+            if has_one_value(column) {
+                sorted += 1;
+                continue;
+            }
+            let place = match next {
+                None => {
+                    let place = parts.iter().position(|part| part == column)?;
+                    if place > keys.columns.len() {
+                        return None;
+                    }
+                    let is_list = |part: &KeyColumn<MirExpr>| {
+                        matches!(part, KeyColumn::In(_) | KeyColumn::Any(_))
+                    };
+                    if keys.columns[..place].iter().any(is_list) {
+                        after = place;
+                    }
+                    place
+                }
+                Some(mut place) => {
+                    while parts
+                        .get(place)
+                        .is_some_and(|part| part != column && has_one_value(part))
+                    {
+                        place += 1;
+                    }
+                    if parts.get(place) != Some(column) {
+                        break;
+                    }
+                    place
+                }
+            };
+            let info = graph.col_info(by.column);
+            if info.nullable && by.asc == by.nulls_first {
+                break;
+            }
+            if *reverse.get_or_insert(!by.asc) == by.asc {
+                break;
+            }
+            next = Some(place + 1);
+            sorted += 1;
+        }
+        // Without any column of the index, its order does not matter.
+        let used = next?;
+        let matches = match keys.types.is_empty() {
+            true => tstats.est_rows,
+            false => key_matches(index, &keys, &graph.cols, provider)?,
+        };
+        let group = match sorted == order.len() {
+            true => 0.0,
+            false => {
+                let types = parts[..used].iter().map(|&part| table.types[part]);
+                let values = (0..used).map(|index| KeyColumn::Is(BoundExpr::Param { index }));
+                let probe = IndexProbe {
+                    keys: &IndexKeys::new(types.collect(), values.collect()),
+                    is_lookup: true,
+                };
+                provider.index_matches(index, &probe)?
+            }
+        };
+        Some(OrderedIndex {
+            path: IndexAccessPath {
+                index_id: index.index_id,
+                index_name: index.name.clone(),
+                is_unique: index.unique,
+                keys,
+                also: Vec::new(),
+                order: Some(IndexOrder {
+                    reverse: reverse?,
+                    after,
+                }),
+                cost: None,
+            },
+            sorted,
+            matches,
+            group,
+        })
+    });
+    found.collect()
 }
 
 /// Conditions with `OR` that several indexes are tried for, in one table.
@@ -1003,6 +1186,7 @@ fn union_candidate<E: KeyExpr>(
             is_unique: false,
             keys: first.keys,
             also: found.collect(),
+            order: None,
             cost: None,
         },
         // A single index is better if it finds as many rows.
@@ -1696,6 +1880,7 @@ mod tests {
                         is_unique: index.unique,
                         keys: IndexKeys::<MirExpr>::new(Vec::new(), Vec::new()),
                         also: Vec::new(),
+                        order: None,
                         cost: None,
                     },
                     score: scan_score(index, eq, false, false),

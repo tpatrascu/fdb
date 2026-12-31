@@ -173,7 +173,11 @@ fn inputs_that_need_fewer_rows(
 ///
 /// The plan evaluates it before it checks both values, so it must not fail for values that are too
 /// large, negative or `NULL`. Then the `TopK` above reports the error.
-fn rows_needed(limit: &MirExpr, offset: Option<&MirExpr>, graph: &PlanGraph) -> Option<MirExpr> {
+pub(super) fn rows_needed(
+    limit: &MirExpr,
+    offset: Option<&MirExpr>,
+    graph: &PlanGraph,
+) -> Option<MirExpr> {
     // Nobody has to say the type of `$1`. The limit converts it like `CAST` does.
     let is_untyped = |expr: &MirExpr| {
         matches!(

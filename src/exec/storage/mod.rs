@@ -112,7 +112,28 @@ impl TableAccess for OwnedTransaction {
                 .collect::<Result<_>>()?;
             table(&types, &RowIdBounds::default())
         };
-        let Ok(Some(mut parts)) = key_ranges(scan, ctx.params) else {
+        let parts = key_ranges(scan, ctx.params);
+        if let Some(entries) = scan.entries {
+            // Only this index has the order. The other plan takes care of everything else.
+            let Ok(Some([(_, ranges)])) = parts.as_ref().map(|parts| parts.as_deref()) else {
+                return Err(entries.give_up());
+            };
+            let mut source = IndexScanSource::new(
+                scan.table_id,
+                scan.index_id,
+                Arc::clone(scan.output_schema),
+                ranges.clone(),
+                scan.projection.to_vec(),
+                scan.include_row_id,
+                scan.filters,
+                scan.limit_hint,
+                ctx.params,
+            )?;
+            source.set_order(scan.order);
+            source.set_budget(Arc::clone(entries));
+            return Ok(BoxedSource::new(source));
+        }
+        let Ok(Some(mut parts)) = parts else {
             return table_without_bounds();
         };
         let cost = self.index_cost(scan, &parts).or(scan.cost);
@@ -138,7 +159,6 @@ impl TableAccess for OwnedTransaction {
             scan.limit_hint,
             ctx.params,
         )?;
-        source.set_order(scan.order);
         if several && !source.returns_nothing() {
             let most = cost.map_or(usize::MAX, |cost| cost.most_matches());
             match self.find_rows(&parts, most, ctx)? {
@@ -418,6 +438,7 @@ mod tests {
             keys: &IndexKeys::new(Vec::new(), Vec::new()),
             also: &[],
             order: IndexOrder::default(),
+            entries: None,
             projection: &[],
             include_row_id: false,
             output_schema: &schema,
