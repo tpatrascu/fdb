@@ -952,43 +952,15 @@ impl<'a> PhysicalLowerer<'a> {
                 // conjunct they came from, so `filters` below still enforces the predicate.
                 // Any change to that contract in `opt::access_path` must revisit this branch
                 // and the inner-scan destructure in `lower_index_join`.
-                let recheck = index_hint.as_ref().is_some_and(|idx| {
-                    idx.cost.is_some()
-                        && [&idx.range_lower, &idx.range_upper]
-                            .into_iter()
-                            .flatten()
-                            .any(|(expr, _)| expr.has_params())
-                });
+                let recheck =
+                    (index_hint.as_ref()).is_some_and(|idx| idx.is_rechecked(MirExpr::has_params));
                 let source = if self.optimize_enabled
                     && let Some(idx) = index_hint
                     && (idx.is_chosen() || recheck)
                 {
                     push_index_stamp(self.index_stamps, idx.index_id, *table_id);
-                    let eq_prefix = idx
-                        .eq_prefix
-                        .iter()
-                        .map(|e| e.to_bound_expr(&empty_slots, &self.graph.cols))
-                        .collect::<Result<Vec<_>>>()?;
-                    let range_lower = idx
-                        .range_lower
-                        .as_ref()
-                        .map(|(e, incl)| {
-                            Ok::<_, Error>((
-                                e.to_bound_expr(&empty_slots, &self.graph.cols)?,
-                                *incl,
-                            ))
-                        })
-                        .transpose()?;
-                    let range_upper = idx
-                        .range_upper
-                        .as_ref()
-                        .map(|(e, incl)| {
-                            Ok::<_, Error>((
-                                e.to_bound_expr(&empty_slots, &self.graph.cols)?,
-                                *incl,
-                            ))
-                        })
-                        .transpose()?;
+                    let keys =
+                        (idx.keys).try_map(|e| e.to_bound_expr(&empty_slots, &self.graph.cols))?;
                     let output_schema = self.schema_for_cols(&scan_cols);
                     SourceDesc::IndexScan {
                         table_id: *table_id,
@@ -996,10 +968,7 @@ impl<'a> PhysicalLowerer<'a> {
                         index_id: idx.index_id,
                         index_name: idx.index_name.clone(),
                         is_unique: idx.is_unique,
-                        key_col_types: idx.key_col_types.clone(),
-                        eq_prefix,
-                        range_lower,
-                        range_upper,
+                        keys,
                         projection,
                         include_row_id,
                         output_schema,

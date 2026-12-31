@@ -586,15 +586,16 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 1. **Exact `_row_id` lookup takes precedence:** If `pushed_filters` contains `_row_id = <const/param>`, `extract_access_paths` suppresses secondary index hints (`index_hint = None`) so target lowering can use the zero-Arrow `PointGet` / `PointUpdate` / `PointDelete` OLTP fast path directly against the clustered B+ tree.
 2. **Predicate extraction:** The extractor inspects top-level CNF conjuncts for comparisons between a bare indexed column and a column-free expression (literal, constant expression, or `$n` parameter) whose inferred type is compatible (`mir_expr_compatible_with_index_col`: same type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`).
    - Supported operators: `=`, `<`, `<=`, `>`, `>=` (both `col op expr` and flipped `expr op col`), and non-negated `col BETWEEN low AND high`.
-   - For each column, the first encountered equality, lower bound, and upper bound are recorded (`or_insert`); all original conjuncts remain in `pushed_filters` so residual filtering always enforces the complete predicate set.
-3. **Leftmost-prefix matching:** For each index on the table, the optimizer matches a maximal contiguous equality prefix `col_0 = e_0 AND ... AND col_{m-1} = e_{m-1}`, plus optional lower/upper range bounds on the **immediately following** column `col_m` (when `m < index.column_indices.len()`).
+   - Lists of values: `col IN (...)`, `col = ANY(array)`, and `=` or `IN` on the same column joined by `OR`. There is one range of the index for each value.
+   - For each column, the first encountered equality, lower bound, and upper bound are recorded, and of several lists the shortest one, unless there is an equality; all original conjuncts remain in `pushed_filters` so residual filtering always enforces the complete predicate set.
+3. **Leftmost-prefix matching:** For each index on the table, the optimizer matches a maximal contiguous equality prefix `col_0 = e_0 AND ... AND col_{m-1} = e_{m-1}`, plus optional lower/upper range bounds on the **immediately following** column `col_m` (when `m < index.column_indices.len()`). A list can stand in place of each equality. `space IN (3, 4) AND state = 3` then reads two ranges, and two lists read one for each combination. An index uses no more columns than give 64 ranges (`MAX_KEY_RANGES`), and at most one array.
 4. **Cost comparison:** The optimizer estimates how many entries each matching index would visit and compares the cheapest index with a PAX scan of the projected columns. Between indexes, an estimate below one match counts as one, because the table can grow while a prepared statement keeps its plan. An index that matches much of a table that is not resident loses, because it fetches one row at a time. `EXPLAIN` shows both costs. See [SQL_INTERNALS.md](SQL_INTERNALS.md#index-or-pax-scan) for the estimates.
 5. **Deterministic ranking (`ScanScore`):** Cost ties, and tables without statistics, use a 7-tuple compared lexicographically (higher wins). All indexes that seem to match at most one row are tied, so a complete unique key always wins:
 
 | Priority | Tuple component | Meaning |
 | ---: | :--- | :--- |
 | 1 | `u8::from(exact_unique)` | Full equality match on every column of a `PRIMARY KEY` or `UNIQUE` index (`1` beats any non-unique composite index) |
-| 2 | `eq_prefix.len()` | Longer leading equality prefix |
+| 2 | columns with `=` | More leading columns with one value, without lists |
 | 3 | `u8::from(has_both)` | Both lower and upper range bounds on the next column (`BETWEEN` / closed interval) |
 | 4 | `u8::from(has_range)` | At least one range bound (`<`, `<=`, `>`, `>=`) on the next column |
 | 5 | `u8::from(idx.unique)` | Unique index preferred over non-unique on a tie |
@@ -606,8 +607,8 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 | Pattern | Behavior |
 | :--- | :--- |
 | `WHERE col IS NULL` on leading index column | Falls back to `PaxMorselSource` (`IndexScan` enforces SQL non-null equality semantics; `a = 1 AND b IS NULL` uses `a = 1` as prefix and evaluates `b IS NULL` residually) |
-| `WHERE a = 1 OR b = 2` | Disjunctions are not split into index unions; falls back to `PaxMorselSource` |
-| `WHERE col IN (1, 2, 3)` | Not lowered to multi-probe `IndexScan`; falls back to `PaxMorselSource` |
+| `WHERE a = 1 OR b = 2` | Disjunctions over several columns are not split into index unions; falls back to `PaxMorselSource` |
+| `WHERE col NOT IN (1, 2, 3)`, or `IN` with more than 64 values | Falls back to `PaxMorselSource` |
 | `WHERE name LIKE 'foo%'` | Prefix `LIKE` is not converted to index range bounds; falls back to `PaxMorselSource` |
 | `WHERE LOWER(email) = 'a@b.com'` or `WHERE tier + 1 = 3` | Expressions on columns do not match plain column indexes |
 | `WHERE b = 5` on composite index `(a, b)` | Leading column `a` is unconstrained; cannot use index |
@@ -617,6 +618,7 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 
 When lowered to `SourceDesc::IndexScan`, `IndexScanSource` ([`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)) executes as follows:
 - **Type coercion of bounds:** `coerce_index_eq_value` and `coerce_index_range_bound` evaluate bound expressions (including `$1` parameters) and map cross-type numeric comparisons onto the column's exact domain via `numeric_comparison_pivot` ([`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)) — for example, `int32_col = 1.5` short-circuits to empty (`Ok(None)`), while `int32_col > 1.5` adjusts the pivot to `> 1` (`Int32(1)`, exclusive). `VarChar` bounds on `Timestamp` columns parse ISO-8601 strings.
+- **Several ranges:** [`index_key_ranges`](../src/exec/storage/scan.rs) works out the ranges when the statement runs. It leaves out `NULL`, sorts them, and joins those that are equal or overlap, so that `IN ($1, $2)` returns no row twice. If an array has more than 64 different values, or a value does not fit the column, the scan reads the table instead.
 - **Single-threaded streaming:** `IndexScanSource` inherits `PipelineSource::max_parallelism() == 1` ([`crates/fdb-query/src/exec/pipeline/mod.rs`](../crates/fdb-query/src/exec/pipeline/mod.rs)) and pulls coalesced `ExecBatch`es in ascending index key order via `OwnedTransaction::next_owned_index_rows`.
 - **Early stop & cancellation:** Respects `limit_hint` (stopping once enough rows survive residual filters) and `CancelToken`.
 - **DML scans:** `ScanUpdate` and `ScanDelete` reuse `SourceDesc::IndexScan` with `serial: true` and `include_row_id: true`, emitting `RETURNING` rows in deterministic index key order.
@@ -667,6 +669,19 @@ n1: Project [exprs=[c0:=c0(id), c1:=c1(email)], est_rows=1.0]
 ```
 
 (`tier BETWEEN 1 AND 2` produces the same `eq_prefix=['US'], range=[1,2]` index bounds.)
+
+#### Several values of one column
+
+```sql
+EXPLAIN SELECT id, email FROM users WHERE country IN ('US', 'DE') AND tier = 2;
+```
+
+```text
+IndexScan [table=users, index=idx_users_country_tier, unique=false, eq_prefix=[IN ('US', 'DE'), 2], projection=[0, 1, 2, 3], row_id=false, filters=[(country IN ('US', 'DE')) AND (tier = 2)]]
+-> Project [cols=2]
+```
+
+`country = 'US' OR country = 'DE'` uses the index in the same way.
 
 #### `IndexNestedLoopJoin` on a `PRIMARY KEY` and on a non-unique composite prefix
 

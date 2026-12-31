@@ -6,31 +6,19 @@
 //! index wins only for few matches, so [`pick_index`] compares both costs. Without an estimate
 //! it keeps the fixed ranking [`ScanScore`] and uses the best index.
 
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
-use crate::sql::expr::BinaryOp;
-use crate::sql::expr::BoundExpr;
+use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc};
+use crate::sql::index_keys::{IndexKeys, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::ir::{
     ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode,
     TableColRef,
 };
-use crate::sql::opt::stats::{IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes};
+use crate::sql::opt::stats::{
+    IndexProbe, PlanRule, TableStats, TableStatsProvider, estimate_type_bytes,
+};
 use crate::types::{DataType, IndexDef, IndexId};
-
-/// Maximum total index probes produced by expanding `IN (...)` / `OR`-equality predicates
-/// during ephemeral index-backed seeding of a materialized view.
-pub const MAX_SEED_IN_PROBES: usize = 64;
-
-/// A single constant-expression probe against an index during view seeding.
-#[doc(hidden)]
-#[derive(Debug, Clone)]
-pub struct SeedIndexProbe {
-    pub eq_prefix: Vec<BoundExpr>,
-    pub range_lower: Option<(BoundExpr, bool)>,
-    pub range_upper: Option<(BoundExpr, bool)>,
-}
 
 /// Ephemeral index-backed scan plan selected for one `RelNode::Scan` during materialized view
 /// bootstrap. Never persisted in the circuit so dropping an index never invalidates a view.
@@ -38,9 +26,7 @@ pub struct SeedIndexProbe {
 #[derive(Debug, Clone)]
 pub struct SeedIndexPlan {
     pub index_id: IndexId,
-    pub index_name: String,
-    pub key_col_types: Vec<DataType>,
-    pub probes: Vec<SeedIndexProbe>,
+    pub keys: IndexKeys<BoundExpr>,
     pub est_matches: f64,
     pub cost: AccessCost,
 }
@@ -59,6 +45,10 @@ const LEAF_ROW_BYTES: f64 = 100.0;
 /// when its leaf is not resident. Matches are fetched one at a time, in key order.
 const ROW_FETCH: f64 = 1.0;
 pub(crate) const FETCH_MISS: f64 = 70.0;
+/// Finding the start of each range after the first one.
+const NEXT_RANGE: f64 = 1.0;
+/// Ranges that are assumed for an array whose length is not known.
+const ARRAY_RANGES: usize = 10;
 /// Share of the table left by `_row_id` bounds on one side, and on both.
 const ROW_ID_OPEN_SHARE: f64 = 1.0 / 3.0;
 const ROW_ID_CLOSED_SHARE: f64 = 0.1;
@@ -97,6 +87,15 @@ impl AccessCost {
         }
     }
 
+    /// The cost if the matches are in several ranges of the index.
+    #[doc(hidden)]
+    pub fn with_ranges(self, count: usize) -> Self {
+        Self {
+            index: self.index + count.saturating_sub(1) as f64 * NEXT_RANGE,
+            ..self
+        }
+    }
+
     pub fn prefers_index(&self) -> bool {
         self.index <= self.scan
     }
@@ -129,10 +128,23 @@ fn scan_score(index: &IndexDef, eq: usize, lower: bool, upper: bool) -> ScanScor
 }
 
 /// A usable index, its fixed rank, and the entries its scan would visit when that is known.
-struct IndexCandidate<P> {
-    path: P,
+struct IndexCandidate<E> {
+    path: IndexAccessPath<E>,
     score: ScanScore,
     matches: Option<f64>,
+}
+
+impl<E> IndexCandidate<E> {
+    fn cost(
+        &self,
+        stats: &TableStats,
+        projected_bytes: usize,
+        row_id_bounds: usize,
+    ) -> Option<AccessCost> {
+        let matches = self.matches.filter(|matches| matches.is_finite())?;
+        let cost = AccessCost::new(matches, stats, projected_bytes, row_id_bounds);
+        Some(cost.with_ranges(self.path.keys.count().unwrap_or(ARRAY_RANGES)))
+    }
 }
 
 /// The candidate to use, with the cost comparison that says whether it beats a PAX scan. If any
@@ -140,37 +152,33 @@ struct IndexCandidate<P> {
 /// same catalog always gives the same plan.
 ///
 /// Between candidates, an estimate below one match counts as one.
-fn pick_index<P>(
-    candidates: Vec<IndexCandidate<P>>,
+fn pick_index<E>(
+    candidates: Vec<IndexCandidate<E>>,
     stats: &TableStats,
     projected_bytes: usize,
     row_id_bounds: usize,
-) -> Option<(P, Option<AccessCost>)> {
+) -> Option<IndexAccessPath<E>> {
     let ranked = candidates.into_iter().map(|c| {
-        let cost = c
-            .matches
-            .filter(|matches| matches.is_finite())
-            .map(|matches| AccessCost::new(matches, stats, projected_bytes, row_id_bounds));
-        (c.path, c.score, cost)
+        let cost = c.cost(stats, projected_bytes, row_id_bounds);
+        (IndexAccessPath { cost, ..c.path }, c.score)
     });
     let ranked: Vec<_> = ranked.collect();
-    if ranked.iter().any(|(_, _, cost)| cost.is_none()) {
-        return ranked
-            .into_iter()
-            .max_by_key(|(_, score, _)| *score)
-            .map(|(path, _, _)| (path, None));
+    if ranked.iter().any(|(path, _)| path.cost.is_none()) {
+        let best = ranked.into_iter().max_by_key(|(_, score)| *score);
+        return best.map(|(path, _)| IndexAccessPath { cost: None, ..path });
     }
     // The table can grow while a prepared statement keeps its plan, so an estimate below one match
     // is no better than one. The ranking then decides, and nothing beats a complete unique key.
     // All candidates read the same table, so fewer matches also mean lower costs.
     ranked
         .into_iter()
-        .min_by(|(_, a, cost_a), (_, b, cost_b)| {
-            let matches =
-                |cost: &Option<AccessCost>| cost.map_or(f64::INFINITY, |c| c.matches.max(1.0));
-            (matches(cost_a).total_cmp(&matches(cost_b))).then_with(|| Reverse(a).cmp(&Reverse(b)))
+        .min_by(|(a, score_a), (b, score_b)| {
+            let matches = |path: &IndexAccessPath<E>| {
+                (path.cost).map_or(f64::INFINITY, |cost| cost.matches.max(1.0))
+            };
+            (matches(a).total_cmp(&matches(b))).then_with(|| score_b.cmp(score_a))
         })
-        .map(|(path, _, cost)| (path, cost))
+        .map(|(path, _)| path)
 }
 
 /// Populate `Scan::row_id_range` and `Scan::index_hint` from `Scan::pushed_filters`.
@@ -241,8 +249,7 @@ pub fn extract_access_paths(graph: &mut PlanGraph, provider: &dyn TableStatsProv
         });
         let candidates =
             index_candidates(&tstats, &col_to_user, pushed_filters, &col_infos, provider);
-        *index_hint = pick_index(candidates, &tstats, projected_bytes, row_id_bounds)
-            .map(|(path, cost)| Box::new(IndexAccessPath { cost, ..path }));
+        *index_hint = pick_index(candidates, &tstats, projected_bytes, row_id_bounds).map(Box::new);
     }
 }
 
@@ -351,6 +358,15 @@ fn type_fits_index_col(value: Option<DataType>, col_type: DataType) -> bool {
     }
 }
 
+fn array_type_fits_index_col(array: Option<DataType>, col_type: DataType) -> bool {
+    match array {
+        None => true,
+        Some(array) => {
+            (array.element_type()).is_some_and(|value| type_fits_index_col(Some(value), col_type))
+        }
+    }
+}
+
 /// The index for reading the rows of one table that match all `filters`, for `UPDATE` and `DELETE`.
 /// Column `i` of the filters is column `i` of the table. The result compares its costs with reading
 /// `projected_bytes` of each row, as [`extract_access_paths`] does for queries.
@@ -367,8 +383,7 @@ pub fn pick_table_index(
     }
     let columns = (0..stats.col_types.len()).map(|i| (ColId(i as u32), i));
     let candidates = index_candidates(stats, &columns.collect(), filters, &[], provider);
-    let picked = pick_index(candidates, stats, projected_bytes, row_id_bounds);
-    picked.map(|(path, cost)| IndexAccessPath { cost, ..path })
+    pick_index(candidates, stats, projected_bytes, row_id_bounds)
 }
 
 /// An expression in a filter whose values can become the key of an index: [`MirExpr`] in queries, and
@@ -378,10 +393,16 @@ trait KeyExpr: Clone {
     fn as_binary(&self) -> Option<(&Self, BinaryOp, &Self)>;
     /// The parts of `expr BETWEEN low AND high`.
     fn as_between(&self) -> Option<[&Self; 3]>;
+    /// The parts of `expr IN (list)`.
+    fn as_in(&self) -> Option<(&Self, &[Self])>;
+    /// The parts of `expr = ANY(array)`.
+    fn as_any(&self) -> Option<(&Self, &Self)>;
     fn as_column(&self) -> Option<ColId>;
     /// Whether the value is the same for all rows, and calls no native function.
     fn is_fixed(&self) -> bool;
     fn fits(&self, col_type: DataType, cols: &[ColInfo]) -> bool;
+    /// The same for the values of an array.
+    fn array_fits(&self, col_type: DataType, cols: &[ColInfo]) -> bool;
     /// A fixed value without columns.
     fn bind(&self, cols: &[ColInfo]) -> Option<BoundExpr>;
 }
@@ -404,6 +425,25 @@ impl KeyExpr for MirExpr {
             _ => None,
         }
     }
+    fn as_in(&self) -> Option<(&Self, &[Self])> {
+        match self {
+            MirExpr::InList {
+                expr,
+                list,
+                negated: false,
+            } => Some((expr, list)),
+            _ => None,
+        }
+    }
+    fn as_any(&self) -> Option<(&Self, &Self)> {
+        match self {
+            MirExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAny(BinaryOp::Eq),
+                args,
+            } => Some((args.first()?, args.get(1)?)),
+            _ => None,
+        }
+    }
     fn as_column(&self) -> Option<ColId> {
         match self {
             MirExpr::Col(col) => Some(*col),
@@ -415,6 +455,9 @@ impl KeyExpr for MirExpr {
     }
     fn fits(&self, col_type: DataType, cols: &[ColInfo]) -> bool {
         mir_expr_compatible_with_index_col(self, col_type, cols)
+    }
+    fn array_fits(&self, col_type: DataType, cols: &[ColInfo]) -> bool {
+        array_type_fits_index_col(self.inferred_type(cols), col_type)
     }
     fn bind(&self, cols: &[ColInfo]) -> Option<BoundExpr> {
         self.to_bound_expr(&BTreeMap::new(), cols).ok()
@@ -439,6 +482,25 @@ impl KeyExpr for BoundExpr {
             _ => None,
         }
     }
+    fn as_in(&self) -> Option<(&Self, &[Self])> {
+        match self {
+            BoundExpr::InList {
+                expr,
+                list,
+                negated: false,
+            } => Some((expr, list)),
+            _ => None,
+        }
+    }
+    fn as_any(&self) -> Option<(&Self, &Self)> {
+        match self {
+            BoundExpr::ScalarFunc {
+                func: ScalarFunc::ArrayAny(BinaryOp::Eq),
+                args,
+            } => Some((args.first()?, args.get(1)?)),
+            _ => None,
+        }
+    }
     fn as_column(&self) -> Option<ColId> {
         match self {
             BoundExpr::ColumnRef { index, .. } => Some(ColId(*index as u32)),
@@ -454,6 +516,9 @@ impl KeyExpr for BoundExpr {
     }
     fn fits(&self, col_type: DataType, _cols: &[ColInfo]) -> bool {
         type_fits_index_col(self.inferred_type(), col_type)
+    }
+    fn array_fits(&self, col_type: DataType, _cols: &[ColInfo]) -> bool {
+        array_type_fits_index_col(self.inferred_type(), col_type)
     }
     fn bind(&self, _cols: &[ColInfo]) -> Option<BoundExpr> {
         Some(self.clone())
@@ -473,6 +538,172 @@ pub(super) fn filter_matches(
     candidates.into_iter().filter_map(|c| c.matches).collect()
 }
 
+/// What the filters say about each column of a table, as far as an index can use it. Of several
+/// conditions of the same kind, the first one counts.
+struct KeyConditions<E> {
+    values: HashMap<usize, KeyColumn<E>>,
+    lower: HashMap<usize, (E, bool)>,
+    upper: HashMap<usize, (E, bool)>,
+}
+
+/// The columns of a table, and whether an index can compare them with a value.
+struct TableColumns<'a> {
+    col_to_user: &'a HashMap<ColId, usize>,
+    types: &'a [DataType],
+    infos: &'a [ColInfo],
+}
+
+impl TableColumns<'_> {
+    fn number<E: KeyExpr>(&self, expr: &E) -> Option<usize> {
+        self.col_to_user.get(&expr.as_column()?).copied()
+    }
+
+    fn can_look_up<E: KeyExpr>(&self, column: usize, value: &E) -> bool {
+        value.is_fixed() && value.fits(self.types[column], self.infos)
+    }
+
+    /// A comparison with the column on the left side.
+    fn comparison<'e, E: KeyExpr>(&self, expr: &'e E) -> Option<(usize, BinaryOp, &'e E)> {
+        let (left, op, right) = expr.as_binary()?;
+        let (column, op, value) = match (self.number(left), self.number(right)) {
+            (Some(column), _) if right.is_fixed() => (column, op, right),
+            (_, Some(column)) => {
+                let flipped = match op {
+                    BinaryOp::Eq => BinaryOp::Eq,
+                    BinaryOp::Lt => BinaryOp::Gt,
+                    BinaryOp::Le => BinaryOp::Ge,
+                    BinaryOp::Gt => BinaryOp::Lt,
+                    BinaryOp::Ge => BinaryOp::Le,
+                    _ => return None,
+                };
+                (column, flipped, left)
+            }
+            _ => return None,
+        };
+        self.can_look_up(column, value)
+            .then_some((column, op, value))
+    }
+
+    /// The column and its values in `column IN (…)`, or in several `=` and `IN` that are joined by
+    /// `OR`.
+    fn list<E: KeyExpr>(&self, expr: &E) -> Option<(usize, Vec<E>)> {
+        let mut found = None;
+        let mut values = Vec::new();
+        let mut open = vec![expr];
+        while let Some(expr) = open.pop() {
+            let (column, more) = if let Some((left, BinaryOp::Or, right)) = expr.as_binary() {
+                open.extend([right, left]);
+                continue;
+            } else if let Some((expr, list)) = expr.as_in() {
+                let column = self.number(expr)?;
+                let fits = list.iter().all(|value| self.can_look_up(column, value));
+                (column, fits.then_some(list)?)
+            } else {
+                let (column, op, value) = self.comparison(expr)?;
+                (
+                    column,
+                    (op == BinaryOp::Eq).then_some(std::slice::from_ref(value))?,
+                )
+            };
+            if *found.get_or_insert(column) != column {
+                return None;
+            }
+            values.extend_from_slice(more);
+            if values.len() > MAX_KEY_RANGES {
+                return None;
+            }
+        }
+        Some((found?, values))
+    }
+}
+
+impl<E: KeyExpr> KeyConditions<E> {
+    fn new(filters: &[E], table: &TableColumns<'_>, provider: &dyn TableStatsProvider) -> Self {
+        let mut found = Self {
+            values: HashMap::new(),
+            lower: HashMap::new(),
+            upper: HashMap::new(),
+        };
+        let has_lists = !provider.is_off(PlanRule::SeveralRanges);
+        for filter in filters {
+            if let Some((column, op, value)) = table.comparison(filter) {
+                let bound = |inclusive| (value.clone(), inclusive);
+                match op {
+                    BinaryOp::Eq => found.add_values(column, KeyColumn::Is(value.clone())),
+                    BinaryOp::Ge | BinaryOp::Gt => {
+                        (found.lower.entry(column)).or_insert_with(|| bound(op == BinaryOp::Ge));
+                    }
+                    BinaryOp::Le | BinaryOp::Lt => {
+                        (found.upper.entry(column)).or_insert_with(|| bound(op == BinaryOp::Le));
+                    }
+                    _ => {}
+                }
+            } else if let Some([expr, low, high]) = filter.as_between()
+                && let Some(column) = table.number(expr)
+                && low.is_fixed()
+                && high.is_fixed()
+            {
+                if table.can_look_up(column, low) {
+                    (found.lower.entry(column)).or_insert_with(|| (low.clone(), true));
+                }
+                if table.can_look_up(column, high) {
+                    (found.upper.entry(column)).or_insert_with(|| (high.clone(), true));
+                }
+            } else if !has_lists {
+            } else if let Some((column, values)) = table.list(filter) {
+                found.add_values(column, KeyColumn::In(values));
+            } else if let Some((expr, array)) = filter.as_any()
+                && let Some(column) = table.number(expr)
+                && array.is_fixed()
+                && array.array_fits(table.types[column], table.infos)
+            {
+                found.add_values(column, KeyColumn::Any(array.clone()));
+            }
+        }
+        found
+    }
+
+    /// Keep what leaves fewer ranges.
+    fn add_values(&mut self, column: usize, values: KeyColumn<E>) {
+        let ranges = |values: &KeyColumn<E>| match values {
+            KeyColumn::Is(_) => 0,
+            KeyColumn::In(values) => values.len(),
+            KeyColumn::Any(_) => usize::MAX,
+        };
+        let known = self.values.get(&column);
+        if known.is_none_or(|known| ranges(&values) < ranges(known)) {
+            self.values.insert(column, values);
+        }
+    }
+
+    /// What an index over `columns` can use. `None` if that is nothing.
+    fn keys(&self, columns: &[usize], types: &[DataType]) -> Option<IndexKeys<E>> {
+        let mut keys = IndexKeys::new(Vec::new(), Vec::new());
+        for &column in columns {
+            let Some(values) = self.values.get(&column) else {
+                keys.lower = self.lower.get(&column).cloned();
+                keys.upper = self.upper.get(&column).cloned();
+                if keys.has_range() {
+                    keys.types.push(types[column]);
+                }
+                break;
+            };
+            keys.columns.push(values.clone());
+            // Only one array, because the number of its values is not known.
+            let arrays = keys
+                .columns
+                .iter()
+                .filter(|c| matches!(c, KeyColumn::Any(_)));
+            if arrays.count() > 1 || keys.count().is_some_and(|count| count > MAX_KEY_RANGES) {
+                keys.columns.pop();
+                break;
+            }
+            keys.types.push(types[column]);
+        }
+        (!keys.types.is_empty()).then_some(keys)
+    }
+}
+
 /// Every index whose leading key columns are constrained by `filters`.
 fn index_candidates<E: KeyExpr>(
     tstats: &TableStats,
@@ -480,157 +711,60 @@ fn index_candidates<E: KeyExpr>(
     filters: &[E],
     col_infos: &[ColInfo],
     provider: &dyn TableStatsProvider,
-) -> Vec<IndexCandidate<IndexAccessPath<E>>> {
-    let (indexes, col_types) = (&tstats.indexes, &tstats.col_types);
-    let mut eq_map: HashMap<usize, E> = HashMap::new();
-    let mut lower_map: HashMap<usize, (E, bool)> = HashMap::new();
-    let mut upper_map: HashMap<usize, (E, bool)> = HashMap::new();
-    // A column of the table, and whether the index can compare it with a value.
-    let column = |expr: &E| col_to_user.get(&expr.as_column()?).copied();
-    let fits = |value: &E, column: usize| value.fits(col_types[column], col_infos);
-
-    for conj in filters {
-        if let Some((left, op, right)) = conj.as_binary() {
-            let (user_idx, eff_op, value) = match (column(left), column(right)) {
-                (Some(user_idx), _) if right.is_fixed() => (user_idx, op, right),
-                (_, Some(user_idx)) if left.is_fixed() => {
-                    let flipped = match op {
-                        BinaryOp::Eq => BinaryOp::Eq,
-                        BinaryOp::Lt => BinaryOp::Gt,
-                        BinaryOp::Le => BinaryOp::Ge,
-                        BinaryOp::Gt => BinaryOp::Lt,
-                        BinaryOp::Ge => BinaryOp::Le,
-                        _ => continue,
-                    };
-                    (user_idx, flipped, left)
-                }
-                _ => continue,
-            };
-            if !fits(value, user_idx) {
-                continue;
-            }
-            let value = || value.clone();
-            match eff_op {
-                BinaryOp::Eq => {
-                    eq_map.entry(user_idx).or_insert_with(value);
-                }
-                BinaryOp::Ge | BinaryOp::Gt => {
-                    let inclusive = eff_op == BinaryOp::Ge;
-                    (lower_map.entry(user_idx)).or_insert_with(|| (value(), inclusive));
-                }
-                BinaryOp::Le | BinaryOp::Lt => {
-                    let inclusive = eff_op == BinaryOp::Le;
-                    (upper_map.entry(user_idx)).or_insert_with(|| (value(), inclusive));
-                }
-                _ => {}
-            }
-        } else if let Some([expr, low, high]) = conj.as_between()
-            && let Some(user_idx) = column(expr)
-            && low.is_fixed()
-            && high.is_fixed()
-        {
-            if fits(low, user_idx) {
-                (lower_map.entry(user_idx)).or_insert_with(|| (low.clone(), true));
-            }
-            if fits(high, user_idx) {
-                (upper_map.entry(user_idx)).or_insert_with(|| (high.clone(), true));
-            }
-        }
-    }
-
-    let mut candidates = Vec::new();
-    for idx in indexes {
-        let mut eq_prefix = Vec::new();
-        let mut key_col_types = Vec::new();
-        for &col_idx in &idx.column_indices {
-            if let Some(expr) = eq_map.get(&col_idx) {
-                eq_prefix.push(expr.clone());
-                key_col_types.push(col_types[col_idx]);
-            } else {
-                break;
-            }
-        }
-
-        let mut range_lower = None;
-        let mut range_upper = None;
-        if eq_prefix.len() < idx.column_indices.len() {
-            let next_col = idx.column_indices[eq_prefix.len()];
-            range_lower = lower_map.get(&next_col).cloned();
-            range_upper = upper_map.get(&next_col).cloned();
-            if range_lower.is_some() || range_upper.is_some() {
-                key_col_types.push(col_types[next_col]);
-            }
-        }
-
-        if eq_prefix.is_empty() && range_lower.is_none() && range_upper.is_none() {
-            continue;
-        }
-
+) -> Vec<IndexCandidate<E>> {
+    let table = TableColumns {
+        col_to_user,
+        types: &tstats.col_types,
+        infos: col_infos,
+    };
+    let conditions = KeyConditions::new(filters, &table, provider);
+    let candidates = tstats.indexes.iter().filter_map(|index| {
+        let keys = conditions.keys(&index.column_indices, table.types)?;
+        let single = (keys.columns.iter()).filter(|column| matches!(column, KeyColumn::Is(_)));
         let score = scan_score(
-            idx,
-            eq_prefix.len(),
-            range_lower.is_some(),
-            range_upper.is_some(),
+            index,
+            single.count(),
+            keys.lower.is_some(),
+            keys.upper.is_some(),
         );
-        let path = IndexAccessPath {
-            index_id: idx.index_id,
-            index_name: idx.name.clone(),
-            is_unique: idx.unique,
-            key_col_types,
-            eq_prefix,
-            range_lower,
-            range_upper,
-            cost: None,
-        };
-        candidates.push(IndexCandidate {
-            matches: path_matches(idx, &path, col_infos, provider),
-            path,
+        Some(IndexCandidate {
+            matches: key_matches(index, &keys, col_infos, provider),
+            path: IndexAccessPath {
+                index_id: index.index_id,
+                index_name: index.name.clone(),
+                is_unique: index.unique,
+                keys,
+                cost: None,
+            },
             score,
-        });
-    }
-    candidates
+        })
+    });
+    candidates.collect()
 }
 
-fn path_matches<E: KeyExpr>(
-    idx: &IndexDef,
-    path: &IndexAccessPath<E>,
+fn key_matches<E: KeyExpr>(
+    index: &IndexDef,
+    keys: &IndexKeys<E>,
     col_infos: &[ColInfo],
     provider: &dyn TableStatsProvider,
 ) -> Option<f64> {
-    let bind = |e: &E| e.bind(col_infos);
-    let bind_range = |bound: &Option<(E, bool)>| -> Option<Option<(BoundExpr, bool)>> {
-        match bound {
-            None => Some(None),
-            Some((e, inclusive)) => Some(Some((bind(e)?, *inclusive))),
-        }
+    let probe = IndexProbe {
+        keys: &bind_keys(keys, col_infos)?,
+        is_lookup: false,
     };
-    let eq_prefix = path
-        .eq_prefix
-        .iter()
-        .map(bind)
-        .collect::<Option<Vec<_>>>()?;
-    let (lower, upper) = (
-        bind_range(&path.range_lower)?,
-        bind_range(&path.range_upper)?,
-    );
-    provider.index_matches(
-        idx,
-        &IndexProbe {
-            key_col_types: &path.key_col_types,
-            eq_prefix: &eq_prefix,
-            range_lower: lower.as_ref(),
-            range_upper: upper.as_ref(),
-            is_lookup: false,
-        },
-    )
+    provider.index_matches(index, &probe)
 }
 
-/// Select selective index-backed seed plans for every `RelNode::Scan` in `graph` whose
-/// `pushed_filters` match an available index and beat a full PAX scan under `provider`.
-///
-/// Supports equality prefixes, bounded `IN (lit1, ...)` / `OR`-equality multi-probe lists
-/// (up to [`MAX_SEED_IN_PROBES`] probes, covering row-level rights such as `space IN (...)`
-/// combined with `list = 7`), and trailing range bounds (`>=`, `>`, `<=`, `<`, `BETWEEN`).
+fn bind_keys<E: KeyExpr>(
+    keys: &IndexKeys<E>,
+    col_infos: &[ColInfo],
+) -> Option<IndexKeys<BoundExpr>> {
+    keys.try_map(|value| value.bind(col_infos).ok_or(())).ok()
+}
+
+/// Indexes for reading the rows of a new view, for every `RelNode::Scan` in `graph` where one is
+/// cheaper than reading the table under `provider`. They use the same conditions as a query, but
+/// only constants, and only with an estimate.
 #[doc(hidden)]
 pub fn extract_seed_index_plans(
     graph: &PlanGraph,
@@ -668,354 +802,31 @@ pub fn extract_seed_index_plans(
             .iter()
             .map(|&(_, cid)| estimate_type_bytes(col_infos[cid.0 as usize].data_type))
             .sum();
-
-        if let Some(plan) = pick_seed_index_plan(
-            &tstats,
-            &col_to_user,
-            pushed_filters,
-            col_infos,
-            projected_bytes,
-            provider,
-        ) {
+        let filters: Vec<_> = (pushed_filters.iter())
+            .filter(|filter| !filter.has_params())
+            .cloned()
+            .collect();
+        let candidates = index_candidates(&tstats, &col_to_user, &filters, col_infos, provider);
+        let costed = candidates.into_iter().filter_map(|candidate| {
+            let cost = candidate.cost(&tstats, projected_bytes, 0)?;
+            cost.prefers_index().then_some((candidate, cost))
+        });
+        let best = costed.min_by(|(a, cost_a), (b, cost_b)| {
+            (cost_a.index.total_cmp(&cost_b.index)).then_with(|| b.score.cmp(&a.score))
+        });
+        if let Some((candidate, cost)) = best
+            && let Some(keys) = bind_keys(&candidate.path.keys, col_infos)
+        {
+            let plan = SeedIndexPlan {
+                index_id: candidate.path.index_id,
+                keys,
+                est_matches: cost.matches,
+                cost,
+            };
             plans.insert(NodeId(raw_id as u32), plan);
         }
     }
     plans
-}
-
-fn is_const_index_expr(expr: &MirExpr, col_type: DataType, col_infos: &[ColInfo]) -> bool {
-    !expr.has_cols()
-        && !expr.has_udf()
-        && !expr.has_params()
-        && mir_expr_compatible_with_index_col(expr, col_type, col_infos)
-}
-
-/// Extract `col = const1 OR col = const2 ...` on a single user column into `(user_idx, values)`.
-fn extract_or_eq_list(
-    expr: &MirExpr,
-    col_to_user: &HashMap<ColId, usize>,
-    col_types: &[DataType],
-    col_infos: &[ColInfo],
-) -> Option<(usize, Vec<MirExpr>)> {
-    let mut stack = vec![expr];
-    let mut target_col: Option<usize> = None;
-    let mut values = Vec::new();
-    while let Some(cur) = stack.pop() {
-        match cur {
-            MirExpr::Binary {
-                left,
-                op: BinaryOp::Or,
-                right,
-            } => {
-                stack.push(right);
-                stack.push(left);
-            }
-            MirExpr::Binary {
-                left,
-                op: BinaryOp::Eq,
-                right,
-            } => {
-                let (user_idx, val) = match (left.as_ref(), right.as_ref()) {
-                    (MirExpr::Col(c), rhs) if col_to_user.contains_key(c) => (col_to_user[c], rhs),
-                    (lhs, MirExpr::Col(c)) if col_to_user.contains_key(c) => (col_to_user[c], lhs),
-                    _ => return None,
-                };
-                if let Some(prev) = target_col
-                    && prev != user_idx
-                {
-                    return None;
-                }
-                if !is_const_index_expr(val, col_types[user_idx], col_infos) {
-                    return None;
-                }
-                target_col = Some(user_idx);
-                if values.len() >= MAX_SEED_IN_PROBES {
-                    return None;
-                }
-                values.push(val.clone());
-            }
-            _ => return None,
-        }
-    }
-    let user_idx = target_col?;
-    (values.len() >= 2).then_some((user_idx, values))
-}
-
-fn dedup_mir_exprs(exprs: Vec<MirExpr>) -> Vec<MirExpr> {
-    let mut out = Vec::with_capacity(exprs.len());
-    for e in exprs {
-        if !out.contains(&e) {
-            out.push(e);
-        }
-    }
-    out
-}
-
-fn pick_seed_index_plan(
-    tstats: &TableStats,
-    col_to_user: &HashMap<ColId, usize>,
-    filters: &[MirExpr],
-    col_infos: &[ColInfo],
-    projected_bytes: usize,
-    provider: &dyn TableStatsProvider,
-) -> Option<SeedIndexPlan> {
-    let col_types = &tstats.col_types;
-    let mut eq_map: HashMap<usize, MirExpr> = HashMap::new();
-    let mut in_map: HashMap<usize, Vec<MirExpr>> = HashMap::new();
-    let mut lower_map: HashMap<usize, (MirExpr, bool)> = HashMap::new();
-    let mut upper_map: HashMap<usize, (MirExpr, bool)> = HashMap::new();
-
-    for conj in filters {
-        match conj {
-            MirExpr::Binary {
-                op: BinaryOp::Or, ..
-            } => {
-                if let Some((user_idx, vals)) =
-                    extract_or_eq_list(conj, col_to_user, col_types, col_infos)
-                {
-                    let vals = dedup_mir_exprs(vals);
-                    if !vals.is_empty() && vals.len() <= MAX_SEED_IN_PROBES {
-                        let replace = in_map
-                            .get(&user_idx)
-                            .is_none_or(|prev| vals.len() < prev.len());
-                        if replace {
-                            in_map.insert(user_idx, vals);
-                        }
-                    }
-                }
-            }
-            MirExpr::Binary { left, op, right } => {
-                let (user_idx, eff_op, val_expr) = match (left.as_ref(), right.as_ref()) {
-                    (MirExpr::Col(c), rhs) if col_to_user.contains_key(c) => {
-                        (col_to_user[c], *op, rhs)
-                    }
-                    (lhs, MirExpr::Col(c)) if col_to_user.contains_key(c) => {
-                        let flipped = match op {
-                            BinaryOp::Eq => BinaryOp::Eq,
-                            BinaryOp::Lt => BinaryOp::Gt,
-                            BinaryOp::Le => BinaryOp::Ge,
-                            BinaryOp::Gt => BinaryOp::Lt,
-                            BinaryOp::Ge => BinaryOp::Le,
-                            _ => continue,
-                        };
-                        (col_to_user[c], flipped, lhs)
-                    }
-                    _ => continue,
-                };
-                let col_type = col_types[user_idx];
-                if !is_const_index_expr(val_expr, col_type, col_infos) {
-                    continue;
-                }
-                match eff_op {
-                    BinaryOp::Eq => {
-                        eq_map.entry(user_idx).or_insert_with(|| val_expr.clone());
-                    }
-                    BinaryOp::Ge => {
-                        lower_map
-                            .entry(user_idx)
-                            .or_insert((val_expr.clone(), true));
-                    }
-                    BinaryOp::Gt => {
-                        lower_map
-                            .entry(user_idx)
-                            .or_insert((val_expr.clone(), false));
-                    }
-                    BinaryOp::Le => {
-                        upper_map
-                            .entry(user_idx)
-                            .or_insert((val_expr.clone(), true));
-                    }
-                    BinaryOp::Lt => {
-                        upper_map
-                            .entry(user_idx)
-                            .or_insert((val_expr.clone(), false));
-                    }
-                    _ => {}
-                }
-            }
-            MirExpr::Between {
-                expr,
-                low,
-                high,
-                negated: false,
-            } => {
-                if let MirExpr::Col(c) = expr.as_ref()
-                    && let Some(&user_idx) = col_to_user.get(c)
-                {
-                    let col_type = col_types[user_idx];
-                    if is_const_index_expr(low, col_type, col_infos) {
-                        lower_map.entry(user_idx).or_insert(((**low).clone(), true));
-                    }
-                    if is_const_index_expr(high, col_type, col_infos) {
-                        upper_map
-                            .entry(user_idx)
-                            .or_insert(((**high).clone(), true));
-                    }
-                }
-            }
-            MirExpr::InList {
-                expr,
-                list,
-                negated: false,
-            } => {
-                if let MirExpr::Col(c) = expr.as_ref()
-                    && let Some(&user_idx) = col_to_user.get(c)
-                    && !list.is_empty()
-                    && list.len() <= MAX_SEED_IN_PROBES
-                {
-                    let col_type = col_types[user_idx];
-                    if list
-                        .iter()
-                        .all(|item| is_const_index_expr(item, col_type, col_infos))
-                    {
-                        let vals = dedup_mir_exprs(list.clone());
-                        let replace = in_map
-                            .get(&user_idx)
-                            .is_none_or(|prev| vals.len() < prev.len());
-                        if replace {
-                            in_map.insert(user_idx, vals);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let empty_slots = BTreeMap::new();
-    let bind = |e: &MirExpr| e.to_bound_expr(&empty_slots, col_infos).ok();
-    let mut best: Option<(SeedIndexPlan, ScanScore)> = None;
-
-    for idx in &tstats.indexes {
-        let mut prefix_lists: Vec<Vec<BoundExpr>> = Vec::new();
-        let mut key_col_types: Vec<DataType> = Vec::new();
-        let mut total_probes: usize = 1;
-        let mut single_eq_count: usize = 0;
-
-        for &col_idx in &idx.column_indices {
-            if let Some(expr) = eq_map.get(&col_idx) {
-                let Some(bound) = bind(expr) else { break };
-                prefix_lists.push(vec![bound]);
-                key_col_types.push(col_types[col_idx]);
-                single_eq_count += 1;
-            } else if let Some(list) = in_map.get(&col_idx) {
-                let Some(next_total) = total_probes.checked_mul(list.len()) else {
-                    break;
-                };
-                if next_total > MAX_SEED_IN_PROBES {
-                    break;
-                }
-                let Some(bound_list) = list.iter().map(bind).collect::<Option<Vec<_>>>() else {
-                    break;
-                };
-                total_probes = next_total;
-                prefix_lists.push(bound_list);
-                key_col_types.push(col_types[col_idx]);
-            } else {
-                break;
-            }
-        }
-
-        let mut range_lower = None;
-        let mut range_upper = None;
-        if prefix_lists.len() < idx.column_indices.len() {
-            let next_col = idx.column_indices[prefix_lists.len()];
-            if let Some((e, inc)) = lower_map.get(&next_col) {
-                range_lower = bind(e).map(|b| (b, *inc));
-            }
-            if let Some((e, inc)) = upper_map.get(&next_col) {
-                range_upper = bind(e).map(|b| (b, *inc));
-            }
-            if range_lower.is_some() || range_upper.is_some() {
-                key_col_types.push(col_types[next_col]);
-            }
-        }
-
-        if prefix_lists.is_empty() && range_lower.is_none() && range_upper.is_none() {
-            continue;
-        }
-
-        // Expand bounded Cartesian product of equality/IN columns into concrete probes.
-        let mut prefixes: Vec<Vec<BoundExpr>> = vec![Vec::with_capacity(prefix_lists.len())];
-        for col_vals in &prefix_lists {
-            let mut next = Vec::with_capacity(prefixes.len() * col_vals.len());
-            for prefix in &prefixes {
-                for val in col_vals {
-                    let mut extended = prefix.clone();
-                    extended.push(val.clone());
-                    next.push(extended);
-                }
-            }
-            prefixes = next;
-        }
-
-        let probes: Vec<SeedIndexProbe> = prefixes
-            .into_iter()
-            .map(|eq_prefix| SeedIndexProbe {
-                eq_prefix,
-                range_lower: range_lower.clone(),
-                range_upper: range_upper.clone(),
-            })
-            .collect();
-
-        let mut est_matches = 0.0f64;
-        let mut all_estimated = true;
-        for probe in &probes {
-            let Some(m) = provider.index_matches(
-                idx,
-                &IndexProbe {
-                    key_col_types: &key_col_types,
-                    eq_prefix: &probe.eq_prefix,
-                    range_lower: probe.range_lower.as_ref(),
-                    range_upper: probe.range_upper.as_ref(),
-                    is_lookup: false,
-                },
-            ) else {
-                all_estimated = false;
-                break;
-            };
-            if !m.is_finite() {
-                all_estimated = false;
-                break;
-            }
-            est_matches += m;
-        }
-        if !all_estimated {
-            continue;
-        }
-        // Account for per-probe B+ tree descent overhead beyond the first probe.
-        let effective_matches = est_matches + probes.len().saturating_sub(1) as f64;
-        let cost = AccessCost::new(effective_matches, tstats, projected_bytes, 0);
-        if !cost.prefers_index() {
-            continue;
-        }
-
-        let score = scan_score(
-            idx,
-            single_eq_count,
-            range_lower.is_some(),
-            range_upper.is_some(),
-        );
-        let plan = SeedIndexPlan {
-            index_id: idx.index_id,
-            index_name: idx.name.clone(),
-            key_col_types,
-            probes,
-            est_matches,
-            cost,
-        };
-        let replace = match &best {
-            None => true,
-            Some((prev, prev_score)) => (plan.cost.index.total_cmp(&prev.cost.index))
-                .then_with(|| Reverse(score).cmp(&Reverse(*prev_score)))
-                .is_lt(),
-        };
-        if replace {
-            best = Some((plan, score));
-        }
-    }
-
-    best.map(|(plan, _)| plan)
 }
 
 #[cfg(test)]
@@ -1100,7 +911,7 @@ mod tests {
         assert!(row_id_range.as_ref().is_some_and(|r| r.lower.is_some()));
         let idx = index_hint.as_ref().expect("should choose users_pkey");
         assert_eq!(idx.index_name, "users_pkey");
-        assert_eq!(idx.eq_prefix.len(), 1);
+        assert_eq!(idx.keys.columns.len(), 1);
     }
 
     #[test]
@@ -1276,16 +1087,19 @@ mod tests {
             };
             let idx = index_hint.as_ref().expect("should choose composite idx_ab");
             assert_eq!(idx.index_name, "idx_ab");
-            assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(1))]);
             assert_eq!(
-                idx.range_lower,
+                idx.keys.columns,
+                vec![KeyColumn::Is(MirExpr::Literal(Value::Int64(1)))]
+            );
+            assert_eq!(
+                idx.keys.lower,
                 Some((MirExpr::Literal(Value::Int64(5)), false))
             );
             assert_eq!(
-                idx.range_upper,
+                idx.keys.upper,
                 Some((MirExpr::Literal(Value::Int64(20)), true))
             );
-            assert_eq!(idx.key_col_types, vec![DataType::Int64, DataType::Int64]);
+            assert_eq!(idx.keys.types, vec![DataType::Int64, DataType::Int64]);
         }
 
         // Case B: `a IS NULL AND b = 5` must NOT produce an `eq_prefix` on `a` (since IndexScan
@@ -1355,9 +1169,12 @@ mod tests {
                 .as_ref()
                 .expect("should match leading prefix a = 1");
             assert_eq!(idx.index_name, "idx_ab");
-            assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(1))]);
-            assert!(idx.range_lower.is_none());
-            assert!(idx.range_upper.is_none());
+            assert_eq!(
+                idx.keys.columns,
+                vec![KeyColumn::Is(MirExpr::Literal(Value::Int64(1)))]
+            );
+            assert!(idx.keys.lower.is_none());
+            assert!(idx.keys.upper.is_none());
         }
     }
 
@@ -1438,7 +1255,10 @@ mod tests {
         let idx = index_hint.as_ref().expect("should select items_pkey");
         assert_eq!(idx.index_name, "items_pkey");
         assert!(idx.is_unique);
-        assert_eq!(idx.eq_prefix, vec![MirExpr::Literal(Value::Int64(42))]);
+        assert_eq!(
+            idx.keys.columns,
+            vec![KeyColumn::Is(MirExpr::Literal(Value::Int64(42)))]
+        );
     }
 
     struct FixedMatchProvider {
@@ -1548,15 +1368,13 @@ mod tests {
         };
         let plans = extract_seed_index_plans(&g, &selective);
         let p_in = plans.get(&scan_in).expect("selective IN+EQ+range plan");
-        assert_eq!(p_in.probes.len(), 3);
-        assert_eq!(p_in.key_col_types.len(), 3);
-        for probe in &p_in.probes {
-            assert_eq!(probe.eq_prefix.len(), 2);
-            assert!(probe.range_lower.is_some());
-        }
+        assert_eq!(p_in.keys.count(), Some(3));
+        assert_eq!(p_in.keys.types.len(), 3);
+        assert_eq!(p_in.keys.columns.len(), 2);
+        assert!(p_in.keys.lower.is_some());
         let p_or = plans.get(&scan_or).expect("selective OR plan");
-        assert_eq!(p_or.probes.len(), 2);
-        assert_eq!(p_or.key_col_types.len(), 1);
+        assert_eq!(p_or.keys.count(), Some(2));
+        assert_eq!(p_or.keys.types.len(), 1);
 
         // Non-selective index must fall back to full PAX scan.
         let unselective = FixedMatchProvider {
@@ -1595,12 +1413,18 @@ mod tests {
             let candidates = candidates
                 .iter()
                 .map(|&(index, eq, matches)| IndexCandidate {
-                    path: index.index_id.0,
+                    path: IndexAccessPath {
+                        index_id: index.index_id,
+                        index_name: index.name.clone(),
+                        is_unique: index.unique,
+                        keys: IndexKeys::<MirExpr>::new(Vec::new(), Vec::new()),
+                        cost: None,
+                    },
                     score: scan_score(index, eq, false, false),
                     matches: Some(matches),
                 });
-            let (path, cost) = pick_index(candidates.collect(), &stats, 16, 0).unwrap();
-            (path, cost.unwrap().matches)
+            let path = pick_index(candidates.collect(), &stats, 16, 0).unwrap();
+            (path.index_id.0, path.cost.unwrap().matches)
         };
         let unique = index(2, true, 2);
         let (narrow, wide) = (index(1, false, 2), index(3, false, 3));

@@ -1595,14 +1595,7 @@ fn build_mapped_scan_for_dml(
         pick_table_index(&stats, filters, projected_bytes, row_id_bounds, db)
     });
     // An index whose range has a parameter compares its costs again when the statement runs.
-    let recheck = picked.as_ref().is_some_and(|index| {
-        let range = [&index.range_lower, &index.range_upper];
-        index.cost.is_some()
-            && range
-                .into_iter()
-                .flatten()
-                .any(|(value, _)| value.has_params())
-    });
+    let recheck = (picked.as_ref()).is_some_and(|index| index.is_rechecked(BoundExpr::has_params));
     let used = (picked.as_ref()).filter(|index| index.is_chosen() || recheck);
     let source = if let Some(index) = used {
         stamps.add_index(index.index_id, table_id);
@@ -1612,10 +1605,7 @@ fn build_mapped_scan_for_dml(
             index_id: index.index_id,
             index_name: index.index_name.clone(),
             is_unique: index.is_unique,
-            key_col_types: index.key_col_types.clone(),
-            eq_prefix: index.eq_prefix.clone(),
-            range_lower: index.range_lower.clone(),
-            range_upper: index.range_upper.clone(),
+            keys: index.keys.clone(),
             projection,
             include_row_id: true,
             output_schema: scan_schema,

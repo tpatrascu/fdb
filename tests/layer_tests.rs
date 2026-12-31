@@ -41,6 +41,7 @@ const QUERY: &[&str] = &[
     "sql/binder/",
     "sql/expr.rs",
     "sql/expr/",
+    "sql/index_keys.rs",
     "sql/ir/",
     "sql/mod.rs",
     "sql/opt/",

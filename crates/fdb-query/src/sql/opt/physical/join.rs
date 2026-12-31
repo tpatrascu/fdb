@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BinaryOp, BoundExpr};
+use crate::sql::index_keys::{IndexKeys, KeyColumn};
 use crate::sql::ir::{
     IndexAccessPath, JoinChoice, JoinEqKey, JoinMethod, JoinSide, MirExpr, NodeId, PlanGraph,
     PlanStats, RelNode, TableColRef,
@@ -172,9 +173,8 @@ fn by_cost(
 fn known_key_matches(candidate: &Candidate<'_>, hint: Option<&IndexAccessPath>) -> Option<f64> {
     let hint = hint.filter(|hint| {
         hint.index_id == candidate.index.index_id
-            && hint.eq_prefix.len() == candidate.key_columns.len()
-            && hint.range_lower.is_none()
-            && hint.range_upper.is_none()
+            && hint.keys.columns.len() == candidate.key_columns.len()
+            && hint.keys.is_one_value()
     })?;
     hint.cost.map(|cost| cost.matches.max(1.0))
 }
@@ -187,14 +187,11 @@ fn unknown_key_matches(
 ) -> Option<f64> {
     let columns = candidate.index.column_indices.iter();
     let key_col_types: Option<Vec<_>> = columns.map(|&c| table.col_types.get(c).copied()).collect();
-    let eq_prefix: Vec<_> = (0..candidate.key_columns.len())
-        .map(|index| BoundExpr::Param { index })
+    let values = (0..candidate.key_columns.len())
+        .map(|index| KeyColumn::Is(BoundExpr::Param { index }))
         .collect();
     let probe = IndexProbe {
-        key_col_types: &key_col_types?,
-        eq_prefix: &eq_prefix,
-        range_lower: None,
-        range_upper: None,
+        keys: &IndexKeys::new(key_col_types?, values),
         is_lookup: true,
     };
     let matches = provider.index_matches(candidate.index, &probe);

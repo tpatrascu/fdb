@@ -1,6 +1,7 @@
 //! Sources over the PAX pages of a table and over a secondary index.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -16,11 +17,12 @@ use crate::exec::cursor::OwnedPaxCursor;
 use crate::exec::pipeline::scan::{RowIdBounds, eval_row_id_range, eval_usize_limit};
 use crate::exec::pipeline::{ExecContext, PipelineSource};
 use crate::exec::vec_expr::VecExpr;
-use crate::index::key::encode_scan_bounds;
+use crate::index::key::{encode_key_prefix, encode_scan_bounds};
 use crate::sql::expr::{
-    BinaryOp, BoundExpr, eval_constant_expr, eval_expr, fold_balanced_col_pred,
-    try_to_column_predicate,
+    BinaryOp, BoundExpr, ScalarFunc, collect_bound_chain, eval_constant_expr, eval_expr,
+    fold_balanced_col_pred, try_to_column_predicate,
 };
+use crate::sql::index_keys::{IndexKeys, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::types::{coerce_value, numeric_comparison_pivot, value_data_type};
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
@@ -32,12 +34,12 @@ use crate::types::{DataType, IndexId, RowId, TableId, Value};
 ///
 /// Whether a filter fails depends on the rows that it sees. The way to the rows must not change
 /// that, because the choice of an index depends on all rows, and an error would then tell a user
-/// something about rows that it cannot see. So the comparisons that an index can apply run before
+/// something about rows that it cannot see. So the conditions that an index can apply run before
 /// all other filters, also if the scan uses another index or none. They cannot fail.
 struct ScanFilters {
     /// Comparisons of a column with a value that could be computed.
     pushed: Option<ColumnPredicate>,
-    /// All others, in their original order.
+    /// First the other conditions that an index can apply, then all others, in their original order.
     rest: Vec<VecExpr>,
     /// A comparison with `NULL` lets no row pass.
     never: bool,
@@ -46,6 +48,7 @@ struct ScanFilters {
 impl ScanFilters {
     fn new(filters: &[BoundExpr], types: &[DataType], params: &[Value]) -> Self {
         let mut pushed = Vec::new();
+        let mut lists = Vec::new();
         let mut rest = Vec::new();
         let mut never = false;
         for filter in filters {
@@ -57,16 +60,58 @@ impl ScanFilters {
                     [Some(low), Some(high)] => pushed.extend([low, high]),
                     _ => rest.push(VecExpr::from_bound(filter)),
                 }
+            } else if is_index_condition(filter, types, params) {
+                lists.push(VecExpr::from_bound(filter));
             } else {
                 never |= compares_with_null(filter, params);
                 rest.push(VecExpr::from_bound(filter));
             }
         }
+        lists.append(&mut rest);
         Self {
             pushed: (!pushed.is_empty()).then(|| fold_balanced_col_pred(pushed, true)),
-            rest,
+            rest: lists,
             never,
         }
+    }
+}
+
+/// Whether an index can apply `filter`, which is no comparison of a column with one value. All its
+/// values are known and fit the column, so it cannot fail.
+fn is_index_condition(filter: &BoundExpr, types: &[DataType], params: &[Value]) -> bool {
+    let is_known = |column: &BoundExpr, value: &Value| {
+        let BoundExpr::ColumnRef { index, .. } = column else {
+            return false;
+        };
+        let col_type = types.get(*index);
+        col_type.is_some_and(|&ty| coerce_index_eq_value(value.clone(), ty).is_ok())
+    };
+    match filter {
+        BoundExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } => (list.iter())
+            .all(|item| eval_constant_expr(item, params).is_some_and(|v| is_known(expr, &v))),
+        BoundExpr::ScalarFunc {
+            func: ScalarFunc::ArrayAny(BinaryOp::Eq),
+            args,
+        } => match eval_constant_expr(&args[1], params) {
+            Some(Value::List { values, .. }) => values.iter().all(|v| is_known(&args[0], v)),
+            Some(Value::Null) => is_known(&args[0], &Value::Null),
+            _ => false,
+        },
+        BoundExpr::Binary {
+            left,
+            op: BinaryOp::Or,
+            right,
+        } => collect_bound_chain(left, right, BinaryOp::Or)
+            .into_iter()
+            .all(|part| {
+                try_to_column_predicate(part, types, params).is_some()
+                    || is_index_condition(part, types, params)
+            }),
+        _ => false,
     }
 }
 
@@ -457,37 +502,88 @@ impl PipelineSource for PaxMorselSource {
 /// Encoded `[lower, upper)` range of the keys of an index.
 pub type KeyRange = (Vec<u8>, Option<Vec<u8>>);
 
-/// The keys that an index scan reads, or `None` when no key can match.
+/// The ranges of an index that a scan reads, in the order of the index and without overlaps. So no
+/// entry comes twice, also if `IN ($1, $2)` gets the same value twice. `None` if there are more than
+/// [`MAX_KEY_RANGES`].
 ///
 /// It fails if a value of the key cannot be computed or does not fit the column. The scan must not
 /// fail then, see [`IndexScanSource::new`].
-pub(crate) fn index_key_bounds(
-    key_col_types: &[DataType],
-    eq_prefix: &[BoundExpr],
-    range_lower: Option<&(BoundExpr, bool)>,
-    range_upper: Option<&(BoundExpr, bool)>,
+pub(crate) fn index_key_ranges(
+    keys: &IndexKeys<BoundExpr>,
     params: &[Value],
-) -> Result<Option<KeyRange>> {
-    let mut eq_vals = Vec::with_capacity(eq_prefix.len());
-    for (expr, &col_type) in eq_prefix.iter().zip(key_col_types) {
-        match coerce_index_eq_value(eval_expr(expr, &[], params)?, col_type)? {
-            Some(v) => eq_vals.push(v),
-            None => return Ok(None),
+) -> Result<Option<Vec<KeyRange>>> {
+    let value = |expr: &BoundExpr| eval_expr(expr, &[], params);
+    // The values of the columns so far, for each range.
+    let mut prefixes = vec![Vec::with_capacity(keys.columns.len())];
+    for (column, &col_type) in keys.columns.iter().zip(&keys.types) {
+        let values = match column {
+            KeyColumn::Is(expr) => vec![value(expr)?],
+            KeyColumn::In(exprs) => exprs.iter().map(value).collect::<Result<_>>()?,
+            KeyColumn::Any(expr) => match value(expr)? {
+                Value::Null => Vec::new(),
+                Value::List { values, .. } => values,
+                other => {
+                    return Err(Error::SqlExec(format!(
+                        "cannot look up the values of {}",
+                        other.type_name()
+                    )));
+                }
+            },
+        };
+        // By their keys, because `==` does not tell 0.0 from -0.0.
+        let mut known = BTreeMap::new();
+        for value in values {
+            // Nothing equals `NULL`.
+            if let Some(value) = coerce_index_eq_value(value, col_type)? {
+                known.insert(encode_key_prefix(std::slice::from_ref(&value)), value);
+            }
         }
+        if prefixes.len().saturating_mul(known.len()) > MAX_KEY_RANGES {
+            return Ok(None);
+        }
+        let extended = prefixes.iter().flat_map(|prefix| {
+            known.values().map(move |value| {
+                let mut prefix = prefix.clone();
+                prefix.push(value.clone());
+                prefix
+            })
+        });
+        prefixes = extended.collect();
     }
-    let range_type = key_col_types.get(eq_prefix.len()).copied();
-    let mut range = [None, None];
-    for (slot, bound) in [range_lower, range_upper].into_iter().enumerate() {
+    let range_type = keys.types.get(keys.columns.len()).copied();
+    let mut bounds = [None, None];
+    for (slot, bound) in [&keys.lower, &keys.upper].into_iter().enumerate() {
         if let (Some((expr, inclusive)), Some(col_type)) = (bound, range_type) {
-            let value = eval_expr(expr, &[], params)?;
-            match coerce_index_range_bound(value, *inclusive, slot == 0, col_type)? {
-                Some(bound) => range[slot] = Some(bound),
-                None => return Ok(None),
+            match coerce_index_range_bound(value(expr)?, *inclusive, slot == 0, col_type)? {
+                Some(bound) => bounds[slot] = Some(bound),
+                None => return Ok(Some(Vec::new())),
             }
         }
     }
-    let [lower, upper] = range.each_ref().map(|b| b.as_ref().map(|(v, i)| (v, *i)));
-    Ok(encode_scan_bounds(&eq_vals, lower, upper))
+    let [lower, upper] = bounds.each_ref().map(|b| b.as_ref().map(|(v, i)| (v, *i)));
+    let ranges = prefixes.iter();
+    let ranges = ranges.filter_map(|prefix| encode_scan_bounds(prefix, lower, upper));
+    Ok(Some(in_order(ranges.collect())))
+}
+
+/// Sort `ranges`, and join those that overlap.
+fn in_order(mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
+    ranges.sort();
+    let mut joined: Vec<KeyRange> = Vec::with_capacity(ranges.len());
+    for (lower, upper) in ranges {
+        match joined.last_mut() {
+            Some((_, end)) if end.as_ref().is_none_or(|end| lower < *end) => {
+                // `None` is the end of the index.
+                let is_later =
+                    end.is_some() && upper.as_ref().is_none_or(|u| Some(u) > end.as_ref());
+                if is_later {
+                    *end = upper;
+                }
+            }
+            _ => joined.push((lower, upper)),
+        }
+    }
+    joined
 }
 
 // =========================================================================
@@ -500,7 +596,7 @@ pub struct IndexScanSource {
     table_id: TableId,
     index_id: IndexId,
     output_schema: SchemaRef,
-    keys: Option<KeyRange>,
+    ranges: Vec<KeyRange>,
     projection: Vec<usize>,
     include_row_id: bool,
     filters: ScanFilters,
@@ -522,8 +618,8 @@ enum IndexScanState {
 }
 
 impl IndexScanSource {
-    /// Reads `keys`, or nothing if they are `None`. `filters` are all conditions, also those that
-    /// the keys come from.
+    /// Reads `ranges` one after the other. `filters` are all conditions, also those that the ranges
+    /// come from.
     ///
     /// If the keys cannot be computed, read the table instead. The error then comes from
     /// the filter, and only if a row gets that far. An error before that would tell a user which
@@ -533,7 +629,7 @@ impl IndexScanSource {
         table_id: TableId,
         index_id: IndexId,
         output_schema: SchemaRef,
-        keys: Option<KeyRange>,
+        mut ranges: Vec<KeyRange>,
         projection: Vec<usize>,
         include_row_id: bool,
         filters: &[BoundExpr],
@@ -555,12 +651,14 @@ impl IndexScanSource {
             .map(|field| arrow_type_to_fdb(field.data_type()))
             .collect::<Result<Vec<_>>>()?;
         let filters = ScanFilters::new(filters, &types, params);
-        let keys = keys.filter(|_| limit_hint != Some(0) && !filters.never);
+        if limit_hint == Some(0) || filters.never {
+            ranges.clear();
+        }
         Ok(Self {
             table_id,
             index_id,
             output_schema,
-            keys,
+            ranges,
             projection,
             include_row_id,
             filters,
@@ -573,16 +671,16 @@ impl IndexScanSource {
         local: &mut IndexScanLocal,
         ctx: &ExecContext<'_>,
     ) -> Result<Option<ExecBatch>> {
-        let Some((lower, upper)) = &self.keys else {
+        if self.ranges.is_empty() {
             return Ok(None);
-        };
+        }
         let txn = super::transaction(ctx)?;
         if matches!(local.state, IndexScanState::Start) {
             local.state = IndexScanState::Reading {
                 scan: txn.open_owned_index_scan(
                     self.table_id,
                     self.index_id,
-                    lower,
+                    self.ranges.clone(),
                     &self.projection,
                 )?,
                 remaining: self.limit_hint,
@@ -606,13 +704,8 @@ impl IndexScanSource {
                 } else {
                     (batch_cap - rows.len()).min(64)
                 };
-                let Some(chunk) = txn.next_owned_index_rows(
-                    scan,
-                    upper.as_deref(),
-                    pull_cap,
-                    &mut budget,
-                    || ctx.is_cancelled(),
-                )?
+                let Some(chunk) =
+                    txn.next_owned_index_rows(scan, pull_cap, &mut budget, || ctx.is_cancelled())?
                 else {
                     source_exhausted = true;
                     break;
@@ -664,10 +757,7 @@ impl IndexScanSource {
                 return Ok(None);
             }
             // A full batch can end with the last entry. Say so with it, and not one call later.
-            if source_exhausted
-                || *remaining == Some(0)
-                || !txn.index_scan_may_have_more(scan, upper.as_deref())
-            {
+            if source_exhausted || *remaining == Some(0) || !txn.index_scan_may_have_more(scan) {
                 local.state = IndexScanState::Finished;
             }
             return Ok(Some(batch));
@@ -706,7 +796,7 @@ impl PipelineSource for IndexScanSource {
     }
 
     fn is_exhausted(&self, local: &Self::LocalState) -> bool {
-        self.keys.is_none() || matches!(local.state, IndexScanState::Finished)
+        self.ranges.is_empty() || matches!(local.state, IndexScanState::Finished)
     }
 }
 
@@ -837,7 +927,8 @@ mod tests {
     use crate::exec::pipeline::{BoxedSink, BoxedSource, Pipeline, execute_pipeline};
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::expr::BinaryOp;
-    use crate::types::ColumnDef;
+    use crate::types::{ColumnDef, ScalarType};
+    use std::num::NonZeroU8;
 
     fn test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1234,22 +1325,20 @@ mod tests {
         let ctx = ExecContext::new(&db, &txn, &[], &ecfg, &stats, &cancelled);
 
         let schema = arrow_schema_from_types(&[("price", DataType::Int64, false)]);
-        let eq_prefix = vec![BoundExpr::Literal(Value::VarChar("book".into()))];
-        let lo = (BoundExpr::Literal(Value::Int64(20)), true);
-        let hi = (BoundExpr::Literal(Value::Int64(50)), false);
+        let keys = IndexKeys {
+            types: vec![DataType::VarChar, DataType::Int64],
+            columns: vec![KeyColumn::Is(BoundExpr::Literal(Value::VarChar(
+                "book".into(),
+            )))],
+            lower: Some((BoundExpr::Literal(Value::Int64(20)), true)),
+            upper: Some((BoundExpr::Literal(Value::Int64(50)), false)),
+        };
         let lim = BoundExpr::Literal(Value::Int64(2));
         let src = IndexScanSource::new(
             tid,
             iid,
             schema,
-            index_key_bounds(
-                &[DataType::VarChar, DataType::Int64],
-                &eq_prefix,
-                Some(&lo),
-                Some(&hi),
-                &[],
-            )
-            .unwrap(),
+            index_key_ranges(&keys, &[]).unwrap().unwrap(),
             vec![1],
             false,
             &[],
@@ -1297,14 +1386,7 @@ mod tests {
                 ("cat", DataType::VarChar, false),
                 ("price", DataType::Int64, false),
             ]),
-            index_key_bounds(
-                &[DataType::VarChar, DataType::Int64],
-                &eq_prefix,
-                Some(&lo),
-                Some(&hi),
-                &[],
-            )
-            .unwrap(),
+            index_key_ranges(&keys, &[]).unwrap().unwrap(),
             vec![0, 1],
             false,
             &[],
@@ -1376,7 +1458,7 @@ mod tests {
             tid,
             iid,
             schema.clone(),
-            index_key_bounds(&[DataType::VarChar], &[], None, None, &[]).unwrap(),
+            vec![(Vec::new(), None)],
             vec![],
             true,
             &[],
@@ -1482,7 +1564,7 @@ mod tests {
             tid,
             iid,
             schema.clone(),
-            index_key_bounds(&[DataType::Int64], &[], None, None, &[]).unwrap(),
+            vec![(Vec::new(), None)],
             vec![1, 0, 1],
             false,
             &filters,
@@ -1513,7 +1595,12 @@ mod tests {
             tid,
             iid,
             empty_schema.clone(),
-            index_key_bounds(&[DataType::Int64], &[key], None, None, &[]).unwrap(),
+            index_key_ranges(
+                &IndexKeys::new(vec![DataType::Int64], vec![KeyColumn::Is(key)]),
+                &[],
+            )
+            .unwrap()
+            .unwrap(),
             vec![],
             false,
             &[],
@@ -1576,7 +1663,7 @@ mod tests {
             tid,
             iid,
             schema.clone(),
-            index_key_bounds(&[DataType::Int64], &[], None, None, &[]).unwrap(),
+            vec![(Vec::new(), None)],
             vec![0],
             false,
             &filters,
@@ -1602,7 +1689,7 @@ mod tests {
             tid,
             iid,
             schema,
-            index_key_bounds(&[DataType::Int64], &[], None, None, &[]).unwrap(),
+            vec![(Vec::new(), None)],
             vec![1],
             false,
             &[],
@@ -1680,5 +1767,84 @@ mod tests {
         txn.finish_readonly().unwrap();
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// PL-3: the values of a list are only known when the statement runs.
+    #[test]
+    fn ranges_of_a_list_are_sorted_and_come_once() {
+        let int = Value::Int64;
+        let param = |index| BoundExpr::Param { index };
+        let types = vec![DataType::Int64, DataType::Int64];
+        let ranges = |column, params: &[Value]| {
+            let keys = IndexKeys {
+                types: types.clone(),
+                columns: vec![column],
+                lower: Some((BoundExpr::Literal(int(5)), true)),
+                upper: None,
+            };
+            index_key_ranges(&keys, params)
+        };
+        let list = || KeyColumn::In(vec![param(0), param(1), param(2)]);
+        let expected = ranges(list(), &[int(1), int(2), int(3)]).unwrap().unwrap();
+        assert_eq!(expected.len(), 3);
+        assert!(expected.is_sorted());
+        assert_eq!(
+            ranges(list(), &[int(3), int(1), int(2)]).unwrap().unwrap(),
+            expected
+        );
+        // Equal values and `NULL` add nothing.
+        assert_eq!(
+            ranges(list(), &[int(2), Value::Null, int(2)])
+                .unwrap()
+                .unwrap(),
+            expected[1..2]
+        );
+        let nulls = [Value::Null, Value::Null, Value::Null];
+        assert!(ranges(list(), &nulls).unwrap().unwrap().is_empty());
+        // A value that does not fit is an error, and the scan then reads the table.
+        let text = Value::VarChar("x".into());
+        assert!(ranges(list(), &[int(1), text, int(2)]).is_err());
+
+        let any = |params: &[Value]| ranges(KeyColumn::Any(param(0)), params).unwrap();
+        let array = |values: Vec<Value>| {
+            [Value::List {
+                elem: ScalarType::Int64,
+                depth: NonZeroU8::MIN,
+                values,
+            }]
+        };
+        assert_eq!(any(&array(vec![int(3), int(2), int(1)])).unwrap(), expected);
+        assert!(any(&array(Vec::new())).unwrap().is_empty());
+        assert!(any(&[Value::Null]).unwrap().is_empty());
+        let many = |count| array((0..count).map(int).collect());
+        assert_eq!(any(&many(64)).unwrap().len(), MAX_KEY_RANGES);
+        assert!(any(&many(65)).is_none());
+
+        // Two zeros that `==` cannot tell apart, but an index can.
+        let zeros = [Value::Float64(0.0), Value::Float64(-0.0)];
+        let column = KeyColumn::In(vec![param(0), param(1)]);
+        let keys = IndexKeys::new(vec![DataType::Float64], vec![column]);
+        assert_eq!(index_key_ranges(&keys, &zeros).unwrap().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn overlapping_ranges_are_joined() {
+        let key = |byte: u8| vec![byte];
+        let joined = in_order(vec![
+            (key(7), None),
+            (key(1), Some(key(4))),
+            (key(8), Some(key(9))),
+            (key(2), Some(key(3))),
+            (key(3), Some(key(5))),
+            (key(5), Some(key(6))),
+        ]);
+        assert_eq!(
+            joined,
+            [
+                (key(1), Some(key(5))),
+                (key(5), Some(key(6))),
+                (key(7), None)
+            ]
+        );
     }
 }

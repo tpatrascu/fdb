@@ -15,7 +15,7 @@ mod view_write;
 pub mod views;
 
 // Queries are in `fdb-query`. Three modules have contents in both crates.
-pub use fdb_query::sql::{expr, ir, settings, types};
+pub use fdb_query::sql::{expr, index_keys, ir, settings, types};
 pub mod binder {
     pub use super::statement::*;
     pub use fdb_query::sql::binder::*;

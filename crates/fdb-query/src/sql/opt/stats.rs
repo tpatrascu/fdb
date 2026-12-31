@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::error::Result;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::{BinaryOp, BoundExpr};
+use crate::sql::index_keys::IndexKeys;
 use crate::sql::ir::lower::collect_subtree_col_refs;
 use crate::sql::ir::{
     ColId, ColumnEstimate, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RecMember,
@@ -275,6 +276,12 @@ pub trait TableStatsProvider {
         crate::sql::settings::MultiwayJoinMode::Auto
     }
 
+    /// Whether a test has switched off a rule.
+    #[doc(hidden)]
+    fn is_off(&self, _rule: PlanRule) -> bool {
+        false
+    }
+
     /// How joins of two inputs are executed, if a test or `plan-bench` forces that.
     #[doc(hidden)]
     fn forced_join(&self) -> ForcedJoin {
@@ -296,13 +303,22 @@ pub enum ForcedJoin {
     LookUpRight,
 }
 
+/// A rule of the planner that tests can switch off.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanRule {
+    /// An index reads several ranges (PL-3).
+    SeveralRanges,
+}
+
+impl PlanRule {
+    pub const ALL: [Self; 1] = [Self::SeveralRanges];
+}
+
 /// Key predicate of a candidate index scan.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexProbe<'a> {
-    pub key_col_types: &'a [DataType],
-    pub eq_prefix: &'a [BoundExpr],
-    pub range_lower: Option<&'a (BoundExpr, bool)>,
-    pub range_upper: Option<&'a (BoundExpr, bool)>,
+    pub keys: &'a IndexKeys<BoundExpr>,
     /// The key comes from the rows of a join. Then its parameters are not those of the statement.
     pub is_lookup: bool,
 }

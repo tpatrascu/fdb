@@ -2742,7 +2742,8 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
 
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
 /// in exact left-to-right order.
-pub(crate) fn collect_bound_chain<'a>(
+#[doc(hidden)]
+pub fn collect_bound_chain<'a>(
     left: &'a BoundExpr,
     right: &'a BoundExpr,
     target: BinaryOp,

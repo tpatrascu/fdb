@@ -7,7 +7,7 @@ use crate::dbsp::view::{InMemoryPool, ParkedAsyncWorker};
 use crate::error::{EvictionReason, MemoryLimitScope};
 use crate::exec::IN_MEMORY_VIEW_LIMIT_RANGE;
 use crate::exec::batch::{arrow_schema_from_types, rows_to_record_batch, zero_col_record_batch};
-use crate::exec::storage::index_key_bounds;
+use crate::exec::storage::index_key_ranges;
 use crate::index::index_scan_range;
 use crate::page::meta::{
     InMemoryViewOptions, RequestedStorage, ViewCreator, ViewStorage, ViewTableBinding,
@@ -1588,21 +1588,10 @@ impl Database {
         cancelled: &AtomicBool,
         emit: &mut dyn FnMut(arrow_array::RecordBatch) -> Result<()>,
     ) -> Result<bool> {
-        let mut ranges = Vec::with_capacity(plan.probes.len());
-        for probe in &plan.probes {
-            match index_key_bounds(
-                &plan.key_col_types,
-                &probe.eq_prefix,
-                probe.range_lower.as_ref(),
-                probe.range_upper.as_ref(),
-                &[],
-            ) {
-                Ok(Some(range)) => ranges.push(range),
-                Ok(None) => {}
-                // Preserve exact filter/error semantics by letting full scan evaluate errors.
-                Err(_) => return Ok(false),
-            }
-        }
+        // Preserve exact filter/error semantics by letting full scan evaluate errors.
+        let Ok(Some(ranges)) = index_key_ranges(&plan.keys, &[]) else {
+            return Ok(false);
+        };
         if ranges.is_empty() {
             self.view_seeds.lock().unwrap().index_seeded_scans += 1;
             if recovering {

@@ -16,6 +16,7 @@ use crate::sql::binder::{
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, UnaryOp, collect_bound_chain, fold_balanced_bound,
 };
+use crate::sql::index_keys::IndexKeys;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::physical::cost::JoinCost;
 use crate::sql::types::{
@@ -1296,10 +1297,7 @@ pub struct IndexAccessPath<E = MirExpr> {
     pub index_id: IndexId,
     pub index_name: String,
     pub is_unique: bool,
-    pub key_col_types: Vec<DataType>,
-    pub eq_prefix: Vec<E>,
-    pub range_lower: Option<(E, bool)>,
-    pub range_upper: Option<(E, bool)>,
+    pub keys: IndexKeys<E>,
     /// Cost comparison with a PAX scan, when the statistics allow one.
     pub cost: Option<AccessCost>,
 }
@@ -1309,6 +1307,12 @@ impl<E> IndexAccessPath<E> {
     /// explain the choice.
     pub fn is_chosen(&self) -> bool {
         self.cost.is_none_or(|cost| cost.prefers_index())
+    }
+
+    /// Whether the scan compares the costs again when the statement runs, because only then the
+    /// values are known that they depend on. `has_params` says that of a value.
+    pub fn is_rechecked(&self, has_params: impl Fn(&E) -> bool) -> bool {
+        self.cost.is_some() && self.keys.open_values().any(has_params)
     }
 }
 
@@ -2093,9 +2097,9 @@ impl PlanGraph {
                             "rejected_index"
                         },
                         idx.index_name,
-                        idx.eq_prefix.len(),
-                        idx.range_lower.is_some(),
-                        idx.range_upper.is_some()
+                        idx.keys.columns.len(),
+                        idx.keys.lower.is_some(),
+                        idx.keys.upper.is_some()
                     );
                 }
                 if let Some(rr) = row_id_range

@@ -25,3 +25,19 @@
 | The newest 20 of two kinds | 3.21 | 0.36 |
 
 `reads_through_an_index_give_the_rows_of_a_scan` in `random_sql_tests` builds conditions, orders and limits that an index can answer, over tables with random indexes and with rows that were deleted or changed. Values are literals or parameters. Each query runs prepared and directly, and as a `DELETE … RETURNING` if it has the right form. All must return the rows of `prepare_unoptimized`. 98 % of the 6,480 queries succeed, and the others divide by zero.
+
+## Phase 2: commit `Read several ranges of an index for lists of values (PL-3)`
+
+`IN`, `= ANY` over an array, and `=` joined by `OR` on one column read one range of an index for each value. **The three queries with lists are about 17 to 26 times as fast, and no slower than by hand.**
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Orders of three customers | 1.49 | 0.07 | 0.10 |
+| Orders of the customers `$1`, `$2` and `$3` | 1.35 | 0.08 | 0.11 |
+| A list in two spaces | 2.29 | 0.09 | 0.10 |
+
+- **One type for all keys:** `IndexKeys` replaces the separate fields in plans, estimates, scans and joins. Reading the rows of a new view had its own code for lists, which is gone.
+- **A bug that the tests found on the way:** `f IN (0.0, -0.0)` returned only one of two rows. `==` treats both zeros as equal, but an index stores them under different keys. Equal values are now recognized by their keys.
+- **Conditions that an index can apply run before all others,** also lists, whichever way the table is read.
+- **Tests:** each random read also runs without one rule of the planner, and a test makes sure that each rule changes at least 20 of the plans.
+- **A test failed once in the checks:** `a_small_pool_can_be_read_after_a_failed_sync` got `PriorSyncFailure` for a read. It then passed 140 times alone, and its whole suite 12 times, 10 of them under heavy load. It looks up single rows by their key, which works as before. The cause is not known.

@@ -3,6 +3,7 @@ use crate::btree::{PointRead, point_get_within};
 use crate::cdc::log::RecordingPolicy;
 use crate::dbsp::step::{CommitSteps, StepLimitOverride};
 use crate::exec::pipeline::scan::estimate_values_row_bytes;
+use crate::exec::storage::KeyRange;
 use crate::rights::{WritePolicies, WritePolicy};
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
@@ -1726,12 +1727,15 @@ impl<D: std::ops::Deref<Target = Database>> Drop for TxnOps<D> {
     }
 }
 
+/// Reads the rows of some ranges of an index, one range after the other.
 pub(crate) struct OwnedIndexScan {
     db: Arc<Database>,
     txn_id: TxnId,
     table: Arc<TableHandle>,
     index: Arc<IndexHandle>,
-    cursor: IndexRangeCursor,
+    /// The range that is read now, then those that follow.
+    ranges: std::vec::IntoIter<KeyRange>,
+    current: Option<(IndexRangeCursor, Option<Vec<u8>>)>,
     projection: Vec<usize>,
     output_width: usize,
     key_slots: Vec<usize>,
@@ -1933,7 +1937,7 @@ impl OwnedTransaction {
         &self,
         table_id: TableId,
         index_id: IndexId,
-        lower: &[u8],
+        ranges: Vec<KeyRange>,
         projection: &[usize],
     ) -> Result<OwnedIndexScan> {
         self.ensure_active()?;
@@ -1979,7 +1983,8 @@ impl OwnedTransaction {
             txn_id: self.txn_id(),
             table,
             index,
-            cursor: IndexRangeCursor::new(lower),
+            ranges: ranges.into_iter(),
+            current: None,
             projection: fetch_projection,
             output_width: projection.len(),
             key_slots,
@@ -1992,7 +1997,6 @@ impl OwnedTransaction {
     pub(crate) fn next_owned_index_rows(
         &self,
         scan: &mut OwnedIndexScan,
-        upper: Option<&[u8]>,
         max_entries: usize,
         budget: &mut IndexBatchBudget,
         is_cancelled: impl Fn() -> bool,
@@ -2004,11 +2008,18 @@ impl OwnedTransaction {
             ));
         }
         let (state, db) = self.rows(scan.table.table_id.is_temp());
-        let Some(keys) = scan
-            .cursor
-            .next_keys(db.bp, &scan.index, upper, max_entries)?
-        else {
-            return Ok(None);
+        let (keys, cursor) = loop {
+            if scan.current.is_none() {
+                let Some((lower, upper)) = scan.ranges.next() else {
+                    return Ok(None);
+                };
+                scan.current = Some((IndexRangeCursor::new(&lower), upper));
+            }
+            let (cursor, upper) = scan.current.as_mut().expect("set above");
+            match cursor.next_keys(db.bp, &scan.index, upper.as_deref(), max_entries)? {
+                Some(keys) => break (keys, &mut scan.current.as_mut().expect("set above").0),
+                None => scan.current = None,
+            }
         };
 
         let mut rows = Vec::with_capacity(keys.len());
@@ -2033,7 +2044,7 @@ impl OwnedTransaction {
                 PointRead::Missing => continue,
                 PointRead::TooLong => {
                     budget.close();
-                    scan.cursor.resume_at(key);
+                    cursor.resume_at(key);
                     break;
                 }
             };
@@ -2043,7 +2054,7 @@ impl OwnedTransaction {
                 rows.push(row);
                 if budget.is_used_up() {
                     if let Some(next) = keys.next() {
-                        scan.cursor.resume_at(next);
+                        cursor.resume_at(next);
                     }
                     break;
                 }
@@ -2052,17 +2063,16 @@ impl OwnedTransaction {
         Ok(Some(rows))
     }
 
-    /// `false` if the scan has no more entries below `upper`. If that cannot be found out, the next
-    /// call of [`Self::next_owned_index_rows`] says why.
-    pub(crate) fn index_scan_may_have_more(
-        &self,
-        scan: &OwnedIndexScan,
-        upper: Option<&[u8]>,
-    ) -> bool {
+    /// `false` if the scan has no more entries. If that cannot be found out, the next call of
+    /// [`Self::next_owned_index_rows`] says why.
+    pub(crate) fn index_scan_may_have_more(&self, scan: &OwnedIndexScan) -> bool {
         let (_, db) = self.rows(scan.table.table_id.is_temp());
-        (scan.cursor)
-            .may_have_more(db.bp, &scan.index, upper)
-            .unwrap_or(true)
+        let has_more = |cursor: &IndexRangeCursor, upper: Option<&[u8]>| {
+            (cursor.may_have_more(db.bp, &scan.index, upper)).unwrap_or(true)
+        };
+        (scan.current.as_ref()).is_some_and(|(cursor, upper)| has_more(cursor, upper.as_deref()))
+            || (scan.ranges.as_slice().iter())
+                .any(|(lower, upper)| has_more(&IndexRangeCursor::new(lower), upper.as_deref()))
     }
 
     /// Finish a read-only transaction without writing a WAL record.

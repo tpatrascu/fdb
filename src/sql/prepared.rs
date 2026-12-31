@@ -14,8 +14,9 @@ use crate::error::{Error, Result};
 use crate::rights::Caller;
 use crate::sql::binder::StatementKind;
 use crate::sql::expr::BoundExpr;
+use crate::sql::index_keys::IndexKeys;
 use crate::sql::opt::stats::IndexProbe;
-use crate::types::{DataType, IndexId, TableId, Value};
+use crate::types::{IndexId, TableId, Value};
 
 /// A statement that was planned by [`SqlSession::prepare`].
 ///
@@ -216,10 +217,7 @@ impl ViewRead {
 #[derive(Debug)]
 pub(crate) struct Probe {
     index: IndexId,
-    key_col_types: Vec<DataType>,
-    eq_prefix: Vec<BoundExpr>,
-    range_lower: Option<(BoundExpr, bool)>,
-    range_upper: Option<(BoundExpr, bool)>,
+    keys: IndexKeys<BoundExpr>,
     matches: f64,
 }
 
@@ -227,10 +225,7 @@ impl Probe {
     pub(crate) fn new(index: IndexId, key: &IndexProbe<'_>, matches: f64) -> Self {
         Self {
             index,
-            key_col_types: key.key_col_types.to_vec(),
-            eq_prefix: key.eq_prefix.to_vec(),
-            range_lower: key.range_lower.cloned(),
-            range_upper: key.range_upper.cloned(),
+            keys: key.keys.clone(),
             matches,
         }
     }
@@ -238,15 +233,8 @@ impl Probe {
     /// How far the matches of these parameters are from the expected ones, in steps of 8 times as
     /// many. 0 if they are within a factor of 8, or if they are unknown.
     fn steps(&self, catalog: &SessionCatalog<'_>, params: &[Value]) -> i8 {
-        let key = IndexProbe {
-            key_col_types: &self.key_col_types,
-            eq_prefix: &self.eq_prefix,
-            range_lower: self.range_lower.as_ref(),
-            range_upper: self.range_upper.as_ref(),
-            is_lookup: false,
-        };
         let few = FEW_ROWS as f64;
-        match catalog.matches_of_key(self.index, &key, params) {
+        match catalog.matches_of_keys(self.index, &self.keys, params) {
             Some(matches) => (matches.max(few) / self.matches.max(few)).log(8.0) as i8,
             None => 0,
         }

@@ -1,3 +1,5 @@
+use std::convert::Infallible;
+
 use super::*;
 /// Return the remapped upstream root and the columns for reference-specific projections.
 #[doc(hidden)]
@@ -194,16 +196,9 @@ fn clone_node(
                     index_id: h.index_id,
                     index_name: h.index_name.clone(),
                     is_unique: h.is_unique,
-                    key_col_types: h.key_col_types.clone(),
-                    eq_prefix: h.eq_prefix.iter().map(|e| e.remap_cols(col_map)).collect(),
-                    range_lower: h
-                        .range_lower
-                        .as_ref()
-                        .map(|(e, inc)| (e.remap_cols(col_map), *inc)),
-                    range_upper: h
-                        .range_upper
-                        .as_ref()
-                        .map(|(e, inc)| (e.remap_cols(col_map), *inc)),
+                    keys: (h.keys)
+                        .try_map(|e| Ok::<_, Infallible>(e.remap_cols(col_map)))
+                        .unwrap_or_else(|never| match never {}),
                     cost: h.cost,
                 })
             }),

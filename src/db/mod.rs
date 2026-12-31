@@ -84,7 +84,7 @@ use crate::page::{
 use crate::private_fs;
 use crate::rights::RightsStore;
 use crate::sql::ir::{MirExpr, NodeId, PlanGraph, RelNode};
-use crate::sql::opt::stats::{CatalogStats, ForcedJoin, compute_meta};
+use crate::sql::opt::stats::{CatalogStats, ForcedJoin, PlanRule, compute_meta};
 use crate::sql::views::BoundViewPlan;
 use crate::storage::buffer_pool::{BufferPool, BufferPoolStats, image_log_bytes};
 use crate::storage::disk::DiskManager;
@@ -521,6 +521,8 @@ pub struct Database {
     test_vacuum_prune_hook: Mutex<Option<VacuumPruneHook>>,
     /// See [`Self::set_join_method_for_tests`].
     forced_join: Mutex<ForcedJoin>,
+    /// See [`Self::switch_off_for_tests`].
+    rule_off: Mutex<Option<PlanRule>>,
     /// Runs once before a statement takes a snapshot, after its plan was validated.
     #[cfg(test)]
     test_before_snapshot_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1149,6 +1151,7 @@ impl Database {
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),
             forced_join: Mutex::default(),
+            rule_off: Mutex::default(),
             #[cfg(test)]
             test_before_snapshot_hook: Mutex::new(None),
             abandoned_index_builds: Mutex::default(),
@@ -1461,6 +1464,16 @@ impl Database {
 
     pub(crate) fn forced_join(&self) -> ForcedJoin {
         *self.forced_join.lock().unwrap()
+    }
+
+    /// Prepare statements without one rule of the planner from now on, for tests.
+    #[doc(hidden)]
+    pub fn switch_off_for_tests(&self, rule: Option<PlanRule>) {
+        *self.rule_off.lock().unwrap() = rule;
+    }
+
+    pub(crate) fn is_off(&self, rule: PlanRule) -> bool {
+        *self.rule_off.lock().unwrap() == Some(rule)
     }
 
     /// Statistics of all parts of the database. This looks at its files, so it can take much longer

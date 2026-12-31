@@ -561,11 +561,12 @@ Phase 4 ([`extract_access_paths`](../crates/fdb-query/src/sql/opt/access_path.rs
 2. **Exact `_row_id` suppression:** If `has_exact_row_id_lookup` finds `_row_id = <no-col-expr>`, secondary index selection is skipped (`index_hint = None`) so the clustered B+ tree lookup or `PointGet` fast path wins.
 3. **Secondary index selection (`index_candidates`):**
    - Collects column-free equality (`=`) and range (`>=`, `>`, `<=`, `<`, non-negated `BETWEEN`) predicates on scanned user columns whose inferred expression type passes [`mir_expr_compatible_with_index_col`](../crates/fdb-query/src/sql/opt/access_path.rs) (untyped parameter, identical type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`). `IS NULL` is deliberately excluded because `IndexScan` uses non-null SQL equality semantics.
-   - For each `IndexDef` on the table, matches the longest contiguous leading equality prefix (`eq_prefix`) across `idx.column_indices`, and if another key column follows, attaches any `range_lower` / `range_upper` on that next column.
+   - Collects lists of values for a column as well: `IN`, `= ANY(array)`, and `=` or `IN` joined by `OR`. `KeyConditions` keeps the shortest one of a column, and an equality before any list.
+   - For each `IndexDef` on the table, matches the longest contiguous leading equality prefix (`eq_prefix`) across `idx.column_indices`, and if another key column follows, attaches any `lower` / `upper` bound on that next column. The result is [`IndexKeys`](../crates/fdb-query/src/sql/index_keys.rs), which all plans, estimates and scans share. It has at most 64 ranges.
    - **Cost model (`AccessCost`):** [`pick_index`](../crates/fdb-query/src/sql/opt/access_path.rs) estimates the entries each candidate would visit and takes the cheapest index, where an estimate below one match counts as one. Then it compares it with a PAX scan (see below).
    - **Fixed ranking (`ScanScore`):** Breaks cost ties, also between all indexes that seem to match at most one row, and decides alone when any candidate has no estimate. Indexes compare lexicographically by the 7-tuple (higher wins):
      1. `exact_unique` (`u8`: `1` if `idx.unique && eq_prefix.len() == idx.column_indices.len()`)
-     2. `eq_prefix.len()` (`usize`: longer equality prefix preferred)
+     2. columns with one value (`usize`: more are preferred, lists do not count)
      3. `has_both` (`u8`: `1` if both lower and upper range bounds exist on the trailing column)
      4. `has_range` (`u8`: `1` if either range bound exists)
      5. `idx.unique` (`u8`: unique index preferred over non-unique)
@@ -574,16 +575,18 @@ Phase 4 ([`extract_access_paths`](../crates/fdb-query/src/sql/opt/access_path.rs
 
 #### Index or PAX scan
 
-Costs are in microseconds of a resident read. `matches` comes from `TableStatsProvider::index_matches`: constant bounds descend the index tree twice and count the entries between them, so they follow skew and need no stored statistics. Bounds with parameters use the prefix NDV sampled from 8 index leaves, with 0.005 of the prefix for a closed range and one third for an open one.
+Costs are in microseconds of a resident read. `matches` comes from `TableStatsProvider::index_matches`: constant bounds descend the index tree twice and count the entries between them, so they follow skew and need no stored statistics. Bounds with parameters use the prefix NDV sampled from 8 index leaves, with 0.005 of the prefix for a closed range and one third for an open one. With lists, `matches` is the sum over all ranges, and an array in a parameter counts as 10 values.
 
 | Path | Estimate |
 | :--- | :--- |
-| Index | `matches * (1 + missing * 70)`: one tree descent, visibility check and key recheck per match |
+| Index | `matches * (1 + missing * 70) + ranges - 1`: one tree descent, visibility check and key recheck per match, and a descent for each further range |
 | PAX scan | `50 + leaves * row_id_share * (1 + projected_bytes / 100 + missing * 13)` |
 
 `missing` is the share of the table's leaves that the buffer pool has no room for. `row_id_share` is 1, 1/3 or 0.1 for zero, one or two `_row_id` bounds. An index that loses stays visible: `EXPLAIN` prints `rejected_index=<name>(rows~.., index_cost=.., scan_cost=..)` on the `PaxMorselSource`, and a chosen index prints the same numbers on its `IndexScan`. The printed numbers are the real estimates, so an index over an empty table shows `rows~0`.
 
-Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans.
+Without statistics the best-ranked index is used and no cost is printed, so plans stay deterministic. A prepared statement is planned with its parameters unknown. An open range such as `k > $1` is assumed to match a third of the table, so it usually scans. When a chosen index depends on such a range or on an array in a parameter, the scan compares the costs again with the real values (`recheck_at_bind` in `EXPLAIN`).
+
+Tests can switch off one rule of the planner with `Database::switch_off_for_tests` and [`PlanRule`](../crates/fdb-query/src/sql/opt/stats.rs). `random_sql_tests` does so for random queries, which must return the same rows.
 
 ### 5.6 Methods of Joins (`crates/fdb-query/src/sql/opt/physical/`)
 

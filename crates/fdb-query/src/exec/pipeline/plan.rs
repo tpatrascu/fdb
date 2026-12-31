@@ -46,6 +46,7 @@ use crate::exec::telemetry::{AnalyzeTelemetry, RecursiveTelemetry, StageKey, Sta
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
+use crate::sql::index_keys::IndexKeys;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::physical::cost::JoinCost;
 use crate::types::{DataType, IndexId, TableId, Value};
@@ -130,10 +131,7 @@ pub enum SourceDesc {
         index_id: IndexId,
         index_name: String,
         is_unique: bool,
-        key_col_types: Vec<DataType>,
-        eq_prefix: Vec<BoundExpr>,
-        range_lower: Option<(BoundExpr, bool)>,
-        range_upper: Option<(BoundExpr, bool)>,
+        keys: IndexKeys<BoundExpr>,
         projection: Vec<usize>,
         include_row_id: bool,
         output_schema: SchemaRef,
@@ -1777,10 +1775,7 @@ impl RuntimeState {
                 table_id,
                 index_id,
                 output_schema,
-                key_col_types,
-                eq_prefix,
-                range_lower,
-                range_upper,
+                keys,
                 projection,
                 include_row_id,
                 filters,
@@ -1792,10 +1787,7 @@ impl RuntimeState {
                 let scan = IndexScan {
                     table_id: *table_id,
                     index_id: *index_id,
-                    key_col_types,
-                    eq_prefix,
-                    range_lower: range_lower.as_ref(),
-                    range_upper: range_upper.as_ref(),
+                    keys,
                     projection,
                     include_row_id: *include_row_id,
                     output_schema,
@@ -2623,9 +2615,7 @@ impl SourceDesc {
                 table_name,
                 index_name,
                 is_unique,
-                eq_prefix,
-                range_lower,
-                range_upper,
+                keys,
                 projection,
                 include_row_id,
                 filters,
@@ -2666,15 +2656,10 @@ impl SourceDesc {
                     out,
                     "{pad}IndexScan [table={table_name}, index={index_name}, unique={is_unique}"
                 );
-                if !eq_prefix.is_empty() {
-                    let es: Vec<String> = eq_prefix.iter().map(ToString::to_string).collect();
-                    let _ = write!(out, ", eq_prefix=[{}]", es.join(", "));
-                }
-                if let Some(range) = fmt_bound_interval(range_lower.as_ref(), range_upper.as_ref())
-                {
-                    let _ = write!(out, ", range={range}");
-                }
-                let _ = write!(out, ", projection={projection:?}, row_id={include_row_id}");
+                let _ = write!(
+                    out,
+                    ", {keys}, projection={projection:?}, row_id={include_row_id}"
+                );
                 if !filters.is_empty() {
                     let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();
                     let _ = write!(out, ", filters=[{}]", fs.join(" AND "));

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 pub use inlj::IndexNestedLoopJoinOp;
 pub use scan::{IndexScanSource, KeyRange, PaxMorselSource};
-pub(crate) use scan::{coerce_index_eq_value, index_key_bounds};
+pub(crate) use scan::{coerce_index_eq_value, index_key_ranges};
 
 use crate::db::{Database, OwnedTransaction};
 use crate::error::{Error, Result};
@@ -103,14 +103,7 @@ impl TableAccess for OwnedTransaction {
             )?;
             Ok(BoxedSource::new(source))
         };
-        let keys = index_key_bounds(
-            scan.key_col_types,
-            scan.eq_prefix,
-            scan.range_lower,
-            scan.range_upper,
-            ctx.params,
-        );
-        let Ok(keys) = keys else {
+        let Ok(Some(ranges)) = index_key_ranges(scan.keys, ctx.params) else {
             let fields = scan.output_schema.fields().iter();
             let types: Vec<_> = fields
                 .map(|field| arrow_type_to_fdb(field.data_type()))
@@ -118,8 +111,7 @@ impl TableAccess for OwnedTransaction {
             return table(&types, &RowIdBounds::default());
         };
         if let Some((types, bounds)) = scan.range_scan
-            && (self.index_cost(scan, keys.as_ref()).or(scan.cost))
-                .is_some_and(|c| !c.prefers_index())
+            && (self.index_cost(scan, &ranges).or(scan.cost)).is_some_and(|c| !c.prefers_index())
         {
             return table(types, bounds);
         }
@@ -127,7 +119,7 @@ impl TableAccess for OwnedTransaction {
             scan.table_id,
             scan.index_id,
             Arc::clone(scan.output_schema),
-            keys,
+            ranges,
             scan.projection.to_vec(),
             scan.include_row_id,
             scan.filters,
@@ -158,22 +150,21 @@ impl TableAccess for OwnedTransaction {
 }
 
 impl OwnedTransaction {
-    /// What it costs to read `keys`, which depend on the parameters of this run. `None` without an
+    /// What it costs to read `ranges`, which depend on the parameters of this run. `None` without an
     /// estimate. Then the plan stays as it is.
-    fn index_cost(&self, scan: &IndexScan<'_>, keys: Option<&KeyRange>) -> Option<AccessCost> {
+    fn index_cost(&self, scan: &IndexScan<'_>, ranges: &[KeyRange]) -> Option<AccessCost> {
         let (types, bounds) = scan.range_scan?;
         // The session catalog also resolves temporary tables and indexes.
         let db = self.catalog();
-        let matches = match keys {
-            None => 0.0,
-            Some((lower, upper)) => {
-                (db.estimate_index_range(scan.index_id, lower, upper.as_deref())).ok()?
-            }
+        let entries = |(lower, upper): &KeyRange| {
+            db.estimate_index_range(scan.index_id, lower, upper.as_deref())
         };
+        let matches: f64 = ranges.iter().map(entries).sum::<Result<_>>().ok()?;
         let stats = db.table_stats(scan.table_id)?;
         let projected = types.iter().map(|&ty| estimate_type_bytes(ty)).sum();
         let count = usize::from(bounds.lower.is_some()) + usize::from(bounds.upper.is_some());
-        Some(AccessCost::new(matches, &stats, projected, count))
+        let cost = AccessCost::new(matches, &stats, projected, count);
+        Some(cost.with_ranges(ranges.len()))
     }
 }
 
@@ -234,6 +225,7 @@ mod tests {
     use crate::exec::vec_expr::VecExpr;
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::binder::JoinKind;
+    use crate::sql::index_keys::IndexKeys;
     use crate::types::{DataType, IndexId, Value};
 
     /// A source that `fdb` made is an error, and not a panic, in a query over other tables.
@@ -283,7 +275,7 @@ mod tests {
             table,
             index,
             Arc::clone(&schema),
-            Some((Vec::new(), None)),
+            vec![(Vec::new(), None)],
             vec![0],
             false,
             &[],
@@ -337,10 +329,7 @@ mod tests {
         let scan = IndexScan {
             table_id: TableId(1),
             index_id: IndexId(3),
-            key_col_types: &[],
-            eq_prefix: &[],
-            range_lower: None,
-            range_upper: None,
+            keys: &IndexKeys::new(Vec::new(), Vec::new()),
             projection: &[],
             include_row_id: false,
             output_schema: &schema,

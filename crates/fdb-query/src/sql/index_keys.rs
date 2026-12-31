@@ -1,0 +1,158 @@
+//! Which keys of an index a statement reads.
+
+use std::fmt;
+
+use crate::sql::expr::BoundExpr;
+use crate::types::DataType;
+
+/// The most ranges of an index that one scan reads. With more, it reads the table.
+pub const MAX_KEY_RANGES: usize = 64;
+
+/// The values of one of the first columns of a key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyColumn<E> {
+    /// `column = value`
+    Is(E),
+    /// `column IN (values)`
+    In(Vec<E>),
+    /// `column = ANY(array)`
+    Any(E),
+}
+
+impl<E> KeyColumn<E> {
+    pub fn values(&self) -> &[E] {
+        match self {
+            Self::Is(value) | Self::Any(value) => std::slice::from_ref(value),
+            Self::In(values) => values,
+        }
+    }
+
+    fn try_map<T, F>(&self, map: &mut impl FnMut(&E) -> Result<T, F>) -> Result<KeyColumn<T>, F> {
+        Ok(match self {
+            Self::Is(value) => KeyColumn::Is(map(value)?),
+            Self::In(values) => KeyColumn::In(values.iter().map(map).collect::<Result<_, _>>()?),
+            Self::Any(array) => KeyColumn::Any(map(array)?),
+        })
+    }
+}
+
+/// The values of the first columns of an index, and a range of the column after them. There is one
+/// range of keys for each combination of the values. Which ones these are is worked out when the
+/// statement runs, because values can be parameters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexKeys<E> {
+    /// The types of all columns that are used here.
+    pub types: Vec<DataType>,
+    pub columns: Vec<KeyColumn<E>>,
+    /// The bounds of the next column, and whether they are part of the range.
+    pub lower: Option<(E, bool)>,
+    pub upper: Option<(E, bool)>,
+}
+
+impl<E> IndexKeys<E> {
+    pub fn new(types: Vec<DataType>, columns: Vec<KeyColumn<E>>) -> Self {
+        Self {
+            types,
+            columns,
+            lower: None,
+            upper: None,
+        }
+    }
+
+    pub fn has_range(&self) -> bool {
+        self.lower.is_some() || self.upper.is_some()
+    }
+
+    /// Whether these are all entries with one value for each column.
+    pub fn is_one_value(&self) -> bool {
+        !self.has_range() && self.columns.iter().all(|c| matches!(c, KeyColumn::Is(_)))
+    }
+
+    fn bounds(&self) -> impl Iterator<Item = &E> {
+        let bounds = [&self.lower, &self.upper].into_iter().flatten();
+        bounds.map(|(value, _)| value)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &E> {
+        let columns = self.columns.iter().flat_map(KeyColumn::values);
+        columns.chain(self.bounds())
+    }
+
+    /// The values that can match anything from nothing to the whole table. Without knowing them,
+    /// nobody can say whether the index is worth it.
+    pub fn open_values(&self) -> impl Iterator<Item = &E> {
+        let arrays = self.columns.iter().filter_map(|column| match column {
+            KeyColumn::Any(array) => Some(array),
+            _ => None,
+        });
+        arrays.chain(self.bounds())
+    }
+
+    /// How many ranges there are at most, if it does not depend on the values.
+    pub fn count(&self) -> Option<usize> {
+        self.columns.iter().try_fold(1usize, |count, column| {
+            Some(count.saturating_mul(match column {
+                KeyColumn::Is(_) => 1,
+                KeyColumn::In(values) => values.len(),
+                KeyColumn::Any(_) => return None,
+            }))
+        })
+    }
+
+    pub fn try_map<T, F>(
+        &self,
+        mut map: impl FnMut(&E) -> Result<T, F>,
+    ) -> Result<IndexKeys<T>, F> {
+        let columns = self.columns.iter().map(|c| c.try_map(&mut map));
+        let columns = columns.collect::<Result<_, _>>()?;
+        let mut bound = |bound: &Option<(E, bool)>| match bound {
+            Some((value, inclusive)) => Ok(Some((map(value)?, *inclusive))),
+            None => Ok(None),
+        };
+        Ok(IndexKeys {
+            types: self.types.clone(),
+            columns,
+            lower: bound(&self.lower)?,
+            upper: bound(&self.upper)?,
+        })
+    }
+}
+
+/// For `EXPLAIN`.
+impl fmt::Display for IndexKeys<BoundExpr> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
+        if !self.columns.is_empty() {
+            f.write_str("eq_prefix=[")?;
+            for (i, column) in self.columns.iter().enumerate() {
+                let comma = if i == 0 { "" } else { ", " };
+                match column {
+                    KeyColumn::Is(value) => write!(f, "{comma}{value}")?,
+                    KeyColumn::In(values) => {
+                        let values: Vec<_> = values.iter().map(ToString::to_string).collect();
+                        write!(f, "{comma}IN ({})", values.join(", "))?;
+                    }
+                    KeyColumn::Any(array) => write!(f, "{comma}ANY({array})")?,
+                }
+            }
+            f.write_str("]")?;
+            separator = ", ";
+        }
+        if self.has_range() {
+            write!(f, "{separator}range=")?;
+            match &self.lower {
+                Some((value, inclusive)) => {
+                    write!(f, "{}{value}", if *inclusive { "[" } else { "(" })?;
+                }
+                None => f.write_str("(..")?,
+            }
+            match &self.upper {
+                Some((value, inclusive)) => {
+                    write!(f, ",{value}{}", if *inclusive { "]" } else { ")" })?;
+                }
+                None => f.write_str(",..)")?,
+            }
+        }
+        Ok(())
+    }
+}

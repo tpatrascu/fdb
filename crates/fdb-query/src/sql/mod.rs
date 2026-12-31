@@ -4,6 +4,7 @@
 
 pub mod binder;
 pub mod expr;
+pub mod index_keys;
 pub mod ir;
 pub mod opt;
 pub mod planner;

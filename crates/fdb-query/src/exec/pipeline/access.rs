@@ -12,6 +12,7 @@ use crate::exec::spill::{MemoryManager, SpillManager, SpineSnapshot};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
+use crate::sql::index_keys::IndexKeys;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::TableStatsProvider;
 use crate::types::{DataType, IndexId, TableId};
@@ -72,12 +73,7 @@ pub struct TableScan<'a> {
 pub struct IndexScan<'a> {
     pub table_id: TableId,
     pub index_id: IndexId,
-    pub key_col_types: &'a [DataType],
-    /// Values of the first columns of the key.
-    pub eq_prefix: &'a [BoundExpr],
-    /// Range of the column after them, and whether it includes the bound.
-    pub range_lower: Option<&'a (BoundExpr, bool)>,
-    pub range_upper: Option<&'a (BoundExpr, bool)>,
+    pub keys: &'a IndexKeys<BoundExpr>,
     pub projection: &'a [usize],
     pub include_row_id: bool,
     pub output_schema: &'a SchemaRef,

@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fdb::sql::opt::stats::ForcedJoin;
+use fdb::sql::opt::stats::{ForcedJoin, PlanRule};
 use fdb::{CancelToken, Database, Error, SqlResult, SqlSession, Value};
 use support::{Rng, TestDb, config};
 
@@ -1202,6 +1202,8 @@ struct Valid {
     /// Compared as a view after commits.
     views: u64,
     errors: BTreeMap<String, u64>,
+    /// How many plans change without a rule of the planner.
+    rules: BTreeMap<String, u64>,
     wrong: Vec<(String, String)>,
 }
 
@@ -1754,7 +1756,12 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 let params = builder.params;
                 seen.ran += 1;
                 let context = |how: String| format!("{params:?} {}\n    {how}", indexes.join("; "));
-                match reads_alike(runner, &mut session, &sql, &params, ordered, LIMIT) {
+                let rule = rng.pick(&PlanRule::ALL);
+                if uses_rule(&db, &mut session, &sql, &params, rule) {
+                    *seen.rules.entry(format!("{rule:?}")).or_default() += 1;
+                }
+                let both = (&db, &mut session);
+                match reads_alike(runner, both, &sql, &params, ordered, rule, LIMIT) {
                     Ok(Ok(())) => seen.succeeded += 1,
                     Ok(Err(error)) => {
                         let text: String = error.to_string().chars().take(70).collect();
@@ -1777,14 +1784,35 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
     seen
 }
 
-/// Compare the rows of `sql` with and without the optimizer, and with those that a `DELETE` with the
-/// same conditions returns. If only one of them fails, that is allowed.
-fn reads_alike(
-    runner: &mut Runner<'_>,
+/// Whether the plan of `sql` is another one without `rule`.
+fn uses_rule(
+    db: &TestDb,
     session: &mut SqlSession,
     sql: &str,
     params: &[Value],
+    rule: PlanRule,
+) -> bool {
+    let mut explain = |rule| {
+        db.switch_off_for_tests(rule);
+        let plan = session.execute_params(&format!("EXPLAIN {sql}"), params);
+        db.switch_off_for_tests(None);
+        match plan {
+            Ok(SqlResult::Query { rows, .. }) => Some(format!("{rows:?}")),
+            _ => None,
+        }
+    };
+    explain(None) != explain(Some(rule))
+}
+
+/// Compare the rows of `sql` with and without the optimizer, without `rule`, and with those that a
+/// `DELETE` with the same conditions returns. If only one of them fails, that is allowed.
+fn reads_alike(
+    runner: &mut Runner<'_>,
+    (db, session): (&TestDb, &mut SqlSession),
+    sql: &str,
+    params: &[Value],
     ordered: bool,
+    rule: PlanRule,
     limit: Duration,
 ) -> Result<Result<(), Error>, String> {
     let mut run = |work: &dyn Fn(&mut SqlSession) -> Result<SqlResult, Error>| {
@@ -1810,6 +1838,13 @@ fn reads_alike(
     })?;
     let direct = run(&|session| session.execute_params(sql, params))?;
     let mut all = vec![("prepared", prepared), ("direct", direct)];
+    let without = run(&|session| {
+        db.switch_off_for_tests(Some(rule));
+        let plan = session.prepare(sql);
+        db.switch_off_for_tests(None);
+        session.execute_prepared(&plan?, params)
+    })?;
+    all.push(("without the rule", without));
     if let Some(filter) = sql.strip_prefix("SELECT * FROM r WHERE") {
         let deleted = run(&|session| {
             session.execute("BEGIN")?;
@@ -1838,9 +1873,14 @@ fn reads_through_an_index_give_the_rows_of_a_scan() {
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));
     println!("reads: {ran}, {succeeded} succeeded");
+    let mut rules = BTreeMap::new();
     for seen in &seen {
         println!("  {:?}", seen.errors);
+        for (rule, count) in &seen.rules {
+            *rules.entry(rule).or_insert(0) += count;
+        }
     }
+    println!("plans that depend on a rule: {rules:?}");
     report("reads", cancelled);
     let mut wrong: Vec<_> = seen.iter().flat_map(|seen| &seen.wrong).collect();
     wrong.sort_by_key(|(sql, _)| sql.len());
@@ -1852,6 +1892,10 @@ fn reads_through_an_index_give_the_rows_of_a_scan() {
     }
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 8, "{succeeded} of {ran}");
+    for rule in PlanRule::ALL {
+        let count = rules.get(&format!("{rule:?}")).copied().unwrap_or(0);
+        assert!(count > 20, "{rule:?}: {count}");
+    }
 }
 
 // ============================================================================
