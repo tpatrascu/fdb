@@ -191,13 +191,15 @@ impl SampleSummary {
     }
 
     /// An index has `distinct` values of `column` while the table has `rows` rows. That is better than
-    /// the estimate of the sample, whose leaves hold rows from the same time.
+    /// the estimate of the sample, whose leaves hold rows from the same time. The last index of a
+    /// column counts.
     pub fn use_index(&mut self, column: usize, distinct: f64, rows: f64) {
         let sampled = self.rows;
-        if let Some(column) = self.columns.get_mut(column)
-            && let Some(estimate) = column.stats(sampled, rows).ndv
-        {
-            column.in_index = Some((distinct, estimate));
+        if let Some(column) = self.columns.get_mut(column) {
+            // Another index may have been here, but this has to be what the sample alone says.
+            column.in_index = None;
+            let estimate = column.stats(sampled, rows).ndv;
+            column.in_index = estimate.map(|estimate| (distinct, estimate));
         }
     }
 
@@ -1766,6 +1768,25 @@ mod tests {
         summary.use_index(1, 300.0, 10_000.0);
         let empty = summary.column_stats(10_000.0)[1];
         assert_eq!((empty.ndv, empty.max_freq), (Some(300.0), None));
+    }
+
+    #[test]
+    fn several_indexes_with_the_same_first_column_count_like_the_last_one() {
+        for others in [vec![], vec![4800.0], vec![4800.0, 5200.0]] {
+            let mut sample = TableSample::new(1, 0);
+            for value in 0..100 {
+                sample.add_row();
+                sample.add_value(0, &Value::Int64(value));
+            }
+            let mut summary = sample.summary(&[DataType::Int64]);
+            for distinct in others {
+                summary.use_index(0, distinct, 10_000.0);
+            }
+            summary.use_index(0, 5000.0, 10_000.0);
+            assert_eq!(summary.column_stats(10_000.0)[0].ndv, Some(5000.0));
+            // It still grows like the sample.
+            assert_eq!(summary.column_stats(40_000.0)[0].ndv, Some(10_000.0));
+        }
     }
 
     #[test]

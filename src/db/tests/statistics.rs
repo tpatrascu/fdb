@@ -378,6 +378,27 @@ fn a_new_edition_comes_without_a_statement_and_then_the_thread_sleeps() {
 }
 
 #[test]
+fn a_second_index_on_a_column_does_not_change_its_distinct_values() {
+    let fx = Fixture::new("two_indexes", 0);
+    // 500 values, each in 100 neighbouring rows, so the sampled leaves have few of them.
+    fx.sql("INSERT INTO t SELECT i, i / 100 FROM generate_series(0, 49999) AS g(i)");
+    let distinct = || {
+        fx.statistics().remove_sample();
+        let sample = fx.statistics().sample(&fx.pages()).unwrap();
+        assert!(sample.rows() < 50_000);
+        sample.column_stats(50_000.0)[1].ndv.unwrap()
+    };
+    let sampled = distinct();
+    assert!(sampled < 150.0, "{sampled}");
+    for index in ["t_n ON t (n)", "t_n_id ON t (n, id)"] {
+        fx.sql(&format!("CREATE INDEX {index}"));
+        let known = distinct();
+        assert!((250.0..=1000.0).contains(&known), "{index}: {known}");
+    }
+    fx.close();
+}
+
+#[test]
 fn the_thread_sleeps_while_nothing_is_written() {
     let fx = Fixture::with_thread("asleep", 3000);
     let mut session = SqlSession::new(Arc::clone(&fx.db));
