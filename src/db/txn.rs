@@ -1981,9 +1981,12 @@ impl OwnedTransaction {
         // Retain the requested projection order and append missing columns only for recheck.
         let mut fetch_projection = projection.to_vec();
         let mut key_slots = Vec::with_capacity(index.def.column_indices.len());
-        let mut index_types = Vec::with_capacity(index.def.column_indices.len());
+        let mut index_types = Vec::new();
         for &column in &index.def.column_indices {
-            index_types.extend(schema.columns.get(column).map(|column| column.data_type));
+            // Only needed to merge ranges.
+            if order.after > 0 {
+                index_types.extend(schema.columns.get(column).map(|column| column.data_type));
+            }
             let projected_slot = projected_slots.get_mut(column).ok_or_else(|| {
                 Error::InvalidSchema(format!(
                     "index '{}' column {column} is out of bounds for table '{}'",

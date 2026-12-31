@@ -527,9 +527,22 @@ pub(crate) fn index_key_ranges(
     // The encoded values of the columns so far, for each range.
     let mut prefixes = vec![Vec::new()];
     for (column, &col_type) in keys.columns.iter().zip(&keys.types) {
+        // Most keys have one value for each column, so this case does without the set below.
+        if let KeyColumn::Is(expr) = column {
+            match coerce_index_eq_value(value(expr)?, col_type)? {
+                Some(value) => {
+                    let value = encode_key_prefix(&[value]);
+                    for prefix in &mut prefixes {
+                        prefix.extend_from_slice(&value);
+                    }
+                }
+                // Nothing equals `NULL`.
+                None => prefixes.clear(),
+            }
+            continue;
+        }
         let values = match column {
-            KeyColumn::Null => Vec::new(),
-            KeyColumn::Is(expr) => vec![value(expr)?],
+            KeyColumn::Null | KeyColumn::Is(_) => Vec::new(),
             KeyColumn::In(exprs) => exprs.iter().map(value).collect::<Result<_>>()?,
             KeyColumn::Any(expr) => match value(expr)? {
                 Value::Null => Vec::new(),
@@ -601,6 +614,9 @@ pub(crate) fn index_key_ranges(
 
 /// Sort `ranges`, and join those that overlap.
 pub(crate) fn in_order(mut ranges: Vec<KeyRange>) -> Vec<KeyRange> {
+    if ranges.len() < 2 {
+        return ranges;
+    }
     ranges.sort();
     let mut joined: Vec<KeyRange> = Vec::with_capacity(ranges.len());
     for (lower, upper) in ranges {

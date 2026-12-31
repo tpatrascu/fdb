@@ -624,7 +624,8 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 | `WHERE name LIKE '%foo'`, `ILIKE`, `NOT LIKE` | No common beginning, so the index would be read completely; falls back to `PaxMorselSource` |
 | `WHERE LOWER(email) = 'a@b.com'` or `WHERE tier + 1 = 3` | Expressions on columns do not match plain column indexes |
 | `WHERE b = 5` on composite index `(a, b)` | Leading column `a` is unconstrained; cannot use index |
-| `ORDER BY indexed_col` without a matching filter (or with a filter) | `IndexScan` does **not** elide `Sort` / `TopK` |
+| `ORDER BY indexed_col` without `LIMIT` | Reads and sorts the table, because an index fetches each row on its own. With `LIMIT`, an index can give the order, see [SQL_INTERNALS.md](SQL_INTERNALS.md) (section 5.7) |
+| `ORDER BY a ASC, b DESC LIMIT 20` on composite index `(a, b)` | The index has the order of `a` only. Rows with the same `a` are sorted |
 
 ### 8.3 Runtime execution of `IndexScanSource`
 

@@ -5143,3 +5143,89 @@ fn the_ends_and_the_values_of_an_index_are_read_without_the_others() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PL-6 and PL-7: an index orders the values of each type that it can have as `ORDER BY`, `MIN` and `MAX` do, also
+/// `NULL`, `NaN`, -0.0 and zero bytes.
+#[test]
+fn an_index_has_the_order_of_every_type() {
+    let dir = temp_dir("index_order_types");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        let types = [
+            "BOOLEAN",
+            "INTEGER",
+            "BIGINT",
+            "BIGINT UNSIGNED",
+            "REAL",
+            "DOUBLE",
+            "VARCHAR",
+            "BYTEA",
+            "TIMESTAMP",
+        ];
+        let columns: Vec<_> = (types.iter().enumerate())
+            .map(|(i, name)| format!("c{i} {name}"))
+            .collect();
+        s.execute(&format!(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, {})",
+            columns.join(", ")
+        ))
+        .unwrap();
+        // A few special values of each type at both ends, and many others.
+        let ends = [
+            "FALSE, -2147483648, -9223372036854775807, 0, CAST('-Infinity' AS REAL), CAST('-Infinity' AS DOUBLE), '', CAST('' AS BYTEA), TIMESTAMP '1960-01-01 00:00:00'",
+            "TRUE, 2147483647, 9223372036854775807, 18446744073709551615, CAST('NaN' AS REAL), CAST('NaN' AS DOUBLE), 'é', CAST('zz' AS BYTEA), TIMESTAMP '2100-01-01 00:00:00'",
+            "FALSE, 0, 0, 1, CAST('-0.0' AS REAL), CAST('-0.0' AS DOUBLE), 'a', CAST('a' AS BYTEA), TIMESTAMP '1970-01-01 00:00:00'",
+            "TRUE, 1, 1, 2, CAST(0 AS REAL), CAST(0 AS DOUBLE), 'a\0b', CAST('ab' AS BYTEA), TIMESTAMP '1970-01-01 00:00:01'",
+            "TRUE, -1, -1, 3, CAST('Infinity' AS REAL), CAST('Infinity' AS DOUBLE), 'a\0', CAST('b' AS BYTEA), TIMESTAMP '1969-12-31 23:59:59'",
+            "NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL",
+        ];
+        for (i, values) in ends.iter().enumerate() {
+            let sql = format!(
+                "INSERT INTO t VALUES ({i}, {values}), ({}, {values})",
+                i + 100_000
+            );
+            s.execute(&sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        s.execute(
+            "INSERT INTO t SELECT n, n % 3 = 0, n % 700 - 350, n * 7 % 5000 - 2500, n, CAST(n % 900 AS REAL) / 8 - 50, CAST(n % 900 AS DOUBLE) / 8 - 50,
+                'x' || (n % 800), CAST('x' || (n % 800) AS BYTEA), TIMESTAMP '2020-01-01 00:00:00'
+             FROM generate_series(1000, 9000) AS g(n)",
+        )
+        .unwrap();
+        for i in 0..types.len() {
+            s.execute(&format!("CREATE INDEX i{i} ON t (c{i})"))
+                .unwrap();
+        }
+        let mut read = 0;
+        for (i, name) in types.iter().enumerate() {
+            for sql in [
+                format!("SELECT c{i}, id FROM t ORDER BY c{i}, id LIMIT 9"),
+                format!("SELECT c{i}, id FROM t ORDER BY c{i} DESC, id LIMIT 14"),
+                format!("SELECT c{i} FROM t WHERE c{i} IS NOT NULL ORDER BY c{i} DESC LIMIT 14"),
+                format!("SELECT c{i} FROM t WHERE c{i} IS NULL ORDER BY c{i} LIMIT 14"),
+                format!("SELECT MIN(c{i}), MAX(c{i}) FROM t"),
+            ] {
+                let plain = match s.prepare_unoptimized(&sql) {
+                    Ok(plain) => plain,
+                    // There is no `MIN` for some types.
+                    Err(_) if sql.contains("MIN") => continue,
+                    Err(error) => panic!("{name}: {sql}: {error}"),
+                };
+                let expected = query_rows(s.execute_prepared(&plain, &[]).unwrap());
+                let query = s.prepare(&sql).unwrap();
+                read += usize::from(query.plan().explain().contains("sorted_keys="));
+                let found = query_rows(s.execute_prepared(&query, &[]).unwrap());
+                // `==` does not tell 0.0 from -0.0.
+                assert_eq!(
+                    format!("{found:?}"),
+                    format!("{expected:?}"),
+                    "{name}: {sql}"
+                );
+            }
+        }
+        assert!(read >= 30, "{read} queries read an index in order");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

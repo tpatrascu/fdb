@@ -122,3 +122,74 @@ No query uses this yet. The planner always asks for the usual order until phase 
 - **`DISTINCT` first collects one row for each value.** If there are more values than estimated, it notices that before it has returned anything, and reads the table.
 - **A `DISTINCT` with filters** also works, if the index has the columns of the filters as well.
 - **Checked** with 15,120 random reads on tables with random indexes, deleted and changed rows, and with rights that hide rows.
+
+## Phase 9: commit `Measure steps 2 and 3 of the planner, and update its documentation`
+
+Medians of three runs in milliseconds, `main` before phase 1 against phase 8. The two versions ran in turns.
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Orders of three customers | 0.88 | 0.07 | 0.11 |
+| Orders of the customers `$1`, `$2` and `$3` | 1.31 | 0.07 | 0.11 |
+| A list in two spaces | 2.34 | 0.09 | 0.11 |
+| Orders of a customer or of a time | 0.80 | 0.05 | 0.10 |
+| Two kinds of orders of a customer | 2.25 | 0.05 | 0.05 |
+| Customers by the start `$1` of a name | 0.86 | 0.05 | 0.04 |
+| The page after an order | 1.47 | 0.11 | 0.11 |
+| The newest 20 orders | 2.15 | 0.08 | 0.09 |
+| The newest 20 orders, then by id | 2.19 | 0.10 | 0.10 |
+| The last 20 tasks of two spaces | 2.32 | 0.15 | 0.57 |
+| The newest 20 rows of a view with customers | 10.86 | 0.25 | 0.25 |
+| The newest 20 orders with an inner join | 9.49 | 0.27 | 0.27 |
+| The newest 20 of two kinds | 4.15 | 0.21 | 0.22 |
+| The time of the newest order | 0.64 | 0.07 | 0.09 |
+| The first and the last task of a space | 0.77 | 0.16 | 0.14 |
+| All spaces with tasks | 1.17 | 0.22 | 0.16 |
+| The newest 20 failed orders, spread evenly | 1.43 | 1.73 | 1.48 |
+| The newest 20 of the oldest orders | 1.50 | 3.59 | 2.2 |
+
+- **No query takes more than twice as long as by hand.**
+- **The last query is the worst case of PL-6.** It now takes 2.4 times as long as before, because the index is read in vain first. The goal was at most 2.5.
+- **Joins:** on average 1.20 times the time of the best method, before 1.24. 36 of the 38 joins have the same plan as before, so their differences are noise. The other two got faster, because they now read an index: orders of customers by the start of a name (0.87 to 0.54 ms), and the newest 20 orders with customers (10.3 to 0.36 ms).
+
+### Time for planning
+
+Medians of five runs in microseconds, tables with 10,000 rows, `main` and phase 9 in turns.
+
+| Statement | Before | Now |
+| --- | --- | --- |
+| Prepare a read by key | 72 | 72 |
+| Prepare a read with an index and another condition | 237 | 263 |
+| Prepare the newest 20 rows | 79 | 102 |
+| Prepare a join of 2 tables | 369 | 389 |
+| Prepare a join of 5 tables | 1,148 | 1,253 |
+| Run a prepared read by key | 7.2 | 7.8 |
+
+- **A join of 5 tables misses the goal of 800 µs.** It did so before, and now takes 9 % longer. Step 6 of the spec (PL-20 and PL-21) is about this time.
+- **Running a read by key** took about 1 µs longer after phase 8, because even a single key went through a set and a sort of ranges. It no longer does. About 0.3 to 0.6 µs remain.
+
+### Goals of the spec
+
+| Goal | Result |
+| --- | --- |
+| At most twice the time by hand, unless below 0.1 ms | Reached for all 18 |
+| No other query more than 1.5 times slower | Reached, except for the worst case of PL-6, which has its own goal. Joins that seemed slower have the same plan |
+| Random queries with each new rule switched off | 15,120 reads without a wrong row. Each of the ten rules decided at least 20 plans |
+| Read an index backwards while others change it | `threads_read_an_index_in_order_while_others_change_it`, also in release mode |
+| Same order as the sort for all types | `an_index_has_the_order_of_every_type`. Arrays cannot be indexed |
+| No condition that can fail on a hidden row | `permission_error_tests` has statements for each new rule |
+| Preparing a read by key takes no longer | Reached |
+| Preparing a join of 5 tables takes at most 0.8 ms | **Missed:** 1.25 ms, before 1.15 |
+| Circuits of views | Unchanged. The new rules only run with `enable_access_paths`, which is off for circuits |
+
+### Deviations
+
+- **The order of joins is still found without paths (PL-2).** Instead, each `ORDER BY … LIMIT` gets a second plan that starts at the index and looks up the other tables. The cheaper one wins.
+- **`starts_with`** does not exist in fdb.
+
+### Tests that failed once
+
+Two tests failed in the last full run of phase 8, and passed when repeated:
+
+- **`x7_four_cycles_and_four_cliques_with_multiway_join`** needs slightly more than its 64 KiB now and then. With 12 copies at once, it failed in 5 of 215 runs on `main`, in 1 of 214 with phase 7, and in 1 of 214 with phase 8. So this is not new. An [earlier document](user_permissions_results.md) lists it as unexplained.
+- **`view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix`** finds its directory locked, as [described before](statistics_results.md).
