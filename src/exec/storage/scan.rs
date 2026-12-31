@@ -1,7 +1,7 @@
 //! Sources over the PAX pages of a table and over a secondary index.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
@@ -17,10 +17,10 @@ use crate::exec::cursor::OwnedPaxCursor;
 use crate::exec::pipeline::scan::{RowIdBounds, eval_row_id_range, eval_usize_limit};
 use crate::exec::pipeline::{ExecContext, PipelineSource};
 use crate::exec::vec_expr::VecExpr;
-use crate::index::key::{encode_key_prefix, encode_scan_bounds};
+use crate::index::key::{encode_bounds_after, encode_key_prefix, encode_text_start};
 use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, collect_bound_chain, eval_constant_expr, eval_expr,
-    fold_balanced_col_pred, try_to_column_predicate,
+    fold_balanced_col_pred, like_start, try_to_column_predicate,
 };
 use crate::sql::index_keys::{IndexKeys, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::types::{coerce_value, numeric_comparison_pivot, value_data_type};
@@ -101,16 +101,25 @@ fn is_index_condition(filter: &BoundExpr, types: &[DataType], params: &[Value]) 
             Some(Value::Null) => is_known(&args[0], &Value::Null),
             _ => false,
         },
+        BoundExpr::Like {
+            expr,
+            pattern,
+            negated: false,
+            case_insensitive: false,
+        } => {
+            let pattern = eval_constant_expr(pattern, params);
+            matches!(**expr, BoundExpr::ColumnRef { index, .. } if types.get(index) == Some(&DataType::VarChar))
+                && matches!(pattern, Some(Value::VarChar(_) | Value::Null))
+        }
         BoundExpr::Binary {
             left,
-            op: BinaryOp::Or,
+            op: op @ (BinaryOp::Or | BinaryOp::And),
             right,
-        } => collect_bound_chain(left, right, BinaryOp::Or)
-            .into_iter()
-            .all(|part| {
-                try_to_column_predicate(part, types, params).is_some()
-                    || is_index_condition(part, types, params)
-            }),
+        } => (collect_bound_chain(left, right, *op).into_iter()).all(|part| {
+            try_to_column_predicate(part, types, params).is_some()
+                || compares_with_null(part, params)
+                || is_index_condition(part, types, params)
+        }),
         _ => false,
     }
 }
@@ -513,10 +522,11 @@ pub(crate) fn index_key_ranges(
     params: &[Value],
 ) -> Result<Option<Vec<KeyRange>>> {
     let value = |expr: &BoundExpr| eval_expr(expr, &[], params);
-    // The values of the columns so far, for each range.
-    let mut prefixes = vec![Vec::with_capacity(keys.columns.len())];
+    // The encoded values of the columns so far, for each range.
+    let mut prefixes = vec![Vec::new()];
     for (column, &col_type) in keys.columns.iter().zip(&keys.types) {
         let values = match column {
+            KeyColumn::Null => Vec::new(),
             KeyColumn::Is(expr) => vec![value(expr)?],
             KeyColumn::In(exprs) => exprs.iter().map(value).collect::<Result<_>>()?,
             KeyColumn::Any(expr) => match value(expr)? {
@@ -531,24 +541,37 @@ pub(crate) fn index_key_ranges(
             },
         };
         // By their keys, because `==` does not tell 0.0 from -0.0.
-        let mut known = BTreeMap::new();
+        let mut known = BTreeSet::new();
         for value in values {
             // Nothing equals `NULL`.
             if let Some(value) = coerce_index_eq_value(value, col_type)? {
-                known.insert(encode_key_prefix(std::slice::from_ref(&value)), value);
+                known.insert(encode_key_prefix(&[value]));
             }
+        }
+        if matches!(column, KeyColumn::Null) {
+            known.insert(encode_key_prefix(&[Value::Null]));
         }
         if prefixes.len().saturating_mul(known.len()) > MAX_KEY_RANGES {
             return Ok(None);
         }
-        let extended = prefixes.iter().flat_map(|prefix| {
-            known.values().map(move |value| {
-                let mut prefix = prefix.clone();
-                prefix.push(value.clone());
-                prefix
-            })
+        let extended = prefixes.iter().flat_map(|prefix: &Vec<u8>| {
+            (known.iter()).map(move |value| [prefix.as_slice(), value.as_slice()].concat())
         });
         prefixes = extended.collect();
+    }
+    if let Some(pattern) = &keys.like {
+        return match value(pattern)? {
+            Value::Null => Ok(Some(Vec::new())),
+            Value::VarChar(pattern) => {
+                let start = like_start(&pattern);
+                let ranges = prefixes.iter().map(|p| encode_text_start(p, &start));
+                Ok(Some(in_order(ranges.collect())))
+            }
+            other => Err(Error::SqlExec(format!(
+                "{} is no pattern",
+                other.type_name()
+            ))),
+        };
     }
     let range_type = keys.types.get(keys.columns.len()).copied();
     let mut bounds = [None, None];
@@ -562,7 +585,7 @@ pub(crate) fn index_key_ranges(
     }
     let [lower, upper] = bounds.each_ref().map(|b| b.as_ref().map(|(v, i)| (v, *i)));
     let ranges = prefixes.iter();
-    let ranges = ranges.filter_map(|prefix| encode_scan_bounds(prefix, lower, upper));
+    let ranges = ranges.filter_map(|prefix| encode_bounds_after(prefix, lower, upper));
     Ok(Some(in_order(ranges.collect())))
 }
 
@@ -1332,6 +1355,7 @@ mod tests {
             )))],
             lower: Some((BoundExpr::Literal(Value::Int64(20)), true)),
             upper: Some((BoundExpr::Literal(Value::Int64(50)), false)),
+            like: None,
         };
         let lim = BoundExpr::Literal(Value::Int64(2));
         let src = IndexScanSource::new(
@@ -1781,6 +1805,7 @@ mod tests {
                 columns: vec![column],
                 lower: Some((BoundExpr::Literal(int(5)), true)),
                 upper: None,
+                like: None,
             };
             index_key_ranges(&keys, params)
         };
@@ -1846,5 +1871,55 @@ mod tests {
                 (key(7), None)
             ]
         );
+    }
+
+    #[test]
+    fn ranges_of_patterns_and_null() {
+        let param = |index| BoundExpr::Param { index };
+        let types = vec![DataType::Int64, DataType::VarChar];
+        let ranges = |params: &[Value]| {
+            let keys = IndexKeys {
+                like: Some(param(0)),
+                ..IndexKeys::new(types.clone(), vec![KeyColumn::Null])
+            };
+            index_key_ranges(&keys, params)
+        };
+        let entry = |text: &str| encode_key_prefix(&[Value::Null, Value::VarChar(text.into())]);
+        for (pattern, inside, outside) in [
+            (
+                "ab%",
+                &["ab", "abc", "ab\0", "abé"][..],
+                &["a", "aa", "ac", "b"][..],
+            ),
+            ("a_c", &["a", "abc", "a\0"], &["", "b"]),
+            ("a\\%b%", &["a%b", "a%bc"], &["a", "ab", "a%", "a%c"]),
+            ("a\0%", &["a\0", "a\0b", "a\0\0"], &["a", "a\u{1}", "ab"]),
+            ("é%", &["é", "éa"], &["e", "è", "ê"]),
+            (
+                "\u{10ffff}%",
+                &["\u{10ffff}", "\u{10ffff}a"],
+                &["a", "\u{10fffe}"],
+            ),
+            ("%b", &["", "a", "é"], &[]),
+        ] {
+            let ranges = ranges(&[Value::VarChar(pattern.into())]).unwrap().unwrap();
+            let [(lower, upper)] = &ranges[..] else {
+                panic!("{ranges:?}")
+            };
+            let has = |key: Vec<u8>| key >= *lower && upper.as_ref().is_none_or(|u| key < *u);
+            for text in inside {
+                assert!(has(entry(text)), "{pattern:?} {text:?}");
+            }
+            for text in outside {
+                assert!(!has(entry(text)), "{pattern:?} {text:?}");
+            }
+            assert!(!has(encode_key_prefix(&[Value::Null, Value::Null])));
+            assert!(!has(encode_key_prefix(&[
+                Value::Int64(1),
+                Value::VarChar(inside[0].into())
+            ])));
+        }
+        assert!(ranges(&[Value::Null]).unwrap().unwrap().is_empty());
+        assert!(ranges(&[Value::Int64(1)]).is_err());
     }
 }

@@ -1290,6 +1290,9 @@ pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Bounds of a scan. The upper one is not part of it, and `None` is the end of the index.
+type ScanBounds = (Vec<u8>, Option<Vec<u8>>);
+
 /// Compute half-open byte scan bounds `[lower, upper)` for a secondary index query:
 /// - `eq_prefix`: equality values for leading columns `0..k`.
 /// - `range_lower`: optional `(val, inclusive)` bound on column `k`.
@@ -1301,27 +1304,47 @@ pub fn encode_scan_bounds(
     eq_prefix: &[Value],
     range_lower: Option<(&Value, bool)>,
     range_upper: Option<(&Value, bool)>,
-) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+) -> Option<ScanBounds> {
     if eq_prefix.iter().any(|v| matches!(v, Value::Null)) {
         return None;
     }
-    let base = encode_key_prefix(eq_prefix);
+    encode_bounds_after(&encode_key_prefix(eq_prefix), range_lower, range_upper)
+}
 
+/// The bounds of all keys that begin with `base` and have text that begins with `start` after it.
+#[doc(hidden)]
+pub fn encode_text_start(base: &[u8], start: &str) -> ScanBounds {
+    let mut lower = base.to_vec();
+    encode_value(&Value::VarChar(start.into()), &mut lower);
+    // Without the two bytes that end the text.
+    lower.truncate(lower.len() - 2);
+    let upper = prefix_successor(&lower);
+    (lower, upper)
+}
+
+/// Like [`encode_scan_bounds`], for the encoded values `base` of the first columns, which can be
+/// `NULL`.
+#[doc(hidden)]
+pub fn encode_bounds_after(
+    base: &[u8],
+    range_lower: Option<(&Value, bool)>,
+    range_upper: Option<(&Value, bool)>,
+) -> Option<ScanBounds> {
     let lower = match range_lower {
         Some((val, inclusive)) => {
             if matches!(val, Value::Null) {
                 return None;
             }
-            let mut p = base.clone();
+            let mut p = base.to_vec();
             encode_value(val, &mut p);
             if inclusive { p } else { prefix_successor(&p)? }
         }
         None if range_upper.is_some() => {
-            let mut p = base.clone();
+            let mut p = base.to_vec();
             p.push(TAG_NON_NULL);
             p
         }
-        None => base.clone(),
+        None => base.to_vec(),
     };
 
     let upper = match range_upper {
@@ -1329,7 +1352,7 @@ pub fn encode_scan_bounds(
             if matches!(val, Value::Null) {
                 return None;
             }
-            let mut p = base.clone();
+            let mut p = base.to_vec();
             encode_value(val, &mut p);
             if inclusive {
                 prefix_successor(&p)
@@ -1338,11 +1361,11 @@ pub fn encode_scan_bounds(
             }
         }
         None if range_lower.is_some() => {
-            let mut p = base.clone();
+            let mut p = base.to_vec();
             p.push(TAG_NULL);
             Some(p)
         }
-        None => prefix_successor(&base),
+        None => prefix_successor(base),
     };
 
     if let Some(ref hi) = upper

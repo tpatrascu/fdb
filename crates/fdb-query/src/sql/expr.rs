@@ -2740,6 +2740,21 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
     LikeMatcher::default().matches(text, pattern, case_insensitive)
 }
 
+/// What every text begins with that matches `pattern`.
+#[doc(hidden)]
+pub fn like_start(pattern: &str) -> String {
+    let mut start = String::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '%' | '_' => break,
+            '\\' => start.push(chars.next().unwrap_or(c)),
+            _ => start.push(c),
+        }
+    }
+    start
+}
+
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
 /// in exact left-to-right order.
 #[doc(hidden)]

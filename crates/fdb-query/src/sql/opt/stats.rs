@@ -309,10 +309,21 @@ pub enum ForcedJoin {
 pub enum PlanRule {
     /// An index reads several ranges (PL-3).
     SeveralRanges,
+    /// `LIKE 'abc%'` reads a range of an index (PL-5).
+    TextStart,
+    /// `IS NULL` reads a range of an index (PL-5).
+    IsNull,
+    /// `(a, b) < (1, 2)` reads the range up to `a <= 1` (PL-5).
+    RowComparison,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 1] = [Self::SeveralRanges];
+    pub const ALL: [Self; 4] = [
+        Self::SeveralRanges,
+        Self::TextStart,
+        Self::IsNull,
+        Self::RowComparison,
+    ];
 }
 
 /// Key predicate of a candidate index scan.

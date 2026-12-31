@@ -587,6 +587,9 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 2. **Predicate extraction:** The extractor inspects top-level CNF conjuncts for comparisons between a bare indexed column and a column-free expression (literal, constant expression, or `$n` parameter) whose inferred type is compatible (`mir_expr_compatible_with_index_col`: same type, any numeric-to-numeric pair, or `VarChar` against `Timestamp`).
    - Supported operators: `=`, `<`, `<=`, `>`, `>=` (both `col op expr` and flipped `expr op col`), and non-negated `col BETWEEN low AND high`.
    - Lists of values: `col IN (...)`, `col = ANY(array)`, and `=` or `IN` on the same column joined by `OR`. There is one range of the index for each value.
+   - `col IS NULL`, which is one range at the end of the values of the column.
+   - `col LIKE pattern` with a `VARCHAR` column: the range of all texts that begin like the pattern does before its first `%` or `_`. A pattern in a parameter is looked at when the statement runs. `ILIKE` and `NOT LIKE` use no index.
+   - `(a, b) < (x, y)`, and what the binder makes of it: `a < x OR (a = x AND b < y)`. The range goes up to `a <= x`.
    - For each column, the first encountered equality, lower bound, and upper bound are recorded, and of several lists the shortest one, unless there is an equality; all original conjuncts remain in `pushed_filters` so residual filtering always enforces the complete predicate set.
 3. **Leftmost-prefix matching:** For each index on the table, the optimizer matches a maximal contiguous equality prefix `col_0 = e_0 AND ... AND col_{m-1} = e_{m-1}`, plus optional lower/upper range bounds on the **immediately following** column `col_m` (when `m < index.column_indices.len()`). A list can stand in place of each equality. `space IN (3, 4) AND state = 3` then reads two ranges, and two lists read one for each combination. An index uses no more columns than give 64 ranges (`MAX_KEY_RANGES`), and at most one array.
 4. **Cost comparison:** The optimizer estimates how many entries each matching index would visit and compares the cheapest index with a PAX scan of the projected columns. Between indexes, an estimate below one match counts as one, because the table can grow while a prepared statement keeps its plan. An index that matches much of a table that is not resident loses, because it fetches one row at a time. `EXPLAIN` shows both costs. See [SQL_INTERNALS.md](SQL_INTERNALS.md#index-or-pax-scan) for the estimates.
@@ -606,10 +609,9 @@ Access-path extraction runs in Phase 4a of the stratified optimizer (`extract_ac
 
 | Pattern | Behavior |
 | :--- | :--- |
-| `WHERE col IS NULL` on leading index column | Falls back to `PaxMorselSource` (`IndexScan` enforces SQL non-null equality semantics; `a = 1 AND b IS NULL` uses `a = 1` as prefix and evaluates `b IS NULL` residually) |
 | `WHERE a = 1 OR b = 2` | Disjunctions over several columns are not split into index unions; falls back to `PaxMorselSource` |
 | `WHERE col NOT IN (1, 2, 3)`, or `IN` with more than 64 values | Falls back to `PaxMorselSource` |
-| `WHERE name LIKE 'foo%'` | Prefix `LIKE` is not converted to index range bounds; falls back to `PaxMorselSource` |
+| `WHERE name LIKE '%foo'`, `ILIKE`, `NOT LIKE` | No common beginning, so the index would be read completely; falls back to `PaxMorselSource` |
 | `WHERE LOWER(email) = 'a@b.com'` or `WHERE tier + 1 = 3` | Expressions on columns do not match plain column indexes |
 | `WHERE b = 5` on composite index `(a, b)` | Leading column `a` is unconstrained; cannot use index |
 | `ORDER BY indexed_col` without a matching filter (or with a filter) | `IndexScan` does **not** elide `Sort` / `TopK` |
@@ -725,7 +727,7 @@ PaxMorselSource [table=orders, projection=[0, 1, 3], row_id=false]
 -> Project [cols=2]
 ```
 
-#### `UPDATE` using `IndexScan`, `_row_id` precedence, `IS NULL` fallback, and `ORDER BY`
+#### `UPDATE` using `IndexScan`, `_row_id` precedence, `IS NULL`, `LIKE`, and `ORDER BY`
 
 ```sql
 -- DML using a composite secondary index
@@ -748,12 +750,18 @@ PointGet [table=users, row_id=1, projection=[0, 1], filter=(id = 1)]
 ```
 
 ```sql
--- IS NULL on leading index column falls back to PaxMorselSource
+-- IS NULL and the beginning of a text are ranges of an index
 EXPLAIN SELECT id FROM users WHERE email IS NULL;
+EXPLAIN SELECT id FROM users WHERE email LIKE 'ann%';
 ```
 
 ```text
-PaxMorselSource [table=users, projection=[0, 1], row_id=false, filters=[(email IS NULL)]]
+IndexScan [table=users, index=users_email_key, unique=true, eq_prefix=[IS NULL], projection=[0, 1], row_id=false, filters=[(email IS NULL)]]
+-> Project [cols=1]
+```
+
+```text
+IndexScan [table=users, index=users_email_key, unique=true, range=LIKE 'ann%', projection=[0, 1], row_id=false, filters=[(email LIKE 'ann%')]]
 -> Project [cols=1]
 ```
 

@@ -1781,3 +1781,143 @@ fn updates_and_deletes_read_a_table_like_a_query() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// PL-3, PL-5: conditions that read other ranges of an index than `=` and one pair of bounds. The
+/// rows are those of a scan of the table, for a prepared query, a `DELETE` and a view.
+#[test]
+fn lists_patterns_null_and_rows_read_ranges_of_an_index() {
+    let dir = temp_dir("key_ranges");
+    {
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, space BIGINT, state BIGINT, name VARCHAR, at BIGINT)",
+            "INSERT INTO t SELECT n, CASE WHEN n % 1000 = 0 THEN NULL ELSE n % 500 END, n % 3,
+                 'name' || CAST(n AS VARCHAR), n / 4
+             FROM generate_series(1, 20000) AS g(n)",
+            "CREATE INDEX by_space ON t (space, state)",
+            "CREATE INDEX by_name ON t (name)",
+            "CREATE INDEX by_time ON t (at, id)",
+        ] {
+            s.execute(sql).unwrap();
+        }
+        let text = |text: &str| Value::VarChar(text.into());
+        let int = Value::Int64;
+        for (filter, params, keys, count) in [
+            ("space IN (3, 4)", vec![], "eq_prefix=[IN (3, 4)]", 80),
+            (
+                "space = 3 OR space = 4",
+                vec![],
+                "eq_prefix=[IN (3, 4)]",
+                80,
+            ),
+            (
+                "space IN ($1, $2) AND state = 1",
+                vec![int(4), int(3)],
+                "eq_prefix=[IN ($1, $2), 1]",
+                27,
+            ),
+            // Equal values and `NULL` in parameters.
+            (
+                "space IN ($1, $2)",
+                vec![int(3), int(3)],
+                "eq_prefix=[IN ($1, $2)]",
+                40,
+            ),
+            (
+                "space IN ($1, $2)",
+                vec![Value::Null, int(3)],
+                "eq_prefix=[IN ($1, $2)]",
+                40,
+            ),
+            (
+                "space IN ($1, $2)",
+                vec![Value::Float64(3.5), int(3)],
+                "eq_prefix=[IN ($1, $2)]",
+                40,
+            ),
+            (
+                "space IN (3, 4) AND state IN (0, 1)",
+                vec![],
+                "eq_prefix=[IN (3, 4), IN (0, 1)]",
+                54,
+            ),
+            ("space = ANY(ARRAY[3, 4])", vec![], "eq_prefix=[ANY(", 80),
+            ("space IS NULL", vec![], "eq_prefix=[IS NULL]", 20),
+            (
+                "space IS NULL AND state = 1",
+                vec![],
+                "eq_prefix=[IS NULL, 1]",
+                7,
+            ),
+            ("name LIKE 'name199%'", vec![], "range=LIKE 'name199%'", 111),
+            ("name LIKE $1", vec![text("name199%")], "range=LIKE $1", 111),
+            // All of them, so the scan reads the table after all.
+            ("name LIKE $1", vec![text("%")], "range=LIKE $1", 20_000),
+            ("name LIKE $1", vec![Value::Null], "range=LIKE $1", 0),
+            (
+                "name LIKE 'name199_9'",
+                vec![],
+                "range=LIKE 'name199_9'",
+                10,
+            ),
+            ("(at, id) < (10, 42)", vec![], "range=(..,10]", 41),
+        ] {
+            let sql = format!("SELECT id FROM t WHERE {filter}");
+            let plan = explain_text(&mut s, &sql);
+            assert!(plan.contains("IndexScan"), "{plan}");
+            assert!(plan.contains(keys), "{keys} is not in {plan}");
+            let ids = |result| {
+                let mut ids: Vec<_> = (query_rows(result).iter())
+                    .map(|row| match row[0] {
+                        Value::Int64(id) => id,
+                        ref other => panic!("{other:?}"),
+                    })
+                    .collect();
+                ids.sort_unstable();
+                ids
+            };
+            let plain = s.prepare_unoptimized(&sql).unwrap();
+            let expected = ids(s.execute_prepared(&plain, &params).unwrap());
+            assert_eq!(expected.len(), count, "{filter}");
+            let plan = s.prepare(&sql).unwrap();
+            assert_eq!(
+                ids(s.execute_prepared(&plan, &params).unwrap()),
+                expected,
+                "{filter}"
+            );
+            s.execute("BEGIN").unwrap();
+            let delete = format!("DELETE FROM t WHERE {filter} RETURNING id");
+            assert_eq!(
+                ids(s.execute_params(&delete, &params).unwrap()),
+                expected,
+                "{filter}"
+            );
+            s.execute("ROLLBACK").unwrap();
+            if params.is_empty() {
+                s.execute(&format!("CREATE MATERIALIZED VIEW v IN MEMORY AS {sql}"))
+                    .unwrap();
+                assert_eq!(
+                    ids(s.execute("SELECT id FROM v").unwrap()),
+                    expected,
+                    "{filter}"
+                );
+                s.execute("DROP MATERIALIZED VIEW v").unwrap();
+            }
+        }
+        for filter in [
+            "name ILIKE 'name199%'",
+            "name NOT LIKE 'name199%'",
+            "name LIKE '%99'",
+            "space IS NOT NULL",
+        ] {
+            let plan = explain_text(&mut s, &format!("SELECT id FROM t WHERE {filter}"));
+            assert!(plan.contains("PaxMorselSource"), "{plan}");
+        }
+        // The error is the same as without an index.
+        let plan = s.prepare("SELECT id FROM t WHERE name LIKE $1").unwrap();
+        let error = s.execute_prepared(&plan, &[int(1)]).unwrap_err();
+        assert!(error.to_string().contains("VARCHAR"), "{error}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

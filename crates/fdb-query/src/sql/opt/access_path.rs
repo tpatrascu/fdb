@@ -397,6 +397,12 @@ trait KeyExpr: Clone {
     fn as_in(&self) -> Option<(&Self, &[Self])>;
     /// The parts of `expr = ANY(array)`.
     fn as_any(&self) -> Option<(&Self, &Self)>;
+    /// The parts of `expr LIKE pattern`.
+    fn as_like(&self) -> Option<(&Self, &Self)>;
+    /// The operand of `expr IS NULL`.
+    fn as_is_null(&self) -> Option<&Self>;
+    /// Unlike `==` of values, this tells 0.0 from -0.0.
+    fn is_same(&self, other: &Self) -> bool;
     fn as_column(&self) -> Option<ColId>;
     /// Whether the value is the same for all rows, and calls no native function.
     fn is_fixed(&self) -> bool;
@@ -443,6 +449,26 @@ impl KeyExpr for MirExpr {
             } => Some((args.first()?, args.get(1)?)),
             _ => None,
         }
+    }
+    fn as_like(&self) -> Option<(&Self, &Self)> {
+        match self {
+            MirExpr::Like {
+                expr,
+                pattern,
+                negated: false,
+                case_insensitive: false,
+            } => Some((expr, pattern)),
+            _ => None,
+        }
+    }
+    fn as_is_null(&self) -> Option<&Self> {
+        match self {
+            MirExpr::IsNull(expr) => Some(expr),
+            _ => None,
+        }
+    }
+    fn is_same(&self, other: &Self) -> bool {
+        self == other
     }
     fn as_column(&self) -> Option<ColId> {
         match self {
@@ -501,6 +527,27 @@ impl KeyExpr for BoundExpr {
             _ => None,
         }
     }
+    fn as_like(&self) -> Option<(&Self, &Self)> {
+        match self {
+            BoundExpr::Like {
+                expr,
+                pattern,
+                negated: false,
+                case_insensitive: false,
+            } => Some((expr, pattern)),
+            _ => None,
+        }
+    }
+    fn as_is_null(&self) -> Option<&Self> {
+        match self {
+            BoundExpr::IsNull(expr) => Some(expr),
+            _ => None,
+        }
+    }
+    fn is_same(&self, other: &Self) -> bool {
+        // `Debug` shows the sign of zero.
+        self == other && format!("{self:?}") == format!("{other:?}")
+    }
     fn as_column(&self) -> Option<ColId> {
         match self {
             BoundExpr::ColumnRef { index, .. } => Some(ColId(*index as u32)),
@@ -544,6 +591,20 @@ struct KeyConditions<E> {
     values: HashMap<usize, KeyColumn<E>>,
     lower: HashMap<usize, (E, bool)>,
     upper: HashMap<usize, (E, bool)>,
+    like: HashMap<usize, E>,
+}
+
+/// The operands of a chain of `op`, or only `expr`.
+fn operands<E: KeyExpr>(expr: &E, op: BinaryOp) -> Vec<&E> {
+    let mut found = Vec::new();
+    let mut open = vec![expr];
+    while let Some(expr) = open.pop() {
+        match expr.as_binary() {
+            Some((left, of, right)) if of == op => open.extend([right, left]),
+            _ => found.push(expr),
+        }
+    }
+    found
 }
 
 /// The columns of a table, and whether an index can compare them with a value.
@@ -615,6 +676,42 @@ impl TableColumns<'_> {
         }
         Some((found?, values))
     }
+
+    /// The bound that `a < 1 OR (a = 1 AND b < 2)` sets for `a`, which is `a <= 1`. The binder makes
+    /// that of `(a, b) < (1, 2)`.
+    fn bound_of_rows<E: KeyExpr>(&self, expr: &E) -> Option<(usize, BinaryOp, E)> {
+        const MOST_PARTS: usize = 16;
+        let parts = operands(expr, BinaryOp::Or);
+        if !(2..=MOST_PARTS).contains(&parts.len()) {
+            return None;
+        }
+        let comparisons = |part| {
+            let conditions = operands(part, BinaryOp::And).into_iter();
+            conditions.filter_map(|condition| self.comparison(condition))
+        };
+        let parts: Vec<Vec<_>> = (parts.into_iter())
+            .map(|p| comparisons(p).collect())
+            .collect();
+        parts.iter().flatten().find_map(|&(column, op, value)| {
+            let (strict, inclusive) = match op {
+                BinaryOp::Lt | BinaryOp::Le => (BinaryOp::Lt, BinaryOp::Le),
+                BinaryOp::Gt | BinaryOp::Ge => (BinaryOp::Gt, BinaryOp::Ge),
+                _ => return None,
+            };
+            let mut bound = strict;
+            for part in &parts {
+                let (_, op, _) = part.iter().find(|(other, op, same)| {
+                    *other == column
+                        && [strict, inclusive, BinaryOp::Eq].contains(op)
+                        && value.is_same(same)
+                })?;
+                if *op != strict {
+                    bound = inclusive;
+                }
+            }
+            Some((column, bound, value.clone()))
+        })
+    }
 }
 
 impl<E: KeyExpr> KeyConditions<E> {
@@ -623,20 +720,14 @@ impl<E: KeyExpr> KeyConditions<E> {
             values: HashMap::new(),
             lower: HashMap::new(),
             upper: HashMap::new(),
+            like: HashMap::new(),
         };
-        let has_lists = !provider.is_off(PlanRule::SeveralRanges);
+        let uses = |rule| !provider.is_off(rule);
         for filter in filters {
             if let Some((column, op, value)) = table.comparison(filter) {
-                let bound = |inclusive| (value.clone(), inclusive);
                 match op {
                     BinaryOp::Eq => found.add_values(column, KeyColumn::Is(value.clone())),
-                    BinaryOp::Ge | BinaryOp::Gt => {
-                        (found.lower.entry(column)).or_insert_with(|| bound(op == BinaryOp::Ge));
-                    }
-                    BinaryOp::Le | BinaryOp::Lt => {
-                        (found.upper.entry(column)).or_insert_with(|| bound(op == BinaryOp::Le));
-                    }
-                    _ => {}
+                    _ => found.add_bound(column, op, value),
                 }
             } else if let Some([expr, low, high]) = filter.as_between()
                 && let Some(column) = table.number(expr)
@@ -649,7 +740,25 @@ impl<E: KeyExpr> KeyConditions<E> {
                 if table.can_look_up(column, high) {
                     (found.upper.entry(column)).or_insert_with(|| (high.clone(), true));
                 }
-            } else if !has_lists {
+            } else if let Some(expr) = filter.as_is_null() {
+                if let Some(column) = table.number(expr)
+                    && uses(PlanRule::IsNull)
+                {
+                    found.add_values(column, KeyColumn::Null);
+                }
+            } else if let Some((expr, pattern)) = filter.as_like() {
+                if let Some(column) = table.number(expr)
+                    && table.types[column] == DataType::VarChar
+                    && table.can_look_up(column, pattern)
+                    && uses(PlanRule::TextStart)
+                {
+                    (found.like.entry(column)).or_insert_with(|| pattern.clone());
+                }
+            } else if uses(PlanRule::RowComparison)
+                && let Some((column, op, value)) = table.bound_of_rows(filter)
+            {
+                found.add_bound(column, op, &value);
+            } else if !uses(PlanRule::SeveralRanges) {
             } else if let Some((column, values)) = table.list(filter) {
                 found.add_values(column, KeyColumn::In(values));
             } else if let Some((expr, array)) = filter.as_any()
@@ -663,10 +772,19 @@ impl<E: KeyExpr> KeyConditions<E> {
         found
     }
 
+    fn add_bound(&mut self, column: usize, op: BinaryOp, value: &E) {
+        let (bounds, inclusive) = match op {
+            BinaryOp::Ge | BinaryOp::Gt => (&mut self.lower, op == BinaryOp::Ge),
+            BinaryOp::Le | BinaryOp::Lt => (&mut self.upper, op == BinaryOp::Le),
+            _ => return,
+        };
+        (bounds.entry(column)).or_insert_with(|| (value.clone(), inclusive));
+    }
+
     /// Keep what leaves fewer ranges.
     fn add_values(&mut self, column: usize, values: KeyColumn<E>) {
         let ranges = |values: &KeyColumn<E>| match values {
-            KeyColumn::Is(_) => 0,
+            KeyColumn::Is(_) | KeyColumn::Null => 0,
             KeyColumn::In(values) => values.len(),
             KeyColumn::Any(_) => usize::MAX,
         };
@@ -681,8 +799,11 @@ impl<E: KeyExpr> KeyConditions<E> {
         let mut keys = IndexKeys::new(Vec::new(), Vec::new());
         for &column in columns {
             let Some(values) = self.values.get(&column) else {
-                keys.lower = self.lower.get(&column).cloned();
-                keys.upper = self.upper.get(&column).cloned();
+                keys.like = self.like.get(&column).cloned();
+                if keys.like.is_none() {
+                    keys.lower = self.lower.get(&column).cloned();
+                    keys.upper = self.upper.get(&column).cloned();
+                }
                 if keys.has_range() {
                     keys.types.push(types[column]);
                 }
@@ -724,8 +845,8 @@ fn index_candidates<E: KeyExpr>(
         let score = scan_score(
             index,
             single.count(),
-            keys.lower.is_some(),
-            keys.upper.is_some(),
+            keys.lower.is_some() || keys.like.is_some(),
+            keys.upper.is_some() || keys.like.is_some(),
         );
         Some(IndexCandidate {
             matches: key_matches(index, &keys, col_infos, provider),
@@ -1026,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_composite_index_prefix_eq_range_and_handles_is_null_prefix_safely() {
+    fn extracts_composite_index_prefix_eq_range_and_is_null() {
         let mut provider = StaticStatsProvider::default();
         provider.tables.insert(
             TableId(1),
@@ -1102,8 +1223,7 @@ mod tests {
             assert_eq!(idx.keys.types, vec![DataType::Int64, DataType::Int64]);
         }
 
-        // Case B: `a IS NULL AND b = 5` must NOT produce an `eq_prefix` on `a` (since IndexScan
-        // uses non-null SQL equality semantics via `coerce_index_eq_value`, falling back to table scan).
+        // Case B: `a IS NULL AND b = 5` uses both columns.
         {
             let mut g = PlanGraph::new();
             let c_a = g.mint_col("a", DataType::Int64, true);
@@ -1131,13 +1251,17 @@ mod tests {
             let RelNode::Scan { index_hint, .. } = g.node(scan) else {
                 unreachable!()
             };
-            assert!(
-                index_hint.is_none(),
-                "IS NULL on leading index column must not emit an equality-prefix IndexScan"
+            let idx = index_hint.as_ref().expect("should match a IS NULL, b = 5");
+            assert_eq!(
+                idx.keys.columns,
+                vec![
+                    KeyColumn::Null,
+                    KeyColumn::Is(MirExpr::Literal(Value::Int64(5)))
+                ]
             );
         }
 
-        // Case C: `a = 1 AND b IS NULL` uses `a = 1` prefix only, leaving `b IS NULL` as residual.
+        // Case C: `a = 1 AND b IS NULL` does so as well.
         {
             let mut g = PlanGraph::new();
             let c_a = g.mint_col("a", DataType::Int64, true);
@@ -1165,13 +1289,14 @@ mod tests {
             let RelNode::Scan { index_hint, .. } = g.node(scan) else {
                 unreachable!()
             };
-            let idx = index_hint
-                .as_ref()
-                .expect("should match leading prefix a = 1");
+            let idx = index_hint.as_ref().expect("should match a = 1, b IS NULL");
             assert_eq!(idx.index_name, "idx_ab");
             assert_eq!(
                 idx.keys.columns,
-                vec![KeyColumn::Is(MirExpr::Literal(Value::Int64(1)))]
+                vec![
+                    KeyColumn::Is(MirExpr::Literal(Value::Int64(1))),
+                    KeyColumn::Null
+                ]
             );
             assert!(idx.keys.lower.is_none());
             assert!(idx.keys.upper.is_none());

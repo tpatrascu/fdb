@@ -41,3 +41,15 @@
 - **Conditions that an index can apply run before all others,** also lists, whichever way the table is read.
 - **Tests:** each random read also runs without one rule of the planner, and a test makes sure that each rule changes at least 20 of the plans.
 - **A test failed once in the checks:** `a_small_pool_can_be_read_after_a_failed_sync` got `PriorSyncFailure` for a read. It then passed 140 times alone, and its whole suite 12 times, 10 of them under heavy load. It looks up single rows by their key, which works as before. The cause is not known.
+
+## Phase 3: commit `Read ranges of an index for LIKE, IS NULL and rows (PL-5)`
+
+| Query | Before | Now | By hand |
+| --- | --- | --- | --- |
+| Customers by the start `$1` of a name | 0.82 | 0.05 | 0.04 |
+| The page after an order | 0.97 | 0.23 | 0.22 |
+
+- **`LIKE` with a parameter** is planned as if it matched 0.5 % of the texts. When the statement runs, the scan counts the entries for the real pattern and reads the table if there are too many, as for `%`.
+- **`IS NULL`** can also stand before other columns: `a IS NULL AND b = 5` uses both columns of an index over `(a, b)`.
+- **`(a, b) < (1, 2)`** is turned into `a < 1 OR (a = 1 AND b < 2)` by the binder. The planner recognizes this form, also if somebody writes it like that.
+- **Not covered:** `starts_with`, which fdb does not have, and `ILIKE`.

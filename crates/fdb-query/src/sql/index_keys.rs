@@ -17,6 +17,8 @@ pub enum KeyColumn<E> {
     In(Vec<E>),
     /// `column = ANY(array)`
     Any(E),
+    /// `column IS NULL`
+    Null,
 }
 
 impl<E> KeyColumn<E> {
@@ -24,6 +26,7 @@ impl<E> KeyColumn<E> {
         match self {
             Self::Is(value) | Self::Any(value) => std::slice::from_ref(value),
             Self::In(values) => values,
+            Self::Null => &[],
         }
     }
 
@@ -32,6 +35,7 @@ impl<E> KeyColumn<E> {
             Self::Is(value) => KeyColumn::Is(map(value)?),
             Self::In(values) => KeyColumn::In(values.iter().map(map).collect::<Result<_, _>>()?),
             Self::Any(array) => KeyColumn::Any(map(array)?),
+            Self::Null => KeyColumn::Null,
         })
     }
 }
@@ -47,6 +51,9 @@ pub struct IndexKeys<E> {
     /// The bounds of the next column, and whether they are part of the range.
     pub lower: Option<(E, bool)>,
     pub upper: Option<(E, bool)>,
+    /// A pattern of `LIKE` for the next column, instead of bounds. The range has all texts that
+    /// begin like the pattern does before its first wildcard.
+    pub like: Option<E>,
 }
 
 impl<E> IndexKeys<E> {
@@ -56,11 +63,12 @@ impl<E> IndexKeys<E> {
             columns,
             lower: None,
             upper: None,
+            like: None,
         }
     }
 
     pub fn has_range(&self) -> bool {
-        self.lower.is_some() || self.upper.is_some()
+        self.lower.is_some() || self.upper.is_some() || self.like.is_some()
     }
 
     /// Whether these are all entries with one value for each column.
@@ -70,7 +78,7 @@ impl<E> IndexKeys<E> {
 
     fn bounds(&self) -> impl Iterator<Item = &E> {
         let bounds = [&self.lower, &self.upper].into_iter().flatten();
-        bounds.map(|(value, _)| value)
+        bounds.map(|(value, _)| value).chain(&self.like)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &E> {
@@ -92,7 +100,7 @@ impl<E> IndexKeys<E> {
     pub fn count(&self) -> Option<usize> {
         self.columns.iter().try_fold(1usize, |count, column| {
             Some(count.saturating_mul(match column {
-                KeyColumn::Is(_) => 1,
+                KeyColumn::Is(_) | KeyColumn::Null => 1,
                 KeyColumn::In(values) => values.len(),
                 KeyColumn::Any(_) => return None,
             }))
@@ -109,11 +117,13 @@ impl<E> IndexKeys<E> {
             Some((value, inclusive)) => Ok(Some((map(value)?, *inclusive))),
             None => Ok(None),
         };
+        let (lower, upper) = (bound(&self.lower)?, bound(&self.upper)?);
         Ok(IndexKeys {
             types: self.types.clone(),
             columns,
-            lower: bound(&self.lower)?,
-            upper: bound(&self.upper)?,
+            lower,
+            upper,
+            like: self.like.as_ref().map(map).transpose()?,
         })
     }
 }
@@ -133,12 +143,15 @@ impl fmt::Display for IndexKeys<BoundExpr> {
                         write!(f, "{comma}IN ({})", values.join(", "))?;
                     }
                     KeyColumn::Any(array) => write!(f, "{comma}ANY({array})")?,
+                    KeyColumn::Null => write!(f, "{comma}IS NULL")?,
                 }
             }
             f.write_str("]")?;
             separator = ", ";
         }
-        if self.has_range() {
+        if let Some(pattern) = &self.like {
+            write!(f, "{separator}range=LIKE {pattern}")?;
+        } else if self.has_range() {
             write!(f, "{separator}range=")?;
             match &self.lower {
                 Some((value, inclusive)) => {
