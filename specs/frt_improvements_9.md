@@ -232,9 +232,9 @@ Planning a statement on one table again takes 0.06 to 0.3 ms and never samples i
 | Reading rows by their key, and commands that do | Fast from the first row on (FI-51). Before the store worked around this, one row took 14 ms with 10,000 rows, and a command that reads a row first took 18.2 ms instead of 4.5 ms |
 | Other queries and commands on one table | Keep up with the table by themselves (FI-52), and are no longer held up by samples ([statistics service](statistics.md)) |
 | Joins | Many get faster, also if they were prepared with full tables. In the trial, tables with keys that begin with `space` were joined about 1.5 to 22 times as fast. One of the five joins was as slow as before, until it got plans for its parameters (ST-13) |
-| Workaround in the store | Since `088cfad`, it prepares its statements again after 64 new rows in a table and whenever that number has doubled. **With FI-51 alone it should stay,** although it can make a join worse, as above. With FI-52 and ST-9 to ST-12 it is no longer needed. Measure the joins of the apps before removing it |
+| Workaround in the store | Since `088cfad`, it prepares its statements again after 64 new rows in a table and whenever that number has doubled. **With FI-51 alone it should stay,** although it can make a join worse, as above. With FI-52 and ST-9 to ST-12 it is no longer needed. Its joins [were measured](../plans/statistics_results.md) with and without it, and take the same time. The branch `fdb-plans` of FRT removes it |
 
-FRT does not have to change anything for either.
+FRT does not have to change anything else.
 
 ## Appendix A: Trials
 

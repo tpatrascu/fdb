@@ -144,7 +144,7 @@ A plan remembers the edition of each table whose size the planner asked for. Sta
 | Prepared read by key, with loading the page | 18.7 µs | 19.4 µs |
 | 200,000 inserts in one transaction | 820 ms | 808 ms |
 
-**The read by key is not measured exactly enough.** The versions differ by 0.2 to 0.7 µs, and each of them by up to 1 µs from run to run. A3 changed nothing in these reads and has 18.9 µs, and C3 has 18.9 µs as well. So the goal of 0.2 µs is plausible, but not shown.
+**The goal for reads by key is not shown.** Such a read may take at most 0.2 µs longer. In two series of six and eight turns, whole reads took 0.6 µs longer than before A2, and 0.2 and 0.7 µs longer with C3, with up to 2 µs between two runs of the same version. The new check is not the reason: choosing the plan takes 141 ns with A3, 134 ns with B3 and 144 ns with C3, measured alone. What else differs is not known. It may be the layout of the programs.
 
 **Deviations**
 

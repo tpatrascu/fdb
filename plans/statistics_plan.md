@@ -291,7 +291,7 @@ The four tests that expect an error after `DROP INDEX` or in an old transaction 
 **Done when**
 
 - [x] The tests of FI-52 pass, except those for joins and views
-- [ ] A read by key is at most 0.2 µs slower, measured in turns. It was 0.07 µs in the prototype. Not shown: the measurements differ by more than that
+- [ ] A read by key is at most 0.2 µs slower, measured in turns. It was 0.07 µs in the prototype. Not shown: whole reads were 0.2 to 0.7 µs slower, but [not because of the check](statistics_results.md)
 - [x] `state = $1 AND list = $2`, prepared while empty, takes less than 1 ms at 100,000 rows instead of 144
 
 ## 4. Part C: Better estimates, and joins
