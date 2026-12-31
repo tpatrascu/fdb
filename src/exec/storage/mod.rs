@@ -138,6 +138,7 @@ impl TableAccess for OwnedTransaction {
             scan.limit_hint,
             ctx.params,
         )?;
+        source.set_order(scan.order);
         if several && !source.returns_nothing() {
             let most = cost.map_or(usize::MAX, |cost| cost.most_matches());
             match self.find_rows(&parts, most, ctx)? {
@@ -310,7 +311,7 @@ mod tests {
     use crate::exec::vec_expr::VecExpr;
     use crate::exec::{AtomicExecutionStats, ExecutionConfig};
     use crate::sql::binder::JoinKind;
-    use crate::sql::index_keys::IndexKeys;
+    use crate::sql::index_keys::{IndexKeys, IndexOrder};
     use crate::types::{DataType, IndexId, Value};
 
     /// A source that `fdb` made is an error, and not a panic, in a query over other tables.
@@ -416,6 +417,7 @@ mod tests {
             index_id: IndexId(3),
             keys: &IndexKeys::new(Vec::new(), Vec::new()),
             also: &[],
+            order: IndexOrder::default(),
             projection: &[],
             include_row_id: false,
             output_schema: &schema,

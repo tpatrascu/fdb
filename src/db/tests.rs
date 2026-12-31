@@ -6,6 +6,7 @@ mod crash_copy;
 mod failed_log_writes;
 mod in_memory_views;
 mod index_build;
+mod index_order;
 mod ingest_streams;
 mod maintenance;
 mod rights;

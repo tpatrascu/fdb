@@ -12,7 +12,7 @@ use crate::exec::spill::{MemoryManager, SpillManager, SpineSnapshot};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::JoinKind;
 use crate::sql::expr::BoundExpr;
-use crate::sql::index_keys::{IndexKeys, IndexPart};
+use crate::sql::index_keys::{IndexKeys, IndexOrder, IndexPart};
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::TableStatsProvider;
 use crate::types::{DataType, IndexId, TableId};
@@ -76,6 +76,8 @@ pub struct IndexScan<'a> {
     pub keys: &'a IndexKeys<BoundExpr>,
     /// The scan also returns the rows that are found with one of these.
     pub also: &'a [IndexPart<BoundExpr>],
+    /// Not for several indexes, whose rows come in the order of the table.
+    pub order: IndexOrder,
     pub projection: &'a [usize],
     pub include_row_id: bool,
     pub output_schema: &'a SchemaRef,

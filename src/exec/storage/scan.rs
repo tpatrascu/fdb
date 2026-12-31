@@ -24,7 +24,7 @@ use crate::sql::expr::{
     BinaryOp, BoundExpr, ScalarFunc, collect_bound_chain, eval_constant_expr, eval_expr,
     fold_balanced_col_pred, like_start, try_to_column_predicate,
 };
-use crate::sql::index_keys::{IndexKeys, KeyColumn, MAX_KEY_RANGES};
+use crate::sql::index_keys::{IndexKeys, IndexOrder, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::types::{coerce_value, numeric_comparison_pivot, value_data_type};
 use crate::types::{DataType, IndexId, RowId, TableId, Value};
 
@@ -637,6 +637,7 @@ pub struct IndexScanSource {
     index_id: IndexId,
     output_schema: SchemaRef,
     ranges: Vec<KeyRange>,
+    order: IndexOrder,
     /// Read instead of `ranges`.
     found: Option<FoundRows>,
     projection: Vec<usize>,
@@ -701,6 +702,7 @@ impl IndexScanSource {
             index_id,
             output_schema,
             ranges,
+            order: IndexOrder::default(),
             found: None,
             projection,
             include_row_id,
@@ -712,6 +714,10 @@ impl IndexScanSource {
     /// Whether the limit or a filter already rules out all rows.
     pub(crate) fn returns_nothing(&self) -> bool {
         self.limit_hint == Some(0) || self.filters.never
+    }
+
+    pub(crate) fn set_order(&mut self, order: IndexOrder) {
+        self.order = order;
     }
 
     /// Read these rows, and no ranges of the index.
@@ -744,6 +750,7 @@ impl IndexScanSource {
                     self.table_id,
                     self.index_id,
                     self.ranges.clone(),
+                    self.order,
                     &self.projection,
                 ),
             };

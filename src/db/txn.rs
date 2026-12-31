@@ -4,7 +4,9 @@ use crate::cdc::log::RecordingPolicy;
 use crate::dbsp::step::{CommitSteps, StepLimitOverride};
 use crate::exec::pipeline::scan::estimate_values_row_bytes;
 use crate::exec::storage::KeyRange;
+use crate::index::OrderedKeys;
 use crate::rights::{WritePolicies, WritePolicy};
+use crate::sql::index_keys::IndexOrder;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 
@@ -1740,9 +1742,7 @@ pub(crate) struct OwnedIndexScan {
 enum IndexEntries {
     Ranges {
         index: Arc<IndexHandle>,
-        /// The range that is read now, then those that follow.
-        current: Option<(IndexRangeCursor, Option<Vec<u8>>)>,
-        ranges: std::vec::IntoIter<KeyRange>,
+        keys: OrderedKeys,
         key_slots: Vec<usize>,
     },
     Rows {
@@ -1948,6 +1948,7 @@ impl OwnedTransaction {
         table_id: TableId,
         index_id: IndexId,
         ranges: Vec<KeyRange>,
+        order: IndexOrder,
         projection: &[usize],
     ) -> Result<OwnedIndexScan> {
         self.ensure_active()?;
@@ -1975,7 +1976,9 @@ impl OwnedTransaction {
         // Retain the requested projection order and append missing columns only for recheck.
         let mut fetch_projection = projection.to_vec();
         let mut key_slots = Vec::with_capacity(index.def.column_indices.len());
+        let mut index_types = Vec::with_capacity(index.def.column_indices.len());
         for &column in &index.def.column_indices {
+            index_types.extend(schema.columns.get(column).map(|column| column.data_type));
             let projected_slot = projected_slots.get_mut(column).ok_or_else(|| {
                 Error::InvalidSchema(format!(
                     "index '{}' column {column} is out of bounds for table '{}'",
@@ -1993,9 +1996,8 @@ impl OwnedTransaction {
             txn_id: self.txn_id(),
             table,
             entries: IndexEntries::Ranges {
+                keys: OrderedKeys::new(ranges, order, &index_types)?,
                 index,
-                current: None,
-                ranges: ranges.into_iter(),
                 key_slots,
             },
             projection: fetch_projection,
@@ -2072,13 +2074,12 @@ impl OwnedTransaction {
                 budget.row_limit(),
             )
         };
-        let (index, current, ranges, key_slots) = match &mut scan.entries {
+        let (index, ordered, key_slots) = match &mut scan.entries {
             IndexEntries::Ranges {
                 index,
-                current,
-                ranges,
+                keys,
                 key_slots,
-            } => (index, current, ranges, key_slots),
+            } => (index, keys, key_slots),
             IndexEntries::Rows { rows, next } => {
                 if *next == rows.len() {
                     return Ok(None);
@@ -2102,18 +2103,8 @@ impl OwnedTransaction {
                 return Ok(Some(found));
             }
         };
-        let (keys, cursor) = loop {
-            if current.is_none() {
-                let Some((lower, upper)) = ranges.next() else {
-                    return Ok(None);
-                };
-                *current = Some((IndexRangeCursor::new(&lower), upper));
-            }
-            let (cursor, upper) = current.as_mut().expect("set above");
-            match cursor.next_keys(db.bp, index, upper.as_deref(), max_entries)? {
-                Some(keys) => break (keys, &mut current.as_mut().expect("set above").0),
-                None => *current = None,
-            }
+        let Some(keys) = ordered.next_keys(db.bp, index, max_entries)? else {
+            return Ok(None);
         };
 
         let mut rows = Vec::with_capacity(keys.len());
@@ -2127,7 +2118,8 @@ impl OwnedTransaction {
                 PointRead::Missing => continue,
                 PointRead::TooLong => {
                     budget.close();
-                    cursor.resume_at(key);
+                    ordered.give_back(keys);
+                    ordered.give_back(std::iter::once(key));
                     break;
                 }
             };
@@ -2136,9 +2128,7 @@ impl OwnedTransaction {
                 budget.take(estimate_values_row_bytes(&row.values, true));
                 rows.push(row);
                 if budget.is_used_up() {
-                    if let Some(next) = keys.next() {
-                        cursor.resume_at(next);
-                    }
+                    ordered.give_back(keys);
                     break;
                 }
             }
@@ -2150,21 +2140,12 @@ impl OwnedTransaction {
     /// [`Self::next_owned_index_rows`] says why.
     pub(crate) fn index_scan_may_have_more(&self, scan: &OwnedIndexScan) -> bool {
         let (_, db) = self.rows(scan.table.table_id.is_temp());
-        let (index, current, ranges) = match &scan.entries {
-            IndexEntries::Rows { rows, next } => return *next < rows.len(),
-            IndexEntries::Ranges {
-                index,
-                current,
-                ranges,
-                ..
-            } => (index, current, ranges),
-        };
-        let has_more = |cursor: &IndexRangeCursor, upper: Option<&[u8]>| {
-            (cursor.may_have_more(db.bp, index, upper)).unwrap_or(true)
-        };
-        (current.as_ref()).is_some_and(|(cursor, upper)| has_more(cursor, upper.as_deref()))
-            || (ranges.as_slice().iter())
-                .any(|(lower, upper)| has_more(&IndexRangeCursor::new(lower), upper.as_deref()))
+        match &scan.entries {
+            IndexEntries::Rows { rows, next } => *next < rows.len(),
+            IndexEntries::Ranges { index, keys, .. } => {
+                keys.may_have_more(db.bp, index).unwrap_or(true)
+            }
+        }
     }
 
     /// Finish a read-only transaction without writing a WAL record.

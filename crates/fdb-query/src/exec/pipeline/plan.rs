@@ -46,7 +46,7 @@ use crate::exec::telemetry::{AnalyzeTelemetry, RecursiveTelemetry, StageKey, Sta
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
-use crate::sql::index_keys::{IndexKeys, IndexPart};
+use crate::sql::index_keys::{IndexKeys, IndexOrder, IndexPart};
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::physical::cost::JoinCost;
 use crate::types::{DataType, IndexId, TableId, Value};
@@ -133,6 +133,7 @@ pub enum SourceDesc {
         is_unique: bool,
         keys: IndexKeys<BoundExpr>,
         also: Vec<IndexPart<BoundExpr>>,
+        order: IndexOrder,
         projection: Vec<usize>,
         include_row_id: bool,
         output_schema: SchemaRef,
@@ -1778,6 +1779,7 @@ impl RuntimeState {
                 output_schema,
                 keys,
                 also,
+                order,
                 projection,
                 include_row_id,
                 filters,
@@ -1791,6 +1793,7 @@ impl RuntimeState {
                     index_id: *index_id,
                     keys,
                     also,
+                    order: *order,
                     projection,
                     include_row_id: *include_row_id,
                     output_schema,
@@ -2620,6 +2623,7 @@ impl SourceDesc {
                 is_unique,
                 keys,
                 also,
+                order,
                 projection,
                 include_row_id,
                 filters,
@@ -2664,6 +2668,7 @@ impl SourceDesc {
                 for part in also {
                     let _ = write!(out, ", or index={}, {}", part.index_name, part.keys);
                 }
+                let _ = write!(out, "{order}");
                 let _ = write!(out, ", projection={projection:?}, row_id={include_row_id}");
                 if !filters.is_empty() {
                     let fs: Vec<String> = filters.iter().map(ToString::to_string).collect();

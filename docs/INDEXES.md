@@ -363,6 +363,13 @@ flowchart TD
 1. Each call to `next_keys` acquires `index.smo_lock.read()`, descends from the current root to the leaf covering its resume key (`At(key)` or `After(key)`), copies at most one leaf's worth of matching keys capped at `ENTRY_BUDGET = 256`, and releases all locks before returning.
 2. When a leaf finishes, the cursor advances using `leaf.high_key()` as the next `At(fence)` resume key (as long as `fence < upper`). Because `high_key` is preserved even when `VACUUM` prunes every entry off a leaf, scans advance safely across empty leaves and across concurrent splits without losing position or needing latch-coupled sibling walks.
 
+A scan reads its ranges with `OrderedKeys`, in the [`IndexOrder`](../crates/fdb-query/src/sql/index_keys.rs) that the plan asks for:
+
+- **Backwards (`reverse`):** the cursor remembers the key below which all others are still to come. Each step descends from the root to the leaf with the last keys below it. The last separator on the left of that path is where the leaf begins, and the next step looks for keys below it. The links between leaves are not used, because the leaf before can be split or removed between two steps.
+- **Merged (`after`):** several ranges that fix the first `after` columns come in the order of the columns after them, for example the ranges of `space IN (1, 2)` ordered by the next column `id`. Up to 32 keys are read ahead for each range.
+
+Rows that exist all the time are found exactly once, also if other threads split and remove pages meanwhile.
+
 ### 3.4 Inspecting index trees on disk
 
 `pax-inspect` ([`src/bin/pax-inspect.rs`](../src/bin/pax-inspect.rs)) supports inspecting and verifying secondary index B+ trees directly on disk:
@@ -414,12 +421,12 @@ Because older snapshots may still need to see a row's previous indexed values wh
 The SQL engine enforces exact MVCC semantics in two ways:
 1. **`IndexScanSource` -> `OwnedTransaction::next_owned_index_rows`** ([`src/db/mod.rs`](../src/db/mod.rs), [`src/exec/storage/scan.rs`](../src/exec/storage/scan.rs)):
    - `open_owned_index_scan` appends any unprojected indexed columns to `fetch_projection` strictly for recheck.
-   - For each candidate `(key_prefix || row_id)` returned by `IndexRangeCursor`, `next_owned_index_rows` calls `point_get_within` under the transaction's `Snapshot` and checks:
+   - For each candidate `(key_prefix || row_id)` returned by `OrderedKeys`, `next_owned_index_rows` calls `point_get_within` under the transaction's `Snapshot` and checks:
      ```rust
      encode_row_key_prefix(&row.values, &scan.key_slots) == strip_row_id(&key)
      ```
    - Because each visible row has **at most one** visible version in a snapshot, its current visible indexed columns match **at most one** key prefix in the index. Stale entries (pointing to deleted rows or old versions with a different key prefix) are discarded immediately, and a range scan covering both old and new keys emits the row **at most once** without needing a `HashSet<RowId>`.
-   - The scan stops before a row whose long values no longer fit into the batch, and `IndexRangeCursor::resume_at` keeps the entries that are not used yet.
+   - The scan stops before a row whose long values no longer fit into the batch, and `OrderedKeys::give_back` keeps the entries that are not used yet.
    - After truncating recheck-only columns, `IndexScanSource` still evaluates the full `filters` list vectorially on the resulting `ExecBatch`.
 2. **`IndexNestedLoopJoinOp`** ([`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):
    - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `lower_index_join` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).

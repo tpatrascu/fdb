@@ -27,6 +27,7 @@ use crate::sql::binder::{
     BoundViewWrite, ExplainMode, StatementKind, TriggerStamp, ViewCheck, reject_ordinary_sources,
 };
 use crate::sql::expr::{BinaryOp, BoundExpr, combine_conjuncts, split_conjuncts};
+use crate::sql::index_keys::IndexOrder;
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{ColId, MirExpr, PlanGraph, RelNode, TableColRef};
 use crate::sql::opt::access_path::{
@@ -1610,6 +1611,7 @@ fn build_mapped_scan_for_dml(
             is_unique: index.is_unique,
             keys: index.keys.clone(),
             also: index.also.clone(),
+            order: IndexOrder::default(),
             projection,
             include_row_id: true,
             output_schema: scan_schema,

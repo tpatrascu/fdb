@@ -25,6 +25,7 @@ use crate::exec::pipeline::window::VecWindowFunc;
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{AggKind, BoundQuery, CteId, JoinKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
+use crate::sql::index_keys::IndexOrder;
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
     ColId, JoinChoice, JoinEqKey, JoinMethod, JoinSide, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
@@ -975,6 +976,7 @@ impl<'a> PhysicalLowerer<'a> {
                         is_unique: idx.is_unique,
                         keys,
                         also,
+                        order: IndexOrder::default(),
                         projection,
                         include_row_id,
                         output_schema,

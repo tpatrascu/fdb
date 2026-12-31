@@ -681,6 +681,20 @@ impl<'a> IndexInternalRef<'a> {
         lo
     }
 
+    /// Position of the child with the last keys below `target`.
+    pub fn child_below(&self, target: &[u8]) -> usize {
+        let (mut low, mut high) = (0, self.entry_count());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.key_at(middle) < target {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
     /// Child at `position`, where 0 is the leftmost child.
     #[inline]
     pub fn nth_child(&self, position: usize) -> PageId {

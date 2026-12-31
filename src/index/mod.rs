@@ -7,16 +7,21 @@
 
 pub use fdb_query::index::key;
 
-use std::collections::HashSet;
+use std::cmp::Ordering::{Greater, Less};
+use std::collections::{HashSet, VecDeque};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::btree::{admit_split, page_list_bytes};
 use crate::error::{Error, Result};
 use crate::exec::stop;
-use crate::index::key::{decode_entry_row_id, max_index_key_len, prefix_successor};
+use crate::exec::storage::KeyRange;
+use crate::index::key::{
+    decode_entry_row_id, encoded_prefix_len, max_index_key_len, prefix_successor,
+};
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
 use crate::page::{Descent, PageBuf, PageHeader, PageType, stamp_page_checksum};
+use crate::sql::index_keys::IndexOrder;
 use crate::storage::buffer_pool::BufferPool;
 use crate::types::{DataType, IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
 use crate::wal::record::WalRecord;
@@ -843,6 +848,9 @@ pub(crate) fn index_delete_all(
     Ok(())
 }
 
+/// The most keys that a cursor copies while it holds a latch.
+const ENTRY_BUDGET: usize = 256;
+
 #[derive(Debug, Clone)]
 enum IndexScanPosition {
     At(Vec<u8>),
@@ -862,11 +870,6 @@ impl IndexRangeCursor {
         }
     }
 
-    /// Continue with `key`, which [`Self::next_keys`] has returned but the caller did not use.
-    pub(crate) fn resume_at(&mut self, key: Vec<u8>) {
-        self.next = Some(IndexScanPosition::At(key));
-    }
-
     /// The first key of the leaf that comes next, if none of it was read yet.
     pub(crate) fn leaf_start(&self) -> Option<&[u8]> {
         match &self.next {
@@ -880,26 +883,6 @@ impl IndexRangeCursor {
         matches!(self.next, Some(IndexScanPosition::After(_)))
     }
 
-    /// `false` if [`Self::next_keys`] has no more keys below `upper`. Reads one key at most, and
-    /// leaves the cursor where it is. After some empty leaves it gives up and returns `true`.
-    pub(crate) fn may_have_more(
-        &self,
-        bp: &BufferPool,
-        index: &IndexHandle,
-        upper: Option<&[u8]>,
-    ) -> Result<bool> {
-        const LEAVES: usize = 4;
-        let mut ahead = self.clone();
-        for _ in 0..LEAVES {
-            match ahead.next_keys(bp, index, upper, 1)? {
-                None => return Ok(false),
-                Some(keys) if !keys.is_empty() => return Ok(true),
-                Some(_) => {}
-            }
-        }
-        Ok(ahead.next.is_some())
-    }
-
     /// Copy at most one leaf's worth of keys, capped at 256 entries, per SMO acquisition.
     /// An empty chunk can advance past a pruned leaf; `None` means the range is exhausted.
     pub(crate) fn next_keys(
@@ -909,7 +892,6 @@ impl IndexRangeCursor {
         upper: Option<&[u8]>,
         max_entries: usize,
     ) -> Result<Option<Vec<Vec<u8>>>> {
-        const ENTRY_BUDGET: usize = 256;
         let Some(position) = self.next.take() else {
             return Ok(None);
         };
@@ -966,6 +948,304 @@ impl IndexRangeCursor {
             }
         }
         Ok(Some(keys))
+    }
+}
+
+/// Like [`IndexRangeCursor`], from the last key to the first one.
+#[derive(Debug, Clone)]
+struct ReverseCursor {
+    /// The keys below this one are still to come. `None` is the end of the index.
+    below: Option<Vec<u8>>,
+    finished: bool,
+}
+
+impl ReverseCursor {
+    /// Copy the last keys of one leaf at most, as [`IndexRangeCursor::next_keys`] does it.
+    ///
+    /// Each call starts at the root. The leaves have no usable link to the one before them, because
+    /// that can be split or removed between two calls. The last separator left of the path is the
+    /// lower fence of the leaf. All keys below it are in other leaves, and it is below all keys that
+    /// were returned, so the cursor always gets on.
+    fn next_keys(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        lower: &[u8],
+        max_entries: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        if self.finished
+            || self
+                .below
+                .as_ref()
+                .is_some_and(|below| *below.as_slice() <= *lower)
+        {
+            return Ok(None);
+        }
+        let below = self.below.take();
+        // Until the end of this function, also if there is an error.
+        self.finished = true;
+        let entry_limit = max_entries.clamp(1, ENTRY_BUDGET);
+        index.ensure_structure_ready()?;
+        let _smo = index.smo_lock.read().unwrap();
+        let mut page_id = index.root_page();
+        let mut descent = Descent::default();
+        let mut fence: Option<Vec<u8>> = None;
+        let guard = loop {
+            let guard = bp.fetch_read(page_id)?;
+            if PageHeader::read_from(&guard, Some(page_id))?.page_type == PageType::IndexLeaf {
+                break guard;
+            }
+            let node = IndexInternalRef::new(&guard)?;
+            descent.enter(page_id, node.level())?;
+            let child = match &below {
+                Some(below) => node.child_below(below),
+                None => node.entry_count(),
+            };
+            if child > 0 {
+                fence = Some(node.key_at(child - 1).to_vec());
+            }
+            page_id = node.nth_child(child);
+        };
+        let leaf = IndexLeafRef::new(&guard)?;
+        if leaf.index_id() != index.index_id() || leaf.table_id() != index.table_id() {
+            return Err(Error::CorruptPage {
+                page_id,
+                reason: "secondary index leaf belongs to a different index".into(),
+            });
+        }
+        let end = match &below {
+            Some(below) => leaf.lower_bound(below),
+            None => leaf.entry_count(),
+        };
+        let mut keys = Vec::with_capacity(entry_limit.min(end));
+        for slot in (0..end).rev() {
+            let key = leaf.key_at(slot);
+            if key < lower {
+                return Ok(Some(keys));
+            }
+            keys.push(key.to_vec());
+            if keys.len() == entry_limit && slot > 0 {
+                self.below = Some(key.to_vec());
+                self.finished = false;
+                return Ok(Some(keys));
+            }
+        }
+        if let Some(fence) = fence.filter(|fence| fence.as_slice() > lower) {
+            self.below = Some(fence);
+            self.finished = false;
+        }
+        Ok(Some(keys))
+    }
+}
+
+/// The keys of one range of an index, in one of both directions.
+#[derive(Debug, Clone)]
+struct RangeKeys {
+    range: KeyRange,
+    cursor: RangeCursor,
+}
+
+#[derive(Debug, Clone)]
+enum RangeCursor {
+    Forward(IndexRangeCursor),
+    Backward(ReverseCursor),
+}
+
+impl RangeKeys {
+    fn new(range: KeyRange, reverse: bool) -> Self {
+        let cursor = match reverse {
+            false => RangeCursor::Forward(IndexRangeCursor::new(&range.0)),
+            true => RangeCursor::Backward(ReverseCursor {
+                below: range.1.clone(),
+                finished: false,
+            }),
+        };
+        Self { range, cursor }
+    }
+
+    /// `None` after the last key. There can be empty chunks before that.
+    fn next_keys(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        max_entries: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        let (lower, upper) = &self.range;
+        match &mut self.cursor {
+            RangeCursor::Forward(cursor) => {
+                cursor.next_keys(bp, index, upper.as_deref(), max_entries)
+            }
+            RangeCursor::Backward(cursor) => cursor.next_keys(bp, index, lower, max_entries),
+        }
+    }
+
+    /// `false` if there are no more keys. Reads one at most, and leaves the cursor where it is. After
+    /// some empty leaves it gives up and returns `true`.
+    fn may_have_more(&self, bp: &BufferPool, index: &IndexHandle) -> Result<bool> {
+        const LEAVES: usize = 4;
+        let mut ahead = self.clone();
+        for _ in 0..LEAVES {
+            match ahead.next_keys(bp, index, 1)? {
+                None => return Ok(false),
+                Some(keys) if !keys.is_empty() => return Ok(true),
+                Some(_) => {}
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The keys of several ranges of an index in one [`IndexOrder`].
+pub(crate) struct OrderedKeys {
+    order: IndexOrder,
+    /// The ranges that are not read yet, the next one last.
+    waiting: Vec<KeyRange>,
+    reading: Vec<ReadRange>,
+    /// Keys that the caller gave back. They come first.
+    returned: VecDeque<Vec<u8>>,
+}
+
+struct ReadRange {
+    keys: RangeKeys,
+    /// The length of the columns that are not compared.
+    skipped: usize,
+    next: VecDeque<Vec<u8>>,
+}
+
+impl OrderedKeys {
+    /// `ranges` are in the order of the index and do not overlap. `types` are those of the key.
+    pub(crate) fn new(
+        mut ranges: Vec<KeyRange>,
+        order: IndexOrder,
+        types: &[DataType],
+    ) -> Result<Self> {
+        if !order.reverse {
+            ranges.reverse();
+        }
+        let mut reading = Vec::new();
+        if order.after > 0 && ranges.len() > 1 {
+            for range in ranges.drain(..) {
+                let columns = types.get(..order.after);
+                let skipped = columns.and_then(|types| encoded_prefix_len(&range.0, types));
+                let skipped = skipped.ok_or_else(|| {
+                    Error::SqlExec(
+                        "a merged range of an index does not fix its first columns".into(),
+                    )
+                })?;
+                reading.push(ReadRange {
+                    keys: RangeKeys::new(range, order.reverse),
+                    skipped,
+                    next: VecDeque::new(),
+                });
+            }
+        }
+        Ok(Self {
+            order,
+            waiting: ranges,
+            reading,
+            returned: VecDeque::new(),
+        })
+    }
+
+    /// The next keys, `max_entries` at most. `None` after the last one. There can be empty chunks
+    /// before that.
+    pub(crate) fn next_keys(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        max_entries: usize,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
+        if !self.returned.is_empty() {
+            let count = max_entries.clamp(1, self.returned.len());
+            return Ok(Some(self.returned.drain(..count).collect()));
+        }
+        if self.reading.is_empty() {
+            let Some(range) = self.waiting.pop() else {
+                return Ok(None);
+            };
+            self.reading.push(ReadRange {
+                keys: RangeKeys::new(range, self.order.reverse),
+                skipped: 0,
+                next: VecDeque::new(),
+            });
+        }
+        if let [range] = &mut self.reading[..]
+            && range.next.is_empty()
+        {
+            let keys = range.keys.next_keys(bp, index, max_entries)?;
+            if keys.is_none() {
+                self.reading.clear();
+                // The next range, if there is one.
+                return Ok((!self.waiting.is_empty()).then(Vec::new));
+            }
+            return Ok(keys);
+        }
+        self.merge(bp, index, max_entries).map(Some)
+    }
+
+    fn merge(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        max_entries: usize,
+    ) -> Result<Vec<Vec<u8>>> {
+        /// Keys that are read ahead for each range.
+        const AHEAD: usize = 32;
+        let mut merged = Vec::new();
+        while merged.len() < max_entries.clamp(1, ENTRY_BUDGET) {
+            let mut at = 0;
+            while let Some(range) = self.reading.get_mut(at) {
+                if range.next.is_empty() {
+                    match range.keys.next_keys(bp, index, max_entries.min(AHEAD))? {
+                        Some(keys) => range.next.extend(keys),
+                        None => {
+                            self.reading.swap_remove(at);
+                        }
+                    }
+                    continue;
+                }
+                at += 1;
+            }
+            let first = (0..self.reading.len()).reduce(|best, at| {
+                let (a, b) = (&self.reading[best], &self.reading[at]);
+                let order = a.next[0][a.skipped..].cmp(&b.next[0][b.skipped..]);
+                match order == (if self.order.reverse { Less } else { Greater }) {
+                    true => at,
+                    false => best,
+                }
+            });
+            let Some(first) = first else {
+                break;
+            };
+            merged.extend(self.reading[first].next.pop_front());
+        }
+        Ok(merged)
+    }
+
+    /// Keys that the caller did not use, which are the next ones again.
+    pub(crate) fn give_back(&mut self, keys: impl DoubleEndedIterator<Item = Vec<u8>>) {
+        for key in keys.rev() {
+            self.returned.push_front(key);
+        }
+    }
+
+    /// `false` if there are no more keys. Reads one of each range at most, and leaves all where they
+    /// are.
+    pub(crate) fn may_have_more(&self, bp: &BufferPool, index: &IndexHandle) -> Result<bool> {
+        if !self.returned.is_empty() || self.reading.iter().any(|range| !range.next.is_empty()) {
+            return Ok(true);
+        }
+        for range in &self.reading {
+            if range.keys.may_have_more(bp, index)? {
+                return Ok(true);
+            }
+        }
+        for range in &self.waiting {
+            if RangeKeys::new(range.clone(), false).may_have_more(bp, index)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

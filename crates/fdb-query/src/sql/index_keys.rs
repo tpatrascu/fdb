@@ -150,6 +150,29 @@ impl<E> IndexKeys<E> {
     }
 }
 
+/// The order in which an index scan returns its rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexOrder {
+    /// From the last entry to the first one.
+    pub reverse: bool,
+    /// The rows are ordered by the columns of the index after this many. Several ranges differ in the
+    /// first ones, and are merged. With 0, they are read one after the other.
+    pub after: usize,
+}
+
+/// For `EXPLAIN`.
+impl fmt::Display for IndexOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.after > 0 {
+            f.write_str(", merged")?;
+        }
+        if self.reverse {
+            f.write_str(", backwards")?;
+        }
+        Ok(())
+    }
+}
+
 /// A further index that a scan reads for a condition with `OR`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexPart<E> {
