@@ -27,6 +27,7 @@ use crate::exec::pipeline::{
 };
 use crate::exec::spill::MemoryPressure;
 use crate::exec::telemetry::{RecursionTermination, RecursiveTelemetry};
+use crate::exec::vec_expr::VecExpr;
 use crate::sql::expr::BoundExpr;
 use crate::sql::ir::{RecursiveMode, RecursiveSelfRole};
 use crate::types::TableId;
@@ -152,15 +153,41 @@ pub struct RecursiveGroupDriverDesc {
     pub captured_outer_spools: Vec<usize>,
     pub multi_row_indexes: Vec<MultiRowIndexSpec>,
     pub variants: Vec<StepVariantDesc>,
-    pub row_stop_limit: Option<RowStopLimit>,
+    /// The recursion ends as soon as one of them is fulfilled.
+    pub row_stops: Vec<RowStop>,
 }
 
-/// `LIMIT` and `OFFSET` of the only reader of a `UNION ALL` recursion (REC-9). No later round
-/// can change the result once the group has returned `offset + limit` rows.
+/// The only reader of a recursion needs no more than `offset + limit` rows that pass the filter, and
+/// no later round changes a row that is there (REC-9, PL-16).
 #[derive(Debug, Clone)]
-pub struct RowStopLimit {
+pub struct RowStop {
     pub limit: BoundExpr,
     pub offset: Option<BoundExpr>,
+    /// Over the columns of the only member.
+    pub filter: Option<VecExpr>,
+}
+
+impl RowStop {
+    /// How many rows of a frontier count.
+    fn count(&self, frontier: &Arc<SpoolBuffer>, ctx: &ExecContext<'_>) -> Result<u64> {
+        let Some(filter) = &self.filter else {
+            return Ok(frontier.total_rows());
+        };
+        let source = SpoolSource::new_ordered(Arc::clone(frontier));
+        let mut local = source.init_local(ctx)?;
+        let mut rows = 0;
+        while let Some(batch) = source.next_batch(&mut local, ctx)? {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !batch.is_empty() {
+                let filters = std::slice::from_ref(filter);
+                let kept = crate::exec::selection::sql_filter_project(&batch, filters, None, ctx)?;
+                rows += kept.num_rows() as u64;
+            }
+        }
+        Ok(rows)
+    }
 }
 
 /// Zero-copy schema alignment operator ensuring every anchor and step batch carries the exact
@@ -554,17 +581,16 @@ pub(crate) fn execute_recursive_group_stage(
         let names: Vec<&str> = desc.members.iter().map(|m| m.cte_name.as_str()).collect();
         p.begin(&names.join(","));
     }
-    let row_stop = match &desc.row_stop_limit {
-        Some(stop) => {
-            let limit = eval_usize_limit(&stop.limit, ctx.params, "LIMIT")?;
-            let offset = match &stop.offset {
-                Some(offset) => eval_usize_limit(offset, ctx.params, "OFFSET")?,
-                None => 0,
-            };
-            Some(limit.saturating_add(offset) as u64)
-        }
-        None => None,
-    };
+    // With the number of rows that are still missing.
+    let mut row_stops = Vec::with_capacity(desc.row_stops.len());
+    for stop in &desc.row_stops {
+        let limit = eval_usize_limit(&stop.limit, ctx.params, "LIMIT")?;
+        let offset = match &stop.offset {
+            Some(offset) => eval_usize_limit(offset, ctx.params, "OFFSET")?,
+            None => 0,
+        };
+        row_stops.push((stop, limit.saturating_add(offset) as u64));
+    }
     let outputs: Vec<&Arc<SpoolBuffer>> = desc
         .members
         .iter()
@@ -717,7 +743,6 @@ pub(crate) fn execute_recursive_group_stage(
     let mut shared_hoisted: HashMap<usize, SharedHoistedJoin> = HashMap::new();
 
     // 3. Semi-naive fixpoint loop across the SCC group.
-    let mut returned_rows = 0u64;
     for round in 0usize.. {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -754,8 +779,11 @@ pub(crate) fn execute_recursive_group_stage(
         }
         telemetry.frontier(round, frontier_rows);
         ctx.stats.record_recursive_frontier(frontier_rows);
-        returned_rows = returned_rows.saturating_add(frontier_rows);
-        let enough = row_stop.is_some_and(|stop| returned_rows >= stop);
+        let mut enough = false;
+        for (stop, missing) in &mut row_stops {
+            *missing = missing.saturating_sub(stop.count(&frontiers[0], ctx)?);
+            enough |= *missing == 0;
+        }
         if round >= ctx.max_recursion_rounds() && !enough {
             let cte = desc
                 .members

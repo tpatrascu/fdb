@@ -91,3 +91,18 @@ With 2,000 nodes and 10,000 edges. The view with all distances was too slow to m
 
 - **Each rule has a proof in the head of `recursion.rs`.** `filters_in_recursions_give_the_same_rows` checks it with 8,000 random recursions, of which every third has another plan because of the rule: depths that shrink or start differently, rows that are replaced, keys that are `NULL`, and exclusions that miss a part of the key.
 - **It found one mistake.** For `d = 2`, the first rows were filtered with `d = 2` instead of `d <= 2`.
+
+## Phase 9: PL-16
+
+The same data. The near node is one step away. For a node that is not near, the times stay as they were:
+
+| | Before | Now |
+| --- | --- | --- |
+| Distance to a near node, own recursion with `USING KEY` | 5.33 ms | 0.11 ms |
+| The same from a view with all distances | (488 ms) | 0.11 ms |
+| Is a near node reachable: `SELECT … LIMIT 1` | 1.50 ms | 0.05 ms |
+| The same with `EXISTS` | 1.52 ms | 0.06 ms |
+
+- **The conditions are checked after each round,** on the new rows only. They stay above the recursion as well.
+- **`filters_in_recursions_give_the_same_rows` compares both rules,** each with every second one of 12,000 recursions.
+- **Depth limits also work in both directions now.** `CASE WHEN e.src = r.v THEN e.dst ELSE e.src END` counted as a key that could be `NULL`.

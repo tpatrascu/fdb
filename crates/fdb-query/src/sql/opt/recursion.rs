@@ -14,6 +14,8 @@
 //!   and they exclude keys that exist already. Then the column is the number of the round.
 //!
 //! The filter itself stays where it is.
+//!
+//! A recursion also ends early if its answer is complete (PL-16): see [`final_rows`] and [`one_row`].
 
 use crate::sql::binder::{AggKind, CteId, JoinKind};
 use crate::sql::expr::BinaryOp;
@@ -30,6 +32,120 @@ pub(super) type Entered = Vec<(CteId, MirExpr)>;
 pub(super) fn has_recursion(graph: &PlanGraph) -> bool {
     let is_recursion = |node: &RelNode| matches!(node, RelNode::RecursiveOutput { .. });
     graph.nodes.iter().any(is_recursion)
+}
+
+/// The group of a recursion, and the filters that a row has to pass to get to the reader.
+pub(crate) type RowsOfGroup = (NodeId, Vec<MirExpr>);
+
+/// The recursion of which `id` returns rows one for one, if no later round changes a row that it has
+/// returned. The filters name the columns of its [`RelNode::RecursiveOutput`].
+pub(crate) fn final_rows(graph: &PlanGraph, refs: &[u32], mut id: NodeId) -> Option<RowsOfGroup> {
+    let mut filters: Vec<MirExpr> = Vec::new();
+    loop {
+        if refs[id.0 as usize] > 1 {
+            return None;
+        }
+        match graph.node(id) {
+            RelNode::Boundary { input } => id = *input,
+            RelNode::Filter { input, predicates } => {
+                // A recursion that ends early must not evaluate more than one that does not.
+                if !(predicates.iter()).all(|p| is_infallible_pred(p, &graph.cols)) {
+                    return None;
+                }
+                filters.extend(predicates.iter().cloned());
+                id = *input;
+            }
+            RelNode::Project { input, exprs } => {
+                let mut names = std::collections::BTreeMap::new();
+                for (col, expr) in exprs {
+                    if let MirExpr::Col(inner) = expr {
+                        names.insert(*col, *inner);
+                    }
+                }
+                for filter in &mut filters {
+                    let mut used = std::collections::BTreeSet::new();
+                    filter.collect_cols(&mut used);
+                    if !used.iter().all(|col| names.contains_key(col)) {
+                        return None;
+                    }
+                    *filter = filter.remap_cols(&names);
+                }
+                id = *input;
+            }
+            RelNode::RecursiveOutput { .. } => {
+                let recursion = only_reader(graph, refs, id)?;
+                return has_final_rows(graph, recursion.member)
+                    .then_some((recursion.group, filters));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The recursion below a filter that fixes its whole key, with the filters on the key. At most one
+/// row passes them, and no later round changes it.
+pub(crate) fn one_row(
+    graph: &PlanGraph,
+    refs: &[u32],
+    input: NodeId,
+    predicates: &[MirExpr],
+) -> Option<RowsOfGroup> {
+    let recursion = only_reader(graph, refs, input)?;
+    let RecursiveMode::Keyed {
+        key_col_indices, ..
+    } = &recursion.member.mode
+    else {
+        return None;
+    };
+    let fixes = |col: ColId| {
+        predicates.iter().find(|predicate| {
+            let MirExpr::Binary {
+                left,
+                op: BinaryOp::Eq,
+                right,
+            } = predicate
+            else {
+                return false;
+            };
+            let is = |a: &MirExpr, b: &MirExpr| {
+                let mut used = std::collections::BTreeSet::new();
+                b.collect_cols(&mut used);
+                *a == MirExpr::Col(col) && used.is_empty() && has_one_equal(graph, a, b)
+            };
+            (is(left, right) || is(right, left)) && is_infallible_pred(predicate, &graph.cols)
+        })
+    };
+    let filters = (key_col_indices.iter())
+        .map(|&at| fixes(*recursion.cols.get(at)?).cloned())
+        .collect::<Option<Vec<_>>>()?;
+    has_final_rows(graph, recursion.member).then_some((recursion.group, filters))
+}
+
+/// Whether only one value of the column is equal to the other one. Different keys can be equal as
+/// floating-point numbers.
+fn has_one_equal(graph: &PlanGraph, col: &MirExpr, value: &MirExpr) -> bool {
+    let is_integer = |t: DataType| matches!(t, DataType::Int32 | DataType::Int64);
+    match (
+        col.inferred_type(&graph.cols),
+        value.inferred_type(&graph.cols),
+    ) {
+        (Some(a), Some(b)) if is_integer(a) => is_integer(b),
+        (Some(a), Some(b)) => {
+            a == b && matches!(a, DataType::Bool | DataType::VarChar | DataType::Timestamp)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a row that a round has added stays as it is.
+fn has_final_rows(graph: &PlanGraph, member: &RecMember) -> bool {
+    match &member.mode {
+        RecursiveMode::Keyed {
+            key_col_indices, ..
+        } => (member.steps.iter())
+            .all(|&step| excludes_known_keys(graph, member, step, key_col_indices)),
+        _ => true,
+    }
 }
 
 /// Let the filters directly above recursions enter them.
@@ -652,13 +768,27 @@ fn may_be_null(graph: &PlanGraph, member: &RecMember, mut at: NodeId, mut col: C
             RelNode::Project { input, exprs } => {
                 match exprs.iter().find(|(c, _)| *c == col) {
                     Some((_, MirExpr::Col(inner))) => col = *inner,
-                    _ => return true,
+                    Some((_, expr)) => return value_may_be_null(graph, member, *input, expr),
+                    None => return true,
                 }
                 at = *input;
             }
             RelNode::Filter { input, .. }
             | RelNode::Distinct { input }
             | RelNode::Boundary { input } => at = *input,
+            RelNode::UnionAll {
+                inputs,
+                output_cols,
+            } => {
+                let Some(position) = output_cols.iter().position(|c| *c == col) else {
+                    return true;
+                };
+                return inputs.iter().any(|&input| {
+                    let schema = columns_of(graph, input);
+                    let col = schema.and_then(|cols| cols.get(position).copied());
+                    col.is_none_or(|col| may_be_null(graph, member, input, col))
+                });
+            }
             RelNode::Join {
                 left, right, kind, ..
             } => {
@@ -690,5 +820,21 @@ fn may_be_null(graph: &PlanGraph, member: &RecMember, mut at: NodeId, mut col: C
             }
             _ => return true,
         }
+    }
+}
+
+/// The same for an expression over the columns of `input`. `CASE` is how a step finds the other end of
+/// an edge.
+fn value_may_be_null(graph: &PlanGraph, member: &RecMember, input: NodeId, expr: &MirExpr) -> bool {
+    let may_be_null = |expr: &MirExpr| value_may_be_null(graph, member, input, expr);
+    match expr {
+        MirExpr::Col(col) => self::may_be_null(graph, member, input, *col),
+        MirExpr::Literal(value) => matches!(value, Value::Null),
+        MirExpr::Case {
+            when_then,
+            else_expr: Some(other),
+            ..
+        } => when_then.iter().any(|(_, then)| may_be_null(then)) || may_be_null(other),
+        _ => true,
     }
 }

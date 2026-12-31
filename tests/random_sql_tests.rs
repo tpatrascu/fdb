@@ -2051,7 +2051,7 @@ fn reads_through_an_index_give_the_rows_of_a_scan() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 8, "{succeeded} of {ran}");
     for rule in PlanRule::ALL {
-        if rule == PlanRule::EnterRecursion {
+        if matches!(rule, PlanRule::EnterRecursion | PlanRule::StopRecursion) {
             // See `filters_in_recursions_give_the_same_rows`.
             continue;
         }
@@ -2188,6 +2188,9 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
             4 => format!("{} >= d", value(rng, 5)),
             5 => format!("d = {}", value(rng, 5)),
             6 => format!("d BETWEEN 1 AND {}", value(rng, 5)),
+            7 if with_root && rng.below(2) == 0 => {
+                format!("root = {} AND v = {}", value(rng, nodes), value(rng, nodes))
+            }
             7 => format!("v = {}", value(rng, nodes)),
             _ => format!("d >= {}", value(rng, 5)),
         });
@@ -2254,7 +2257,11 @@ fn recursions(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
             let mut params = Vec::new();
             let sql = recursion(&mut rng, &mut params);
             seen.ran += 1;
-            let rule = PlanRule::EnterRecursion;
+            // Each rule is compared on its own, for the same number of queries.
+            let rule = match seen.ran % 2 {
+                0 => PlanRule::EnterRecursion,
+                _ => PlanRule::StopRecursion,
+            };
             if uses_rule(&db, &mut session, &sql, &params, rule) {
                 *seen.rules.entry(format!("{rule:?}")).or_default() += 1;
             }
@@ -2284,7 +2291,7 @@ fn recursions(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
 
 #[test]
 fn filters_in_recursions_give_the_same_rows() {
-    let results = in_threads(8000, recursions);
+    let results = in_threads(12000, recursions);
     let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));
@@ -2307,7 +2314,7 @@ fn filters_in_recursions_give_the_same_rows() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 6, "{succeeded} of {ran}");
     assert!(
-        rules.values().all(|count| *count > ran / 10) && !rules.is_empty(),
+        rules.values().all(|count| *count > ran / 20) && rules.len() == 2,
         "{rules:?}"
     );
 }

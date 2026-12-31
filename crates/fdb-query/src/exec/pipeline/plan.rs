@@ -20,7 +20,7 @@ use crate::exec::pipeline::join::{
 };
 use crate::exec::pipeline::multiway_join::{MultiwayJoinDesc, MultiwayJoinSource};
 use crate::exec::pipeline::recursive::{
-    RecursiveGroupDriverDesc, RowStopLimit, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
+    RecursiveGroupDriverDesc, SchemaAlignOp, StepExternalSpool, StepVariantDesc,
     execute_recursive_group_stage,
 };
 use crate::exec::pipeline::scan::RowIdBounds;
@@ -3106,19 +3106,18 @@ impl SinkDesc {
                     .iter()
                     .map(|s| format!("#{s}"))
                     .collect();
-                let stop = match &desc.row_stop_limit {
-                    Some(RowStopLimit {
-                        limit,
-                        offset: None,
-                    }) => format!(", stop_after={limit}"),
-                    Some(RowStopLimit {
-                        limit,
-                        offset: Some(o),
-                    }) => {
-                        format!(", stop_after={limit} + {o}")
-                    }
-                    None => String::new(),
-                };
+                let stop: String = (desc.row_stops.iter())
+                    .map(|stop| {
+                        let offset = stop.offset.as_ref().map(|o| format!(" + {o}"));
+                        let filter = stop.filter.as_ref().map(|f| format!(" where {f}"));
+                        format!(
+                            ", stop_after={}{}{}",
+                            stop.limit,
+                            offset.unwrap_or_default(),
+                            filter.unwrap_or_default()
+                        )
+                    })
+                    .collect();
                 let _ = writeln!(
                     out,
                     "{pad}=> RecursiveGroup [members=[{}], captured=[{}], multi_row_indexes={}, variants={}{stop}]",

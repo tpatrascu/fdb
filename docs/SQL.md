@@ -961,7 +961,13 @@ The optimizer runs the recursions of all distinct outer rows as one. The round a
 
 **Filters outside.** A view can hold a whole recursion, such as the distances between all nodes, and a query with `WHERE root = 5 AND d <= 2` still computes only what it needs. This works for a column that every step passes on unchanged, and for upper limits on a column that grows by a constant in every step. A recursion with `USING KEY` has to exclude known keys for a limit on the depth, as in the examples above, and all first rows must start with the same depth.
 
-**Early stop.** `LIMIT` ends a `UNION ALL` recursion once it has returned `OFFSET + LIMIT` rows, even if the recursion has no end of its own. This works if the query is the only reader of the CTE and has no `WHERE`, join, aggregate or `ORDER BY` between the CTE and the `LIMIT`.
+**Early stop.** A recursion ends as soon as the answer is complete, even if it has no end of its own. The query must be the only reader of the CTE, and rows that are there must not change anymore: that is always so with `UNION` and `UNION ALL`, and with `USING KEY` if every step excludes known keys. It then ends early
+
+- with `LIMIT`, once there are `OFFSET + LIMIT` rows. Conditions and calculations may be in between, but no join, aggregate or `ORDER BY`;
+- in `EXISTS (SELECT … FROM r WHERE …)`, once there is a row, if the subquery does not refer to the query around it;
+- with `USING KEY`, once there is the row for a condition that fixes the whole key, such as `WHERE root = 5 AND v = 9`.
+
+`EXPLAIN` shows this as `stop_after`.
 
 ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or before the left time wins. Ties use the greatest canonical right row in bound user-column order, including unprojected columns. Identical copies yield one winner. Missing matches and NULL left times yield NULL right fields. Reverse the operands with `<=` for the same match. Use equality or `IS NOT DISTINCT FROM` keys, or omit `ON` for a global timeline. Extra winner filters and forward matches are unsupported. Band joins return all matching pairs with their multiplicities.
 

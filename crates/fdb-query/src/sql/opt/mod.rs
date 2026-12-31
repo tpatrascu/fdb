@@ -8,7 +8,7 @@ mod inline_cte;
 pub mod join_order;
 pub mod limit;
 pub mod physical;
-mod recursion;
+pub(crate) mod recursion;
 pub mod rewrite;
 pub mod sample;
 pub mod stats;

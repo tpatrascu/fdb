@@ -341,10 +341,12 @@ pub enum PlanRule {
     CopyCte,
     /// Filters enter a recursion (PL-15).
     EnterRecursion,
+    /// If this is off, only a `LIMIT` directly above a `UNION ALL` ends a recursion early (PL-16).
+    StopRecursion,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -359,6 +361,7 @@ impl PlanRule {
         Self::GroupByKey,
         Self::CopyCte,
         Self::EnterRecursion,
+        Self::StopRecursion,
     ];
 }
 

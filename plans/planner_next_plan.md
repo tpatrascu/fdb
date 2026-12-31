@@ -38,6 +38,8 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | N8 | Which readers of a CTE get a copy? | Those that may need fewer rows. The others share one result |
 | N9 | May a filter enter a recursion with `USING KEY` at the start? | Yes, contrary to the specification, if the column is part of the key and a step only looks at rows with the same value. Then each value has a recursion of its own. Without this, a view with all distances would stay slow |
 | N10 | Must all rows start at the same depth? | Only with `USING KEY`. With `UNION` and `UNION ALL`, a row that is too deep only leads to deeper ones, whatever the start was |
+| N11 | When is a row of `USING KEY` final? | If every step excludes known keys over the whole key. Then `LIMIT` and `EXISTS` end it early too, not only a filter on the key |
+| N12 | Which keys can a filter fix? | Integers, texts, timestamps and `BOOL`, compared with a value of the same type. Two different keys can be equal as floating-point numbers |
 
 ## What must not change
 

@@ -17,7 +17,7 @@ use crate::exec::pipeline::plan::{
 };
 use crate::exec::pipeline::recursive::{
     AdaptiveInnerTable, AdaptiveStepDesc, MultiRowIndexSpec, RecMemberDriverDesc,
-    RecursiveGroupDriverDesc, RowStopLimit, StepExternalSpool, StepVariantDesc,
+    RecursiveGroupDriverDesc, RowStop, StepExternalSpool, StepVariantDesc,
 };
 pub use crate::exec::pipeline::scan::RowIdBounds;
 use crate::exec::pipeline::sort::SortKeySpec;
@@ -28,13 +28,14 @@ use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::ir::lower::lower_query;
 use crate::sql::ir::{
     ColId, JoinChoice, JoinEqKey, JoinMethod, JoinSide, MirExpr, MirRowIdBounds, NodeId, PlanGraph,
-    RangeJoinMode, RangeJoinPred, RecursiveSelfRole, RecursiveStepBranchSplit, RelNode,
+    RangeJoinMode, RangeJoinPred, RecMember, RecursiveSelfRole, RecursiveStepBranchSplit, RelNode,
     TableColRef,
 };
 use crate::sql::opt;
 use crate::sql::opt::physical::cost::JoinCost;
 use crate::sql::opt::physical::join::{flipped, lookup_index, lookup_values};
-use crate::sql::opt::stats::TableStatsProvider;
+use crate::sql::opt::recursion::{self, RowsOfGroup};
+use crate::sql::opt::stats::{PlanRule, TableStatsProvider};
 use crate::sql::types::ColumnMeta;
 use crate::types::{DataType, IndexDef, IndexId, TableId, TableSchema, Value};
 
@@ -433,8 +434,8 @@ struct PhysicalLowerer<'a> {
     multi_row_indexes: Option<&'a mut Vec<MultiRowIndexSpec>>,
     spool_ids: BTreeMap<NodeId, (usize, Vec<ColId>, bool)>,
     group_spools: BTreeMap<NodeId, Vec<usize>>,
-    /// `LIMIT` and `OFFSET` of recursive groups that may stop once they have enough rows.
-    row_stop_limits: BTreeMap<NodeId, RowStopLimit>,
+    /// When recursive groups may end early.
+    row_stops: BTreeMap<NodeId, Vec<(RowStop, Vec<MirExpr>)>>,
     /// ENG-4: how joins against `adaptive_scans` lower inside a recursive step template.
     adaptive_mode: AdaptiveLowering,
     /// Captured indexed base-table scans read directly by this step template instead of
@@ -493,7 +494,7 @@ fn lower_graph_to_pipeline_plan(
         multi_row_indexes: None,
         spool_ids: BTreeMap::new(),
         group_spools: BTreeMap::new(),
-        row_stop_limits: BTreeMap::new(),
+        row_stops: BTreeMap::new(),
         adaptive_mode: AdaptiveLowering::Off,
         adaptive_scans: BTreeSet::new(),
         index_join_tables: Vec::new(),
@@ -1075,6 +1076,12 @@ impl<'a> PhysicalLowerer<'a> {
                 Ok((stage, out_cols))
             }
             RelNode::Filter { input, predicates } => {
+                if self.stops_recursions()
+                    && let Some(row) =
+                        recursion::one_row(self.graph, &self.ref_counts, *input, predicates)
+                {
+                    self.stop_after(row, BoundExpr::Literal(Value::Int64(1)), None);
+                }
                 let (mut stage, in_cols) = self.lower_node(*input, None)?;
                 let slots = cols_to_slot_map(&in_cols);
                 let mut vec_preds = predicates
@@ -1183,16 +1190,31 @@ impl<'a> PhysicalLowerer<'a> {
                 residual,
                 range_pred,
                 method,
-            } => self.lower_join(
-                *left,
-                *right,
-                *kind,
-                *mark_col,
-                eq_keys,
-                residual,
-                range_pred.as_ref(),
-                method.as_deref(),
-            ),
+            } => {
+                // `EXISTS` without a reference to the other side.
+                let asks_for_one = matches!(
+                    kind,
+                    JoinKind::Semi | JoinKind::Anti | JoinKind::Mark { is_in: false }
+                ) && eq_keys.is_empty()
+                    && residual.is_empty()
+                    && range_pred.is_none();
+                if asks_for_one
+                    && self.stops_recursions()
+                    && let Some(rows) = self.final_rows(*right)
+                {
+                    self.stop_after(rows, BoundExpr::Literal(Value::Int64(1)), None);
+                }
+                self.lower_join(
+                    *left,
+                    *right,
+                    *kind,
+                    *mark_col,
+                    eq_keys,
+                    residual,
+                    range_pred.as_ref(),
+                    method.as_deref(),
+                )
+            }
             RelNode::Aggregate {
                 input,
                 group_by,
@@ -1433,13 +1455,9 @@ impl<'a> PhysicalLowerer<'a> {
                         None
                     };
                     if let Some(limit) = &bound_limit
-                        && let Some(group) = self.row_stop_group(*input)
+                        && let Some(rows) = self.final_rows(*input)
                     {
-                        let stop = RowStopLimit {
-                            limit: limit.clone(),
-                            offset: bound_offset.clone(),
-                        };
-                        self.row_stop_limits.insert(group, stop);
+                        self.stop_after(rows, limit.clone(), bound_offset.clone());
                     }
                     let (mut stage, cols) = self.lower_node(*input, scan_limit)?;
                     if bound_limit.is_some() || bound_offset.is_some() {
@@ -1462,7 +1480,8 @@ impl<'a> PhysicalLowerer<'a> {
                 let group = *group;
                 let cte_id = *cte_id;
                 let cols = cols.clone();
-                let spools = self.lower_recursive_group(group)?;
+                let row_stops = self.take_row_stops(group, &cols)?;
+                let spools = self.lower_recursive_group(group, row_stops)?;
                 let RelNode::RecursiveGroup { members } = self.graph.node(group) else {
                     return Err(Error::SqlPlan(format!(
                         "internal error: RecursiveOutput references non-RecursiveGroup node {group}"
@@ -1494,7 +1513,11 @@ impl<'a> PhysicalLowerer<'a> {
         }
     }
 
-    fn lower_recursive_group(&mut self, group_id: NodeId) -> Result<Vec<usize>> {
+    fn lower_recursive_group(
+        &mut self,
+        group_id: NodeId,
+        row_stops: Vec<RowStop>,
+    ) -> Result<Vec<usize>> {
         if let Some(spools) = self.group_spools.get(&group_id) {
             return Ok(spools.clone());
         }
@@ -1756,7 +1779,7 @@ impl<'a> PhysicalLowerer<'a> {
                 captured_outer_spools,
                 multi_row_indexes,
                 variants,
-                row_stop_limit: self.row_stop_limits.remove(&group_id),
+                row_stops,
             })),
         });
         self.group_spools.insert(group_id, output_spools.clone());
@@ -1875,7 +1898,7 @@ impl<'a> PhysicalLowerer<'a> {
             multi_row_indexes: (!m.mode.is_keyed()).then_some(multi_row_indexes),
             spool_ids: step_spool_ids,
             group_spools: BTreeMap::new(),
-            row_stop_limits: BTreeMap::new(),
+            row_stops: BTreeMap::new(),
             adaptive_mode: mode,
             adaptive_scans: adaptive_scans.clone(),
             index_join_tables: Vec::new(),
@@ -1993,28 +2016,53 @@ impl<'a> PhysicalLowerer<'a> {
         ))
     }
 
-    /// The recursive group whose rows `id` returns one for one, if nothing else reads it and
-    /// each round appends to its result (`UNION ALL`).
-    fn row_stop_group(&self, mut id: NodeId) -> Option<NodeId> {
-        loop {
-            if self.ref_counts[id.0 as usize] > 1 {
-                return None;
-            }
-            match self.graph.node(id) {
-                RelNode::Project { input, .. } | RelNode::Boundary { input } => id = *input,
-                RelNode::RecursiveOutput { group, .. } => {
-                    let RelNode::RecursiveGroup { members } = self.graph.node(*group) else {
-                        return None;
-                    };
-                    let [member] = members.as_slice() else {
-                        return None;
-                    };
-                    let appends = !member.mode.is_keyed() && !member.mode.distinct();
-                    return (appends && self.ref_counts[group.0 as usize] == 1).then_some(*group);
-                }
-                _ => return None,
-            }
-        }
+    /// See [`recursion::final_rows`].
+    fn final_rows(&self, id: NodeId) -> Option<RowsOfGroup> {
+        let (group, filters) = recursion::final_rows(self.graph, &self.ref_counts, id)?;
+        let RelNode::RecursiveGroup { members } = self.graph.node(group) else {
+            return None;
+        };
+        let appends = |m: &RecMember| !m.mode.is_keyed() && !m.mode.distinct();
+        let is_simple = filters.is_empty() && members.iter().all(appends);
+        (is_simple || self.stops_recursions()).then_some((group, filters))
+    }
+
+    fn stops_recursions(&self) -> bool {
+        self.optimize_enabled && !self.catalog.is_off(PlanRule::StopRecursion)
+    }
+
+    /// End a recursion when `limit` rows after the first `offset` ones have passed the filters.
+    fn stop_after(
+        &mut self,
+        (group, filters): RowsOfGroup,
+        limit: BoundExpr,
+        offset: Option<BoundExpr>,
+    ) {
+        let stop = RowStop {
+            limit,
+            offset,
+            filter: None,
+        };
+        let stops = self.row_stops.entry(group).or_default();
+        stops.push((stop, filters));
+    }
+
+    /// The conditions as the rounds of the recursion can check them. `cols` are the names of its
+    /// columns.
+    fn take_row_stops(&mut self, group: NodeId, cols: &[ColId]) -> Result<Vec<RowStop>> {
+        let slots = cols_to_slot_map(cols);
+        let with_filter = |(mut stop, filters): (RowStop, Vec<MirExpr>)| {
+            let mut filters = (filters.iter())
+                .map(|p| VecExpr::from_mir(p, &slots, &self.graph.cols))
+                .collect::<Result<Vec<_>>>()?;
+            stop.filter = match filters.len() {
+                0 | 1 => filters.pop(),
+                _ => Some(VecExpr::AndChain(filters).compile()),
+            };
+            Ok(stop)
+        };
+        let stops = self.row_stops.remove(&group).unwrap_or_default();
+        stops.into_iter().map(with_filter).collect()
     }
 
     fn can_push_limit_hint(&self, id: NodeId) -> bool {

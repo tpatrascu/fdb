@@ -5581,6 +5581,16 @@ fn filters_enter_a_recursion_if_that_changes_nothing() {
              SELECT * FROM s WHERE {filter}"
         )
     };
+    let both_ways = |other: &str, filter: &str| {
+        format!(
+            "WITH RECURSIVE r(v, d) USING KEY (v) AS (SELECT CAST(1 AS BIGINT), 0 UNION
+             SELECT n.v, MIN(n.d) FROM (
+                 SELECT CASE WHEN e.src = r.v THEN e.dst ELSE {other} END AS v, r.d + 1 AS d
+                 FROM r JOIN edges e ON e.src = r.v OR e.dst = r.v WHERE r.d < 45) AS n
+             WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = n.v)
+             GROUP BY n.v) SELECT * FROM r WHERE {filter}"
+        )
+    };
     let all = usize::MAX;
     // At most this many rounds are left, or the filter changes nothing.
     for (rounds, sql) in [
@@ -5597,6 +5607,9 @@ fn filters_enter_a_recursion_if_that_changes_nothing() {
         (4, keyed(one, "1", "e.dst", joined, "d <= 2")),
         (4, keyed(one, "5", "e.dst", exists, "d <= 10")),
         (4, keyed(one, "1", "e.maybe", maybe_same, "d <= 2")),
+        (4, both_ways("e.src", "d <= 2")),
+        // The other end can be `NULL`, which is found again.
+        (all, both_ways("e.maybe", "d <= 2")),
         // The depth can shrink, or grows by another number for each edge.
         (all, bag("-1", "d <= 2")),
         (all, "WITH RECURSIVE s(id, d) AS (SELECT 1, CAST(0 AS BIGINT) UNION SELECT e.dst, s.d + e.w FROM s JOIN edges e ON e.src = s.id WHERE s.d < 20) SELECT * FROM s WHERE d <= 2".into()),
@@ -5617,6 +5630,129 @@ fn filters_enter_a_recursion_if_that_changes_nothing() {
         let plan = explain_logical(&mut s, &sql);
         assert_eq!(plan == without, rounds == all, "{sql}\n{plan}");
         assert!(found <= rounds, "{found} rounds: {sql}\n{plan}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_recursion_stops_when_its_answer_is_complete() {
+    let dir = temp_dir("stop_recursion");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    // A circle of 40 nodes with a second edge at each one.
+    s.execute_batch(
+        "CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL, maybe BIGINT);
+         CREATE INDEX edges_src ON edges (src);
+         INSERT INTO edges SELECT g, g % 40 + 1, g % 40 + 1 FROM generate_series(1, 40) AS g;
+         INSERT INTO edges SELECT g, 41, NULL FROM generate_series(1, 40) AS g;
+         CREATE TABLE some (id BIGINT PRIMARY KEY);
+         INSERT INTO some VALUES (1), (2)",
+    )
+    .unwrap();
+    let reach = |query: &str| {
+        format!(
+            "WITH RECURSIVE r(v) AS (SELECT CAST(1 AS BIGINT) UNION
+             SELECT e.dst FROM r JOIN edges e ON e.src = r.v) {query}"
+        )
+    };
+    let keyed = |column: &str, exclude: &str, query: &str| {
+        format!(
+            "WITH RECURSIVE r(v, d) USING KEY (v) AS (SELECT CAST(1 AS BIGINT), 0 UNION
+             SELECT {column}, MIN(r.d) + 1 FROM r JOIN edges e ON e.src = r.v
+             WHERE {exclude} GROUP BY {column}) {query}"
+        )
+    };
+    let known = "NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.dst)";
+    let maybe = "NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.maybe) AND r.d < 45";
+    let deeper =
+        "NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = e.dst AND k.d < 9) AND r.d < 45";
+    let all = usize::MAX;
+    for (rounds, sql) in [
+        (
+            4,
+            reach("SELECT COUNT(*) FROM (SELECT v FROM r LIMIT 3) AS f"),
+        ),
+        (5, reach("SELECT v + 1 FROM r WHERE v = 5 LIMIT 1")),
+        (
+            7,
+            reach(
+                "SELECT COUNT(*) FROM (SELECT v * 2 FROM r WHERE v > 4 AND v < 41 LIMIT 2 OFFSET 1) AS f",
+            ),
+        ),
+        (5, reach("SELECT EXISTS (SELECT 1 FROM r WHERE v = 5)")),
+        (
+            5,
+            reach("SELECT id FROM some WHERE EXISTS (SELECT 1 FROM r WHERE v = 5)"),
+        ),
+        (
+            5,
+            reach("SELECT id FROM some WHERE NOT EXISTS (SELECT 1 FROM r WHERE v = 5)"),
+        ),
+        (5, keyed("e.dst", known, "SELECT * FROM r WHERE v = 5")),
+        (
+            5,
+            keyed(
+                "e.dst",
+                known,
+                "SELECT MAX(d) FROM r WHERE v = 5 AND d > 30",
+            ),
+        ),
+        (
+            5,
+            keyed(
+                "e.dst",
+                known,
+                "SELECT EXISTS (SELECT 1 FROM r WHERE v IN (5, 6))",
+            ),
+        ),
+        // Nobody is there, so every round has to run.
+        (all, reach("SELECT EXISTS (SELECT 1 FROM r WHERE v = 50)")),
+        // All rows are needed: for the order, for a group, or by a second reader.
+        (all, reach("SELECT v FROM r WHERE v = 5")),
+        (all, reach("SELECT v FROM r ORDER BY v DESC LIMIT 1")),
+        (all, reach("SELECT COUNT(*) FROM r WHERE v = 5 LIMIT 1")),
+        (
+            all,
+            reach("SELECT (SELECT COUNT(*) FROM r), EXISTS (SELECT 1 FROM r WHERE v = 5)"),
+        ),
+        // The query of `EXISTS` depends on the row outside.
+        (
+            all,
+            reach("SELECT id FROM some WHERE EXISTS (SELECT 1 FROM r WHERE v = id + 3)"),
+        ),
+        // The row can still be replaced.
+        (all, keyed("e.dst", deeper, "SELECT * FROM r WHERE v = 41")),
+        (
+            all,
+            keyed(
+                "e.maybe",
+                maybe,
+                "SELECT EXISTS (SELECT 1 FROM r WHERE d = 4)",
+            ),
+        ),
+    ] {
+        assert_opt_equiv(&mut s, &sql, false);
+        let found = s.last_exec_stats().recursive_rounds as usize;
+        let plan = query_rows(s.execute(&format!("EXPLAIN {sql}")).unwrap());
+        let plan = format!("{plan:?}");
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::StopRecursion));
+        s.execute(&sql).unwrap();
+        let without = s.last_exec_stats().recursive_rounds as usize;
+        db.switch_off_for_tests(None);
+        let stops = plan.contains("stop_after");
+        if rounds == all {
+            assert_eq!(found, without, "{sql}\n{plan}");
+        } else {
+            assert!(
+                stops && found <= rounds && without >= 40,
+                "{found} {without}: {sql}\n{plan}"
+            );
+        }
     }
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
