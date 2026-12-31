@@ -343,10 +343,14 @@ pub enum PlanRule {
     EnterRecursion,
     /// If this is off, only a `LIMIT` directly above a `UNION ALL` ends a recursion early (PL-16).
     StopRecursion,
+    /// A join with `OR` becomes several joins (PL-17).
+    OrJoins,
+    /// If this is off, a join with `OR` becomes several joins also if that is more expensive (PL-17).
+    OrJoinCost,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -362,6 +366,8 @@ impl PlanRule {
         Self::CopyCte,
         Self::EnterRecursion,
         Self::StopRecursion,
+        Self::OrJoins,
+        Self::OrJoinCost,
     ];
 }
 

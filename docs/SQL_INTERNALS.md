@@ -621,6 +621,8 @@ Tests can switch off one rule of the planner with `Database::switch_off_for_test
 
 ### 5.6 Methods of Joins (`crates/fdb-query/src/sql/opt/physical/`)
 
+**`OR` in joins ([`or_joins.rs`](../crates/fdb-query/src/sql/opt/physical/or_joins.rs)):** An inner join on `a.x = b.y OR a.x = b.z` has no key, so it would compare all pairs. Right before the methods are chosen, it becomes a `UNION ALL` of one join for each alternative, if that is cheaper. The second join leaves out the pairs for which the first condition is true, and so on, so that each pair comes once. Every alternative needs a key, there are at most four of them, and all conditions must be free of errors. A side that is more than a scan with filters is computed once for all joins. In a recursion with `UNION` or `UNION ALL`, each join becomes a step of its own, because a step may read the new rows only once.
+
 Phase 4b ([`choose_join_methods`](../crates/fdb-query/src/sql/opt/physical/mod.rs)) writes a `JoinChoice` into each join, and the planner follows it. `EXPLAIN LOGICAL` shows it as `method=...`. Joins with the rows of a recursion get none, because they choose again in each round. Circuits do not run this phase.
 
 A join with a key has up to three methods, and the one with the lowest cost wins (ST-9). A join without a key is a nested loop. Costs are microseconds of one thread, but only their ratios matter ([`physical/cost.rs`](../crates/fdb-query/src/sql/opt/physical/cost.rs)):

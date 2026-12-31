@@ -5757,3 +5757,113 @@ fn a_recursion_stops_when_its_answer_is_complete() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_join_with_or_becomes_several_joins() {
+    let dir = temp_dir("or_joins");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE a (id BIGINT PRIMARY KEY, x BIGINT NOT NULL, y BIGINT);
+         CREATE TABLE b (id BIGINT PRIMARY KEY, x BIGINT NOT NULL, y BIGINT, z REAL);
+         CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL);
+         CREATE INDEX b_x ON b (x);
+         CREATE INDEX b_y ON b (y);
+         CREATE INDEX edges_src ON edges (src);
+         CREATE INDEX edges_dst ON edges (dst);
+         INSERT INTO a SELECT g, g % 700, CASE WHEN g % 3 > 0 THEN g % 500 END
+             FROM generate_series(1, 2000) AS g;
+         INSERT INTO b SELECT g, g % 900, CASE WHEN g % 4 > 0 THEN g % 700 END, g % 50
+             FROM generate_series(1, 3000) AS g;
+         INSERT INTO edges SELECT g, g % 2500 + 1 FROM generate_series(1, 2500) AS g;
+         INSERT INTO edges SELECT 7, g FROM generate_series(1, 40) AS g",
+    )
+    .unwrap();
+    let count = |from: &str| format!("SELECT COUNT(*), SUM(a.id * b.id) FROM {from}");
+    let both_ways = |union: &str, limit: &str| {
+        format!(
+            "WITH RECURSIVE r(v, d) AS (SELECT CAST(9 AS BIGINT), 0 {union}
+             SELECT CASE WHEN e.src = r.v THEN e.dst ELSE e.src END, r.d + 1
+             FROM r JOIN edges e ON e.src = r.v OR e.dst = r.v WHERE r.d < 4)
+             SELECT * FROM r {limit}"
+        )
+    };
+    let keyed = "WITH RECURSIVE r(v, d) USING KEY (v) AS (SELECT CAST(9 AS BIGINT), 0 UNION
+         SELECT n.v, MIN(n.d) FROM (
+             SELECT CASE WHEN e.src = r.v THEN e.dst ELSE e.src END AS v, r.d + 1 AS d
+             FROM r JOIN edges e ON e.src = r.v OR e.dst = r.v WHERE r.d < 4) AS n
+         WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = n.v)
+         GROUP BY n.v) SELECT * FROM r";
+    for (splits, sql) in [
+        (true, count("a JOIN b ON a.x = b.x OR a.x = b.y")),
+        (true, count("a JOIN b ON a.y = b.x OR a.y = b.y")),
+        (
+            true,
+            count("a, b WHERE (a.x = b.x OR b.y = a.y) AND a.id < 900"),
+        ),
+        (
+            true,
+            count("a JOIN b ON a.x = b.x OR a.x = b.y OR a.y = b.id"),
+        ),
+        (
+            true,
+            count("a JOIN b ON a.x = b.x AND b.id < 90 OR a.x = b.y AND a.y > 3"),
+        ),
+        (
+            true,
+            count("a JOIN b ON (a.x = b.x OR a.x = b.y) AND a.id < b.id"),
+        ),
+        // One side is a result of its own, which both joins read.
+        (
+            true,
+            "SELECT f.x, f.n, b.id FROM (SELECT x, COUNT(*) AS n FROM a GROUP BY x) AS f
+             JOIN b ON f.x = b.x OR f.n = b.y"
+                .into(),
+        ),
+        (
+            true,
+            "SELECT a.id, b.id FROM a JOIN edges e ON e.src = a.id
+             JOIN b ON b.x = a.x OR b.x = e.dst WHERE a.id < 1500"
+                .into(),
+        ),
+        // Another reader of the same rows.
+        (
+            true,
+            "WITH w AS MATERIALIZED (SELECT * FROM a WHERE id < 900)
+             SELECT (SELECT COUNT(*) FROM w), COUNT(*) FROM w JOIN b ON w.x = b.x OR w.x = b.y"
+                .into(),
+        ),
+        (true, both_ways("UNION", "")),
+        (true, both_ways("UNION ALL", "")),
+        (true, keyed.into()),
+        // An alternative without a key, other joins, and few rows.
+        (false, count("a JOIN b ON a.x = b.x OR a.id < 3")),
+        (false, count("a LEFT JOIN b ON a.x = b.x OR a.x = b.y")),
+        (
+            false,
+            "SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b WHERE a.x = b.x OR a.x = b.y)".into(),
+        ),
+        (
+            false,
+            count("a JOIN b ON a.x = b.id OR a.y = b.id WHERE a.id < 4 AND b.id < 4"),
+        ),
+        // An alternative that can fail must not run more often.
+        (
+            false,
+            count("a JOIN b ON a.x = b.x OR a.x = 10 / (b.x + 1)"),
+        ),
+    ] {
+        assert_opt_equiv(&mut s, &sql, false);
+        let plan = explain_logical(&mut s, &sql);
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::OrJoins));
+        let without = explain_logical(&mut s, &sql);
+        db.switch_off_for_tests(None);
+        assert_eq!(plan != without, splits, "{sql}\n{plan}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

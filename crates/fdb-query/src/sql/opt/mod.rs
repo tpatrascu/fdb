@@ -300,7 +300,12 @@ impl Optimizer<'_> {
         access_path::extract_access_paths(&mut self.graph, self.provider);
         self.changed()?;
 
-        // Phase 4b: The method of each join
+        // Phase 4b: Several joins instead of one with `OR`, and the method of each join
+        if self.uses(PlanRule::OrJoins)
+            && physical::or_joins::split_or_joins(&mut self.graph, self.provider)?
+        {
+            self.changed()?;
+        }
         physical::choose_join_methods(&mut self.graph, self.provider)?;
         self.changed()?;
 

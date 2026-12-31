@@ -98,7 +98,7 @@ fn may_need_less(
 
 /// Whether the node may run more than once. Not for `MATERIALIZED`, for functions that are volatile
 /// or native, and for materialized views, which could change in between.
-fn is_simple(graph: &PlanGraph, id: NodeId) -> bool {
+pub(super) fn is_simple(graph: &PlanGraph, id: NodeId) -> bool {
     !graph.materialized.contains(&id)
         && matches!(
             graph.node(id),

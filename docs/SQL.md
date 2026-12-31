@@ -969,6 +969,8 @@ The optimizer runs the recursions of all distinct outer rows as one. The round a
 
 `EXPLAIN` shows this as `stop_after`.
 
+**Both directions.** To follow edges in both directions, join with `ON e.src = r.v OR e.dst = r.v` and select `CASE WHEN e.src = r.v THEN e.dst ELSE e.src END`. The planner looks up each of the two in its own index or hash table.
+
 ASOF preserves each left occurrence. The greatest non-NULL right timestamp at or before the left time wins. Ties use the greatest canonical right row in bound user-column order, including unprojected columns. Identical copies yield one winner. Missing matches and NULL left times yield NULL right fields. Reverse the operands with `<=` for the same match. Use equality or `IS NOT DISTINCT FROM` keys, or omit `ON` for a global timeline. Extra winner filters and forward matches are unsupported. Band joins return all matching pairs with their multiplicities.
 
 ### 6.5 Aggregate Functions

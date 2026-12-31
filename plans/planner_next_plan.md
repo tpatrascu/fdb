@@ -40,6 +40,8 @@ Phase 3 comes before phase 4, because a kept plan that ignores its tables would 
 | N10 | Must all rows start at the same depth? | Only with `USING KEY`. With `UNION` and `UNION ALL`, a row that is too deep only leads to deeper ones, whatever the start was |
 | N11 | When is a row of `USING KEY` final? | If every step excludes known keys over the whole key. Then `LIMIT` and `EXISTS` end it early too, not only a filter on the key |
 | N12 | Which keys can a filter fix? | Integers, texts, timestamps and `BOOL`, compared with a value of the same type. Two different keys can be equal as floating-point numbers |
+| N13 | Where do the joins for an `OR` go in a recursion? | With `USING KEY`, a `UNION ALL` within the step. With `UNION` and `UNION ALL`, each becomes a step, because a step that reads the new rows twice would mean something else there |
+| N14 | When is `OR` split? | If the joins are cheaper than comparing all pairs, with 0.005 µs per pair, and all conditions are free of errors. In a recursion, the new rows of a round count ten times |
 
 ## What must not change
 

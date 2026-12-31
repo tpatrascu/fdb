@@ -4,11 +4,12 @@
 //! and the planner builds what it says. It runs last, because the choice depends on the order of the
 //! joins, and on the filters and indexes of their inputs. Circuits do not run it. After it,
 //! [`order`] lets a `TopK`, `MIN` or `MAX` read an index in order, and [`groups`] lets a `Distinct` jump
-//! from one value to the next.
+//! from one value to the next. Before it, [`or_joins`] turns joins with `OR` into several.
 
 pub mod cost;
 pub mod groups;
 pub mod join;
+pub(super) mod or_joins;
 pub mod order;
 
 use std::collections::BTreeSet;

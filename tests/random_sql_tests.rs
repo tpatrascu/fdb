@@ -1735,11 +1735,71 @@ impl Reads<'_> {
         format!("WITH w AS {how} ({cte}){second} {query}")
     }
 
+    /// Joins with `OR`, some of which become several joins.
+    fn or_join(&mut self, filter: &str) -> String {
+        let other = self.rng.pick(&[
+            "r o",
+            "r o",
+            "l o",
+            "(SELECT DISTINCT a, b, x, id, s FROM r) AS o",
+            "(SELECT a, b, x, id, s FROM r WHERE id % 3 > 0) AS o",
+            "(SELECT a, MAX(b) AS b, MIN(x) AS x, MAX(id) AS id, MIN(s) AS s FROM r GROUP BY a, x) AS o",
+        ]);
+        let conditions: &[&str] = match other {
+            "l o" => &[
+                "o.number = r.a",
+                "o.number = r.x",
+                "r.b = o.list",
+                "o.name = r.s AND o.list = r.a",
+            ],
+            _ => &[
+                "r.id = o.x",
+                "o.id = r.x",
+                "r.x = o.x AND r.a = o.b",
+                "r.id = o.id + 1",
+                "o.s = r.s AND o.x = r.x",
+                "r.id = o.id AND o.a IS NULL",
+                "o.a IS NOT DISTINCT FROM r.a AND o.id = r.id",
+            ],
+        };
+        let mut all = Vec::new();
+        for _ in 0..2 + self.rng.below(3) {
+            all.push(self.rng.pick(conditions));
+        }
+        if self.one_in(12) {
+            all.push("r.id < 3");
+        }
+        let kind = self
+            .rng
+            .pick(&["JOIN", "JOIN", "JOIN", "JOIN", "LEFT JOIN"]);
+        let and = match (other, self.rng.below(3)) {
+            ("l o", _) | (_, 0 | 1) => "",
+            _ => " AND r.id <= o.id",
+        };
+        let joined = format!("{kind} {other} ON ({}){and}", all.join(" OR "));
+        let columns = match (other, self.rng.below(4)) {
+            (_, 0) => "COUNT(*), SUM(r.id)",
+            ("l o", _) => "r.id, o.number, o.name",
+            (_, 1) => "o.s, r.id",
+            _ => "r.id, o.id, o.x, r.s",
+        };
+        let from = format!("(SELECT * FROM r{filter}) AS r {joined}");
+        match self.rng.below(5) {
+            0 => format!("SELECT COUNT(*) FROM (SELECT {columns} FROM {from} LIMIT 7) AS f"),
+            1 => format!(
+                "WITH w AS (SELECT * FROM r{filter}) SELECT {columns} FROM w AS r {joined} UNION ALL SELECT {columns} FROM {from}"
+            ),
+            2 => format!("SELECT {columns} FROM {from} JOIN l AS m ON m.number = r.b"),
+            _ => format!("SELECT {columns} FROM {from}"),
+        }
+    }
+
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(17);
+        let kind = self.rng.below(18);
         let filter = self.filter();
         match kind {
+            17 => (self.or_join(&filter), false),
             16 => (self.cte_with_readers(&filter), false),
             14.. => (self.key_groups(&filter), false),
             12.. => (self.unused_join(&filter), false),
@@ -1899,6 +1959,9 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 // Few of these small tables are large enough for an order of an index.
                 let has_groups = sql.contains("DISTINCT") || sql.contains("GROUP BY");
                 let rule = match rng.below(4) {
+                    0..=2 if sql.contains(" o ON (") || sql.contains(" AS o ON (") => {
+                        PlanRule::OrJoinCost
+                    }
                     0 | 1 if sql.starts_with("WITH") => PlanRule::CopyCte,
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
@@ -2051,6 +2114,10 @@ fn reads_through_an_index_give_the_rows_of_a_scan() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 8, "{succeeded} of {ran}");
     for rule in PlanRule::ALL {
+        if rule == PlanRule::OrJoins {
+            // One join is cheaper here. `OrJoinCost` compares it with several.
+            continue;
+        }
         if matches!(rule, PlanRule::EnterRecursion | PlanRule::StopRecursion) {
             // See `filters_in_recursions_give_the_same_rows`.
             continue;
@@ -2099,7 +2166,19 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
         let zero = if with_root { "20, " } else { "" };
         anchor = format!("SELECT * FROM ({anchor} UNION ALL SELECT {zero}20, {other}) AS a");
     }
+    // Follow the edges in both directions.
+    let is_undirected = union == "UNION" && rng.below(3) == 0;
     let step = |rng: &mut Rng, more: &str| {
+        let both = match rng.below(2) {
+            // The `OR` is in a subquery, or directly in the step.
+            0 => format!(
+                "(SELECT o.id AS src, CASE WHEN f.src = o.id THEN f.dst ELSE f.src END AS dst, f.w AS w \
+                 FROM nodes o JOIN {edges} f ON f.src = o.id OR f.dst = o.id) e ON e.src = r.v"
+            ),
+            _ => format!(
+                "{edges} f ON f.src = r.v OR f.dst = r.v JOIN {edges} e ON e.src = f.dst AND e.w = f.w"
+            ),
+        };
         let same_root = match (with_root, rng.below(8)) {
             (true, 0) => "",
             (true, _) => " AND k.root = r.root",
@@ -2146,6 +2225,11 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
         };
         let source =
             format!("r JOIN {edges} e ON e.src = r.v{join} WHERE e.src >= 0{cap}{exclude}");
+        // The edges of a node and the nodes at their other ends.
+        let source = match is_undirected {
+            true => source.replacen(&format!("{edges} e ON e.src = r.v"), &both, 1),
+            false => source,
+        };
         if !keyed {
             return format!("SELECT {passed}e.dst, r.d + {more} FROM {source}");
         }
@@ -2258,8 +2342,9 @@ fn recursions(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
             let sql = recursion(&mut rng, &mut params);
             seen.ran += 1;
             // Each rule is compared on its own, for the same number of queries.
-            let rule = match seen.ran % 2 {
+            let rule = match seen.ran % 3 {
                 0 => PlanRule::EnterRecursion,
+                1 => PlanRule::OrJoinCost,
                 _ => PlanRule::StopRecursion,
             };
             if uses_rule(&db, &mut session, &sql, &params, rule) {
@@ -2291,7 +2376,7 @@ fn recursions(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
 
 #[test]
 fn filters_in_recursions_give_the_same_rows() {
-    let results = in_threads(12000, recursions);
+    let results = in_threads(16000, recursions);
     let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));
@@ -2314,7 +2399,7 @@ fn filters_in_recursions_give_the_same_rows() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 6, "{succeeded} of {ran}");
     assert!(
-        rules.values().all(|count| *count > ran / 20) && rules.len() == 2,
+        rules.values().all(|count| *count > ran / 60) && rules.len() == 3,
         "{rules:?}"
     );
 }

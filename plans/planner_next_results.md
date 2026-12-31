@@ -106,3 +106,17 @@ The same data. The near node is one step away. For a node that is not near, the 
 - **The conditions are checked after each round,** on the new rows only. They stay above the recursion as well.
 - **`filters_in_recursions_give_the_same_rows` compares both rules,** each with every second one of 12,000 recursions.
 - **Depth limits also work in both directions now.** `CASE WHEN e.src = r.v THEN e.dst ELSE e.src END` counted as a key that could be `NULL`.
+
+## Phase 10: PL-17
+
+| | Before | Now |
+| --- | --- | --- |
+| Nodes within 2 steps in both directions, `ON e.src = r.v OR e.dst = r.v` | 3.06 ms | 0.39 ms |
+| Edges at 20 nodes, the same condition in a plain join | 1.01 ms | 0.48 ms |
+| 1,000 of 20,000 rows, `a.x = b.x OR a.x = b.y`, no index | 62.3 ms | 0.92 ms |
+| 1,000 x 1,000 rows | 18.1 ms | 0.85 ms |
+| 100 x 100 rows, still one join | 0.71 ms | 0.71 ms |
+
+- **Few rows stay one join.** Two hash tables cost about 0.6 ms, as much as comparing 120,000 pairs.
+- **The random queries split at every `OR`,** with the switch `OrJoinCost`, because their tables are small. 1,455 recursions and 355 other queries then had another plan, and the same rows.
+- **Outer joins and `EXISTS` with `OR` stay as they are.** The specification only asks for inner joins.
