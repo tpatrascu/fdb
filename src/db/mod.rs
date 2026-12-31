@@ -730,7 +730,8 @@ impl Database {
         let dir = dir.as_ref().to_path_buf();
         private_fs::create_dir_all(&dir)?;
         let directory_lock = private_fs::open_or_create(dir.join("fdb.lock"))?;
-        acquire_directory_lock(&directory_lock)?;
+        // One database has one writer.
+        private_fs::lock_exclusive(&directory_lock)?;
 
         let memory_mgr = Arc::new(MemoryManager::from_config(&config.exec));
         let view_memory = Arc::new(ViewMemoryBudget::new(
@@ -1550,43 +1551,6 @@ impl Database {
             }
         }
     }
-}
-
-/// Take the exclusive advisory lock that makes one database directory single-writer.
-///
-/// A bare `try_lock` is not enough: the lock belongs to the open file *description*, and `fork`
-/// duplicates that description into the child. If the host process spawns a subprocess while a
-/// `Database` is open, the child holds a copy of the lock until it reaches `exec` and
-/// `O_CLOEXEC` closes it. A `Database::open` landing in that window sees the previous handle's
-/// lock still held and fails with `WouldBlock` even though no other database handle exists.
-///
-/// Retry briefly so an unrelated `fork`/`exec` elsewhere in the process cannot turn a valid open
-/// into a spurious error, while a genuinely concurrent handle still fails fast and with the same
-/// error it always did.
-fn acquire_directory_lock(lock_file: &File) -> Result<()> {
-    const ATTEMPTS: u32 = 50;
-    const BACKOFF: Duration = Duration::from_millis(10);
-
-    let mut last = None;
-    for attempt in 0..ATTEMPTS {
-        match lock_file.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                let err = std::io::Error::from(err);
-                let contended = err.kind() == std::io::ErrorKind::WouldBlock;
-                last = Some(err);
-                if !contended {
-                    break;
-                }
-                if attempt + 1 < ATTEMPTS {
-                    std::thread::sleep(BACKOFF);
-                }
-            }
-        }
-    }
-    Err(Error::Io(last.unwrap_or_else(|| {
-        std::io::Error::from(std::io::ErrorKind::WouldBlock)
-    })))
 }
 
 fn stored_page_size(data: &Path, wal: &Path) -> Result<usize> {

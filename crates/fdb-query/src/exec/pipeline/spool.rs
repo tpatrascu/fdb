@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(test)]
 use arrow_array::Array;
-use arrow_array::RecordBatch;
+use arrow_array::{RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
 
 use crate::error::{Error, Result};
@@ -144,7 +144,8 @@ fn write_workspace_bytes(schema: &SchemaRef, block: usize) -> usize {
 }
 
 /// A sequence of unsorted runs whose combined replay preserves input batch order.
-/// Each run has one schema and weight mode, so changes start a new run.
+/// Each run has one schema and weight mode, so changes start a new run. Other names of the columns
+/// are no change, see [`with_schema_of_run`].
 ///
 /// The runs own one protected [`SpillWorkspace`] sized for the widest row seen so far. Every
 /// append, run start, index update and seal runs inside its drain, so a refused allocation on
@@ -158,6 +159,32 @@ pub(super) struct SequentialSpillRuns {
     workspace: Option<SpillWorkspace>,
     /// Workspace bytes the current schema and widest row require.
     required: usize,
+}
+
+/// `batch` with the schema of a run, if only the names of its columns differ, or if the run also
+/// allows `NULL`. The branches of a `UNION ALL` have names of their own, and with several workers
+/// their batches take turns. Each run costs memory until the query ends, so there must not be one
+/// for each turn. Whoever reads the rows finds the columns by position.
+fn with_schema_of_run(batch: &ExecBatch, run: &ActiveSpillRun) -> Option<ExecBatch> {
+    let schema = batch.batch.schema_ref();
+    let (from, to) = (schema.fields(), run.schema.fields());
+    let fits = schema != &run.schema
+        && batch.weights.is_some() == run.has_weights
+        && from.len() == to.len()
+        && schema.metadata() == run.schema.metadata()
+        && from.iter().zip(to).all(|(from, to)| {
+            from.data_type() == to.data_type()
+                && from.metadata() == to.metadata()
+                && (to.is_nullable() || !from.is_nullable())
+        });
+    if !fits {
+        return None;
+    }
+    let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    let columns = batch.batch.columns().to_vec();
+    let renamed =
+        RecordBatch::try_new_with_options(Arc::clone(&run.schema), columns, &rows).ok()?;
+    ExecBatch::from_optional_weights(renamed, batch.weights.clone()).ok()
 }
 
 struct ActiveSpillRun {
@@ -227,6 +254,8 @@ impl SequentialSpillRuns {
         if !self.ensure_for(batch, ctx)? {
             return Err(self.refusal(batch, ctx));
         }
+        let renamed = (self.active.as_ref()).and_then(|run| with_schema_of_run(batch, run));
+        let batch = renamed.as_ref().unwrap_or(batch);
         let block_target = spool_block_target(ctx.memory_manager().limit_bytes());
         let workspace = self.workspace.take().expect("funded above");
         let result = workspace.drain(|| {
@@ -2500,6 +2529,59 @@ mod tests {
             assert_eq!(ctx.spill_manager().active_file_count(), 0);
             assert_eq!(ctx.memory_manager().used_bytes(), 0);
         }
+    }
+
+    /// The branches of a `UNION ALL` take turns, and name their columns differently.
+    #[test]
+    fn batches_that_differ_in_names_share_one_file() {
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: 256 * 1024,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let spool = Arc::new(SpoolBuffer::new());
+        spool.spill_output();
+        let batch = |i: i64| {
+            let names = [["u", "v"], ["b", "a"]][i as usize % 2];
+            // The first file allows `NULL`, so it also takes columns that do not.
+            let schema = arrow_schema_from_types(&[
+                (names[0], DataType::Int64, i % 2 == 0),
+                (names[1], DataType::Int64, true),
+            ]);
+            let rows = vec![vec![Value::Int64(i), Value::Null]];
+            rows_to_record_batch(&schema, &rows).unwrap()
+        };
+        for i in 0..50 {
+            spool
+                .push_batch_checked(ExecBatch::new(batch(i)), &ctx)
+                .unwrap();
+        }
+        // Another type does need a file of its own.
+        let text = arrow_schema_from_types(&[
+            ("u", DataType::VarChar, true),
+            ("v", DataType::Int64, true),
+        ]);
+        let text = rows_to_record_batch(&text, &[vec![Value::VarChar("x".into()), Value::Null]]);
+        spool
+            .push_batch_checked(ExecBatch::new(text.unwrap()), &ctx)
+            .unwrap();
+        spool.seal_checked(&ctx).unwrap();
+        assert_eq!(ctx.spill_manager().active_file_count(), 2);
+
+        let source = SpoolSource::new_ordered(Arc::clone(&spool));
+        let mut local = source.init_local(&ctx).unwrap();
+        for i in 0..50 {
+            let found = source.next_batch(&mut local, &ctx).unwrap().unwrap();
+            assert_eq!(found.batch.columns(), batch(i).columns());
+        }
+        let found = source.next_batch(&mut local, &ctx).unwrap().unwrap();
+        assert_eq!(
+            found.schema().field(0).data_type(),
+            &arrow_schema::DataType::Utf8View
+        );
+        assert!(source.next_batch(&mut local, &ctx).unwrap().is_none());
     }
 
     #[test]

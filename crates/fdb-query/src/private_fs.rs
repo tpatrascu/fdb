@@ -8,6 +8,7 @@
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io;
 use std::path::Path;
+use std::time::Duration;
 
 /// Read and write for the owner.
 #[cfg(unix)]
@@ -59,6 +60,32 @@ pub fn create_dir(dir: impl AsRef<Path>) -> io::Result<()> {
 #[doc(hidden)]
 pub fn create_dir_all(dir: impl AsRef<Path>) -> io::Result<()> {
     dir_builder().recursive(true).create(dir)
+}
+
+/// Take the exclusive advisory lock of `file`, or fail with [`io::ErrorKind::WouldBlock`].
+///
+/// A bare `try_lock` is not enough: the lock belongs to the open file *description*, and `fork`
+/// duplicates that description into the child. If the host process spawns a subprocess while
+/// `file` is locked, the child holds a copy of the lock until it reaches `exec` and `O_CLOEXEC`
+/// closes it. Whoever locks the file in that window, after its last owner has closed it, sees it
+/// locked even though nobody uses it.
+///
+/// So this retries for half a second. A real owner keeps the lock longer than that.
+#[doc(hidden)]
+pub fn lock_exclusive(file: &File) -> io::Result<()> {
+    const ATTEMPTS: u32 = 50;
+    const BACKOFF: Duration = Duration::from_millis(10);
+
+    let mut attempt = 1;
+    loop {
+        match file.try_lock().map_err(io::Error::from) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock && attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(BACKOFF);
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Give `file`, which is about to be renamed to `path`, the mode of the file it replaces, if there

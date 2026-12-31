@@ -596,7 +596,7 @@ flowchart TD
 
 ### Pre-recovery safety checks
 
-1. **Directory lock:** `acquire_directory_lock` acquires a non-blocking exclusive lock on `<db_dir>/fdb.lock`, failing with `Error::Io(WouldBlock)` if another writable handle is open.
+1. **Directory lock:** `lock_exclusive` acquires a non-blocking exclusive lock on `<db_dir>/fdb.lock`, failing with `Error::Io(WouldBlock)` if another writable handle is open.
 2. **CDC open first:** `CdcLog::open` truncates any torn `.clog` tail and returns the live `cdc_last_ts = cdc.last_commit_ts()`. Recovery uses this live value as `cdc_projected_through`, **never** `MetaPageData::cdc_flushed_commit_ts` (which is diagnostic only and can overstate what survived on disk after a truncated `.clog` tail).
 3. **Fail-closed format identity:** `recover` reads `PageId::META` and checks `FILE_MAGIC` / `FORMAT_VERSION` *before* touching `wal.log`, immediately returning `UnsupportedFileFormat` or `UnsupportedFormatVersion` without truncating a foreign WAL. Other meta read errors (torn page, bad checksum) remain recoverable via a checkpoint `PageImage(META)` backup in `wal.log`.
 4. **A new log:** `wal.read_all_frames()` verifies the CRC32C checksum of every frame, and a torn or corrupt tail sets `RecoveryResult::truncated_corrupt_tail = true`. Then `wal.renew(valid_len)` copies the valid frames to a new file, syncs it and replaces `wal.log`, before any page is written. What was read may only be in the page cache, because a sync [may have failed](#after-a-failed-sync) before the crash, and syncing the old file would not show that. If there is no room for a copy, the same bytes are written over the old ones.

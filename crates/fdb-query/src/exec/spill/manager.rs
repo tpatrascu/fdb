@@ -514,7 +514,7 @@ fn lock_directory(dir: &Path) -> io::Result<File> {
         }
         Err(err) => return Err(err),
     };
-    file.try_lock()?;
+    private_fs::lock_exclusive(&file)?;
     Ok(file)
 }
 

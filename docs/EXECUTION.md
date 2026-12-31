@@ -477,7 +477,7 @@ Every breaker sink implements `PipelineSink` ([pipeline/mod.rs](../crates/fdb-qu
 | `Sort` | `SortSink` | Preserved | Sorted `.run` files -> `reduce_sorted_runs` (fan-in `<= 64`) -> lazy `SealedSpool::SortedMerge` |
 | `TopK` | `TopKSink` | Preserved | Per-worker O(k + o) max-heap with compaction; downgrades to external merge sort if `k + o` exceeds budget |
 | `Window` | `WindowSink` | Preserved | External sort by `(PARTITION BY, ORDER BY)` -> partition-at-a-time `MergeCursor` -> `StreamingWinState` for oversized partitions |
-| `CteSpool` | `CteSpoolSink` | Preserved | Sequential `.run` file in `SpoolBuffer` (`SealedSpool::SpilledRuns`) |
+| `CteSpool` | `CteSpoolSink` | Preserved | Sequential `.run` file in `SpoolBuffer` (`SealedSpool::SpilledRuns`). Batches with other types, weights or `NULL`s start a new file, but other names do not |
 | *(final)* | `ResultSink` / `RowResultSink` | Preserved / dropped on row conversion | In-memory final collection (`execute_pipeline_plan` / `execute_pipeline_plan_to_rows`) |
 
 ### `HashAggregateSink` ([agg.rs](../crates/fdb-query/src/exec/pipeline/agg/mod.rs))

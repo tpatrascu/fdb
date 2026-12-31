@@ -233,7 +233,7 @@ fn writable_database_is_exclusive_until_the_handle_closes() {
 /// child, which holds a copy of `fdb.lock` until `exec` closes it. A `Database::open` landing in
 /// that window used to see the *previous* handle's lock still held and fail with `WouldBlock`
 /// even though no other handle existed. This is reproducible in well under a second: without the
-/// bounded retry in `acquire_directory_lock`, 351 of 400 cycles failed.
+/// bounded retry in `private_fs::lock_exclusive`, 351 of 400 cycles failed.
 #[test]
 fn reopen_survives_concurrent_subprocess_spawning_in_the_host() {
     use std::sync::Arc;
@@ -245,6 +245,12 @@ fn reopen_survives_concurrent_subprocess_spawning_in_the_host() {
         let db = Database::open(&dir, cfg.clone()).unwrap();
         db.create_table("items", vec![ColumnDef::new("v", DataType::Int64, false)])
             .unwrap();
+        // The directory for spill files has a lock of its own, once it exists.
+        fdb::exec::spill::SpillManager::open_for_database(&dir, None, None)
+            .unwrap()
+            .create_temp_pax_file(1)
+            .unwrap();
+        assert!(dir.join("tmp_spill").is_dir());
     }
 
     let stop = Arc::new(AtomicBool::new(false));

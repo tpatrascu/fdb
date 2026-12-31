@@ -191,5 +191,5 @@ Medians of five runs in microseconds, tables with 10,000 rows, `main` and phase 
 
 Two tests failed in the last full run of phase 8, and passed when repeated:
 
-- **`x7_four_cycles_and_four_cliques_with_multiway_join`** needs slightly more than its 64 KiB now and then. With 12 copies at once, it failed in 5 of 215 runs on `main`, in 1 of 214 with phase 7, and in 1 of 214 with phase 8. So this is not new. An [earlier document](user_permissions_results.md) lists it as unexplained.
-- **`view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix`** finds its directory locked, as [described before](statistics_results.md).
+- **`x7_four_cycles_and_four_cliques_with_multiway_join`** needs slightly more than its 64 KiB now and then. With 12 copies at once, it failed in 5 of 215 runs on `main`, in 1 of 214 with phase 7, and in 1 of 214 with phase 8. So this is not new. An [earlier document](user_permissions_results.md) lists it as unexplained. **Found later:** the branches of its `UNION ALL` name their columns differently, and the spool started a new file for each change. Now it only does so for other types.
+- **`view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix`** finds a lock taken, as [described before](statistics_results.md). This is fixed too.

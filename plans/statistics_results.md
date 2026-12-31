@@ -122,7 +122,7 @@ The longest of these reads took 0.6 to 7 ms in both versions, for other reasons:
 
 **Checks:** formatting, `clippy` with and without tests, 2,151 tests, and in release mode `concurrency_tests` (38) and `recovery_tests` (43).
 
-**A test that fails now and then,** also without these changes: `view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix` sometimes cannot open its database again, because the lock of the directory is still held after more than half a second. It failed in one of 24 runs with B6, one of 24 with A2, and in the first full check of A3, but not in the second one. Alone it passed 40 times. What holds the lock is not known.
+**A test that fails now and then,** also without these changes: `view_output_verifies_committed_extents_and_repairs_only_unpublished_suffix` sometimes cannot open its database again, because the lock of the directory is still held after more than half a second. It failed in one of 24 runs with B6, one of 24 with A2, and in the first full check of A3, but not in the second one. Alone it passed 40 times. **Found later:** it was not the lock of the directory but the one of `tmp_spill`, which was only tried once. Another test starts processes all the time, and a child has copies of all locks until it runs its program. Both locks are now retried.
 
 
 ## B3: commit `Plan a prepared statement again when its table has changed (FI-52)`

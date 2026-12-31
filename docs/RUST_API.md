@@ -65,7 +65,7 @@ flowchart LR
 Key behaviors of `Database::open`:
 
 - **Exclusive directory lock**: `open` acquires an OS file lock on `<dir>/fdb.lock` via
-  `acquire_directory_lock`. If another process or handle holds the lock, `open` retries briefly
+  `lock_exclusive`. If another process or handle holds the lock, `open` retries briefly
   (50 attempts spaced 10 ms apart to absorb transient `fork`/`exec` races) and then fails with
   `Error::Io` (`ErrorKind::WouldBlock`).
 - **Stored page size takes precedence on reopen**: `config.page_size` must be a power of two in
