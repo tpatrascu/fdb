@@ -11,6 +11,10 @@ use crate::sql::ir::inline::duplicate_subplan;
 use crate::sql::ir::{ApplyKind, ColId, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::stats::node_any_expr;
 
+/// How many nodes a statement may get through copies. Without a limit, a long chain of CTEs that are
+/// all read grows with the square of its length.
+const MAX_COPIED: usize = 300;
+
 /// Copy these CTEs. This runs before subqueries are decorrelated, which shares nodes for reasons of
 /// its own.
 pub(super) fn copy_simple_ctes(graph: &mut PlanGraph) -> Result<bool> {
@@ -41,6 +45,7 @@ pub(super) fn copy_simple_ctes(graph: &mut PlanGraph) -> Result<bool> {
         .map(|(_, input, _)| *input)
         .collect();
     let mut has_changed = false;
+    let mut left = MAX_COPIED;
     for (reader, input, needs_less) in readers {
         if !needs_less || has_reader.insert(input) {
             continue;
@@ -52,6 +57,10 @@ pub(super) fn copy_simple_ctes(graph: &mut PlanGraph) -> Result<bool> {
         if exprs.iter().any(|(col, _)| columns.contains(col)) {
             continue;
         }
+        let Some(rest) = left.checked_sub(size(graph, input, left)) else {
+            continue;
+        };
+        left = rest;
         let (copy, new) = duplicate_subplan(graph, input, columns, &BTreeSet::new());
         let names: BTreeMap<ColId, ColId> = columns.iter().copied().zip(new).collect();
         if let RelNode::Project { input, exprs } = graph.node_mut(reader) {
@@ -66,6 +75,18 @@ pub(super) fn copy_simple_ctes(graph: &mut PlanGraph) -> Result<bool> {
         graph.compact()?;
     }
     Ok(has_changed)
+}
+
+/// The nodes of a simple CTE, which has no branches. Stops counting above `most`.
+fn size(graph: &PlanGraph, mut id: NodeId, most: usize) -> usize {
+    let mut nodes = 1;
+    while let Some(&input) = graph.node(id).children().first()
+        && nodes <= most
+    {
+        id = input;
+        nodes += 1;
+    }
+    nodes
 }
 
 /// The nodes that somebody reads all rows of. Of the others, something above can leave out rows, such as

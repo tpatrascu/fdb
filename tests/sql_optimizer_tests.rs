@@ -5829,6 +5829,38 @@ fn each_reader_of_a_simple_cte_gets_its_own_copy() {
 }
 
 #[test]
+fn a_long_chain_of_ctes_does_not_grow_with_its_square() {
+    let dir = temp_dir("cte_chain");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 100) AS g",
+    )
+    .unwrap();
+    // Each CTE filters the one before it, and the query reads all of them.
+    let mut lines = |ctes: usize| {
+        let mut chain = vec!["w0 AS (SELECT * FROM t)".to_string()];
+        let mut reads = Vec::new();
+        for i in 1..=ctes {
+            chain.push(format!(
+                "w{i} AS (SELECT * FROM w{} WHERE a + 0 <> {i})",
+                i - 1
+            ));
+            reads.push(format!("SELECT id FROM w{i} WHERE id = {}", i + 1));
+        }
+        let sql = format!("WITH {} {}", chain.join(", "), reads.join(" UNION ALL "));
+        let plan = explain_logical(&mut s, &sql);
+        assert_eq!(assert_opt_equiv(&mut s, &sql, false).len(), ctes);
+        plan.lines().count()
+    };
+    let (short, long) = (lines(20), lines(40));
+    assert!(long < short * 3, "{short} {long}");
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn filters_enter_a_recursion_if_that_changes_nothing() {
     let dir = temp_dir("enter_recursion");
     let config = DbConfig {
