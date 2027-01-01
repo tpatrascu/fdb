@@ -353,6 +353,8 @@ struct WorkerLease<'a> {
     worker: Option<Worker>,
     reservation: Option<MemoryReservation>,
     reusable: bool,
+    /// Whether it was in use a moment ago, so nobody looked if it is still alive.
+    unchecked: bool,
 }
 
 impl Drop for WorkerLease<'_> {
@@ -839,7 +841,10 @@ impl UdfRuntime {
 
             let observe_wait = super::has_wait_observer();
 
-            for attempt in 0..max_attempts {
+            let mut attempt = 0;
+            // The worker may have ended before the call, which we only learn from the crash.
+            let mut may_replace = def.immutable;
+            loop {
                 stop::check()?;
                 let effective_deadline =
                     merge_deadlines(options.deadline, super::remaining_udf_deadline());
@@ -878,6 +883,7 @@ impl UdfRuntime {
                             && stop::check().is_ok();
                         if retryable && attempt + 1 < max_attempts {
                             super::note_udf_retry_used();
+                            attempt += 1;
                             continue;
                         }
                         return Err(err);
@@ -940,6 +946,7 @@ impl UdfRuntime {
                             let mut inner = self.inner.lock().unwrap();
                             self.record_crash_locked(&mut inner, key);
                         }
+                        let was_unchecked = lease.unchecked;
                         // Reap failed worker & discard all parts before any retry or return.
                         drop(lease);
 
@@ -952,15 +959,22 @@ impl UdfRuntime {
                             WorkerError::Timeout => !step_deadline_hit && stop::check().is_ok(),
                             _ => false,
                         };
+                        if retryable
+                            && matches!(err, WorkerError::Crash)
+                            && was_unchecked
+                            && std::mem::take(&mut may_replace)
+                        {
+                            continue;
+                        }
                         if retryable && attempt + 1 < max_attempts {
                             super::note_udf_retry_used();
+                            attempt += 1;
                             continue;
                         }
                         return Err(map_worker_error(&def.name, err, active.indices()));
                     }
                 }
             }
-            unreachable!("UDF call loop always returns")
         }
     }
 
@@ -1057,15 +1071,15 @@ impl UdfRuntime {
                 SlotOutcome::Reused(mut idle) => {
                     // Skip the `waitpid(WNOHANG)` syscall on hot back-to-back calls; still
                     // verify liveness outside `PoolInner` after a real idle interval.
-                    let alive = idle.idle_since.elapsed() < Duration::from_millis(10)
-                        || idle.worker.is_alive();
-                    if alive {
+                    let unchecked = idle.idle_since.elapsed() < Duration::from_millis(10);
+                    if unchecked || idle.worker.is_alive() {
                         return Ok(WorkerLease {
                             runtime: self,
                             key,
                             worker: Some(idle.worker),
                             reservation: Some(idle.reservation),
                             reusable: false,
+                            unchecked,
                         });
                     }
                     // Worker died unexpectedly while idle: retire it, count crash, and retry.
@@ -1296,6 +1310,7 @@ impl UdfRuntime {
                     worker: Some(worker),
                     reservation: Some(reservation),
                     reusable: false,
+                    unchecked: false,
                 }))
             }
             Err(err) => {

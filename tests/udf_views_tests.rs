@@ -789,6 +789,63 @@ impl WorkerLauncher for FaultyLauncher {
 /// N8a: Verify exact single-retry counts on Crash & Timeout, zero retry on Row/InvalidOutput/Launch,
 /// retry-succeeds on attempt 2, optimistic fallback retry/eviction preservation, and all 4 normal
 /// operation failure outcomes (SYNC, IN MEMORY, ASYNC, rollback safety).
+type Process = Arc<std::sync::Mutex<Box<dyn fdb::udf::WorkerProcess>>>;
+
+/// Keeps the process that it started last, so that a test can end it.
+struct KeepingLauncher(Launcher, Arc<std::sync::Mutex<Option<Process>>>);
+
+impl WorkerLauncher for KeepingLauncher {
+    fn launch(
+        &self,
+        handles: fdb::udf::WorkerHandles,
+    ) -> fdb_udf_worker::Result<Box<dyn fdb::udf::WorkerProcess>> {
+        let process = Arc::new(std::sync::Mutex::new(self.0.launch(handles)?));
+        *self.1.lock().unwrap() = Some(Arc::clone(&process));
+        Ok(Box::new(SharedProcess(process)))
+    }
+}
+
+/// Within 10 ms after a call, nobody looks if the worker is still alive.
+#[test]
+fn a_call_survives_the_end_of_a_worker_that_just_answered() {
+    let dir = TestDir::new("ended_worker");
+    let last = Arc::new(std::sync::Mutex::new(None));
+    let launcher = Launcher {
+        executable: Some(worker_binary()),
+    };
+    let launcher = Arc::new(KeepingLauncher(launcher, Arc::clone(&last)));
+    let db = open_db(dir.path(), |cfg| {
+        cfg.udf.workers = 1;
+        cfg.udf.launcher = Some(launcher);
+    });
+    register_standard_udfs(&db);
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT);
+         CREATE MATERIALIZED VIEW v AS SELECT gross(id, 19) AS total FROM t",
+    )
+    .unwrap();
+    let query = s.prepare("SELECT gross($1, 19)").unwrap();
+    let write = s.prepare("INSERT INTO t VALUES ($1)").unwrap();
+    for statement in [&query, &write] {
+        for _ in 0..10 {
+            s.execute_prepared(&query, &[Value::Int64(100)]).unwrap();
+            let process: Process = last.lock().unwrap().clone().unwrap();
+            process.lock().unwrap().terminate();
+            while !process.lock().unwrap().exited() {}
+            s.execute_prepared(statement, &[Value::Int64(100)]).unwrap();
+        }
+    }
+    assert_eq!(total_rows(&mut s), 10);
+}
+
+fn total_rows(s: &mut SqlSession) -> usize {
+    match s.execute("SELECT total FROM v").unwrap() {
+        SqlResult::Query { rows, .. } => rows.len(),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// A commit wakes the workers of views that it may concern. That is no use of them, so they still end.
 #[test]
 fn workers_end_although_commits_go_on() {
