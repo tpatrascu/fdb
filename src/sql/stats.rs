@@ -33,15 +33,15 @@ const CLOSED_RANGE_SHARE: f64 = 0.005;
 const ARRAY_VALUES: usize = 10;
 
 impl Database {
-    /// The rows of all runs of a view, which are known without reading them. A row that a later run
-    /// removes counts twice until the runs are merged.
+    /// The rows of a view, known without reading them: its runs store how many they add or remove.
     pub(crate) fn rows_of_view(&self, name: &str, registration_id: u64) -> Option<f64> {
         let view = self.get_view(name)?;
         if view.registration_id() != registration_id {
             return None;
         }
         let output = view.snapshot_uncounted().ok()?;
-        Some(output.runs().iter().map(|run| run.row_count() as f64).sum())
+        let rows: i128 = output.runs().iter().map(|run| run.net_weight()).sum();
+        Some(rows.max(0) as f64)
     }
 }
 
@@ -760,6 +760,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn view_runs(db: &Database) -> usize {
+        db.get_view("v")
+            .unwrap()
+            .snapshot_uncounted()
+            .unwrap()
+            .runs()
+            .len()
+    }
+
     /// ST-10. Circuits have to come out the same after a restart, so they do not follow the data.
     #[test]
     fn queries_know_the_rows_of_views_and_circuits_do_not() {
@@ -796,6 +805,13 @@ mod tests {
         run("INSERT INTO u SELECT i, i % 7 FROM generate_series(1, 70) AS g(i)");
         assert_eq!(rows_of_v(&text(run(query))), "700.0]");
         assert_eq!(text(run(view)), empty);
+
+        // Each of these leaves another run.
+        run("UPDATE t SET k = k + 1");
+        assert_eq!(rows_of_v(&text(run(query))), "700.0]");
+        run("DELETE FROM t WHERE id > 70");
+        assert_eq!(rows_of_v(&text(run(query))), "70.0]");
+        assert!(view_runs(&db) > 1);
         drop(session);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -193,7 +193,7 @@ A statement only reads the number. The thread checks a table when it is woken: i
 - **The order of the joins stays as it is.** So does everything inside a recursive step, which [decides in each round](../docs/EXECUTION.md). But better estimates can change the order there and make it slower, so [PL-19](planner.md#34-graph-queries) belongs to this. Without statistics for a table, today's rule applies.
 - **`EXPLAIN` shows the rows and costs of the options** at the join, as it already does for an index.
 
-**ST-10. Count the rows of a view.** `TableStatsProvider` gets `view_rows`. The number is the sum of the rows of all runs of the view, which is known without reading them. **ST-9 must not come without this:** a join of a view with 20,000 rows then took 43 instead of 5 ms, because the planner looked up "100" rows in an index.
+**ST-10. Count the rows of a view.** `TableStatsProvider` gets `view_rows`. The number is the sum of the weights of all runs of the view, which each run stores. At first it was the number of entries, so a `DELETE` looked like growth until the runs were merged. **ST-9 must not come without this:** a join of a view with 20,000 rows then took 43 instead of 5 ms, because the planner looked up "100" rows in an index.
 
 - A view has no edition. A kept plan compares the number itself, with the first two rows of the table in ST-5.
 - The circuits of views still use the fixed 100 rows, see [below](#33-what-stays-as-it-is).

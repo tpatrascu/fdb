@@ -28,6 +28,7 @@ pub struct RunFileWriter {
     max_merge_key: usize,
     total_abs_weight: u128,
     max_key_abs_weight: u128,
+    net_weight: i128,
     cur_key_abs_weight: u128,
     has_split_pieces: bool,
     /// Resident full entries while they fit `index_budget`.
@@ -395,6 +396,7 @@ impl RunFileWriter {
             max_merge_key: 0,
             total_abs_weight: 0,
             max_key_abs_weight: 0,
+            net_weight: 0,
             cur_key_abs_weight: 0,
             has_split_pieces: false,
             index: Vec::new(),
@@ -1133,6 +1135,7 @@ impl RunFileWriter {
         };
         self.write_offset = next_offset;
         self.row_count = next_row_count;
+        self.net_weight = (self.net_weight).saturating_add(sum_of_weights(weights, n));
         match keys {
             Some(keys) => {
                 // Track exact per-key weight bounds, split pieces, Bloom insertions, and distinct
@@ -1404,6 +1407,7 @@ impl RunFileWriter {
         let run_stats = RunStatsMetadata {
             total_abs_weight: self.total_abs_weight,
             max_key_abs_weight: self.max_key_abs_weight,
+            net_weight: self.net_weight,
             has_split_pieces: self.has_split_pieces,
             distinct_prefixes: self.distinct_prefixes,
         };
@@ -1554,6 +1558,7 @@ impl RunFileWriter {
             file_bytes: self.write_offset,
             total_abs_weight: self.total_abs_weight,
             max_key_abs_weight: self.max_key_abs_weight,
+            net_weight: self.net_weight,
             has_split_pieces: self.has_split_pieces,
             index: run_index,
             bloom: self.bloom,

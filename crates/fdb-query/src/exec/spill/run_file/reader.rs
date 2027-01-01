@@ -17,6 +17,7 @@ pub struct RunFileReader {
     pub(super) file_bytes: u64,
     pub(super) total_abs_weight: u128,
     pub(super) max_key_abs_weight: u128,
+    pub(super) net_weight: i128,
     pub(super) has_split_pieces: bool,
     pub(super) index: RunIndex,
     pub(super) bloom: Option<BlockedBloomFilter>,
@@ -601,6 +602,7 @@ impl RunFileReader {
             file_bytes,
             total_abs_weight: run_stats.total_abs_weight,
             max_key_abs_weight: run_stats.max_key_abs_weight,
+            net_weight: run_stats.net_weight,
             has_split_pieces: run_stats.has_split_pieces,
             index: run_index,
             bloom,
@@ -708,6 +710,12 @@ impl RunFileReader {
     #[inline]
     pub fn total_abs_weight(&self) -> u128 {
         self.total_abs_weight
+    }
+
+    /// Persisted sum of the weights of all rows in this run: how many rows it adds or removes.
+    #[inline]
+    pub fn net_weight(&self) -> i128 {
+        self.net_weight
     }
 
     /// Persisted upper bound on the absolute combined weight of any single key in this run.

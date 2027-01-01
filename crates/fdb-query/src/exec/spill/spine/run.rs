@@ -1,4 +1,5 @@
 use super::*;
+use crate::exec::spill::run_file::sum_of_weights;
 
 /// Storage backing for on-disk L2+ runs of a [`ColumnarSpine`].
 #[derive(Clone)]
@@ -79,6 +80,7 @@ pub struct MemSpineRun {
     pub(super) has_split_pieces: bool,
     /// Cached [`Self::key_weight_bound`], computed once at construction.
     key_weight_bound: u128,
+    net_weight: i128,
     /// Charge for `batch`, `keys`, and this struct. Shared with every Arrow buffer of `batch`
     /// (see [`retain_shared_batch_reservation`]) and with merge cursors reading `keys`, so the
     /// bytes stay charged while any alias outlives this run (e.g. after compaction or DROP).
@@ -146,6 +148,7 @@ impl MemSpineRun {
         let reservation = Arc::new(res);
         let batch = retain_shared_batch_reservation(batch, Arc::clone(&reservation))?;
         let key_weight_bound = mem_run_key_weight_bound(&batch, has_split_pieces);
+        let net_weight = sum_of_weights(batch.weights_slice(), batch.num_rows());
         Ok(Arc::new(MemSpineRun {
             batch,
             keys: Arc::new(keys),
@@ -154,6 +157,7 @@ impl MemSpineRun {
             mem_bytes: live_bytes,
             has_split_pieces,
             key_weight_bound,
+            net_weight,
             reservation,
         }))
     }
@@ -238,6 +242,15 @@ impl SpineRun {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.row_count() == 0
+    }
+
+    /// The sum of the weights of all rows: how many rows the run adds or removes. O(1).
+    #[inline]
+    pub fn net_weight(&self) -> i128 {
+        match self {
+            SpineRun::InMemory(r) => r.net_weight,
+            SpineRun::OnDisk(r) => r.net_weight(),
+        }
     }
 
     /// Upper bound on the absolute combined weight of any single key within this run. O(1).

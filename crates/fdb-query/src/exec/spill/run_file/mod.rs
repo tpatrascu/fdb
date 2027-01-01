@@ -81,13 +81,23 @@ const KNOWN_RUN_FLAGS: u32 =
 /// (`0x00`, `0x10`, `0x11`, `0x12`, `0x20`).
 pub const JOIN_NULL_SENTINEL: u8 = 0xFF;
 
+/// The sum of the weights of `rows` rows. Without weights, each counts once.
+pub(crate) fn sum_of_weights(weights: Option<&[i64]>, rows: usize) -> i128 {
+    match weights {
+        // More than 2^64 rows would be needed to overflow.
+        Some(weights) => weights.iter().map(|&weight| i128::from(weight)).sum(),
+        None => rows as i128,
+    }
+}
+
 const BLOOM_POLICY_TAG_FULL_KEY: u8 = 0;
 const BLOOM_POLICY_TAG_SORT_PREFIX: u8 = 1;
 const BLOOM_POLICY_TAG_JOIN_PREFIX: u8 = 2;
 
 /// Fixed-size run-statistics trailer appended to the checksummed schema descriptor:
-/// `meta_flags(1) + total_abs_weight(16) + max_key_abs_weight(16) + distinct_prefixes(8) = 41B`.
-const RUN_STATS_TRAILER_LEN: usize = 41;
+/// `meta_flags(1) + total_abs_weight(16) + max_key_abs_weight(16) + distinct_prefixes(8)
+/// + net_weight(16) = 57B`.
+const RUN_STATS_TRAILER_LEN: usize = 57;
 const META_FLAG_HAS_SPLIT_PIECES: u8 = 1 << 0;
 const META_FLAG_HAS_DISTINCT_PREFIXES: u8 = 1 << 1;
 const KNOWN_META_FLAGS: u8 = META_FLAG_HAS_SPLIT_PIECES | META_FLAG_HAS_DISTINCT_PREFIXES;
@@ -387,7 +397,7 @@ pub(crate) fn spill_write_row_headroom(columns: usize, row_bound: usize) -> usiz
 }
 
 pub(crate) fn spill_schema_bytes(schema: &SchemaRef) -> usize {
-    // 4B col_count + 4B sort_count + 1B FullKey bloom policy tag + 41B run-stats trailer = 50B base.
+    // 4B col_count + 4B sort_count + 1B FullKey bloom policy tag + 57B run-stats trailer = 66B base.
     schema
         .fields()
         .iter()

@@ -54,6 +54,7 @@ impl FileIdentity {
 pub(super) struct RunStatsMetadata {
     pub(super) total_abs_weight: u128,
     pub(super) max_key_abs_weight: u128,
+    pub(super) net_weight: i128,
     pub(super) has_split_pieces: bool,
     pub(super) distinct_prefixes: Option<u64>,
 }
@@ -181,6 +182,7 @@ pub(super) fn encode_run_stats_trailer(meta: RunStatsMetadata) -> [u8; RUN_STATS
     out[1..17].copy_from_slice(&meta.total_abs_weight.to_le_bytes());
     out[17..33].copy_from_slice(&meta.max_key_abs_weight.to_le_bytes());
     out[33..41].copy_from_slice(&meta.distinct_prefixes.unwrap_or(0).to_le_bytes());
+    out[41..57].copy_from_slice(&meta.net_weight.to_le_bytes());
     out
 }
 
@@ -310,6 +312,15 @@ pub(super) fn decode_schema_descriptor(
     let total_abs_weight = u128::from_le_bytes(trailer[1..17].try_into().unwrap());
     let max_key_abs_weight = u128::from_le_bytes(trailer[17..33].try_into().unwrap());
     let distinct_prefixes_raw = u64::from_le_bytes(trailer[33..41].try_into().unwrap());
+    let net_weight = i128::from_le_bytes(trailer[41..57].try_into().unwrap());
+    if net_weight.unsigned_abs() > total_abs_weight {
+        return Err(corrupt(
+            path,
+            format!(
+                "run stats net_weight ({net_weight}) exceeds total_abs_weight ({total_abs_weight})"
+            ),
+        ));
+    }
     if max_key_abs_weight > total_abs_weight {
         return Err(corrupt(
             path,
@@ -327,6 +338,7 @@ pub(super) fn decode_schema_descriptor(
     let meta = RunStatsMetadata {
         total_abs_weight,
         max_key_abs_weight,
+        net_weight,
         has_split_pieces,
         distinct_prefixes: has_distinct_prefixes.then_some(distinct_prefixes_raw),
     };

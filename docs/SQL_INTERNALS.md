@@ -440,7 +440,7 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until no rewrite find
 - **Height-1 B+ tree (single PAX leaf root):** reads `leaf.estimated_live_rows()` directly.
 - **Height >= 2 B+ tree:** walks **only internal B+ tree pages** (zero leaf page I/O) to estimate the overlapping leaf count and calls `TableHandle::estimate_rows`, which multiplies by an EWMA `est_rows_per_leaf` when populated or falls back to `min(leaves * (slot_capacity * 3 / 4), next_row_id - start)`.
 - `avg_row_bytes` sums fixed per-type estimates (`estimate_type_bytes`: `Bool` = 1, `Int32`/`Float32` = 4, `Int64`/`UInt64`/`Float64`/`Timestamp` = 8, `VarChar`/`VarBytes` = 24), floored at `8`.
-- `RelNode::ViewScan` has the rows of all runs of the view, from `TableStatsProvider::view_rows` (ST-10). For circuits, and without a database, `est_rows = 100.0`. A missing `TableStats` entry falls back to `1000.0`.
+- `RelNode::ViewScan` has the rows of the view, from `TableStatsProvider::view_rows` (ST-10). Each run stores the sum of its weights, so nothing has to be read, and rows that a later run removes do not count. For circuits, and without a database, `est_rows = 100.0`. A missing `TableStats` entry falls back to `1000.0`.
 - Unit tests inject deterministic stats via `StaticStatsProvider`.
 
 While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanAnswers`](../src/sql/stats.rs): the indexes, sizes and column statistics of a table, and the matches of a key. So each question is answered once, and all parts of a plan use the same numbers, even if others write meanwhile. An execution does not remember anything, and asks again.
