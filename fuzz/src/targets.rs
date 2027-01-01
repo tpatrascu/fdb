@@ -5,6 +5,7 @@
 //! every input would end at the first one otherwise.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -129,7 +130,10 @@ fn copy_files(from: &Path, to: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_files(&entry.path(), &to);
         } else if entry.file_name() != "fdb.lock" {
-            std::fs::copy(entry.path(), to).unwrap();
+            // `copy` does not go on after a signal, and libFuzzer has a timer that sends one.
+            while let Err(err) = std::fs::copy(entry.path(), &to) {
+                assert_eq!(err.kind(), ErrorKind::Interrupted, "{err}");
+            }
         }
     }
 }
