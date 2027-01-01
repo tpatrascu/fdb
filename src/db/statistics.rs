@@ -208,7 +208,7 @@ impl TableStatistics {
     }
 
     /// Compare the table with the last edition. If a new one is due, replace the sample if somebody
-    /// uses it, and then raise the number. `force` does that in any case.
+    /// uses it, and then raise the number. `force` does all that in any case.
     ///
     /// After an error, edition and sample are as before, and the check is [repeated](Self::again_at)
     /// later. So neither a write nor a statement repeats it at once.
@@ -219,8 +219,11 @@ impl TableStatistics {
         force: bool,
     ) -> Result<Checked> {
         let mut basis = lock(&self.basis);
-        // First this and then the changes: a write after that wakes the thread again.
-        self.queued.store(false, AtomicOrdering::SeqCst);
+        // First this and then the changes: a write after that wakes the thread again. With `force`, the
+        // table can still be in the queue, and must not get there twice.
+        if !force {
+            self.queued.store(false, AtomicOrdering::SeqCst);
+        }
         let changes = self.changes.load(AtomicOrdering::SeqCst);
         if !force
             && let Some(again) = basis.again
@@ -275,7 +278,7 @@ impl TableStatistics {
             }
         }
         // First the sample, then the number: who plans again because of the number finds the sample.
-        if self.sample_used.load(AtomicOrdering::Relaxed) {
+        if force || self.sample_used.load(AtomicOrdering::Relaxed) {
             let sampled = pages.sample()?;
             self.sample_used.store(false, AtomicOrdering::Relaxed);
             self.keep(pages, sampled);
@@ -457,6 +460,8 @@ enum Place<'a> {
         gate: &'a RwLock<()>,
         catalog: &'a RwLock<CatalogState>,
         counters: &'a Counters,
+        /// The one that counts its samples.
+        samples: &'a AtomicU64,
         /// Set for the thread: whether it has to stop.
         stop: Option<&'a AtomicBool>,
     },
@@ -538,11 +543,10 @@ impl<'a> TablePages<'a> {
     fn sample(&self) -> Result<Sampled> {
         let start = Instant::now();
         let sampled = self.take_sample()?;
-        if let Place::Database { counters, stop, .. } = self.place {
-            let samples = match stop {
-                Some(_) => &counters.samples_by_thread,
-                None => &counters.samples_by_statements,
-            };
+        if let Place::Database {
+            counters, samples, ..
+        } = self.place
+        {
             samples.fetch_add(1, AtomicOrdering::Relaxed);
             let nanos = start.elapsed().as_nanos() as u64;
             (counters.sampling_nanos).fetch_add(nanos, AtomicOrdering::Relaxed);
@@ -628,6 +632,8 @@ pub struct StatisticsStats {
     /// Samples that a statement had to take, because its table had none.
     pub samples_by_statements: u64,
     pub samples_by_thread: u64,
+    /// Samples by [`Database::refresh_statistics`].
+    pub samples_by_refresh: u64,
     pub sampling_time: Duration,
     /// How often a table was compared with its last edition.
     pub checks: u64,
@@ -679,6 +685,7 @@ struct Counters {
     before_read: ReadHook,
     samples_by_statements: AtomicU64,
     samples_by_thread: AtomicU64,
+    samples_by_refresh: AtomicU64,
     sampling_nanos: AtomicU64,
     checks: AtomicU64,
     editions: AtomicU64,
@@ -714,6 +721,13 @@ impl Control {
         let now = now + self.ahead;
         now
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SampledBy {
+    Statement,
+    Thread,
+    Refresh,
 }
 
 /// Checks tables after writes. It sleeps without a timer, unless a new edition has to wait.
@@ -786,7 +800,7 @@ impl StatisticsThread {
         }
     }
 
-    fn pages(&self, id: TableId, by_thread: bool) -> TablePages<'_> {
+    fn pages(&self, id: TableId, by: SampledBy) -> TablePages<'_> {
         TablePages {
             id,
             place: Place::Database {
@@ -794,7 +808,12 @@ impl StatisticsThread {
                 gate: &self.gate,
                 catalog: &self.catalog,
                 counters: &self.counters,
-                stop: by_thread.then_some(&self.stopping),
+                samples: match by {
+                    SampledBy::Statement => &self.counters.samples_by_statements,
+                    SampledBy::Thread => &self.counters.samples_by_thread,
+                    SampledBy::Refresh => &self.counters.samples_by_refresh,
+                },
+                stop: matches!(by, SampledBy::Thread).then_some(&self.stopping),
             },
         }
     }
@@ -810,7 +829,7 @@ impl StatisticsThread {
     fn run(&self) {
         while let Some((id, now)) = self.next() {
             // A panic must not end the thread. The locks of a table are only held for reading.
-            let checked = catch_unwind(AssertUnwindSafe(|| self.check(id, now, false, true)));
+            let checked = catch_unwind(AssertUnwindSafe(|| self.check(id, now, SampledBy::Thread)));
             self.check_later(id);
             let error = match checked {
                 Ok(Ok(_)) => continue,
@@ -826,7 +845,7 @@ impl StatisticsThread {
 
     /// If the last check was too early or failed, let the thread repeat it.
     fn check_later(&self, id: TableId) {
-        let table = self.pages(id, false).table();
+        let table = self.pages(id, SampledBy::Thread).table();
         if let Some(at) = table.ok().and_then(|table| table.statistics.again_at()) {
             lock(&self.control).later.insert(id, at);
             self.wake.notify_all();
@@ -867,11 +886,11 @@ impl StatisticsThread {
         }
     }
 
-    fn check(&self, id: TableId, now: Instant, force: bool, by_thread: bool) -> Result<Checked> {
-        let pages = self.pages(id, by_thread);
+    fn check(&self, id: TableId, now: Instant, by: SampledBy) -> Result<Checked> {
+        let pages = self.pages(id, by);
         let statistics = Arc::clone(&pages.table()?.statistics);
         self.counters.checks.fetch_add(1, AtomicOrdering::Relaxed);
-        let checked = statistics.check(&pages, now, force)?;
+        let checked = statistics.check(&pages, now, matches!(by, SampledBy::Refresh))?;
         if checked == Checked::NewEdition {
             self.counters.editions.fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -892,6 +911,7 @@ impl StatisticsThread {
         StatisticsStats {
             samples_by_statements: get(&self.counters.samples_by_statements),
             samples_by_thread: get(&self.counters.samples_by_thread),
+            samples_by_refresh: get(&self.counters.samples_by_refresh),
             sampling_time: Duration::from_nanos(get(&self.counters.sampling_nanos)),
             checks: get(&self.counters.checks),
             editions: get(&self.counters.editions),
@@ -933,7 +953,7 @@ impl StatisticsThread {
 
 impl Database {
     pub(crate) fn table_pages(&self, id: TableId) -> TablePages<'_> {
-        self.statistics.pages(id, false)
+        self.statistics.pages(id, SampledBy::Statement)
     }
 
     /// Bring the statistics of a table up to date now. Afterwards, prepared statements that depend on
@@ -943,7 +963,7 @@ impl Database {
     /// that does not grow. Use it if you have just replaced most values of a table, and the next query
     /// must have the best plan.
     pub fn refresh_statistics(&self, table_id: TableId) -> Result<()> {
-        let checked = (self.statistics).check(table_id, Instant::now(), true, false);
+        let checked = (self.statistics).check(table_id, Instant::now(), SampledBy::Refresh);
         if checked.is_err() {
             self.statistics.check_later(table_id);
         }

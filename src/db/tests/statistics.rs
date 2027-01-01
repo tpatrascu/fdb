@@ -631,6 +631,17 @@ fn a_refresh_counts_at_once() {
     let distinct = |s: &crate::sql::opt::stats::SampleSummary| s.column_stats(3000.0)[1].ndv;
     assert_eq!(distinct(&sample), Some(10.0));
     assert!(distinct(&fresh).unwrap() > 1000.0);
+    // Also if nobody has used the sample since.
+    for count in 2..4 {
+        let old = statistics.kept_sample().unwrap();
+        fx.db.refresh_statistics(fx.table).unwrap();
+        assert!(!Arc::ptr_eq(&old, &statistics.kept_sample().unwrap()));
+        let stats = fx.db.stats().statistics;
+        assert_eq!(
+            (stats.samples_by_refresh, stats.samples_by_statements),
+            (count, 1)
+        );
+    }
     assert!(matches!(
         fx.db.refresh_statistics(TableId(999_999)),
         Err(Error::TableIdNotFound(_))

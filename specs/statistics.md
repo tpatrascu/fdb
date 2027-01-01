@@ -160,7 +160,7 @@ A statement only reads the number. The thread checks a table when it is woken: i
 **ST-7. For the host**
 
 - `DatabaseStats` gets `statistics: StatisticsStats` with the number of samples by statements and by the thread, the time they took, the checks, the new editions, and the last error of the thread.
-- `Database::refresh_statistics(table_id)` checks the table at once, without waiting for the 10 seconds or for the thread. When it returns, the new sample and edition are there. This is for tests, and for a host that has just replaced most values of a table.
+- `Database::refresh_statistics(table_id)` checks the table at once, without waiting for the 10 seconds or for the thread. When it returns, the new sample and edition are there, whether or not a statement has used the old sample. This is for tests, and for a host that has just replaced most values of a table.
 
 **ST-8. An estimate never makes a statement fail.** As today, a statement is planned without a sample if a page cannot be read. A check that fails leaves the edition and the old sample as they are and still moves `check_at`, so that not every write wakes the thread. It is repeated after 10 seconds, or later if the last edition is older than that: after as much time as has passed since then. So a passing error does not cost a due edition, and a damaged page does not keep the thread busy.
 
