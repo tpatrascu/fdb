@@ -1590,7 +1590,8 @@ fn build_mapped_scan_for_dml(
         .map(|&ty| stats::estimate_type_bytes(ty))
         .sum();
     let row_id_bounds = usize::from(bounds.lower.is_some()) + usize::from(bounds.upper.is_some());
-    let stats = (!rel.indexes.is_empty() && prefix > 0).then(|| db.table_stats(table_id));
+    // Also for a table without indexes: the plan then knows when it gets its first one.
+    let stats = (prefix > 0).then(|| db.table_stats(table_id));
     let picked = stats.flatten().and_then(|stats| {
         let filters = &conjuncts[..prefix];
         pick_table_index(&stats, filters, projected_bytes, row_id_bounds, db)

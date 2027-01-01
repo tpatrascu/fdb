@@ -150,6 +150,45 @@ fn a_statement_uses_a_new_index_and_goes_on_without_a_dropped_one() {
     }
 }
 
+/// Neither the table of a view nor that of a trigger is named in the statement.
+#[test]
+fn writes_through_views_and_triggers_use_the_first_index_of_a_table() {
+    let db = TestDb::new("first_index");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT, v BIGINT);
+         INSERT INTO t SELECT g, 0 FROM generate_series(1, 5000) AS g;
+         CREATE VIEW plain AS SELECT id, v FROM t;
+         CREATE TABLE log (id BIGINT);
+         CREATE VIEW entries AS SELECT id FROM log;
+         CREATE TRIGGER count INSTEAD OF INSERT ON entries FOR EACH ROW BEGIN
+             UPDATE t SET v = v + 1 WHERE id = NEW.id; END",
+    )
+    .unwrap();
+    let statements = [
+        "UPDATE plain SET v = v + 1 WHERE id = $1",
+        "DELETE FROM plain WHERE id = $1 AND v < 0",
+        "INSERT INTO entries VALUES ($1)",
+    ]
+    .map(|sql| s.prepare(sql).unwrap());
+    let check = |s: &mut SqlSession, with_index: bool| {
+        for statement in &statements {
+            run(s, statement, &[3]);
+            let plan = statement.plan().explain();
+            assert_eq!(plan.contains("t_id"), with_index, "{plan}");
+        }
+    };
+    check(&mut s, false);
+    s.execute("CREATE INDEX t_id ON t (id)").unwrap();
+    check(&mut s, true);
+    s.execute("DROP INDEX t_id").unwrap();
+    check(&mut s, false);
+    let read = s.prepare("SELECT v FROM t WHERE id = $1").unwrap();
+    assert_eq!(run(&mut s, &read, &[3]), [[6]]);
+    drop(s);
+    db.close();
+}
+
 #[test]
 fn a_transaction_goes_on_without_an_index_that_others_dropped() {
     let db = TestDb::new("open_transaction");
