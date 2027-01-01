@@ -124,7 +124,31 @@ See [what changed afterwards](native_udfs_results.md#the-goals-of-m5-one-by-one)
 | A customer and its orders with a status, same plan as before | 0.12 to 0.13 | 0.11 to 0.13 |
 | About 3,400 tasks from `$1` on, joined to themselves | 4.6 to 5.4 | 9.6 to 10.4, **slower** |
 
-- **The last query got slower.** With these values, the costs of the two plans are estimated as almost equal (about 5,050 and 5,113), but looking up the rows takes twice as long. All of them are next to each other in the table, so one thread reads and looks up all of them, while all threads share a hash join. The same happens without this change if the value is written in the query. The costs do not know how the rows are spread over the threads. This is open.
+- **The last query got slower,** because the sample is wrong about it. It comes from 8 leaves of the table, and if none of them has the newest rows, no sampled row passes the filter. In a table of 100,000 tasks, 92 rows were expected for 20, 3,370 and 10,000 matches alike. So the rows are looked up, which takes twice as long as a hash join. The same happened before if the value was written in the query. This is open: a filter on a column that follows the order of the table needs a better estimate than these leaves give. *An earlier version of this text blamed costs that are almost equal. That was wrong.*
 - **The check itself has to be cheap.** The first version read the statistics of the table and compiled the filter before each execution. That took 0.03 to 0.35 ms, and was noticeable with fast queries.
 - **A plan for a frequent customer now also depends on the status.** Before, [C3](statistics_results.md) kept parameters without an index unknown, so that the first execution did not decide for all later ones. Now each of them has its own plan, whichever comes first, and there are still at most four.
 - **Checks:** 2,275 tests without a failure, 39 concurrency tests in release mode, and Clippy with and without tests.
+
+## Phase 10: the real queries of FRT
+
+Measured with FRT's own programs, built with fdb before this branch (`f0f6a3f`) and with the finished one. FRT's repository and its data were not touched.
+
+**Its programs take the same time.** `app_times` and `store_times` with `live`, `rights`, `index`, `large`, `queries` and `change` showed no difference that stayed when they were repeated. For example, a change by key is in the view after 5.5 ms with both, of which 3.1 ms are the disk.
+
+**Its queries,** in its store with 100,000 tasks in two spaces, as a restricted app with prepared statements. Medians in milliseconds, three turns:
+
+| Query | Rows | Before | Now |
+| --- | --- | --- | --- |
+| The newest 20 tasks, joined to themselves | 20 | 5.7 to 5.9 | **1.8 to 2.1** |
+| Tasks with many votes and their lists | 450 | 2.3 | 2.3 to 2.6, see below |
+| One task by its key | 1 | 0.047 | 0.047 |
+| Open tasks of a space, as in the template | 45,000 | 4.0 to 4.1 | 4.0 to 4.1 |
+| Number of finished tasks, as in the template | 1 | 1.8 to 2.0 | 1.8 to 2.0 |
+| All tasks of a space with their lists | 50,000 | 4.5 to 4.6 | 4.5 to 4.6 |
+| Number of tasks in each list | 500 | 5.0 to 5.1 | 5.0 to 5.1 |
+| Half of the tasks, joined to themselves | 50,000 | 21.7 to 22.4 | 21.1 to 23.1 |
+| The six live queries of `store_times live` | 1 to 100 | 0.18 to 0.47 | 0.18 to 0.47 |
+
+- **The newest tasks** were the query that [C3](statistics_results.md) had made slower, from 2.5 to 29 ms on another computer. Those numbers cannot be compared with these.
+- **Tasks with many votes** first got slower, 2.6 to 3.1 ms. 48 rows were expected instead of 450, so their lists were looked up. Now a lookup must cost at most 0.8 of a hash join if only a sample knows the number of rows, because each unexpected row costs a lookup, but almost nothing in a hash join. This also holds for values that are written in the query.
+- **Checks:** 2,276 tests without a failure, and Clippy with and without tests.
