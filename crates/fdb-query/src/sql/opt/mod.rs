@@ -313,6 +313,12 @@ impl Optimizer<'_> {
         {
             self.changed()?;
         }
+        // Before that, groups that no join needs. The joins that this adds need a method too.
+        if self.uses(PlanRule::NeededGroups)
+            && physical::needed_groups::compute_needed_groups(&mut self.graph, self.provider)?
+        {
+            self.changed()?;
+        }
         physical::choose_join_methods(&mut self.graph, self.provider)?;
         self.changed()?;
 

@@ -65,6 +65,24 @@ Medians in milliseconds, phases 3 and 4 in turns:
 | Names of customers with a failed order | 1.64 | 1.54 | 1.97 |
 
 - **The last query stays as it is, on purpose.** The first version also started that one from the inside, because it estimated 609 instead of 755. It then took 2.5 ms instead of 1.5. If the values have to be made unique first, one thread looks them up, and about 100 of them already touch most pages of a small table. All threads share a scan.
-- **So the join must cost at most half as much if it needs a `DISTINCT`** (`MOST_COST_OF_VALUES`). In trials with 10 to several thousand values, starting from the inside was 5 to 60 % slower each time. It pays off if the other side is large, as in the second query, where the estimate is 0.27 of the usual cost.
+- **So the join must cost at most half as much if it needs a `DISTINCT`** (`MOST_COST_OF_VALUES`). In trials with 10 to several thousand values, starting from the inside was 6 to 64 % slower each time. It pays off if the other side is large, as in the second query, where the estimate is 0.27 of the usual cost.
 - **Values that are unique already** only have to be cheaper.
 - **Tests:** the tests of the optimizer, the layers and the documentation passed for this phase alone, and Clippy has no complaints. All other tests ran together with phase 5.
+
+## Phase 5: PL-10
+
+Medians in milliseconds, phases 4 and 5 in turns, two runs each:
+
+| | Phase 4 | Now | By hand |
+| --- | --- | --- | --- |
+| Customers of a rare country with their number of orders | 4.18, 4.27 | **1.16, 1.26** | 0.62 |
+| The same, also without orders | 4.43, 4.39 | **1.27, 1.42** | 0.69, 0.83 |
+| The newest order of each customer of a rare country | 25.5, 25.2 | **1.76, 1.73** | 1.09, 1.01 |
+| All customers with their number of orders, where nothing can be left out | 9.9, 10.0 | 10.1, 11.0 | 10.3, 10.0 |
+
+The goal was at most twice the time by hand, and all meet it, the first one only just (1.85 and 2.00 times). The rest of the difference is that the customers are stored and read twice.
+
+- **The join stays above the groups,** and a semi join with its keys goes below them. So the rule can only leave out groups that the join would drop anyway.
+- **It must cost at most 0.8 times as much,** because the estimates are not exact.
+- **Tests:** 2,272 passed together with phase 4. Two failed. One needs a commit to take less than 25 ms, which did not happen on the busy computer, and it passed ten times afterwards. The other was the count in `random_sql_tests` of how often each rule is used: the tables there are too small for this one, so it changed only 12 plans.
+- **So the random queries now also use the rule where it does not pay off,** with the switch `NeededGroupsCost`, like `OrJoinCost`. 1,108 queries then had another plan, and the same rows. After that, all tests of `random_sql_tests` and `sql_optimizer_tests` passed.

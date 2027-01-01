@@ -112,7 +112,7 @@ fn right_columns(eq_keys: &[JoinEqKey]) -> Option<Vec<ColId>> {
 }
 
 /// Whether different values on the right side never equal the same one on the left side.
-fn has_one_match(graph: &PlanGraph, key: &JoinEqKey) -> bool {
+pub(super) fn has_one_match(graph: &PlanGraph, key: &JoinEqKey) -> bool {
     let is_integer = |data_type| {
         matches!(
             data_type,

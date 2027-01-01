@@ -14,6 +14,9 @@ const HASH_STARTUP: f64 = 300.0;
 /// Adding a row to a hash table, and looking one up in it.
 const HASH_BUILD_ROW: f64 = 0.08;
 const HASH_PROBE_ROW: f64 = 0.015;
+/// Finding the group of a row and adding the row to it, and sorting a row for a window.
+const GROUPED_ROW: f64 = 0.05;
+const WINDOW_ROW: f64 = 0.15;
 /// Looking up a complete unique key in an index, and the row that it belongs to.
 const UNIQUE_LOOKUP: f64 = 1.5;
 /// Looking up all rows with other keys, and each match.
@@ -75,6 +78,11 @@ pub(super) fn hash_join(left: Input, right: Input, share: f64) -> f64 {
         + right.read
         + HASH_BUILD_ROW * right.rows
         + share * (left.read + HASH_PROBE_ROW * left.rows)
+}
+
+/// Grouping so many rows. A window sorts them.
+pub(super) fn group(is_window: bool, rows: f64) -> f64 {
+    rows * if is_window { WINDOW_ROW } else { GROUPED_ROW }
 }
 
 /// Looking up each row of `outer` in an index, where one lookup costs `probe`. `share` is the part

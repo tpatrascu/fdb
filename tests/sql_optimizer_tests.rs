@@ -6558,3 +6558,69 @@ fn a_subquery_with_few_rows_is_read_first() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// PL-10.
+#[test]
+fn only_the_groups_that_a_join_needs_are_computed() {
+    let dir = temp_dir("needed_groups");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, customer BIGINT, total BIGINT, rate DOUBLE);
+         CREATE INDEX o_customer ON o (customer);
+         CREATE INDEX o_rate ON o (rate);
+         CREATE TABLE c (id BIGINT PRIMARY KEY, country BIGINT, rate DOUBLE, name VARCHAR);
+         INSERT INTO o SELECT g, g % 2000, g % 77, g % 2000 FROM generate_series(1, 20000) AS g;
+         INSERT INTO c SELECT g, g % 400, g, 'c' || g FROM generate_series(0, 2100) AS g",
+    )
+    .unwrap();
+    let counted = "(SELECT customer, COUNT(*) AS n, SUM(total) AS t FROM o GROUP BY customer) AS g";
+    for (changes, sql) in [
+        (true, format!("SELECT c.name, g.n, g.t FROM c JOIN {counted} ON g.customer = c.id WHERE c.country = 7")),
+        (true, format!("SELECT c.name, g.n FROM c LEFT JOIN {counted} ON g.customer = c.id WHERE c.country = 7")),
+        (true, format!("SELECT c.name, g.n FROM c JOIN {counted} ON g.customer = c.id WHERE c.country = 7 AND g.n > 3")),
+        // A correlated subquery only counts the rows of its own customers anyway.
+        (false, "SELECT c.name, (SELECT COUNT(*) FROM o WHERE customer = c.id) FROM c WHERE c.country = 7".into()),
+        (
+            true,
+            "SELECT c.name, g.id FROM c JOIN (SELECT id, customer, ROW_NUMBER() OVER (PARTITION BY customer
+             ORDER BY total, id) AS r FROM o) AS g ON g.customer = c.id WHERE c.country = 7 AND g.r = 1"
+                .into(),
+        ),
+        (
+            true,
+            "SELECT c.name, g.customer FROM c JOIN (SELECT DISTINCT customer, total FROM o) AS g
+             ON g.customer = c.id WHERE c.country = 7"
+                .into(),
+        ),
+        // Nearly all groups are needed.
+        (false, format!("SELECT c.name, g.n FROM c JOIN {counted} ON g.customer = c.id")),
+        // All rows of `g` come out.
+        (false, format!("SELECT c.name, g.n FROM (SELECT * FROM c WHERE country = 7) AS c RIGHT JOIN {counted} ON g.customer = c.id")),
+        // The key is no group, but a result.
+        (false, format!("SELECT c.name, g.n FROM c JOIN {counted} ON g.n = c.id WHERE c.country = 7")),
+        // Each window function sees all rows.
+        (
+            false,
+            "SELECT c.name, g.id FROM c JOIN (SELECT id, customer, ROW_NUMBER() OVER (ORDER BY id) AS r
+             FROM o) AS g ON g.customer = c.id WHERE c.country = 7"
+                .into(),
+        ),
+        // 0.0 and -0.0 are equal, but may be two groups.
+        (
+            false,
+            "SELECT c.name, g.n FROM c JOIN (SELECT rate, COUNT(*) AS n FROM o GROUP BY rate) AS g
+             ON g.rate = c.rate WHERE c.country = 7"
+                .into(),
+        ),
+    ] {
+        assert_opt_equiv(&mut s, &sql, false);
+        let now = explain_logical(&mut s, &sql);
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::NeededGroups));
+        let before = explain_logical(&mut s, &sql);
+        db.switch_off_for_tests(None);
+        assert_eq!(now != before, changes, "{sql}\n{now}\n{before}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

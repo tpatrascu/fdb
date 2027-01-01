@@ -1973,6 +1973,47 @@ impl Reads<'_> {
         }
     }
 
+    /// Joins that only need some groups of the other side (PL-10).
+    fn needed_groups(&mut self, filter: &str) -> String {
+        let key = self.rng.pick(&["x", "x", "x", "a", "b"]);
+        let groups = match self.rng.below(5) {
+            0 => format!("SELECT DISTINCT {key} AS k, b AS n, a AS m FROM r{filter}"),
+            1 => format!(
+                "SELECT {key} AS k, id AS n, ROW_NUMBER() OVER (PARTITION BY {key} ORDER BY id) AS m FROM r{filter}"
+            ),
+            2 => format!(
+                "SELECT r.{key} AS k, COUNT(*) AS n, MIN(l.name) AS m FROM (SELECT * FROM r{filter}) AS r
+                 LEFT JOIN l ON l.number = r.a GROUP BY r.{key}"
+            ),
+            3 => format!("SELECT {key} AS k, b AS n, SUM(id) AS m FROM r{filter} GROUP BY {key}, b"),
+            _ => format!("SELECT {key} AS k, COUNT(*) AS n, MAX(id) AS m FROM r{filter} GROUP BY {key}"),
+        };
+        let of_l = self
+            .rng
+            .pick(&["l", "l", "(SELECT * FROM l WHERE name > 'o')"]);
+        let having = self.rng.pick(&["", "", " WHERE n > 1"]);
+        let on = self.rng.pick(&[
+            "g.k = o.number",
+            "g.k = o.list",
+            "g.k = o.number + 1",
+            "g.k = o.list AND g.n > 0",
+        ]);
+        let groups = format!("(SELECT * FROM ({groups}) AS g{having}) AS g");
+        match self.rng.below(6) {
+            0 => format!(
+                "SELECT o.name FROM {of_l} AS o WHERE EXISTS (SELECT 1 FROM {groups} WHERE {on})"
+            ),
+            1 => format!(
+                "SELECT o.name FROM {of_l} AS o WHERE NOT EXISTS (SELECT 1 FROM {groups} WHERE {on})"
+            ),
+            2 => format!(
+                "SELECT g.* FROM {groups} WHERE EXISTS (SELECT 1 FROM {of_l} AS o WHERE {on})"
+            ),
+            3 => format!("SELECT o.name, g.* FROM {of_l} AS o LEFT JOIN {groups} ON {on}"),
+            _ => format!("SELECT o.name, g.* FROM {of_l} AS o JOIN {groups} ON {on}"),
+        }
+    }
+
     /// A subquery in a condition, which can be read first if it has few rows (PL-11).
     fn inside_out(&mut self, filter: &str) -> String {
         let condition = match filter.strip_prefix(" WHERE ") {
@@ -2111,9 +2152,10 @@ impl Reads<'_> {
 
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(24);
+        let kind = self.rng.below(26);
         let filter = self.filter();
         match kind {
+            24.. => (self.needed_groups(&filter), false),
             22.. => (self.inside_out(&filter), false),
             20.. => (self.outer_joins(&filter), false),
             18.. => (self.first_of_groups(&filter), false),
@@ -2283,6 +2325,9 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                     0 | 1 if sql.starts_with("WITH") => PlanRule::CopyCte,
                     0..=2 if sql.contains(" AS j1 ") => PlanRule::OuterJoinOrder,
                     0..=2 if sql.contains("FROM r AS o WHERE") => PlanRule::InsideOut,
+                    0..=2 if sql.contains(") AS g") && sql.contains(" AS k, ") => {
+                        PlanRule::NeededGroupsCost
+                    }
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
                         PlanRule::GroupByKey
@@ -2291,6 +2336,14 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                         PlanRule::FirstOfPartition
                     }
                     0 | 1 if has_groups => PlanRule::IndexGroups,
+                    0 | 1 if sql.contains(" LIKE ") => PlanRule::TextStart,
+                    0 | 1
+                        if [") < (", ") <= (", ") > (", ") >= ("]
+                            .iter()
+                            .any(|op| sql.contains(op)) =>
+                    {
+                        PlanRule::RowComparison
+                    }
                     0 => rng.pick(&[
                         PlanRule::IndexOrder,
                         PlanRule::IndexGroups,
@@ -2444,8 +2497,8 @@ fn reads_through_an_index_give_the_rows_of_a_scan() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 10 > ran * 8, "{succeeded} of {ran}");
     for rule in PlanRule::ALL {
-        if rule == PlanRule::OrJoins {
-            // One join is cheaper here. `OrJoinCost` compares it with several.
+        if matches!(rule, PlanRule::OrJoins | PlanRule::NeededGroups) {
+            // These tables are too small for them. `OrJoinCost` and `NeededGroupsCost` use them anyway.
             continue;
         }
         if matches!(rule, PlanRule::EnterRecursion | PlanRule::StopRecursion) {

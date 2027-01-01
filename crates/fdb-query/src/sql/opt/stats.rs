@@ -362,10 +362,14 @@ pub enum PlanRule {
     OuterJoinOrder,
     /// `EXISTS` and `IN (SELECT …)` start from the inside if that is cheaper (PL-11).
     InsideOut,
+    /// Aggregates and windows only compute the groups that a join needs (PL-10).
+    NeededGroups,
+    /// If this is off, they also do so if that is more expensive (PL-10).
+    NeededGroupsCost,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -386,6 +390,8 @@ impl PlanRule {
         Self::FirstOfPartition,
         Self::OuterJoinOrder,
         Self::InsideOut,
+        Self::NeededGroups,
+        Self::NeededGroupsCost,
     ];
 }
 

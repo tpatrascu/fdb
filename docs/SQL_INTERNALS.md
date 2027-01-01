@@ -336,7 +336,7 @@ flowchart LR
     P3C --> P3D["Phase 3d\nderive_join_filters"]
     P3D --> P3E["Phase 3e\npass_limits_down"]
     P3E --> P4["Phase 4a\nextract_access_paths\n(_row_id + index_hint)"]
-    P4 --> P4B["Phase 4b\nsplit_or_joins\nchoose_join_methods"]
+    P4 --> P4B["Phase 4b\nsplit_or_joins\ncompute_needed_groups\nchoose_join_methods"]
     P4B --> P4C["Phase 4c, 4d, 4e\nchoose_index_orders\nchoose_index_groups\nkeep_first_rows"]
     P4C --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
@@ -649,6 +649,8 @@ A join with a key has up to three methods, and the one with the lowest cost wins
 - **Without statistics** for one of the tables, a rule decides: look up the left side if the right one is selective and the left one is not. Otherwise look up the right side, if the left one is selective or if the lookup knows the complete key of a unique index. Otherwise use a hash join.
 
 `EXPLAIN` and `EXPLAIN LOGICAL` print the costs at the join, for example `rows~56616 x 1, hash_cost=1151, look_up_left_cost=19, look_up_right_cost=85113`. Costs are missing if the rule decided. [`plan-bench`](../src/bin/plan-bench.rs) runs each of its queries with every method, and shows how far the chosen plan is from the best one. Use it to check a change of the constants.
+
+**Only the groups that a join needs ([`needed_groups.rs`](../crates/fdb-query/src/sql/opt/physical/needed_groups.rs), PL-10):** `a JOIN (SELECT b.a, COUNT(*) … GROUP BY b.a)` computes all groups, also if few rows of `a` are left. Before the methods are chosen, a semi join with the keys of `a` is added below the `Aggregate`, `Distinct` or `Window`, if that costs less than 80 % of the plan without it. `a` is then computed once and read twice. The semi join goes as far down as the keys are plain columns, through filters, projections, other groupings and joins, but not through a `Boundary` or a node with other readers. So it often reaches a scan, where the rule below turns it into lookups. The keys must be part of every `GROUP BY` and `PARTITION BY` on the way. The join above stays, so this only leaves out groups that it would drop.
 
 **Subqueries that are read first ([`inside_out.rs`](../crates/fdb-query/src/sql/opt/physical/inside_out.rs), PL-11):** `a WHERE a.id IN (SELECT b.a …)` is a semi join, which reads `a`. If few rows of `b` are left, it is cheaper to take their different keys and to look up the rows of `a` in an index. The semi join then becomes an inner join with a `Distinct`, and the phase runs again to choose its method. If a `Distinct` is needed, the join must cost at most half as much (`MOST_COST_OF_VALUES`), because one thread looks up its values while all of them share a scan. This needs a scan on the left side that nobody else reads, and only equal keys without other conditions. Both keys must have the same type or be integers, and no floating-point numbers, because 0.0 and -0.0 are two values for `DISTINCT` but equal in a join.
 
