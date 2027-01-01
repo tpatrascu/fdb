@@ -5345,7 +5345,14 @@ fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {
              FROM generate_series(1, 1000) AS g;",
     )
     .unwrap();
+    let by_id =
+        "SELECT c.id, c.name, COUNT(*) AS n FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.name";
     let mut queries = vec![
+        // One grouping over another one.
+        format!("SELECT name, MAX(id) FROM ({by_id}) g GROUP BY name"),
+        format!(
+            "SELECT g.id, g.name, COUNT(*) FROM ({by_id}) g JOIN o ON o.c = g.id GROUP BY g.id, g.name"
+        ),
         // The right side of an `ASOF JOIN` keeps all its columns.
         "SELECT q.id, q.name, COUNT(*) FROM t ASOF JOIN q MATCH_CONDITION (t.ts >= q.ts)
          GROUP BY q.id, q.name"

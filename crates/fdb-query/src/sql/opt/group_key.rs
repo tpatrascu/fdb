@@ -40,7 +40,8 @@ pub(super) fn group_by_keys_only(
             positional.extend(node.children());
         }
     }
-    let mut has_changed = false;
+    // Everything is decided before the graph changes, because `meta` only knows the old one.
+    let mut changes = Vec::new();
     for id in order {
         if positional.contains(&id) {
             continue;
@@ -94,24 +95,31 @@ pub(super) fn group_by_keys_only(
                 fetch.push((scan, key, used));
             }
         }
-        if leave.is_empty() {
-            continue;
+        if !leave.is_empty() {
+            changes.push((id, leave, fetch));
         }
-        has_changed = true;
-        if let RelNode::Aggregate { group_by, .. } = graph.node_mut(id) {
-            group_by.retain(|col| !leave.contains(col));
-        }
+    }
+    if changes.is_empty() {
+        return Ok(false);
+    }
+    for (id, leave, fetch) in changes {
+        let RelNode::Aggregate {
+            input, group_by, ..
+        } = graph.node_mut(id)
+        else {
+            unreachable!("a change only replaces the readers of an aggregate")
+        };
+        let input = *input;
+        group_by.retain(|col| !leave.contains(col));
         if !fetch.is_empty() {
-            let columns = fetch.iter().flat_map(|(_, _, others)| others);
-            let columns = columns.map(|(col, _)| *col).collect();
-            rename_below(graph, id, input, columns);
+            let fetched = fetch.iter().flat_map(|(_, _, others)| others);
+            let fetched = fetched.map(|(col, _)| *col).collect();
+            rename_below(graph, id, input, fetched);
             add_joins(graph, id, fetch);
         }
     }
-    if has_changed {
-        graph.compact()?;
-    }
-    Ok(has_changed)
+    graph.compact()?;
+    Ok(true)
 }
 
 fn is_small(of: DataType) -> bool {
