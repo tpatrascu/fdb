@@ -128,13 +128,18 @@ fn decided_columns(
     group_by: &[ColId],
     provider: &dyn TableStatsProvider,
 ) -> Vec<Decided> {
-    let mut by_scan: BTreeMap<NodeId, Vec<ColumnOfTable>> = BTreeMap::new();
+    // Two readers of one shared part have the same scan, but not the same row of it.
+    let mut by_scan: BTreeMap<(NodeId, Sides), Vec<ColumnOfTable>> = BTreeMap::new();
     for &col in group_by {
-        if let Some((scan, position)) = origin(graph, input, col) {
-            by_scan.entry(scan).or_default().push((col, position));
+        let mut sides = Vec::new();
+        if let Some((scan, position)) = origin(graph, input, col, &mut sides) {
+            by_scan
+                .entry((scan, sides))
+                .or_default()
+                .push((col, position));
         }
     }
-    let with_key = |(scan, columns): (NodeId, Vec<ColumnOfTable>)| {
+    let with_key = |((scan, _), columns): ((NodeId, Sides), Vec<ColumnOfTable>)| {
         let RelNode::Scan { table_id, .. } = graph.node(scan) else {
             return None;
         };
@@ -177,11 +182,20 @@ fn decided_columns(
     by_scan.into_iter().filter_map(with_key).collect()
 }
 
+/// The side that leads to a scan at each join above it, from the top. `true` is the right one.
+type Sides = Vec<bool>;
+
 /// The scan that `col` comes from without a change, and its position in the table. After an outer
-/// join, all columns of the scan can be `NULL` together, and then the key decides that too.
+/// join, all columns of the scan can be `NULL` together, and then the key decides that too. Columns
+/// are only of the same row if `sides` agrees as well.
 ///
 /// Not from a view that hides rows, so that nothing reads its tables a second time.
-fn origin(graph: &PlanGraph, mut at: NodeId, mut col: ColId) -> Option<(NodeId, usize)> {
+fn origin(
+    graph: &PlanGraph,
+    mut at: NodeId,
+    mut col: ColId,
+    sides: &mut Sides,
+) -> Option<(NodeId, usize)> {
     loop {
         match graph.node(at) {
             RelNode::Scan { cols, .. } => {
@@ -211,7 +225,16 @@ fn origin(graph: &PlanGraph, mut at: NodeId, mut col: ColId) -> Option<(NodeId, 
                     return None;
                 }
                 // Only one side has the column.
-                return origin(graph, *left, col).or_else(|| origin(graph, *right, col));
+                let above = sides.len();
+                for (is_right, side) in [(false, *left), (true, *right)] {
+                    sides.truncate(above);
+                    sides.push(is_right);
+                    let found = origin(graph, side, col, sides);
+                    if found.is_some() {
+                        return found;
+                    }
+                }
+                return None;
             }
             _ => return None,
         }
@@ -234,7 +257,7 @@ fn nodes_with(graph: &PlanGraph, input: NodeId, col: ColId) -> Vec<NodeId> {
             RelNode::Filter { input, .. }
             | RelNode::Distinct { input }
             | RelNode::TopK { input, .. } => *input,
-            RelNode::Join { left, right, .. } => match origin(graph, *left, col) {
+            RelNode::Join { left, right, .. } => match origin(graph, *left, col, &mut Vec::new()) {
                 Some(_) => *left,
                 None => *right,
             },

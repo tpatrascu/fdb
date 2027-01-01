@@ -5345,12 +5345,30 @@ fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {
              FROM generate_series(1, 1000) AS g;",
     )
     .unwrap();
-    let queries = vec![
+    let mut queries = vec![
         // The right side of an `ASOF JOIN` keeps all its columns.
         "SELECT q.id, q.name, COUNT(*) FROM t ASOF JOIN q MATCH_CONDITION (t.ts >= q.ts)
          GROUP BY q.id, q.name"
             .into(),
     ];
+    // Two readers of one CTE see different rows of its tables.
+    for materialized in ["", "MATERIALIZED"] {
+        let with = format!(
+            "WITH x AS {materialized} (SELECT c.id, c.name, o.item FROM c JOIN o ON o.c = c.id)"
+        );
+        let join = "FROM x AS a JOIN x AS b ON a.item = b.item AND a.id <> b.id";
+        for (columns, group) in [
+            ("a.id, COUNT(*)", "a.id, b.name"),
+            ("a.id, b.name, COUNT(*)", "a.id, b.name"),
+            ("a.id, a.name, b.id, COUNT(*)", "a.id, a.name, b.id"),
+            (
+                "a.id, a.name, b.id, b.name, COUNT(*)",
+                "a.id, a.name, b.id, b.name",
+            ),
+        ] {
+            queries.push(format!("{with} SELECT {columns} {join} GROUP BY {group}"));
+        }
+    }
     for sql in &queries {
         assert_opt_equiv(&mut s, sql, false);
     }
