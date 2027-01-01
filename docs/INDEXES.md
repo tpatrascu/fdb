@@ -510,7 +510,7 @@ DDL chain:
           -> TableHandle::schema
 ```
 
-A writer holding `index_maintenance_lock` descends into `catalog_persist_lock` when a root split triggers `persist_catalog()`, while DDL (`create_index`, `drop_index`, `drop_table`) holds `catalog_persist_lock` and descends into SMO locks. This does not form a cycle because every DDL path that touches an SMO lock while it holds `catalog_persist_lock` also holds `checkpoint_gate.write()`, excluding all writers and `VACUUM`. `create_index` fills and checks the index without `catalog_persist_lock`; `alter_table_add_column` is the only DDL path that takes `checkpoint_gate.read()` and never acquires `index_maintenance_lock`, `unique_lock`, or any SMO lock.
+A writer holding `index_maintenance_lock` descends into `catalog_persist_lock` when a root split triggers `persist_catalog()`, while DDL (`create_index`, `drop_index`, `drop_table`) holds `catalog_persist_lock` and descends into SMO locks. This does not form a cycle because every DDL path that touches an SMO lock while it holds `catalog_persist_lock` also holds `checkpoint_gate.write()`, excluding all writers and `VACUUM`. `create_index` fills and checks the index without `catalog_persist_lock`; `rename_table` only takes `checkpoint_gate.read()`, but never acquires `index_maintenance_lock`, `unique_lock`, or any SMO lock.
 
 ---
 

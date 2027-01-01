@@ -1,4 +1,5 @@
 use super::*;
+mod add_column;
 mod adversarial;
 mod cdc_phase6d;
 #[path = "../../tests/support/crash_copy.rs"]

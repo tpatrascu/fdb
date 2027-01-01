@@ -701,65 +701,43 @@ impl Database {
         col: ColumnDef,
         caller: DdlCaller<'_>,
     ) -> Result<u32> {
-        let _checkpoint = self.checkpoint_gate.read().unwrap();
+        // Alone, because writers hold the gate for each row. They read the schema before they have
+        // the leaf, and an update reads it again for the new version of the row.
+        let _checkpoint = self.checkpoint_gate.write().unwrap();
         let _commit_order = self.commit_ddl_gate.write().unwrap();
         let _persist = self.catalog_persist_lock.lock().unwrap();
-        // `log_catalog_image_with_ddl` below reserves the DDL `commit_ts` only *after* the live
-        // in-memory schema has been replaced with `candidate`, so its drained-slot precondition
-        // (F-021) is verified here, while an early return still leaves the catalog untouched.
         // `commit_ddl_gate.write()` is held for the whole function, so no commit slot can
         // appear in between.
         self.txn_mgr.ensure_commit_slots_drained()?;
         let handle = self.get_table_handle(table_id)?;
         self.check_ownership(&handle, caller.applier())?;
-        self.check_no_index_build(table_id, || {
-            format!("alter table '{}'", handle.schema.read().unwrap().name)
-        })?;
+        let mut candidate = handle.schema_snapshot();
+        self.check_no_index_build(table_id, || format!("alter table '{}'", candidate.name))?;
         let subscriptions = self.subscriptions_after(caller, table_id)?;
-        let _room = self.admit_ddl(0, 0)?;
-        let (new_version, updated_schema, added_col) = {
-            let mut schema = handle.schema.write().unwrap();
-            if !col.nullable && col.default.is_none() {
-                return Err(Error::InvalidSchema(format!(
-                    "added NOT NULL column '{}' must specify a default value",
-                    col.name
-                )));
-            }
-            let added_col = col.clone();
-            let mut candidate = schema.clone();
-            candidate.columns.push(col);
-            candidate.version += 1;
-            candidate.validate()?;
-            // Reject a catalog that cannot hold the longer schema *before* the live handle
-            // adopts it. An undurable schema version fails every later checkpoint, and once a
-            // write has lazily upgraded a PAX leaf to it, recovery rejects that leaf for having
-            // more columns than the recovered catalog knows about -- the database stops opening.
-            // The candidate replaces this table's live entry, so the prospective image is built
-            // without reading the schema lock held here.
-            self.prospective_catalog_page(
-                &[Arc::new(TableHandle::new(
-                    candidate.clone(),
-                    handle.root_page(),
-                    RowId(
-                        handle
-                            .next_row_id
-                            .load(std::sync::atomic::Ordering::Acquire),
-                    ),
-                    handle.avg_varlen_budget,
-                    handle.owner(),
-                    handle.creator(),
-                ))],
-                &[],
-                subscriptions.as_deref(),
-            )?;
-            *schema = candidate;
-            (schema.version, schema.clone(), added_col)
-        };
-        if let Some(subscriptions) = subscriptions {
-            self.catalog.write().unwrap().subscriptions = subscriptions;
+        if !col.nullable && col.default.is_none() {
+            return Err(Error::InvalidSchema(format!(
+                "added NOT NULL column '{}' must specify a default value",
+                col.name
+            )));
         }
-        self.cdc.register_table_schema(&updated_schema);
-        let image = self.catalog_page(None)?;
+        candidate.columns.push(col.clone());
+        candidate.version += 1;
+        candidate.validate()?;
+        // The live handle only adopts the longer schema once the log has it. A write upgrades a PAX
+        // leaf to the schema, and recovery rejects a leaf that has more columns than the catalog.
+        let image = self.prospective_catalog_page(
+            &[Arc::new(TableHandle::new(
+                candidate.clone(),
+                handle.root_page(),
+                RowId(handle.next_row_id.load(AtomicOrdering::Acquire)),
+                handle.avg_varlen_budget,
+                handle.owner(),
+                handle.creator(),
+            ))],
+            &[],
+            subscriptions.as_deref(),
+        )?;
+        let new_version = candidate.version;
         let ddl =
             self.cdc
                 .recording_policy()
@@ -767,9 +745,18 @@ impl Database {
                 .then_some(CdcDdlEvent::AddColumn {
                     table_id,
                     schema_version: new_version,
-                    column: added_col,
+                    column: col,
                 });
+        let _room = self.admit_ddl(0, 0)?;
         let (lsn, pending_ddl) = self.log_catalog_image_with_ddl(&image, ddl)?;
+        {
+            let mut catalog = self.catalog.write().unwrap();
+            *handle.schema.write().unwrap() = candidate.clone();
+            if let Some(subscriptions) = subscriptions {
+                catalog.subscriptions = subscriptions;
+            }
+        }
+        self.cdc.register_table_schema(&candidate);
         if let Err(err) = self.install_logged_catalog_image(image, lsn) {
             return Err(self.degrade_cdc_for_failed_ddl_install(pending_ddl.as_ref(), err));
         }

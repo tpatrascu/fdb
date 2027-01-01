@@ -29,9 +29,10 @@
 //! a root change makes it persist the catalog, while DDL holds `catalog_persist_lock` and
 //! descends into the SMO locks. That is not a cycle because every `catalog_persist_lock` holder
 //! that touches an SMO lock also holds `checkpoint_gate.write()`, which excludes all writers
-//! and vacuum outright. The one holder that does not — `alter_table_add_column` — never takes
-//! `index_maintenance_lock`, `unique_lock` or any SMO lock. Preserve both properties when
-//! adding a DDL path.
+//! and vacuum outright. Preserve this when adding a DDL path.
+//!
+//! The columns of [`TableHandle::schema`] only change under `checkpoint_gate.write()`. So whoever
+//! holds the gate can read the schema several times, and before it has the latch of a leaf.
 
 use std::collections::HashSet;
 use std::ops::Range;
