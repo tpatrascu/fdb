@@ -2,6 +2,8 @@
 
 use crate::exec::stop;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher as _};
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, RecordBatch};
@@ -191,15 +193,31 @@ pub struct ScanFilters<'a> {
 }
 
 impl ScanFilters<'_> {
-    /// Equal for scans of a table whose filters mean the same.
+    /// Equal for scans of a table whose filters mean the same. Only a hash, because a filter can have a
+    /// literal of several MB. Two filters with the same one would only get the same estimate.
     #[doc(hidden)]
-    pub fn key(&self) -> String {
+    pub fn key(&self) -> u64 {
+        struct Hashed(DefaultHasher);
+        impl fmt::Write for Hashed {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.0.write(text.as_bytes());
+                Ok(())
+            }
+        }
         let mut used = BTreeSet::new();
         for filter in self.filters {
             filter.collect_cols(&mut used);
         }
         let columns = self.cols.iter().filter(|(_, id)| used.contains(id));
-        format!("{:?} {:?}", self.filters, columns.collect::<Vec<_>>())
+        let mut hashed = Hashed(DefaultHasher::new());
+        // Writing to a hash cannot fail.
+        let _ = write!(
+            hashed,
+            "{:?} {:?}",
+            self.filters,
+            columns.collect::<Vec<_>>()
+        );
+        hashed.0.finish()
     }
 }
 

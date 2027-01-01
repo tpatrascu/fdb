@@ -77,7 +77,7 @@ pub(crate) struct PlanAnswers<'a> {
     /// Matches by index and key. The key is compared as its text.
     matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
     /// Shares of filters by table. The filters and their columns are compared as text.
-    shares: RefCell<HashMap<(TableId, String), Option<f64>>>,
+    shares: RefCell<HashMap<(TableId, u64), Option<f64>>>,
     /// Rows by the registration of a view.
     views: RefCell<HashMap<u64, Option<f64>>>,
 }

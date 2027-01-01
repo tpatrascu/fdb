@@ -4730,7 +4730,8 @@ fn filters_are_estimated_from_sampled_rows() {
     let failing = s.prepare(failing).unwrap();
     s.execute_prepared(&failing, &[Value::Int64(7777)]).unwrap();
     let error = s.execute_prepared(&failing, &[Value::Int64(8000)]);
-    assert!(error.is_err(), "{error:?}");
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("division by zero"), "{error}");
 
     // All filters of a query are answered from one sample.
     let before = db.stats().statistics;
