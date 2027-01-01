@@ -607,13 +607,17 @@ mod tests {
         NEXT.set(Some((moment, Box::new(action))));
     }
 
-    /// Let the next planning fail after `action`, for a reason that can pass.
-    fn fail_planning(action: impl FnOnce() + 'static) {
+    /// Let the next planning fail with `error` after `action`.
+    fn fail_planning(error: Error, action: impl FnOnce() + 'static) {
         let action = || {
             action();
-            Err(Error::SqlPlan("the test wants it".into()))
+            Err(error)
         };
         NEXT.set(Some((Moment::Planning, Box::new(action))));
+    }
+
+    fn some_reason() -> Error {
+        Error::SqlPlan("the test wants it".into())
     }
 
     fn has_happened() -> bool {
@@ -767,6 +771,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_failed_planning_for_values_leaves_the_usual_plan() {
+        let (dir, db) = open("failed_values");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(FREQUENT).unwrap();
+        for table in ["a", "b"] {
+            db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
+        }
+        let text = "SELECT b.id FROM a JOIN b ON a.id = b.id WHERE a.k = $1";
+        let params = [Value::Int64(1)];
+        for cancelled in [true, false] {
+            let stmt = s.prepare(text).unwrap();
+            let usual = stmt.plan();
+            let plans = || stmt.plans_for_other_values().len();
+            if cancelled {
+                fail_planning(Error::Cancelled, || ());
+                let result = s.execute_prepared(&stmt, &params);
+                assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+                assert_eq!(plans(), 0);
+            } else {
+                fail_planning(some_reason(), || ());
+                let result = s.execute_prepared(&stmt, &params).unwrap();
+                assert!(
+                    matches!(result, crate::sql::SqlResult::Query { rows, .. } if rows.len() == 5000)
+                );
+            }
+            assert!(has_happened());
+            // Only a failed planning would fail again.
+            for _ in 0..2 {
+                s.execute_prepared(&stmt, &params).unwrap();
+                assert_eq!(plans(), usize::from(cancelled));
+            }
+            assert!(Arc::ptr_eq(&usual, &stmt.plan()));
+        }
+        drop((s, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new edition alone is no reason to fail, or to plan for each execution.
+    #[test]
+    fn only_a_new_edition_does_not_stop_a_statement() {
+        let (dir, db) = open("only_edition");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE t (id BIGINT NOT NULL, v BIGINT)")
+            .unwrap();
+        let mut rows = 0;
+        let mut double = |s: &mut SqlSession| {
+            let more = rows.max(1000);
+            s.execute(&format!(
+                "INSERT INTO t SELECT i, i FROM generate_series({}, {}) AS g(i)",
+                rows + 1,
+                rows + more
+            ))
+            .unwrap();
+            rows += more;
+            db.refresh_statistics(db.table_id("t").unwrap()).unwrap();
+        };
+        double(&mut s);
+        let stmt = s.prepare("SELECT v FROM t WHERE id = $1").unwrap();
+        let execute = |s: &mut SqlSession| s.execute_prepared(&stmt, &[Value::Int64(5)]);
+        let plan = stmt.plan();
+
+        // The statement keeps its plan from before the index, and the transaction could only make one
+        // that is as if the index was not unique.
+        let mut old = SqlSession::new(Arc::clone(&db));
+        old.execute("BEGIN").unwrap();
+        double(&mut s);
+        s.execute("CREATE UNIQUE INDEX t_id ON t (id)").unwrap();
+        fail_planning(some_reason(), || ());
+        execute(&mut s).unwrap();
+        assert!(has_happened());
+        double(&mut s);
+        at(Moment::Planning, || ());
+        execute(&mut old).unwrap();
+        assert!(!has_happened());
+        assert!(Arc::ptr_eq(&plan, &stmt.plan()));
+        execute(&mut s).unwrap();
+        assert!(has_happened());
+        assert!(!Arc::ptr_eq(&plan, &stmt.plan()));
+
+        let plan = stmt.plan();
+        double(&mut s);
+        fail_planning(Error::Cancelled, || ());
+        assert!(matches!(execute(&mut s), Err(Error::Cancelled)));
+        assert!(Arc::ptr_eq(&plan, &stmt.plan()));
+        // It was only put off.
+        fail_planning(some_reason(), || ());
+        execute(&mut s).unwrap();
+        assert!(has_happened());
+        assert!(Arc::ptr_eq(&plan, &stmt.plan()));
+        // It is not tried again before the next edition.
+        at(Moment::Planning, || ());
+        execute(&mut s).unwrap();
+        assert!(!has_happened());
+        double(&mut s);
+        execute(&mut s).unwrap();
+        assert!(has_happened());
+        assert!(!Arc::ptr_eq(&plan, &stmt.plan()));
+        drop((s, old, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The join of a table with 20,000 rows and the view `v`, which has the rows of `s`.
     fn open_with_view(name: &str) -> (std::path::PathBuf, Arc<Database>, SqlSession) {
         let (dir, db) = open(name);
@@ -832,7 +938,9 @@ mod tests {
         let plan = stmt.plan();
         add(&mut s, 101, 200);
         let other = Arc::clone(&db);
-        fail_planning(move || add(&mut SqlSession::new(other), 201, 5000));
+        fail_planning(some_reason(), move || {
+            add(&mut SqlSession::new(other), 201, 5000)
+        });
         s.execute_prepared(&stmt, &[]).unwrap();
         assert!(has_happened());
         assert!(Arc::ptr_eq(&plan, &stmt.plan()));

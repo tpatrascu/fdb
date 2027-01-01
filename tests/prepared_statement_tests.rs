@@ -788,16 +788,29 @@ fn a_statement_has_few_plans_and_loses_them_with_its_tables() {
             .refresh_statistics(db.db.table_id(table).unwrap())
             .unwrap();
     }
-    let join = s
-        .prepare("SELECT a.id FROM a JOIN b ON b.a = a.id WHERE a.x = $1 AND a.y <= $2")
-        .unwrap();
+    let sql = "SELECT a.id FROM a JOIN b ON b.a = a.id WHERE a.x = $1 AND a.y <= $2";
+    let join = s.prepare(sql).unwrap();
+    let plain = s.prepare_unoptimized(sql).unwrap();
+    let mut without_plan = 0;
     for x in [100_000, 1, 2, 3, 4, 3, 2, 1] {
         for y in [0, 3, 1000, 100_100, 200_000] {
-            run(&mut s, &join, &[x, y]);
-            assert!(join.plans_for_other_values().len() <= 4);
+            let plans = join.plans_for_other_values();
+            let rows = run(&mut s, &join, &[x, y]);
+            assert_eq!(rows, run(&mut s, &plain, &[x, y]), "{x}, {y}");
+            let now = join.plans_for_other_values();
+            assert!(now.len() <= 4);
+            // Nothing makes room for a fifth plan.
+            let mut kept = plans.iter().zip(&now);
+            assert!(kept.all(|(old, new)| Arc::ptr_eq(old, new)));
+            let statement = s.prepare(sql).unwrap();
+            run(&mut s, &statement, &[x, y]);
+            if let [own] = &statement.plans_for_other_values()[..] {
+                without_plan += usize::from(now.iter().all(|plan| plan.explain() != own.explain()));
+            }
         }
     }
     assert_eq!(join.plans_for_other_values().len(), 4);
+    assert!(without_plan > 0);
 
     // A new edition replaces the usual plan, and removes the others.
     s.execute("INSERT INTO a SELECT i, i, i FROM generate_series(200000, 400000) AS g(i)")
@@ -821,6 +834,92 @@ fn a_statement_has_few_plans_and_loses_them_with_its_tables() {
     }
     assert!(join.plans_for_other_values().is_empty());
     drop((join, s));
+    db.close();
+}
+
+/// Sessions share the plans, but not the rows that they may see.
+#[test]
+fn plans_for_values_are_right_for_users_and_many_sessions() {
+    let db = orders_of_customers("values_of_users");
+    let mut host = db.session();
+    host.execute_batch(
+        "CREATE USER app;
+         GRANT SELECT ON orders TO app WHERE day < 500;
+         GRANT SELECT ON items TO app;",
+    )
+    .unwrap();
+    let app = || {
+        let mut app = db.session();
+        app.set_user(Some("app")).unwrap();
+        app
+    };
+    let for_host = host.prepare(ITEMS_OF_CUSTOMER).unwrap();
+    let for_app = app().prepare(ITEMS_OF_CUSTOMER).unwrap();
+    let plain = host.prepare_unoptimized(ITEMS_OF_CUSTOMER).unwrap();
+    let visible = format!("{ITEMS_OF_CUSTOMER} AND o.day < 500");
+    let visible = host.prepare_unoptimized(&visible).unwrap();
+    let customers = [2, 1, 9999];
+    let expected = customers
+        .map(|customer| [&plain, &visible].map(|statement| run(&mut host, statement, &[customer])));
+    assert!(expected[1][1].len() < expected[1][0].len());
+    std::thread::scope(|scope| {
+        for thread in 0..8 {
+            let (expected, for_host, for_app) = (&expected, &for_host, &for_app);
+            let (db, app) = (&db, &app);
+            scope.spawn(move || {
+                let is_app = thread % 2;
+                let mut s = if is_app == 1 { app() } else { db.session() };
+                let statement = [for_host, for_app][is_app];
+                for i in 0..12 {
+                    let customer = (i + thread) % 3;
+                    let rows = run(&mut s, statement, &[customers[customer]]);
+                    assert_eq!(rows, expected[customer][is_app]);
+                }
+            });
+        }
+    });
+    for statement in [&for_host, &for_app] {
+        assert_eq!(statement.plans_for_other_values().len(), 1);
+    }
+    drop((host, for_host, for_app, plain, visible));
+    db.close();
+}
+
+#[test]
+fn updates_and_temporary_tables_have_plans_for_values() {
+    let db = orders_of_customers("values_of_writes");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TEMP TABLE mine (id BIGINT PRIMARY KEY, customer BIGINT);
+         CREATE INDEX mine_customer ON mine (customer);
+         INSERT INTO mine SELECT id, customer FROM orders;",
+    )
+    .unwrap();
+    let marks = [
+        "UPDATE items SET quantity = quantity + 100 FROM orders o
+         WHERE o.id = items.order_id AND o.customer = $1",
+        "UPDATE items SET quantity = quantity + 100 FROM mine o
+         WHERE o.id = items.order_id AND o.customer = $1",
+    ];
+    for sql in marks {
+        let update = s.prepare(sql).unwrap();
+        for (customer, rows) in [(2, 10), (1, 40_000), (1, 40_000), (2, 10)] {
+            s.execute("BEGIN").unwrap();
+            let changed = run(&mut s, &update, &[customer])[0][0];
+            let marked = s.prepare("SELECT COUNT(*) FROM items WHERE quantity >= 100");
+            assert_eq!(run(&mut s, &marked.unwrap(), &[]), [[changed]]);
+            s.execute("ROLLBACK").unwrap();
+            assert_eq!(changed, rows, "{sql}");
+        }
+        assert_eq!(update.plans_for_other_values().len(), 1, "{sql}");
+    }
+    let sql = "SELECT i.id FROM mine o JOIN items i ON i.order_id = o.id WHERE o.customer = $1";
+    let select = s.prepare(sql).unwrap();
+    for (customer, rows) in [(2, 10), (1, 40_000), (2, 10)] {
+        assert_eq!(run(&mut s, &select, &[customer]).len(), rows);
+    }
+    assert_eq!(select.plans_for_other_values().len(), 1);
+    drop((s, select));
     db.close();
 }
 
