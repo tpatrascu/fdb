@@ -284,13 +284,19 @@ fn rename_below(graph: &mut PlanGraph, id: NodeId, input: NodeId, columns: BTree
                 }
             }
             RelNode::Join {
-                eq_keys, residual, ..
+                eq_keys,
+                residual,
+                range_pred,
+                ..
             } => {
                 for key in eq_keys {
                     rename_in(&mut key.left);
                     rename_in(&mut key.right);
                 }
                 residual.iter_mut().for_each(rename_in);
+                if let Some(range) = range_pred {
+                    *range = range.remap_cols(&names);
+                }
             }
             // The grouping itself no longer has the columns.
             RelNode::Aggregate { aggs, .. } => {

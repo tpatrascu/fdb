@@ -5326,6 +5326,38 @@ fn a_view_leaves_out_left_joins_that_nobody_needs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cases in which the columns that leave the grouping are easily mixed up with others.
+#[test]
+fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {
+    let dir = temp_dir("group_key_mixups");
+    let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+    s.execute_batch(
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, name VARCHAR, code VARCHAR NOT NULL UNIQUE);
+         CREATE TABLE o (id BIGINT PRIMARY KEY, c BIGINT, item BIGINT, code VARCHAR);
+         CREATE TABLE q (id BIGINT PRIMARY KEY, name VARCHAR, ts TIMESTAMP);
+         CREATE TABLE t (id BIGINT PRIMARY KEY, ts TIMESTAMP);
+         INSERT INTO c SELECT g, 'n' || (g % 40), 'c' || g FROM generate_series(1, 60) AS g;
+         INSERT INTO o SELECT g, g % 60 + 1, g % 50, 'c' || (g % 60 + 1)
+             FROM generate_series(1, 3000) AS g;
+         INSERT INTO q SELECT g, 'q' || g, CAST(g * 1000000 AS TIMESTAMP)
+             FROM generate_series(1, 5) AS g;
+         INSERT INTO t SELECT g, CAST((g % 5 + 1) * 1000000 AS TIMESTAMP)
+             FROM generate_series(1, 1000) AS g;",
+    )
+    .unwrap();
+    let queries = vec![
+        // The right side of an `ASOF JOIN` keeps all its columns.
+        "SELECT q.id, q.name, COUNT(*) FROM t ASOF JOIN q MATCH_CONDITION (t.ts >= q.ts)
+         GROUP BY q.id, q.name"
+            .into(),
+    ];
+    for sql in &queries {
+        assert_opt_equiv(&mut s, sql, false);
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_left_join_goes_away_if_nobody_needs_it() {
     let dir = temp_dir("unused_joins");
