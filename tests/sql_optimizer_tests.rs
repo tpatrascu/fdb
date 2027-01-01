@@ -5796,8 +5796,25 @@ fn each_reader_of_a_simple_cte_gets_its_own_copy() {
             3,
             format!("{counts}, (SELECT a FROM w WHERE id = 8), (SELECT x FROM w WHERE id = 9)"),
         ),
+        (1, "id, a * 100 / (SELECT SUM(a) FROM w) FROM w".into()),
+        (1, "id, (SELECT MAX(a) FROM w) FROM w ORDER BY a, id".into()),
+        (
+            2,
+            "id, (SELECT MAX(a) FROM w) FROM w ORDER BY a, id LIMIT 2".into(),
+        ),
+        (2, "id, (SELECT SUM(a) FROM w) FROM w WHERE id < 9".into()),
     ] {
         let sql = format!("WITH w AS (SELECT * FROM t WHERE x < 3) SELECT {columns}");
+        assert_opt_equiv(&mut s, &sql, false);
+        let plan = explain_logical(&mut s, &sql);
+        assert_eq!(plan.matches("Scan [").count(), scans, "{sql}\n{plan}");
+    }
+    // Two others read `w`, and both need all of it.
+    for (scans, filter) in [(1, ""), (2, " WHERE id = 8")] {
+        let sql = format!(
+            "WITH w AS (SELECT * FROM t WHERE x < 3), v AS (SELECT id, a FROM w)
+             SELECT (SELECT COUNT(*) FROM v), (SELECT SUM(a) FROM v{filter}), (SELECT MAX(x) FROM w)"
+        );
         assert_opt_equiv(&mut s, &sql, false);
         let plan = explain_logical(&mut s, &sql);
         assert_eq!(plan.matches("Scan [").count(), scans, "{sql}\n{plan}");

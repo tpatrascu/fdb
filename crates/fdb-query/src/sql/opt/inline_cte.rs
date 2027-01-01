@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
 use crate::sql::ir::inline::duplicate_subplan;
-use crate::sql::ir::{ColId, NodeId, PlanGraph, RelNode};
+use crate::sql::ir::{ApplyKind, ColId, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::stats::node_any_expr;
 
 /// Copy these CTEs. This runs before subqueries are decorrelated, which shares nodes for reasons of
@@ -23,19 +23,14 @@ pub(super) fn copy_simple_ctes(graph: &mut PlanGraph) -> Result<bool> {
             simple.insert(id);
         }
     }
-    let mut parents: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
-    for &id in &order {
-        for child in graph.node(id).children() {
-            parents.entry(child).or_default().push(id);
-        }
-    }
+    let whole = read_as_a_whole(graph, &order);
     // Each reference to a CTE is a projection that gives its columns new names.
     let readers: Vec<(NodeId, NodeId, bool)> = (order.iter())
         .filter_map(|&reader| match graph.node(reader) {
             RelNode::Project { input, .. }
                 if refs[input.0 as usize] > 1 && simple.contains(input) =>
             {
-                Some((reader, *input, may_need_less(graph, &parents, reader)))
+                Some((reader, *input, !whole.contains(&reader)))
             }
             _ => None,
         })
@@ -73,27 +68,39 @@ pub(super) fn copy_simple_ctes(graph: &mut PlanGraph) -> Result<bool> {
     Ok(has_changed)
 }
 
-/// Whether something above the reader can leave out rows of it, such as a filter or a join.
-fn may_need_less(
-    graph: &PlanGraph,
-    parents: &BTreeMap<NodeId, Vec<NodeId>>,
-    mut at: NodeId,
-) -> bool {
-    loop {
-        let Some([parent]) = parents.get(&at).map(Vec::as_slice) else {
-            // Nothing, or more readers of its own.
-            return at != graph.root;
+/// The nodes that somebody reads all rows of. Of the others, something above can leave out rows, such as
+/// a filter or a join. `order` has every node after its inputs.
+fn read_as_a_whole(graph: &PlanGraph, order: &[NodeId]) -> BTreeSet<NodeId> {
+    let mut found = BTreeSet::from([graph.root]);
+    for &id in order.iter().rev() {
+        let node = graph.node(id);
+        let passes_on = |child: NodeId| match node {
+            RelNode::Project { .. } | RelNode::Boundary { .. } | RelNode::UnionAll { .. } => true,
+            // Only sorts.
+            RelNode::TopK { limit, offset, .. } => limit.is_none() && offset.is_none(),
+            // Looks up something for each row.
+            RelNode::Apply {
+                outer, inner, kind, ..
+            } => {
+                let keeps_rows = matches!(
+                    kind,
+                    ApplyKind::Left | ApplyKind::Single { .. } | ApplyKind::Mark { .. }
+                );
+                child == *outer && outer != inner && keeps_rows
+            }
+            _ => false,
         };
-        match graph.node(*parent) {
-            RelNode::Project { .. } | RelNode::Boundary { .. } | RelNode::UnionAll { .. } => {
-                at = *parent;
+        let reads_all = matches!(
+            node,
+            RelNode::Aggregate { .. } | RelNode::Distinct { .. } | RelNode::Window { .. }
+        );
+        for child in node.children() {
+            if reads_all || (found.contains(&id) && passes_on(child)) {
+                found.insert(child);
             }
-            RelNode::Aggregate { .. } | RelNode::Distinct { .. } | RelNode::Window { .. } => {
-                return false;
-            }
-            _ => return true,
         }
     }
+    found
 }
 
 /// Whether the node may run more than once. Not for `MATERIALIZED`, for functions that are volatile
