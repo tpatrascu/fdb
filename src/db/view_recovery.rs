@@ -931,7 +931,10 @@ impl Database {
                 | Error::InvalidFunction { .. } => err,
                 err => unusable(entry, err),
             })?;
-        if planned.circuit.source_table_ids() != entry.source_table_ids {
+        // A later version may need fewer tables, since it removes a join that changes nothing. The layout of
+        // the saved state differs then, so the view is computed again.
+        if !(planned.circuit.source_table_ids().iter()).all(|t| entry.source_table_ids.contains(t))
+        {
             return Err(unusable(
                 entry,
                 "its circuit reads other tables than the catalog lists",

@@ -554,6 +554,49 @@ fn a_view_that_another_build_saved_is_computed_again() {
     a4_cleanup(dir, db);
 }
 
+/// An update of fdb can also need fewer tables for the same view, if it removes a join that changes nothing.
+#[test]
+fn a_view_that_another_build_read_from_more_tables_is_computed_again() {
+    let (dir, db, a) = setup("more_tables");
+    let b = db
+        .create_table("b", vec![ColumnDef::new("k", DataType::Int64, false)])
+        .unwrap();
+    db.create_materialized_view("g", SUMS, ViewRefreshMode::Sync)
+        .unwrap();
+    db.create_materialized_view("later", SUMS, ViewRefreshMode::Async)
+        .unwrap();
+    db.checkpoint().unwrap();
+    for view in &mut db.catalog.write().unwrap().views_catalog {
+        view.source_table_ids.push(b);
+    }
+    db.persist_catalog().unwrap();
+    let entries = db.catalog.read().unwrap().views_catalog.clone();
+    assert!(Arc::into_inner(db).is_some());
+    for entry in entries {
+        let path = dir.join(format!("views/v_{}/manifest.current", entry.view_id.0));
+        let mut saved = ViewManifest::decode(&std::fs::read(&path).unwrap()).unwrap();
+        saved.definition.clear();
+        entry.encode(&mut saved.definition);
+        saved.layout.push(0);
+        std::fs::write(&path, saved.encode()).unwrap();
+    }
+    let db = Arc::new(Database::open(&dir, config()).unwrap());
+    assert_eq!(db.stats().view_recovery.reseeded_other_layout, 2);
+    assert_eq!((total(&db, "g"), total(&db, "later")), (6, 6));
+    let head = insert(&db, a, 10);
+    db.wait_for_view_commit_ts("later", head, None).unwrap();
+    db.checkpoint().unwrap();
+    // From now on, their state is restored, although the catalog still lists both tables.
+    let db = reopen(&dir, db);
+    let stats = db.stats().view_recovery;
+    assert_eq!((stats.restored, stats.base_scans), (2, 0));
+    assert_eq!((total(&db, "g"), total(&db, "later")), (16, 16));
+    db.drop_view("later").unwrap();
+    db.drop_view("g").unwrap();
+    db.drop_table("b").unwrap();
+    a4_cleanup(dir, db);
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap() {
