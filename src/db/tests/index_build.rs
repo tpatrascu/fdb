@@ -1049,6 +1049,59 @@ fn long_keys_need_several_portions() {
     fx.close();
 }
 
+/// Otherwise hundreds of MiB would wait for the next sync, and all commits with them.
+#[cfg(target_os = "linux")]
+#[test]
+fn freed_pages_are_written_after_each_batch() {
+    use crate::storage::disk::IoEvent;
+    let fx = Fixture::new("index_free_writeback");
+    let (db, t) = (&fx.db, fx.table("t"));
+    fx.insert(t, &mut Rows::new(), 1_500, 1_900);
+    db.checkpoint().unwrap();
+    let mut sql = SqlSession::new(Arc::clone(db));
+    let token = CancelToken::new();
+    sql.set_cancel_token(Some(token.clone()));
+    {
+        let mut step = |step| {
+            if step == Filled {
+                token.cancel();
+            }
+        };
+        let _hook = hook(db, &mut step);
+        let result = sql.execute("CREATE INDEX new ON t (v)");
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+    // Pages that were written since the disk was told to begin.
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let observer: crate::storage::disk::IoObserver = {
+        let waiting = Arc::clone(&waiting);
+        Arc::new(move |event| match event {
+            IoEvent::DataWritten => drop(waiting.fetch_add(1, AtomicOrdering::SeqCst)),
+            IoEvent::DataWriteback | IoEvent::DataSynced => {
+                waiting.store(0, AtomicOrdering::SeqCst)
+            }
+            _ => {}
+        })
+    };
+    *db.disk.test_observer.lock().unwrap() = Some(observer);
+    let mut batches = 0;
+    {
+        let mut step = |step| {
+            if step == BatchFreed {
+                batches += 1;
+                assert_eq!(waiting.load(AtomicOrdering::SeqCst), 0);
+            }
+        };
+        let _hook = hook(db, &mut step);
+        db.checkpoint().unwrap();
+    }
+    assert!(batches > 4, "{batches}");
+    assert_eq!(check_pages(db).1, 0, "lost pages");
+    *db.disk.test_observer.lock().unwrap() = None;
+    drop(sql);
+    fx.close();
+}
+
 /// Freeing many pages takes a while, so the next checkpoint or build does it, or recovery.
 #[test]
 fn a_large_build_that_was_cancelled_gives_back_its_pages_later() {

@@ -540,6 +540,13 @@ impl DiskManager {
         self.sync()
     }
 
+    /// Let the disk write all pages that wait in the cache of the operating system, and wait for that.
+    /// Like the other two, this makes nothing durable.
+    pub(crate) fn write_back(&self) -> Result<()> {
+        self.initiate_writeback(PageId(0), u32::MAX)?;
+        self.wait_writeback(PageId(0), u32::MAX)
+    }
+
     /// Invoke Linux `sync_file_range` on `[start_page, start_page + page_count)`. Returns
     /// `Ok(true)` when executed, `Ok(false)` if unsupported on this filesystem/kernel, or
     /// `Err(RecoveryRequired)` via `self.syncs` if a writeback I/O error occurred.

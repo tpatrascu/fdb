@@ -20,7 +20,8 @@
 //! Name parts as arguments to run only those. `rows=N` sets the size of the table for
 //! `maintenance`, `open`, `index`, `cancel`, `create` and `changes`, and `secs=N` how long `idle` counts.
 //! `pages=N` sets the buffer pool of `open`, `index` and `cancel`, which is that of a new database
-//! otherwise, and `rounds=N` how often `index` builds the same index. All parts take about eight
+//! otherwise, and `rounds=N` how often `index` builds the same index. With `disk`, `index` and `cancel` also sync a
+//! file of their own all the time, to compare it with slow commits. All parts take about eight
 //! minutes. Uses up to about 1 GiB of memory and of disk space, more with many `rows`, in a directory
 //! of its own under `$TMPDIR`, which has to be on a local disk.
 
@@ -83,14 +84,19 @@ struct Args {
     pages: Option<u32>,
     rounds: u32,
     log: Option<u32>,
+    disk: bool,
 }
 
 fn arguments() -> Args {
-    let mut log = None;
+    let (mut log, mut disk) = (None, false);
     let mut parts = Vec::new();
     let (mut rows, mut secs, mut pages, mut rounds) = (None, 20, None, 1);
     for arg in std::env::args().skip(1) {
         let number = |text: &str| text.parse().ok().filter(|&n: &u32| n > 0);
+        if arg == "disk" {
+            disk = true;
+            continue;
+        }
         let known = match arg.split_once('=') {
             Some(("rows", n)) => {
                 rows = number(n);
@@ -112,7 +118,7 @@ fn arguments() -> Args {
         if !known {
             eprintln!(
                 "usage: live-view-bench [{}] [rows=N] [secs=N] [pages=N, at most 4096] \
-                 [rounds=N] [log=MiB]",
+                 [rounds=N] [log=MiB] [disk]",
                 PARTS.join("] [")
             );
             std::process::exit(2);
@@ -128,6 +134,7 @@ fn arguments() -> Args {
         pages,
         rounds,
         log,
+        disk,
     }
 }
 
@@ -137,8 +144,7 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
         rows,
         secs,
         pages,
-        rounds,
-        log,
+        ..
     } = args;
     let wanted = |part: &str| parts.is_empty() || parts.iter().any(|p| p == part);
     if wanted("views") {
@@ -173,16 +179,10 @@ fn run(dir: &Path, args: &Args) -> Result<()> {
         open(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
     }
     if wanted("index") {
-        index(
-            dir,
-            rows.unwrap_or(1_000_000) as usize,
-            *pages,
-            *rounds,
-            *log,
-        )?;
+        index(dir, rows.unwrap_or(1_000_000) as usize, args)?;
     }
     if wanted("cancel") {
-        cancel(dir, rows.unwrap_or(1_000_000) as usize, *pages)?;
+        cancel(dir, rows.unwrap_or(1_000_000) as usize, *pages, args.disk)?;
     }
     if wanted("idle") {
         idle(dir, Duration::from_secs((*secs).into()))?;
@@ -951,7 +951,66 @@ fn sync_alone(dir: &Path) -> Result<(Duration, Duration)> {
     Ok((times[100], times[198]))
 }
 
-fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32, log: Option<u32>) -> Result<()> {
+/// Syncs a file of its own every 20 ms until it is stopped. Returns when each sync began, and how long
+/// it took.
+fn sync_beside(dir: &Path, stop: Arc<AtomicBool>) -> thread::JoinHandle<Result<Vec<Timed>>> {
+    let path = dir.join("sync");
+    thread::spawn(move || {
+        let file = std::fs::File::create(&path)?;
+        let mut times = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            std::os::unix::fs::FileExt::write_all_at(&file, &[1; 4096], times.len() as u64 * 4096)?;
+            let start = Instant::now();
+            file.sync_data()?;
+            times.push((start, start.elapsed()));
+            thread::sleep(Duration::from_millis(20).saturating_sub(start.elapsed()));
+        }
+        std::fs::remove_file(path)?;
+        Ok(times)
+    })
+}
+
+/// When something began, and how long it took.
+type Timed = (Instant, Duration);
+
+/// Changes 50 rows per second, one per commit, until it is stopped.
+fn change_beside(tasks: &Tasks, stop: Arc<AtomicBool>) -> thread::JoinHandle<Result<Vec<Timed>>> {
+    let (db, table, rows) = (Arc::clone(&tasks.db), tasks.table, tasks.rows.clone());
+    thread::spawn(move || {
+        let mut times = Vec::new();
+        while !stop.load(Ordering::Relaxed) {
+            let row = rows[times.len() * STRIDE % rows.len()];
+            let start = Instant::now();
+            let took = change(&db, table, row, 1)?;
+            times.push((start, took));
+            thread::sleep(Duration::from_millis(20).saturating_sub(took));
+        }
+        Ok(times)
+    })
+}
+
+/// Commits of 100 ms and more, and how long the disk alone took meanwhile.
+fn show_slow(changes: &[Timed], syncs: Option<&[Timed]>) {
+    for &(at, commit) in changes.iter().filter(|(_, took)| took.as_millis() >= 100) {
+        let meanwhile = |(from, took): &&Timed| *from < at + commit && *from + *took > at;
+        let beside = syncs.unwrap_or_default().iter().filter(meanwhile);
+        let longest = beside.map(|(_, took)| ms(*took)).reduce(f64::max);
+        let longest = longest.map_or("not measured".into(), |longest| format!("{longest:.0} ms"));
+        println!(
+            "A commit took {:.0} ms. The longest sync of the disk alone meanwhile: {longest}",
+            ms(commit)
+        );
+    }
+}
+
+fn index(dir: &Path, rows: usize, args: &Args) -> Result<()> {
+    let &Args {
+        pages,
+        rounds,
+        log,
+        disk,
+        ..
+    } = args;
     title(&format!(
         "Building an index on {rows} rows while an app changes 50 rows per second"
     ));
@@ -990,20 +1049,8 @@ fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32, log: Option<u
             continue;
         }
         let stop = Arc::new(AtomicBool::new(false));
-        let writer = thread::spawn({
-            let (db, table, stop) = (Arc::clone(&tasks.db), tasks.table, Arc::clone(&stop));
-            let rows = tasks.rows.clone();
-            move || -> Result<Vec<Duration>> {
-                let mut times = Vec::new();
-                while !stop.load(Ordering::Relaxed) {
-                    let row = rows[times.len() * STRIDE % rows.len()];
-                    let took = change(&db, table, row, 1)?;
-                    times.push(took);
-                    thread::sleep(Duration::from_millis(20).saturating_sub(took));
-                }
-                Ok(times)
-            }
-        });
+        let writer = change_beside(&tasks, Arc::clone(&stop));
+        let syncs = disk.then(|| sync_beside(dir, Arc::clone(&stop)));
         let building = sql.starts_with("CREATE");
         tasks.db.bench_record_sizes(building);
         let monitor = log.filter(|_| building).map(|limit| {
@@ -1028,8 +1075,11 @@ fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32, log: Option<u
         let (took, cpu) = (start.elapsed(), cpu_time() - cpu);
         let stats = tasks.db.stats();
         stop.store(true, Ordering::Relaxed);
-        let mut times = writer.join().expect("writer panicked")?;
+        let changes = writer.join().expect("writer panicked")?;
+        let syncs = syncs.map(|syncs| syncs.join().expect("syncs panicked"));
+        let syncs = syncs.transpose()?;
         result?;
+        let mut times: Vec<_> = changes.iter().map(|change| change.1).collect();
         times.sort_unstable();
         let pct = |num: usize, den: usize| -> Duration {
             if times.is_empty() {
@@ -1055,6 +1105,7 @@ fn index(dir: &Path, rows: usize, pages: Option<u32>, rounds: u32, log: Option<u
             new >> 20,
             stats.size.wal_bytes >> 20
         );
+        show_slow(&changes, syncs.as_deref());
         if let Some(thread) = monitor {
             let (high, count) = thread.join().unwrap()?;
             println!(
@@ -1081,7 +1132,7 @@ fn used_bytes(stats: &DatabaseStats) -> u64 {
     stats.size.data_bytes - stats.size.free_data_bytes
 }
 
-fn cancel(dir: &Path, rows: usize, pages: Option<u32>) -> Result<()> {
+fn cancel(dir: &Path, rows: usize, pages: Option<u32>, disk: bool) -> Result<()> {
     title(&format!("Cancelling the build of an index on {rows} rows"));
     let mut tasks = random_tasks(dir, rows, pages)?;
     let start = Instant::now();
@@ -1113,6 +1164,55 @@ fn cancel(dir: &Path, rows: usize, pages: Option<u32>) -> Result<()> {
             ms(after),
             ms(end.saturating_duration_since(at))
         );
+    }
+    title("Commits while nothing else happens, and while the abandoned index is freed");
+    println!(
+        "| Work | Took ms | p50 commit ms | p99 commit ms | Longest commit ms | Commits | MiB freed |"
+    );
+    println!("| --- | --- | --- | --- | --- | --- | --- |");
+    for (name, sql) in [
+        ("Nothing", ""),
+        ("CHECKPOINT that frees it", "CHECKPOINT"),
+        ("CHECKPOINT without it", "CHECKPOINT"),
+    ] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let used = used_bytes(&tasks.db.stats());
+        let writer = change_beside(&tasks, Arc::clone(&stop));
+        let syncs = disk.then(|| sync_beside(dir, Arc::clone(&stop)));
+        // So that there are commits before and after it too.
+        thread::sleep(Duration::from_secs(1));
+        let start = Instant::now();
+        let result = match sql {
+            "" => Ok(()),
+            sql => tasks.sql(sql),
+        };
+        let end = Instant::now();
+        thread::sleep(Duration::from_secs(1));
+        stop.store(true, Ordering::Relaxed);
+        let changes = writer.join().expect("writer panicked")?;
+        let syncs = syncs.map(|syncs| syncs.join().expect("syncs panicked"));
+        let syncs = syncs.transpose()?;
+        result?;
+        let meanwhile = |(at, took): &&Timed| sql.is_empty() || *at < end && *at + *took > start;
+        let times: Vec<_> = (changes.iter().filter(meanwhile))
+            .map(|change| change.1)
+            .collect();
+        let mut times = times;
+        times.sort_unstable();
+        let at = |percent: usize| match times.len() {
+            0 => 0.0,
+            count => ms(times[(count - 1) * percent / 100]),
+        };
+        println!(
+            "| {name} | {:.0} | {:.2} | {:.2} | {:.2} | {} | {} |",
+            ms(end - start),
+            at(50),
+            at(99),
+            at(100),
+            times.len(),
+            used.saturating_sub(used_bytes(&tasks.db.stats())) >> 20
+        );
+        show_slow(&changes, syncs.as_deref());
     }
     Ok(())
 }

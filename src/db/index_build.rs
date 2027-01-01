@@ -223,6 +223,9 @@ impl Database {
                 self.bp.free_pages(batch, lsn)?;
             }
             leaves.truncate(left);
+            // Each page was written as a whole. If all of them collected in the cache of the operating
+            // system, the next sync of any file, also that of a commit, would wait for them.
+            self.disk.write_back()?;
             #[cfg(test)]
             self.index_build_step(BuildStep::BatchFreed);
         }
