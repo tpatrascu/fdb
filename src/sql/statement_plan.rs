@@ -5,7 +5,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 use arrow_schema::{Field, Schema};
 
@@ -63,7 +62,6 @@ pub(crate) struct PlannedStatement {
     pub reads: Vec<TableRead>,
     /// The same for materialized views.
     pub view_reads: Vec<ViewRead>,
-    pub planned_at: Instant,
     /// The keys with parameters that the plan was made for, if other values need another plan.
     pub probes: Vec<Probe>,
     /// The parameters that a plan for [kept text](super::kept_plans) is good for.
@@ -621,7 +619,6 @@ pub(crate) fn plan_statement(
         index_stamps: stamps.indexes,
         reads: vec![],
         view_reads: vec![],
-        planned_at: Instant::now(),
         probes: match db.answers {
             // A recursion chooses between index and hash in each round, whatever the values are.
             Some(answers) if stamps.has_joins && !stamps.has_recursion => answers.probes(),

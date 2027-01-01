@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::Instant;
 
 use super::SqlSession;
@@ -189,6 +189,8 @@ pub(crate) struct ViewRead {
     registration_id: u64,
     /// The bits of an `f64`. Another number if the statement could not be planned again.
     rows: AtomicU64,
+    /// When these rows were counted.
+    since: Mutex<Instant>,
 }
 
 impl ViewRead {
@@ -197,18 +199,29 @@ impl ViewRead {
             name,
             registration_id,
             rows: AtomicU64::new(rows.to_bits()),
+            since: Mutex::new(Instant::now()),
         }
     }
 
     /// The rows that it has now, if another plan may be better. The same rule as for the edition of a
     /// table: twice as many at once, and half as many not too soon after the last plan.
-    fn other_rows(&self, db: &Database, planned_at: Instant) -> Option<f64> {
+    fn other_rows(&self, db: &Database) -> Option<f64> {
         let few = FEW_ROWS as f64;
         let now = db.rows_of_view(&self.name, self.registration_id)?;
         let then = f64::from_bits(self.rows.load(Ordering::Relaxed)).max(few);
         let has_grown = now >= then * 2.0;
-        let has_shrunk = now.max(few) * 2.0 <= then && planned_at.elapsed() >= EDITION_DELAY;
-        (has_grown || has_shrunk).then_some(now)
+        let has_shrunk = || now.max(few) * 2.0 <= then && self.since().elapsed() >= EDITION_DELAY;
+        (has_grown || has_shrunk()).then_some(now)
+    }
+
+    /// Go on with the plan until the view has other rows than these.
+    fn accept(&self, rows: f64) {
+        self.rows.store(rows.to_bits(), Ordering::Relaxed);
+        *self.since() = Instant::now();
+    }
+
+    fn since(&self) -> MutexGuard<'_, Instant> {
+        self.since.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -272,23 +285,24 @@ enum Moment {
 }
 
 #[cfg(test)]
-type Action = (Moment, Box<dyn FnOnce()>);
+type Action = (Moment, Box<dyn FnOnce() -> Result<()>>);
 
 #[cfg(test)]
 thread_local! {
     static NEXT: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Runs what a test wants to happen at this moment in this thread, once.
+/// Runs what a test wants to happen at this moment in this thread, once. Only a test makes it fail.
 #[inline]
-fn reached(_moment: Moment) {
+fn reached(_moment: Moment) -> Result<()> {
     #[cfg(test)]
     {
         let action = NEXT.with_borrow_mut(|next| next.take_if(|(moment, _)| *moment == _moment));
         if let Some((_, action)) = action {
-            action();
+            return action();
         }
     }
+    Ok(())
 }
 
 impl SqlSession {
@@ -333,6 +347,9 @@ impl SqlSession {
             let now: Vec<_> = (planned.reads.iter())
                 .map(|read| read.now(&self.db, temp))
                 .collect();
+            let views_now: Vec<_> = (planned.view_reads.iter())
+                .map(|view| view.other_rows(&self.db))
+                .collect();
             let only_data =
                 (planned.reads.iter().zip(&now)).all(|(r, now)| r.has_same_indexes(*now));
             // The plan of an older transaction is right for everybody, but may be a slow one.
@@ -349,9 +366,9 @@ impl SqlSession {
                     for (read, now) in planned.reads.iter().zip(now) {
                         read.accept(now);
                     }
-                    for view in &planned.view_reads {
-                        if let Some(rows) = view.other_rows(&self.db, planned.planned_at) {
-                            view.rows.store(rows.to_bits(), Ordering::Relaxed);
+                    for (view, now) in planned.view_reads.iter().zip(views_now) {
+                        if let Some(rows) = now {
+                            view.accept(rows);
                         }
                     }
                     return Ok(planned);
@@ -374,7 +391,7 @@ impl SqlSession {
         let temp = self.temp.as_deref();
         let (mut tables, mut views) = (planned.reads.iter(), planned.view_reads.iter());
         tables.all(|read| read.now(&self.db, temp) == TableNow::Same)
-            && views.all(|v| v.other_rows(&self.db, planned.planned_at).is_none())
+            && views.all(|v| v.other_rows(&self.db).is_none())
     }
 
     /// The plan to execute for these parameters. If they match far more or fewer rows than the
@@ -399,7 +416,7 @@ impl SqlSession {
         if steps.iter().all(|&steps| steps == 0) || self.is_older_than_an_index(&usual.reads) {
             return Ok(usual);
         }
-        reached(Moment::PlansForValues);
+        reached(Moment::PlansForValues)?;
         let known = |usual: &PlannedStatement| {
             let variants = usual.variants.0.read();
             let variants = variants.unwrap_or_else(PoisonError::into_inner);
@@ -466,8 +483,9 @@ impl SqlSession {
         old: &PlannedStatement,
         params: Option<&[Value]>,
     ) -> Result<PlannedStatement> {
-        reached(Moment::Planning);
-        let reason = match self.prepare_inner(&stmt.sql, stmt.optimize, params, &Cell::new(false)) {
+        let new = reached(Moment::Planning)
+            .and_then(|()| self.prepare_inner(&stmt.sql, stmt.optimize, params, &Cell::new(false)));
+        let reason = match new {
             Ok(new) if new.depends_on_same(old) => return Ok(new),
             Ok(_) => "something that it depends on was changed",
             Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -572,7 +590,20 @@ mod tests {
     }
 
     fn at(moment: Moment, action: impl FnOnce() + 'static) {
+        let action = || {
+            action();
+            Ok(())
+        };
         NEXT.set(Some((moment, Box::new(action))));
+    }
+
+    /// Let the next planning fail after `action`, for a reason that can pass.
+    fn fail_planning(action: impl FnOnce() + 'static) {
+        let action = || {
+            action();
+            Err(Error::SqlPlan("the test wants it".into()))
+        };
+        NEXT.set(Some((Moment::Planning, Box::new(action))));
     }
 
     fn has_happened() -> bool {
@@ -723,6 +754,82 @@ mod tests {
             }
         }
         drop((host, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The join of a table with 20,000 rows and the view `v`, which has the rows of `s`.
+    fn open_with_view(name: &str) -> (std::path::PathBuf, Arc<Database>, SqlSession) {
+        let (dir, db) = open(name);
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 20000) AS g(i);
+             CREATE TABLE s (id BIGINT PRIMARY KEY);
+             CREATE MATERIALIZED VIEW v AS SELECT id FROM s;",
+        )
+        .unwrap();
+        db.refresh_statistics(db.table_id("t").unwrap()).unwrap();
+        (dir, db, s)
+    }
+
+    const JOIN_WITH_VIEW: &str = "SELECT t.v FROM v JOIN t ON t.id = v.id";
+
+    fn add(s: &mut SqlSession, from: i64, to: i64) {
+        let rows = format!("INSERT INTO s SELECT i FROM generate_series({from}, {to}) AS g(i)");
+        s.execute(&rows).unwrap();
+    }
+
+    #[test]
+    fn a_plan_follows_a_smaller_view_after_ten_seconds() {
+        let (dir, db, mut s) = open_with_view("smaller_view");
+        add(&mut s, 1, 20_000);
+        let stmt = s.prepare(JOIN_WITH_VIEW).unwrap();
+        let wait = |by| {
+            for view in &stmt.planned().view_reads {
+                let earlier = *view.since() - by;
+                *view.since() = earlier;
+            }
+        };
+        let is_replaced = |s: &mut SqlSession| {
+            let plan = stmt.plan();
+            s.execute_prepared(&stmt, &[]).unwrap();
+            !Arc::ptr_eq(&plan, &stmt.plan())
+        };
+        assert!(!stmt.plan().explain().contains("IndexNestedLoopJoin"));
+        s.execute("DELETE FROM s WHERE id > 100").unwrap();
+        assert!(!is_replaced(&mut s));
+        wait(EDITION_DELAY - std::time::Duration::from_secs(5));
+        assert!(!is_replaced(&mut s));
+        wait(std::time::Duration::from_secs(5));
+        assert!(is_replaced(&mut s));
+        assert!(stmt.plan().explain().contains("IndexNestedLoopJoin"));
+        // Fewer than 64 rows count as 64.
+        s.execute("DELETE FROM s WHERE id > 40").unwrap();
+        wait(EDITION_DELAY);
+        assert!(!is_replaced(&mut s));
+        // Growth does not wait.
+        add(&mut s, 41, 300);
+        assert!(is_replaced(&mut s));
+        drop((s, stmt, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_view_that_grows_while_planning_fails_is_looked_at_again() {
+        let (dir, db, mut s) = open_with_view("failed_view");
+        add(&mut s, 1, 100);
+        let stmt = s.prepare(JOIN_WITH_VIEW).unwrap();
+        let plan = stmt.plan();
+        add(&mut s, 101, 200);
+        let other = Arc::clone(&db);
+        fail_planning(move || add(&mut SqlSession::new(other), 201, 5000));
+        s.execute_prepared(&stmt, &[]).unwrap();
+        assert!(has_happened());
+        assert!(Arc::ptr_eq(&plan, &stmt.plan()));
+        // The statement knows 200 rows, and not the 5,000 that came after that.
+        s.execute_prepared(&stmt, &[]).unwrap();
+        assert!(!Arc::ptr_eq(&plan, &stmt.plan()));
+        drop((s, stmt, plan, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
