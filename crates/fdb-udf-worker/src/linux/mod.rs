@@ -239,19 +239,46 @@ impl Worker {
         })
     }
 
-    /// A zero-row command has no author invocation. Coalesce successive
-    /// hints. The next actual call retires its acknowledgement first.
+    /// A zero-row command has no author invocation. A hint that the worker has
+    /// not answered yet is enough. If it has, it may sleep again, so it gets
+    /// another one. The next actual call retires the last acknowledgement first.
     pub fn pre_wake(&mut self) -> Result<()> {
         if self.process.is_none() {
             return Err(Error::Crash);
         }
-        if !self.wake_pending {
-            let slot = self.requests.slot(self.next);
-            slot.header.store(0, Ordering::Relaxed);
-            slot.publish(self.next, self.responses.slot(self.next));
-            self.wake_pending = true;
+        if self.wake_pending {
+            if !self.responses.slot(self.next).ready(self.next) {
+                return Ok(());
+            }
+            self.retire_wake()?;
         }
+        let slot = self.requests.slot(self.next);
+        slot.header.store(0, Ordering::Relaxed);
+        slot.publish(self.next, self.responses.slot(self.next));
+        self.wake_pending = true;
         Ok(())
+    }
+
+    /// Check the answer to the pending hint, which has to be there.
+    fn retire_wake(&mut self) -> Result<()> {
+        let response = self.responses.slot(self.next);
+        if response.header.load(Ordering::Relaxed) as i64 != fdb_udf::OK {
+            return Err(Error::InvalidOutput);
+        }
+        self.wake_pending = false;
+        self.next = self.next.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Poll for an answer before [`Self::receive`], which only sleeps. Once for
+    /// each ticket, so that it takes no longer than configured (NU-5).
+    fn poll_once(&self, ticket: u32) {
+        #[cfg(test)]
+        tests::POLLS.with(|polls| polls.set(polls.get() + 1));
+        let response = self.responses.slot(ticket);
+        if !response.ready(ticket) {
+            poll(&response.sequence, ticket, self.pauses);
+        }
     }
 
     fn receive(
@@ -263,9 +290,6 @@ impl Worker {
         cancel: &dyn Fn() -> bool,
     ) -> Result<()> {
         let response = self.responses.slot(ticket);
-        if !response.ready(ticket) {
-            poll(&response.sequence, ticket, self.pauses);
-        }
         loop {
             if cancel() {
                 return Err(Error::Cancelled);
@@ -414,9 +438,7 @@ impl Worker {
                 // Wait for the real response directly (strictly ordered after `wake_ticket` by
                 // the single-threaded worker), then verify the pre-wake acknowledgement and
                 // collect the real result.
-                if !response.ready(ticket) {
-                    poll(&response.sequence, ticket, self.pauses);
-                }
+                self.poll_once(ticket);
                 if cancel() {
                     return Err(Error::Cancelled);
                 }
@@ -445,8 +467,8 @@ impl Worker {
             }
         }
         if self.wake_pending {
-            let response = self.responses.slot(self.next);
-            if !response.ready(self.next) {
+            self.poll_once(self.next);
+            if !self.responses.slot(self.next).ready(self.next) {
                 self.receive(
                     process,
                     self.next,
@@ -459,11 +481,7 @@ impl Worker {
                     cancel,
                 )?;
             }
-            if response.header.load(Ordering::Relaxed) as i64 != fdb_udf::OK {
-                return Err(Error::InvalidOutput);
-            }
-            self.wake_pending = false;
-            self.next = self.next.wrapping_add(1);
+            self.retire_wake()?;
         }
         // Only these private notes determine ticket, row map and deadline.
         // Equal time budgets and publication order make the oldest the
@@ -522,6 +540,7 @@ impl Worker {
             }
             let oldest = self.next.wrapping_sub(pending as u32);
             let (len, deadline) = queue[oldest as usize % SLOTS].take().unwrap();
+            self.poll_once(oldest);
             self.receive(process, oldest, deadline, strict_deadline, cancel)?;
             match memory::collect(
                 self.responses.slot(oldest),

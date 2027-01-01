@@ -5,10 +5,19 @@ use crate::{Kind, MAX_ROWS};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
+thread_local! {
+    /// How often the host polled for an answer.
+    pub(super) static POLLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 enum Behavior {
     Reverse,
     Fail,
+    /// The function fails for the first row of a call that has a single one.
+    FailOneRow,
+    /// The answer to a hint is not the one that hints have.
+    BadWake,
     Silent,
     Crash,
     NoStartup,
@@ -84,6 +93,8 @@ impl WorkerProcess for Peer {
                     assert_eq!(count, 4);
                     17
                 }
+                Behavior::FailOneRow if rows == 1 => 0,
+                Behavior::BadWake if rows == 0 => 0,
                 Behavior::InvalidStatus => rows as u64,
                 _ => u64::MAX,
             };
@@ -144,6 +155,129 @@ fn reverse_publication_wrap_no_wakes_and_owned_results() {
     assert_eq!(second.values, replacement);
     drop(w);
     assert_eq!(state.load(Relaxed), 2);
+}
+
+/// Once it has answered, the worker may sleep again. The numbers of the tickets wrap around meanwhile.
+#[test]
+fn a_hint_after_an_answered_one_wakes_again() {
+    let (worker, _) = peer(Behavior::Reverse);
+    let mut w = worker.unwrap();
+    let data = 7u64.to_le_bytes();
+    for _ in 0..3 {
+        for _ in 0..3 {
+            w.pre_wake().unwrap();
+            let ticket = w.next;
+            assert!(w.requests.slot(ticket).ready(ticket));
+            // Not answered yet, so this one is enough.
+            w.pre_wake().unwrap();
+            assert_eq!(w.next, ticket);
+            // The peer answers when it is observed.
+            assert!(w.is_alive());
+            w.pre_wake().unwrap();
+            assert_eq!(w.next, ticket.wrapping_add(1));
+            assert!(w.requests.slot(w.next).ready(w.next));
+            assert!(w.is_alive());
+        }
+        let out = w.call(1, &[numbers(&data)], false, &|| false).unwrap();
+        assert_eq!(out.values, data);
+    }
+}
+
+#[test]
+fn faults_while_a_hint_is_pending() {
+    let data = vec![0; 8 * MAX_ROWS];
+    for rows in [1, MAX_ROWS] {
+        for (behavior, reason) in [
+            (Behavior::BadWake, Error::InvalidOutput),
+            (Behavior::InvalidStatus, Error::InvalidOutput),
+            (Behavior::Crash, Error::Crash),
+            (Behavior::Silent, Error::Timeout),
+        ] {
+            let (worker, state) = peer(behavior);
+            let mut w = worker.unwrap();
+            w.pre_wake().unwrap();
+            let input = [numbers(&data[..8 * rows])];
+            assert_eq!(w.call(rows, &input, false, &|| false), Err(reason));
+            assert_eq!(state.load(Relaxed), 2);
+            assert_eq!(w.pre_wake(), Err(Error::Crash));
+        }
+    }
+    // A wrong answer to a hint is also noticed by the next one.
+    let (worker, _) = peer(Behavior::BadWake);
+    let mut w = worker.unwrap();
+    w.pre_wake().unwrap();
+    assert!(w.is_alive());
+    assert_eq!(w.pre_wake(), Err(Error::InvalidOutput));
+}
+
+/// The next call must not get the answer of the failed one.
+#[test]
+fn a_worker_goes_on_after_a_failed_row_behind_a_hint() {
+    let (worker, state) = peer(Behavior::FailOneRow);
+    let mut w = worker.unwrap();
+    for n in 1..6u64 {
+        w.pre_wake().unwrap();
+        let data = n.to_le_bytes();
+        let failed = w.call(1, &[numbers(&data)], false, &|| false);
+        assert_eq!(failed, Err(Error::Failed(0)));
+        if n % 2 == 0 {
+            w.pre_wake().unwrap();
+        }
+        let data: Vec<_> = [n, n + 1].into_iter().flat_map(u64::to_le_bytes).collect();
+        let out = w.call(2, &[numbers(&data)], false, &|| false).unwrap();
+        assert_eq!(out.values, data);
+    }
+    assert_eq!(state.load(Relaxed), 0);
+}
+
+#[test]
+fn a_call_with_one_part_can_be_cancelled_and_polls_once() {
+    for hint in [false, true] {
+        let (worker, state) = peer(Behavior::Silent);
+        let mut w = worker.unwrap();
+        w.config.timeout = Duration::from_secs(20);
+        if hint {
+            w.pre_wake().unwrap();
+        }
+        POLLS.set(0);
+        let start = Instant::now();
+        let cancel = || start.elapsed() > Duration::from_millis(5);
+        let result = w.call(1, &[numbers(&[0; 8])], false, &cancel);
+        assert_eq!(result, Err(Error::Cancelled));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(POLLS.get(), 1);
+        assert_eq!(state.load(Relaxed), 2);
+    }
+}
+
+/// NULL flags are checked in blocks of 8 and then one by one.
+#[test]
+fn every_null_flag_is_checked() {
+    let (mapping, _) = Mapping::new(0).unwrap();
+    let slot = mapping.slot(0);
+    slot.header.store(u64::MAX, Relaxed);
+    let rows = 19;
+    let decode = |flags: &[u8]| {
+        // SAFETY: isolated test mapping with no other writers. The flags follow the numbers.
+        unsafe { (&mut *slot.data.get())[rows * 8..][..rows].copy_from_slice(flags) };
+        let mut out = Output {
+            kind: Kind::Int64,
+            values: vec![],
+            offsets: vec![],
+            nulls: vec![],
+        };
+        memory::collect(slot, rows, 0, &mut out).map(|()| out.nulls)
+    };
+    for at in 0..rows {
+        for bad in [2, 128, 255] {
+            let mut flags = vec![0; rows];
+            flags[at] = bad;
+            assert_eq!(decode(&flags), Err(Error::InvalidOutput), "{at} {bad}");
+        }
+        let mut flags = vec![0; rows];
+        flags[at] = 1;
+        assert_eq!(decode(&flags).unwrap(), flags);
+    }
 }
 
 #[test]
