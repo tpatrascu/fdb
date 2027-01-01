@@ -199,7 +199,7 @@ Native scalar functions are disabled by default (`DbConfig::udf.enabled = false`
 | Method / Type | Signature / Role |
 | --- | --- |
 | `FunctionSpec::new(name, parameters, return_type)` | Builds a function specification with optional `export: Option<String>`, `immutable: bool`, `memory: Option<usize>`, and `timeout: Option<Duration>`. |
-| `Database::create_function(&self, spec: &FunctionSpec, code: &[u8]) -> Result<FunctionInfo>` | Validates signature, limits, and ELF binary in a disposable confined worker without starting pool threads, then durably stores and publishes the definition in `fdb_functions`. |
+| `Database::create_function(&self, spec: &FunctionSpec, code: &[u8]) -> Result<()>` | Validates signature, limits, and ELF binary in a disposable confined worker without starting pool threads, then durably stores and publishes the definition in `fdb_functions`. |
 | `Database::drop_function(&self, name: &str) -> Result<()>` | Refuses if referenced by any ordinary or materialized view, removes the catalog entry and `EXECUTE` grants, retires pooled workers, and shuts down the worker pool on last drop. |
 | `Database::list_functions(&self) -> Vec<FunctionInfo>` | Metadata-only listing sorted by name (`id`, `name`, `parameters`, `return_type`, `export`, `immutable`, `memory`, `timeout`, `code_bytes`; never exposes ELF bytes and works when `udf.enabled = false`). |
 | `Database::stats().udf` | Returns [`UdfStats`](../src/udf/mod.rs) (`calls`, `rows`, `starts`, `crashes`, `wait_time`). |

@@ -830,7 +830,25 @@ No regression on non-UDF queries or commits was observed.
 | **M2. Queries** | **Passed** | Differential 9-type/extreme/NULL/NaN/signed-zero/selection tests including 184,365-case exhaustive release sweep (seed `0x5eed_cafe`), multi-thread contention with fewer workers than threads, and cancellation across pool/throttle/startup/transfer ([`tests/udf_catalog_tests.rs`](../tests/udf_catalog_tests.rs)). |
 | **M3. Rights** | **Passed** | Extended 2-database `permission_comparison_tests` with failing `reject_eq` and hidden `secret_fn` across 8,000+ statements/writes/deltas + 400 rights changes, plus `prev_value` per-user and per-caller isolation, UP-17/UP-21/UP-11, and forbidden contexts ([`tests/udf_rights_tests.rs`](../tests/udf_rights_tests.rs)). |
 | **M4. Views** | **Passed** | All NU-20 operators across durable/in-memory/sync/async/`contents = none`/nested/parameterized/`LocalView` with seeded random mutations (seed `0x4D34_0001`), concurrent commits, checkpoint restore, CDC replay, reseed, crash/reopen, blocked-wait `limit_step_ms` accounting ([`tests/view_step_limit_tests.rs`](../tests/view_step_limit_tests.rs)), fault isolation (`ViewBlocked`), `enabled -> disabled -> enabled` round trip, dependency-ordered host drop, and fatal corruption checks ([`tests/udf_views_tests.rs`](../tests/udf_views_tests.rs)). |
-| **M5. Latency and power** | **Measured on Appendix A hardware (with open notes)** | **Met:** 1-row commit + `price` view steady delta (`+8.7–37.0 µs` unpinned default, `+24.0–30.0 µs` `poll = 0` vs `<= 50 µs`), 1 call/ms combined CPU (`2.6%–3.6% <= 5%`), idle worker (`0 ns` CPU & `0` wakeups), NU-28 zero-activity (`0` across all resources), and no non-UDF regression vs `2cdef81`. **Open notes:** (1) Consecutive 1-row calls measure `0.20–0.23 µs` on the channel (`<= 0.3 µs`) and `0.48–0.56 µs` through `UdfRuntime::call` inside `fdb` (remaining ~280–340 ns is pool mutex, liveness check, stats, and owned Arrow `Int64Array` creation); (2) 4,096-row `price` measures `2.78–2.94 ns/row` on the channel and `3.01–3.02 ns/row` integrated (`12.33–12.37 µs/batch`); (3) the strict 10 µs wall-time polling bound (NU-5) remains bounded by calibrated `PAUSE` count rather than scheduling-immune wall time; (4) ARM64/non-Linux execution remains compile-only. |
+| **M5. Latency and power** | **Partly met** on the hardware of appendix A | See [the goals of M5 one by one](#the-goals-of-m5-one-by-one). |
+
+#### The goals of M5 one by one
+
+"First" are the three runs above. "Again" are three runs on 2027-01-01, after review d457bd4 had found that the benchmark compared different spans of time for commits after a pause, and only counted the main thread of the host. `udf-bench` now measures the same span for commits with and without the function, lets both take turns, and counts all threads. The computer was less quiet than in the first runs: the channel alone took 0.26 to 2.77 µs for one row, and 0.20 to 0.23 µs before.
+
+| Goal | First | Again | Met |
+| --- | --- | --- | --- |
+| One row inside `fdb`, calls one after the other: at most 0.3 µs | 0.48 to 0.56 µs | 0.61 to 0.66 µs | **No.** 0.20 to 0.23 µs in the channel alone. The rest is the lock of the pool, the check that the worker lives, the statistics and the Arrow array |
+| 4,096 rows of `price` inside `fdb`: at most 3 ns per row | 3.01 to 3.02 ns | 3.44 to 6.57 ns | **No,** but close in the first runs. In the channel alone 2.94, 3.32 and 3.15 ns |
+| A commit of one row, commits one after the other: at most 50 µs longer | 8.7, 37.0 and 50.9 µs with polling, 24.0 to 30.0 µs without | 24.7 to 29.4 µs with polling, 28.5 to 33.1 µs without | **Yes,** except for one run with fixed processors |
+| The same after a pause of 2 ms | 39.2, 47.1 and 50.2 µs with polling, 22.9, 34.8 and 79.4 µs without. Not comparable with its baseline | 74.6 to 80.0 µs with polling, 79.6 to 111.1 µs without | **No.** The worker sleeps then and has to be woken |
+| One call per millisecond: at most 5 % of a core | 2.6 to 3.6 %, main thread and worker only | 5.5 to 7.7 %, all threads | **No,** if all threads count |
+| Without calls, no CPU time and no wakeups | 0 | not measured again | **Yes** |
+| Queries and commits without functions do not become slower | no difference found | not measured again | **Yes** |
+
+Also open: NU-5 limits polling to 10 µs by a calibrated number of `PAUSE` instructions, so the time can be longer if the system pauses the thread. ARM64 and other systems than Linux are only compiled.
+
+The numbers named p99 in the tables above for calls one after the other are the slowest of 21 rounds, and not the 99th percentile of single calls. The benchmark names them "slowest round" now.
 
 ### Final N9 documentation, cross-target, and repository checks
 
