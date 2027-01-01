@@ -2831,3 +2831,144 @@ fn window_unsorted_multi_partition_all_13_funcs_range_rows_empty_and_parallel_pa
     assert_eq!(single_rows, expected);
     assert_eq!(parallel_rows, single_rows);
 }
+
+/// Several threads, partitions of very different sizes, equal order keys, and little memory.
+#[test]
+fn a_window_that_keeps_first_rows_numbers_them_as_one_that_keeps_all() {
+    use WindowFuncKind::{DenseRank, Rank, RowNumber};
+
+    let input = arrow_schema_from_types(&[
+        ("part", DataType::VarChar, true),
+        ("ord", DataType::Float64, true),
+        ("id", DataType::Int64, false),
+    ]);
+    let output = arrow_schema_from_types(&[
+        ("part", DataType::VarChar, true),
+        ("ord", DataType::Float64, true),
+        ("id", DataType::Int64, false),
+        ("number", DataType::Int64, false),
+        ("rank", DataType::Int64, false),
+        ("dense", DataType::Int64, false),
+    ]);
+    // `unique` decides whether only the last column makes the order unique.
+    let run = |partitions: i64, most: Option<usize>, unique: bool, memory: usize| {
+        let out = Arc::new(SpoolBuffer::new());
+        let funcs = [RowNumber, Rank, DenseRank].map(|func| VecWindowFunc {
+            func,
+            args: vec![],
+            frame: window_rows_frame(
+                WindowFrameBoundSpec::UnboundedPreceding,
+                WindowFrameBoundSpec::CurrentRow,
+            ),
+            output_type: DataType::Int64,
+        });
+        let key = |index, data_type, asc| SortKeySpec {
+            expr: window_col(index, data_type),
+            asc,
+            nulls_first: !asc,
+        };
+        let mut order = vec![key(1, DataType::Float64, false)];
+        if unique {
+            order.push(key(2, DataType::Int64, true));
+        }
+        let sink = WindowSink::new(
+            Arc::clone(&input),
+            Arc::clone(&output),
+            vec![window_col(0, DataType::VarChar)],
+            order,
+            funcs.to_vec(),
+            Arc::clone(&out),
+        )
+        .with_most_rows(most);
+        let cfg = ExecutionConfig {
+            memory_limit_bytes: memory,
+            ..ExecutionConfig::default()
+        };
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::for_test(&[], &cfg, &stats, &cancelled);
+        let mut locals: Vec<_> = (0..3).map(|_| sink.init_local(&ctx).unwrap()).collect();
+        let rows: Vec<i64> = (0..30_000).collect();
+        for (number, ids) in rows.chunks(1000).enumerate() {
+            let row = |&id: &i64| {
+                let mixed = id.wrapping_mul(7919) % 30_011;
+                // The first partition has half of the rows.
+                let part = match mixed % 2 {
+                    0 => 0,
+                    _ => mixed % partitions,
+                };
+                vec![
+                    match part {
+                        1 => Value::Null,
+                        part => Value::VarChar(format!("partition {part}")),
+                    },
+                    match mixed % 97 {
+                        0 => Value::Null,
+                        1 => Value::Float64(f64::NAN),
+                        // Later rows come first.
+                        rest => Value::Float64((id / 100 + rest % 5) as f64),
+                    },
+                    Value::Int64(id),
+                ]
+            };
+            let rows: Vec<_> = ids.iter().map(row).collect();
+            let batch = ExecBatch::new(rows_to_record_batch(&input, &rows).unwrap());
+            assert!(sink.consume(batch, &mut locals[number % 3], &ctx).unwrap());
+        }
+        // One of the threads has to give back its memory.
+        if memory < 8 << 20 {
+            sink.relieve_pressure(&mut locals[1], &ctx).unwrap();
+        }
+        for local in locals {
+            sink.combine(local, &ctx).unwrap();
+        }
+        sink.finalize(&ctx).unwrap();
+        let source = SpoolSource::new_ordered(out);
+        let mut local = source.init_local(&ctx).unwrap();
+        let mut rows = Vec::new();
+        while let Some(batch) = source.next_batch(&mut local, &ctx).unwrap() {
+            batch.append_rows(&mut rows).unwrap();
+        }
+        rows
+    };
+    let first = |rows: Vec<Vec<Value>>, most: usize, columns: &[usize]| {
+        let is_first =
+            |row: &Vec<Value>| matches!(row[3], Value::Int64(number) if number <= most as i64);
+        let mut rows: Vec<String> = (rows.into_iter().filter(is_first))
+            .map(|row| format!("{:?}", columns.iter().map(|&c| &row[c]).collect::<Vec<_>>()))
+            .collect();
+        rows.sort();
+        rows
+    };
+    for (partitions, most, memory) in [
+        (40, 1, 64 << 20),
+        (40, 3, 64 << 20),
+        (40, 32, 64 << 20),
+        (9000, 1, 64 << 20),
+        (9000, 2, 64 << 20),
+        (40, 3, 1 << 20),
+        (9000, 2, 1 << 20),
+    ] {
+        for unique in [true, false] {
+            let case = format!("{partitions} partitions, {most} rows, {memory} bytes, {unique}");
+            let all = run(partitions, None, unique, 64 << 20);
+            assert_eq!(all.len(), 30_000);
+            let some = run(partitions, Some(most), unique, memory);
+            if memory > 8 << 20 {
+                let needed = first(all.clone(), most, &[3]).len();
+                assert_eq!(some.len(), needed, "{case}");
+            }
+            // Which one of several equal rows comes first is not specified.
+            let columns: &[usize] = match unique {
+                true => &[0, 1, 2, 3, 4, 5],
+                false => &[0, 1, 3, 4, 5],
+            };
+            assert!(
+                first(some, most, columns) == first(all, most, columns),
+                "{case}"
+            );
+        }
+    }
+    // Too many rows for it: all of them stay.
+    assert_eq!(run(40, Some(33), true, 64 << 20).len(), 30_000);
+}

@@ -341,6 +341,7 @@ impl Lowerer<'_> {
                     partition_by,
                     order_by,
                     funcs,
+                    most: None,
                 });
             }
         }
@@ -419,6 +420,7 @@ impl Lowerer<'_> {
                     nullable: false,
                 },
             )],
+            most: None,
         });
         let first = self.graph.add_node(RelNode::Filter {
             input: window,
@@ -2187,6 +2189,7 @@ pub fn collect_subtree_col_refs(
                 partition_by,
                 order_by,
                 funcs,
+                ..
             } => {
                 for p in partition_by {
                     p.collect_cols(out);

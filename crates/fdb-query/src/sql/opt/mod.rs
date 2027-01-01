@@ -315,7 +315,10 @@ impl Optimizer<'_> {
         // `DISTINCT` through its groups
         let ordered = physical::order::choose_index_orders(&mut self.graph, self.provider)?;
         let grouped = physical::groups::choose_index_groups(&mut self.graph, self.provider)?;
-        if ordered || grouped {
+        // Phase 4e: only the first rows of each partition of a window
+        let limited = self.uses(PlanRule::FirstOfPartition)
+            && physical::partitions::keep_first_rows(&mut self.graph, self.provider)?;
+        if ordered || grouped || limited {
             self.changed()?;
         }
         Ok(())

@@ -45,10 +45,11 @@ use crate::exec::spill::MemoryReservation;
 use crate::exec::telemetry::{AnalyzeTelemetry, RecursiveTelemetry, StageKey, StageTelemetry};
 use crate::exec::vec_expr::VecExpr;
 use crate::sql::binder::{JoinKind, TableFuncKind};
-use crate::sql::expr::BoundExpr;
+use crate::sql::expr::{BoundExpr, eval_expr};
 use crate::sql::index_keys::{IndexKeys, IndexOrder, IndexPart};
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::physical::cost::JoinCost;
+use crate::sql::types::format_value;
 use crate::types::{DataType, IndexId, TableId, Value};
 
 /// Reusable immutable vectorized push-pipeline DAG stored in `PreparedStatement`.
@@ -368,6 +369,8 @@ pub enum SinkDesc {
         partition_by: Vec<VecExpr>,
         order_by: Vec<SortKeySpec>,
         funcs: Vec<VecWindowFunc>,
+        /// Nobody needs more rows than these of each partition.
+        most: Option<BoundExpr>,
     },
     RecursiveGroup(Box<RecursiveGroupDriverDesc>),
 }
@@ -983,6 +986,16 @@ fn eval_topk_bounds(
         eval_usize_limit(limit, ctx.params, "LIMIT")?,
         eval_offset(offset, ctx)?,
     ))
+}
+
+/// How many rows of each partition `most` allows, if that is a number. At least one.
+fn eval_most_rows(most: &BoundExpr, params: &[Value]) -> Option<usize> {
+    match eval_expr(most, &[], params).ok()? {
+        Value::Int32(most) => Some(most.max(1) as usize),
+        Value::Int64(most) => usize::try_from(most.max(1)).ok(),
+        Value::UInt64(most) => usize::try_from(most.max(1)).ok(),
+        _ => None,
+    }
 }
 
 /// Overflow workspace for the output queue of a stage ending in `ops`, which start at its first
@@ -2141,14 +2154,22 @@ impl RuntimeState {
                 partition_by,
                 order_by,
                 funcs,
-            } => BoxedSink::new(WindowSink::new(
-                Arc::clone(input_schema),
-                Arc::clone(output_schema),
-                partition_by.clone(),
-                order_by.clone(),
-                funcs.clone(),
-                Arc::clone(&self.spools[*spool_id]),
-            )),
+                most,
+            } => {
+                let sink = WindowSink::new(
+                    Arc::clone(input_schema),
+                    Arc::clone(output_schema),
+                    partition_by.clone(),
+                    order_by.clone(),
+                    funcs.clone(),
+                    Arc::clone(&self.spools[*spool_id]),
+                );
+                // If it is no number, the filter above the window says what that means.
+                let most = most
+                    .as_ref()
+                    .and_then(|most| eval_most_rows(most, ctx.params));
+                BoxedSink::new(sink.with_most_rows(most))
+            }
             SinkDesc::RecursiveGroup(_) => {
                 return Err(Error::SqlPlan(
                     "internal error: RecursiveGroup stage must run through execute_recursive_group_stage"
@@ -3076,11 +3097,17 @@ impl SinkDesc {
                 partition_by,
                 order_by,
                 funcs,
+                most,
                 ..
             } => {
+                let first = match most {
+                    Some(BoundExpr::Literal(most)) => format!(", first={}", format_value(most)),
+                    Some(_) => ", first=$".into(),
+                    None => String::new(),
+                };
                 let _ = write!(
                     out,
-                    "{pad}=> Window [spool=#{spool_id}, partition={}, order={}, funcs={}, frames={:?}]",
+                    "{pad}=> Window [spool=#{spool_id}, partition={}, order={}, funcs={}, frames={:?}{first}]",
                     partition_by.len(),
                     order_by.len(),
                     funcs.len(),

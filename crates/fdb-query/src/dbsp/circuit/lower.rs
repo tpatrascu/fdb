@@ -635,6 +635,7 @@ pub fn lower_plan_graph_to_circuit<C: CircuitCatalog + ?Sized>(
                 partition_by,
                 order_by,
                 funcs,
+                ..
             } => {
                 is_pure_linear = false;
                 let inp_sid = node_to_stream[input];

@@ -325,6 +325,7 @@ fn clone_node(
             partition_by,
             order_by,
             funcs,
+            most,
         } => RelNode::Window {
             input: node_map[input],
             partition_by: partition_by.iter().map(|e| e.remap_cols(col_map)).collect(),
@@ -333,6 +334,7 @@ fn clone_node(
                 .iter()
                 .map(|(c, w)| (map_col(*c), w.remap_cols(col_map)))
                 .collect(),
+            most: most.as_ref().map(|e| e.remap_cols(col_map)),
         },
         RelNode::TopK {
             input,

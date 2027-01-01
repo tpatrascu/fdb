@@ -356,10 +356,12 @@ pub enum PlanRule {
     OrJoins,
     /// If this is off, a join with `OR` becomes several joins also if that is more expensive (PL-17).
     OrJoinCost,
+    /// A window only keeps the first rows of each partition if nobody needs the others (PL-14).
+    FirstOfPartition,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -377,6 +379,7 @@ impl PlanRule {
         Self::StopRecursion,
         Self::OrJoins,
         Self::OrJoinCost,
+        Self::FirstOfPartition,
     ];
 }
 

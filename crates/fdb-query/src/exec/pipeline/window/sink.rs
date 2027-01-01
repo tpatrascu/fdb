@@ -1,16 +1,38 @@
+use super::first_rows::{FirstRows, Taken};
 use super::*;
+
+/// What one thread has seen of the input.
+pub struct WindowLocal {
+    sort: SortLocal,
+    /// Rows that are not sorted yet, as long as only the first ones of each partition are kept.
+    first: Option<FirstRows>,
+}
+
+impl WindowLocal {
+    /// Sort all rows from now on.
+    fn keep_all(&mut self) {
+        if let Some(first) = self.first.take() {
+            self.sort.staged_bytes = (self.sort.staged_bytes).saturating_add(first.staged_bytes());
+            self.sort.batches.extend(first.into_batches());
+        }
+    }
+}
 
 /// Vectorized `Window` pipeline breaker with external sort + partition-at-a-time streaming spill,
 /// writing `[input_cols..., window_cols...]` into a [`SpoolBuffer`].
 pub struct WindowSink {
-    input_schema: SchemaRef,
+    pub(super) input_schema: SchemaRef,
     output_schema: SchemaRef,
-    partition_by: Vec<VecExpr>,
-    order_by: Vec<SortKeySpec>,
+    pub(super) partition_by: Vec<VecExpr>,
+    pub(super) order_by: Vec<SortKeySpec>,
     order_families: Mutex<SpillKeyFamilies>,
     funcs: Vec<VecWindowFunc>,
-    spill_gate: SpillGate,
+    /// Nobody needs more rows than these of each partition.
+    most: Option<usize>,
+    pub(super) spill_gate: SpillGate,
     pub(super) shared: Mutex<SortShared>,
+    /// The first rows of all threads that are done.
+    shared_first: Mutex<Option<FirstRows>>,
     pub(super) output: Arc<SpoolBuffer>,
 }
 
@@ -30,13 +52,67 @@ impl WindowSink {
             order_families: Mutex::new(SpillKeyFamilies::new(order_by.len())),
             order_by,
             funcs,
+            most: None,
             spill_gate: SpillGate::default(),
             shared: Mutex::new(SortShared::new()),
+            shared_first: Mutex::new(None),
             output,
         }
     }
 
-    fn keys(&self) -> SortRunKeys<'_> {
+    /// Only the first `most` rows of each partition are needed, if it is given. Others may be left out,
+    /// so each function has to depend only on the rows before.
+    pub fn with_most_rows(mut self, most: Option<usize>) -> Self {
+        self.most = most.filter(|most| (1..=MOST_ROWS).contains(most));
+        self
+    }
+
+    fn sort(&self, batch: ExecBatch, local: &mut SortLocal, ctx: &ExecContext<'_>) -> Result<()> {
+        local.consume(
+            batch,
+            &self.input_schema,
+            &self.keys(),
+            &self.spill_gate,
+            ctx,
+        )
+    }
+
+    /// Sort the first rows that `first` has.
+    fn sort_first(&self, first: FirstRows, ctx: &ExecContext<'_>) -> Result<SortLocal> {
+        let mut local = SortLocal::new(ctx.reserve_memory("window_local"));
+        for staged in first.finish(self, ctx)? {
+            self.sort(staged.into_charged_batch(), &mut local, ctx)?;
+        }
+        Ok(local)
+    }
+
+    /// Bring the first rows of a thread together with those of the threads before. Returns what has to be
+    /// sorted instead.
+    fn combine_first(&self, first: FirstRows, ctx: &ExecContext<'_>) -> Result<Option<SortLocal>> {
+        let mut shared = self.shared_first.lock().unwrap();
+        let Some(all) = shared.as_mut() else {
+            *shared = Some(first);
+            return Ok(None);
+        };
+        let mut rest = first.finish(self, ctx)?.into_iter();
+        while let Some(staged) = rest.next() {
+            let refused = match all.consume(staged.into_charged_batch(), self, ctx)? {
+                Taken::Yes => continue,
+                Taken::Last => None,
+                Taken::No(batch) => Some(batch),
+            };
+            let all = shared.take().expect("it was there above");
+            let mut local = self.sort_first(all, ctx)?;
+            let rest = rest.map(StagedBatch::into_charged_batch);
+            for batch in refused.into_iter().chain(rest) {
+                self.sort(batch, &mut local, ctx)?;
+            }
+            return Ok(Some(local));
+        }
+        Ok(None)
+    }
+
+    pub(super) fn keys(&self) -> SortRunKeys<'_> {
         SortRunKeys {
             tie_rows: self.funcs.iter().any(|wf| wf.frame.has_range_offset()),
             partition_by: &self.partition_by,
@@ -282,12 +358,18 @@ impl PipelineSink for WindowSink {
 
     fn init_local(&self, ctx: &ExecContext<'_>) -> Result<Self::LocalState> {
         self.validate_config()?;
-        Ok(WindowLocal::new(ctx.reserve_memory("window_local")))
+        // Keys of unknown types may only be compared once all of them are there.
+        let is_known = (self.order_by.iter())
+            .all(|key| !matches!(key.expr.sort_key_type(ctx.params), SortKeyType::Unknown));
+        Ok(WindowLocal {
+            sort: SortLocal::new(ctx.reserve_memory("window_local")),
+            first: (self.most.filter(|_| is_known)).map(|most| FirstRows::new(most, ctx)),
+        })
     }
 
     fn consume(
         &self,
-        batch: ExecBatch,
+        mut batch: ExecBatch,
         local: &mut Self::LocalState,
         ctx: &ExecContext<'_>,
     ) -> Result<bool> {
@@ -296,30 +378,63 @@ impl PipelineSink for WindowSink {
         }
         if !batch.is_empty() {
             checked_row_count_u32(batch.num_rows(), "window")?;
-            local.consume(
-                batch,
-                &self.input_schema,
-                &self.keys(),
-                &self.spill_gate,
-                ctx,
-            )?;
+            if let Some(first) = &mut local.first {
+                match first.consume(batch, self, ctx)? {
+                    Taken::Yes => return Ok(true),
+                    Taken::Last => {
+                        local.keep_all();
+                        return Ok(true);
+                    }
+                    Taken::No(refused) => {
+                        local.keep_all();
+                        batch = refused;
+                    }
+                }
+            }
+            self.sort(batch, &mut local.sort, ctx)?;
         }
         Ok(true)
+    }
+
+    fn relievable_bytes(&self, local: &Self::LocalState) -> usize {
+        local.first.as_ref().map_or(0, FirstRows::staged_bytes)
+    }
+
+    fn relieve_pressure(
+        &self,
+        local: &mut Self::LocalState,
+        ctx: &ExecContext<'_>,
+    ) -> Result<usize> {
+        if self.relievable_bytes(local) == 0 {
+            return Ok(0);
+        }
+        local.keep_all();
+        (local.sort).relieve(&self.input_schema, &self.keys(), &self.spill_gate, ctx)
     }
 
     fn combine(&self, local: Self::LocalState, ctx: &ExecContext<'_>) -> Result<()> {
         let mut shared = self.shared.lock().unwrap();
         if ctx.is_cancelled() {
             shared.clear();
+            *self.shared_first.lock().unwrap() = None;
             return Err(Error::Cancelled);
         }
-        shared.combine(
-            local,
-            &self.input_schema,
-            &self.keys(),
-            &self.spill_gate,
-            ctx,
-        )
+        let mut combine = |local| {
+            shared.combine(
+                local,
+                &self.input_schema,
+                &self.keys(),
+                &self.spill_gate,
+                ctx,
+            )
+        };
+        combine(local.sort)?;
+        if let Some(first) = local.first
+            && let Some(rest) = self.combine_first(first, ctx)?
+        {
+            combine(rest)?;
+        }
+        Ok(())
     }
 
     fn finalize(&self, ctx: &ExecContext<'_>) -> Result<()> {
@@ -328,9 +443,19 @@ impl PipelineSink for WindowSink {
             let mut guard = self.shared.lock().unwrap();
             std::mem::replace(&mut *guard, SortShared::new())
         };
+        let first = self.shared_first.lock().unwrap().take();
         if ctx.is_cancelled() {
             shared.clear();
             return Err(Error::Cancelled);
+        }
+        if let Some(first) = first {
+            shared.combine(
+                self.sort_first(first, ctx)?,
+                &self.input_schema,
+                &self.keys(),
+                &self.spill_gate,
+                ctx,
+            )?;
         }
         if shared.staged.is_empty() && shared.spilled_runs.is_empty() {
             self.output.seal_checked(ctx)?;

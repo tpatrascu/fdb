@@ -6287,3 +6287,102 @@ fn a_join_with_or_becomes_several_joins() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// PL-14.
+#[test]
+fn a_window_keeps_only_the_rows_that_a_filter_on_their_number_needs() {
+    let dir = temp_dir("first_of_partition");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, customer BIGINT, created BIGINT, note VARCHAR);
+         CREATE TABLE c (id BIGINT PRIMARY KEY, name VARCHAR);
+         INSERT INTO o SELECT g, g * 7919 % 300, g * 104729 % 1000, 'note ' || g
+             FROM generate_series(1, 9000) AS g;
+         INSERT INTO c SELECT g, 'customer ' || g FROM generate_series(1, 400) AS g",
+    )
+    .unwrap();
+    let numbered = |function: &str, condition: &str| {
+        format!(
+            "SELECT customer, id, n FROM (SELECT customer, id, {function} OVER
+             (PARTITION BY customer ORDER BY created DESC, id) AS n FROM o) AS t WHERE {condition}"
+        )
+    };
+    let row_number = |condition: &str| numbered("ROW_NUMBER()", condition);
+    for (first, sql) in [
+        (Some("1"), row_number("n = 1")),
+        (Some("3"), row_number("n <= 3")),
+        (Some("3"), row_number("n < 4")),
+        (Some("3"), row_number("4 > n AND id % 2 = 0")),
+        (Some("2"), row_number("2 = n")),
+        (Some("3"), row_number("n BETWEEN 2 AND 3")),
+        (Some("0"), row_number("n <= 0")),
+        (
+            Some("1"),
+            "SELECT DISTINCT ON (customer) customer, id FROM o ORDER BY customer, created, id"
+                .into(),
+        ),
+        (
+            Some("2"),
+            "SELECT c.name, f.id FROM c, LATERAL (SELECT id FROM o WHERE customer = c.id
+             ORDER BY created, id LIMIT 2) AS f"
+                .into(),
+        ),
+        (
+            Some("1"),
+            "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY created, id) AS n FROM o) AS t
+             WHERE n = 1"
+                .into(),
+        ),
+        // Other rows are needed: for a frame that looks ahead, for equal ranks, and for other readers.
+        (None, numbered("RANK()", "n <= 2")),
+        (None, numbered("COUNT(*)", "n <= 2")),
+        (None, row_number("n > 2")),
+        (None, row_number("n <= id")),
+        (None, row_number("n <= 2 OR id = 3")),
+        (
+            None,
+            "SELECT id, later FROM (SELECT id, ROW_NUMBER() OVER w AS n, LEAD(id) OVER w AS later
+             FROM o WINDOW w AS (PARTITION BY customer ORDER BY created, id)) AS t WHERE n = 1"
+                .into(),
+        ),
+        (
+            None,
+            "WITH t AS MATERIALIZED (SELECT id, ROW_NUMBER() OVER (PARTITION BY customer
+             ORDER BY created, id) AS n FROM o)
+             SELECT (SELECT COUNT(*) FROM t), COUNT(*) FROM t WHERE n = 1"
+                .into(),
+        ),
+        // Nearly all rows are the first ones, or sorting is as cheap.
+        (
+            None,
+            "SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY id ORDER BY created) AS n
+             FROM o) AS t WHERE n = 1"
+                .into(),
+        ),
+        (None, row_number("n <= 33")),
+    ] {
+        assert_opt_equiv(&mut s, &sql, false);
+        let plan = explain_logical(&mut s, &sql);
+        let found = plan.split(", first=").nth(1);
+        let found = found.map(|rest| rest.split([',', ']', ' ']).next().unwrap());
+        assert_eq!(found, first, "{sql}\n{plan}");
+    }
+    // A parameter decides when the statement runs.
+    let plan = s.prepare(&row_number("n <= $1")).unwrap();
+    assert!(plan.plan().explain().contains("first=$"));
+    for (most, rows) in [
+        (Value::Int64(2), 600),
+        (Value::Int64(-1), 0),
+        (Value::Int64(i64::MAX), 9000),
+        (Value::Null, 0),
+    ] {
+        let found = query_rows(
+            s.execute_prepared(&plan, std::slice::from_ref(&most))
+                .unwrap(),
+        );
+        assert_eq!(found.len(), rows, "{most:?}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

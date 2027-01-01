@@ -831,6 +831,7 @@ impl LayoutEncoder<'_> {
                 partition_by,
                 order_by,
                 funcs,
+                ..
             } => {
                 self.input(*input);
                 self.exprs(partition_by);
@@ -1087,6 +1088,7 @@ mod tests {
                 partition_by: Vec::new(),
                 order_by: Vec::new(),
                 funcs: Vec::new(),
+                most: None,
             },
             RelNode::TopK {
                 input: n,

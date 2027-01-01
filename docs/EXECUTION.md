@@ -604,6 +604,15 @@ What each of them does:
 | Frames ending at `UNBOUNDED FOLLOWING` | Reduce the first active suffix and retract outgoing rows for counts, sums and averages. For extrema, sweep backwards, retaining a winner position per block and local positions for one block. Value functions read the selected endpoint. |
 | `RANGE BETWEEN CURRENT ROW AND CURRENT ROW` | Reduce each peer group once, including peers that span runs. |
 
+#### Only the first rows of each partition
+
+If nobody needs more than `most` rows of a partition ([the optimizer decides that](SQL_INTERNALS.md#59-the-first-rows-of-each-partition-cratesfdb-querysrcsqloptphysicalpartitionsrs)), `WindowSink` does not sort its whole input. Each thread keeps the places of the first rows of each partition in a hash table ([`first_rows.rs`](../crates/fdb-query/src/exec/pipeline/window/first_rows.rs)), and the window then sorts and numbers only those.
+
+- **Batches stay in memory** until they have more than 16,384 rows and less than a quarter of these are first rows. Then the first rows are copied into one batch. A batch without any first row is dropped at once.
+- **The threads' rows are combined** in the same way, one thread after another.
+- **It gives up and sorts everything** if memory is short, if a batch has weights, or if more than 90 % of over 65,536 rows are first rows. This is always correct, because the filter above the window still decides.
+- **Not with sort keys of a type that is only known later,** and not with a limit above 32.
+
 ### `CteSpoolSink`, `SpoolBuffer`, and Recursive CTE Status ([spool.rs](../crates/fdb-query/src/exec/pipeline/spool.rs))
 
 `CteSpoolSink` materializes shared CTEs (referenced more than once) and decorrelation domains into a `SpoolBuffer`. Once sealed (`OnceLock<SealedSpool>`), a `SpoolBuffer` holds one of four immutable representations:

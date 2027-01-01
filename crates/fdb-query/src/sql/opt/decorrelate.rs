@@ -207,6 +207,7 @@ fn unnest_apply(
                     nullable: false,
                 },
             )],
+            most: None,
         })
     } else {
         outer
@@ -1209,6 +1210,7 @@ fn push_dependent_join(
                 partition_by,
                 order_by,
                 funcs,
+                ..
             } => {
                 let (child, cur_d, child_cols, child_remap) =
                     children.next().expect("scheduled dependent input");
@@ -1230,6 +1232,7 @@ fn push_dependent_join(
                     partition_by: new_part,
                     order_by: new_ord,
                     funcs: new_funcs,
+                    most: None,
                 });
                 (win, cur_d, out_cols, child_remap)
             }
@@ -1269,6 +1272,7 @@ fn push_dependent_join(
                                 nullable: false,
                             },
                         )],
+                        most: None,
                     });
                     let mut preds = Vec::new();
                     let off_expr = offset.map(|o| o.remap_cols(&local_map));

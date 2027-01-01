@@ -1973,11 +1973,61 @@ impl Reads<'_> {
         }
     }
 
+    /// The first rows of each group, in the forms that SQL has for it.
+    fn first_of_groups(&mut self, filter: &str) -> String {
+        let group = match self.one_in(4) {
+            true => "a, b".into(),
+            false => self.column().0.to_string(),
+        };
+        let order: Vec<_> = (self.order().into_iter())
+            .map(|(column, direction)| format!("{column}{direction}"))
+            .collect();
+        // Mostly, each row has its own place.
+        let (columns, order) = match self.one_in(4) {
+            true => (group.clone(), order.join(", ")),
+            false => (format!("id, {group}"), format!("{}, id", order.join(", "))),
+        };
+        let most = self.rng.pick(&["1", "1", "2", "3", "7", "0", "40"]);
+        match self.rng.below(6) {
+            0 if columns.starts_with("id") => {
+                format!("SELECT DISTINCT ON ({group}) * FROM r{filter} ORDER BY {group}, {order}")
+            }
+            1 if columns.starts_with("id") => {
+                let offset = self.rng.pick(&["", "", " OFFSET 1"]);
+                format!(
+                    "SELECT l.number, o.id FROM l, LATERAL (SELECT id FROM r WHERE a = l.list
+                     ORDER BY {order} LIMIT {most}{offset}) AS o"
+                )
+            }
+            _ => {
+                let condition = match self.rng.below(6) {
+                    0 => format!("n < {most}"),
+                    1 => format!("{most} >= n"),
+                    2 => format!("n = {most}"),
+                    3 => format!("n <= {most} AND m % 2 = 1"),
+                    4 => {
+                        self.params.push(Value::Int64(most.parse().unwrap()));
+                        format!("n <= ${}", self.params.len())
+                    }
+                    _ => format!("n <= {most}"),
+                };
+                let more = self
+                    .rng
+                    .pick(&["RANK()", "DENSE_RANK()", "COUNT(*)", "ROW_NUMBER()"]);
+                format!(
+                    "SELECT {columns}, n, m FROM (SELECT *, ROW_NUMBER() OVER w AS n, {more} OVER w AS m
+                     FROM r{filter} WINDOW w AS (PARTITION BY {group} ORDER BY {order})) AS o WHERE {condition}"
+                )
+            }
+        }
+    }
+
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(18);
+        let kind = self.rng.below(20);
         let filter = self.filter();
         match kind {
+            18.. => (self.first_of_groups(&filter), false),
             17 => (self.or_join(&filter), false),
             16 => (self.cte_with_readers(&filter), false),
             14.. => (self.key_groups(&filter), false),
@@ -2145,6 +2195,9 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
                         PlanRule::GroupByKey
+                    }
+                    0 | 1 if sql.contains("PARTITION BY") || sql.contains("LATERAL") => {
+                        PlanRule::FirstOfPartition
                     }
                     0 | 1 if has_groups => PlanRule::IndexGroups,
                     0 => rng.pick(&[

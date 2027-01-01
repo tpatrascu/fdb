@@ -1528,6 +1528,9 @@ pub enum RelNode {
         partition_by: Vec<MirExpr>,
         order_by: Vec<OrderKey>,
         funcs: Vec<(ColId, MirWindowExpr)>,
+        /// Nobody needs more rows than these of each partition, in this order. The window may return
+        /// the others or not.
+        most: Option<MirExpr>,
     },
     TopK {
         input: NodeId,
@@ -2467,6 +2470,7 @@ impl PlanGraph {
                 partition_by,
                 order_by,
                 funcs,
+                most,
             } => {
                 let ps: Vec<String> = partition_by
                     .iter()
@@ -2488,10 +2492,14 @@ impl PlanGraph {
                     .collect();
                 let _ = writeln!(
                     out,
-                    "{pad}{id}: Window [partition=[{}], order=[{}], funcs=[{}]{rc_str}{est_str}]",
+                    "{pad}{id}: Window [partition=[{}], order=[{}], funcs=[{}]{}{rc_str}{est_str}]",
                     ps.join(", "),
                     os.join(", "),
-                    fs.join(", ")
+                    fs.join(", "),
+                    match most {
+                        Some(most) => format!(", first={}", most.fmt_with_cols(&self.cols)),
+                        None => String::new(),
+                    }
                 );
                 self.fmt_node(out, *input, indent + 1, meta, ref_counts, printed_shared);
             }

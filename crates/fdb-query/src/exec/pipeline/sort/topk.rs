@@ -200,9 +200,9 @@ impl TopKLocal {
 }
 
 /// A row of a batch, and something else.
-type Survivor = (u32, u32, u32);
+pub(crate) type Survivor = (u32, u32, u32);
 
-pub(super) fn gather_survivors_into_batch(
+pub(crate) fn gather_survivors_into_batch(
     schema: &SchemaRef,
     batches: &[StagedBatch],
     rows: &[Survivor],

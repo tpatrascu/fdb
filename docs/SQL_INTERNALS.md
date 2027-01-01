@@ -207,7 +207,7 @@ pub struct PlanGraph {
 | Source / Linear | `TableFunc { input, kind, args, output_cols }` | `input ++ output_cols` (or `output_cols` when `input.is_none()`) | Evaluates `TableFuncKind::{GenerateSeries, Unnest}` (with optional `WITH ORDINALITY`) either as a standalone pipeline source (`input: None`) or row-by-row over an upstream relation (`input: Some(...)`, produced by lateral decorrelation). |
 | Stateful | `Aggregate { input, group_by, aggs }` | `group_by ++ aggs` `ColId`s | `group_by` is strictly `Vec<ColId>`. Each `MirAggregate` carries `args: Vec<MirExpr>` (supporting 2-arg `ArgMin`/`ArgMax` and `StringAgg`), optional `filter: Option<MirExpr>` (`FILTER (WHERE ...)`), and `order_by: Vec<MirSortKey>` (`ARRAY_AGG`/`STRING_AGG` ordering). Ungrouped (`group_by.is_empty()`) emits 1 row on empty input. |
 | Stateful | `Distinct { input }` | Same as `input` | Deduplicates full input tuples (and converts positive Z-set weights to `1`, dropping `<= 0` weights after `Negate`). |
-| Stateful | `Window { input, partition_by, order_by, funcs }` | `input ++ funcs` `ColId`s | Groups window functions sharing `(partition_by, order_by)`. |
+| Stateful | `Window { input, partition_by, order_by, funcs, most }` | `input ++ funcs` `ColId`s | Groups window functions sharing `(partition_by, order_by)`. With `most`, nobody needs more rows of a partition, and the others may be missing. |
 | Stateful | `TopK { input, order_by, limit, offset }` | Same as `input` | Represents `ORDER BY`, `LIMIT`, and/or `OFFSET` (any subset may be present). |
 | Transient | `Apply { outer, inner, kind, correlated_cols }` | `Semi`/`Anti`: `outer`; `Inner`/`Left`: `outer ++ inner`; `Single`/`Mark`: `outer ++ [out_col]` | Represents subqueries and `LATERAL` joins before Phase 1 decorrelation; forbidden after Phase 1. |
 
@@ -337,7 +337,7 @@ flowchart LR
     P3D --> P3E["Phase 3e\npass_limits_down"]
     P3E --> P4["Phase 4a\nextract_access_paths\n(_row_id + index_hint)"]
     P4 --> P4B["Phase 4b\nsplit_or_joins\nchoose_join_methods"]
-    P4B --> P4C["Phase 4c, 4d\nchoose_index_orders\nchoose_index_groups"]
+    P4B --> P4C["Phase 4c, 4d, 4e\nchoose_index_orders\nchoose_index_groups\nkeep_first_rows"]
     P4C --> OUT["Optimized PlanGraph\n(zero Apply nodes)"]
 ```
 
@@ -697,6 +697,16 @@ Phase 4d ([`choose_index_groups`](../crates/fdb-query/src/sql/opt/physical/group
 - **When the statement runs,** the scan finds the first visible row of a group, and goes on at the [smallest key after the group](INDEXES.md). It does that before it returns anything.
 - **After too many entries** (`most` in `EXPLAIN`), it reads the table instead. That happens if there are more groups than estimated, or if most entries belong to deleted rows.
 - **The sink above stays,** so a value may come more than once.
+
+### 5.9 The First Rows of Each Partition (`crates/fdb-query/src/sql/opt/physical/partitions.rs`)
+
+`ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) AS r … WHERE r <= 3` needs three rows of each partition. Phase 4e ([`keep_first_rows`](../crates/fdb-query/src/sql/opt/physical/partitions.rs)) writes this limit into the `Window` as `most`, and [the sink removes the other rows](EXECUTION.md#only-the-first-rows-of-each-partition) before it sorts. `EXPLAIN` shows it as `first=3`.
+
+- **Which conditions:** `r = x`, `r <= x`, `r < x`, the same with the sides swapped, and `r BETWEEN … AND x`. `x` is a number or a parameter, or is calculated from them. Between the filter and the window, there may be projections and other filters.
+- **Which windows:** those with only `ROW_NUMBER`, `RANK` and `DENSE_RANK`, and no other reader. Their results depend only on earlier rows. The condition has to be on the `ROW_NUMBER`, because several rows can have the same rank.
+- **`DISTINCT ON` and a correlated subquery with `LIMIT`** have this form as well.
+- **Not** if the limit is above 32, or if the first rows are more than 70 % of all rows according to the statistics.
+- **The window and the filter stay as they are,** so the limit only says what nobody needs.
 
 ---
 

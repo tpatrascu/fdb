@@ -1547,6 +1547,7 @@ pub(super) fn live_columns(
                 partition_by,
                 order_by,
                 funcs,
+                ..
             } => {
                 let child = &mut live[input.0 as usize];
                 let in_schema: BTreeSet<ColId> =
@@ -3799,6 +3800,7 @@ mod tests {
                     nullable: false,
                 },
             )],
+            most: None,
         });
         let out_c = g.mint_col("out_c0", DataType::Int64, false);
         let proj = g.add_node(RelNode::Project {

@@ -19,3 +19,21 @@ For [planner_rare_plan.md](planner_rare_plan.md).
 | The same, also without orders | 4.5 | 0.60 | PL-10 |
 | The newest order of each customer of a rare country | 41.7 | 0.99 | PL-14 and PL-10 |
 | All customers with their number of orders | 10.2 | 10.2 | None, to see that it stays as it is |
+
+## Phase 2: PL-14
+
+The first rows of each group, medians in milliseconds of the same queries:
+
+| | Before | Now | By hand |
+| --- | --- | --- | --- |
+| The newest order of each customer | 42.2 | **24.3** | 13.8 |
+| The newest order of each status | 52.3 | **2.3** | 1.5 |
+| All customers with their newest order | 51.6 | **35.0** | 20.3 |
+| The newest order of each customer of a rare country | 41.7 | 25.1 | 0.83 |
+
+The goal was at most twice the time by hand, and all but the last one meet it. That one needs PL-10.
+
+- **The fewer groups, the larger the gain.** With 3 statuses, hardly any row has to be kept. With thousands of customers, finding the group of each row costs more than sorting what is left.
+- **It also applies to `DISTINCT ON`, to `LATERAL (… LIMIT 1)`, and to limits that are parameters.**
+- **Several rows with the same rank:** a filter on `RANK()` does not limit the rows, because nobody knows how many have that rank. `EXPLAIN` shows `first=…` if the rule applies.
+- **Tests:** a window that keeps the first rows is compared with one that keeps all, with little memory, several threads and equal sort keys. The random queries contain this form, and all suites pass.

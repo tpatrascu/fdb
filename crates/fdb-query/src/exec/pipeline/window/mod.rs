@@ -40,7 +40,7 @@ use crate::exec::spill::{
     exec_batch_memory_bytes, reduce_sorted_runs,
 };
 use crate::exec::stop::{self, Poller};
-use crate::exec::vec_expr::{ColumnarValue, VecExpr};
+use crate::exec::vec_expr::{ColumnarValue, SortKeyType, VecExpr};
 use crate::sql::binder::{WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits, WindowFuncKind};
 use crate::sql::types::{ColumnReader, coerce_value};
 use crate::types::{DataType, OrdValue, Value};
@@ -53,8 +53,6 @@ pub struct VecWindowFunc {
     pub frame: WindowFrameSpec,
     pub output_type: DataType,
 }
-
-pub type WindowLocal = SortLocal;
 
 /// Validate window function specs, arities, frame bounds, and output types (shared by OLAP
 /// `WindowSink` and DBSP `SpineWindowOp`).
@@ -140,6 +138,8 @@ pub(crate) struct WindowPartitionEvaluator<'a> {
     pub centers: Option<std::ops::Range<usize>>,
 }
 
+mod first_rows;
+pub(crate) use first_rows::MOST_ROWS;
 mod sink;
 pub use sink::*;
 mod stream_eval;

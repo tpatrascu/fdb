@@ -1295,8 +1295,12 @@ impl<'a> PhysicalLowerer<'a> {
                 partition_by,
                 order_by,
                 funcs,
+                most,
             } => {
                 let (in_stage, in_cols) = self.lower_node(*input, None)?;
+                let most = (most.as_ref())
+                    .map(|most| most.to_bound_expr(&BTreeMap::new(), &self.graph.cols))
+                    .transpose()?;
                 let input_schema = self.schema_for_cols(&in_cols);
                 let slots = cols_to_slot_map(&in_cols);
                 let vec_part = partition_by
@@ -1341,6 +1345,7 @@ impl<'a> PhysicalLowerer<'a> {
                         partition_by: vec_part,
                         order_by: vec_ord,
                         funcs: vec_funcs,
+                        most,
                     },
                 });
                 Ok((

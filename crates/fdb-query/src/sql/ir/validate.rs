@@ -694,6 +694,7 @@ fn validate_scope(
             partition_by,
             order_by,
             funcs,
+            most,
         } => {
             work.push((*input, enclosing_corr.clone(), active.clone()));
             let avail: BTreeSet<ColId> = schemas[input.0 as usize].iter().copied().collect();
@@ -703,6 +704,12 @@ fn validate_scope(
             }
             for o in order_by {
                 o.collect_cols(&mut refs);
+            }
+            // It has the same value for all rows.
+            if let Some(most) = most {
+                let mut none = BTreeSet::new();
+                most.collect_cols(&mut none);
+                check_expr_cols(node_id, &none, &BTreeSet::new(), &BTreeSet::new())?;
             }
             for (_, f) in funcs {
                 f.frame.validate_order(
