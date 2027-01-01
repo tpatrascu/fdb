@@ -61,7 +61,7 @@ Use a `TMPDIR` on the local disk, because `/tmp` is in memory here. The estimate
 
 **Done when**
 
-- [ ] `index rows=10000000`: no commit takes longer than 100 ms, during the build and the checkpoint, in three runs. *Open: some builds still have a burst of slow commits, in which the disk itself is slow. See the [results](frt_improvements_7_results.md#p1-writeback-of-evicted-pages-fi-41)*
+- [ ] `index rows=10000000`: no commit takes longer than 100 ms, during the build and the checkpoint, in three runs. *Open: some builds still have a burst of slow commits, in which the disk itself is slow. See the [results](frt_improvements_7_results.md#p1-writeback-of-evicted-pages-fi-41). On another computer, one commit took longer in two of six later runs, and [the disk alone stalled as long in the one that was compared](frt_improvements_8_results.md#afterwards-ten-million-rows)*
 - [x] The build is not slower than before, beyond the spread of the runs
 - [x] `ingest-bench pages=256` is at most 10 % slower. *Not at first: deletions were 20 % slower. Reached with [improvements 8](frt_improvements_8_results.md#p4-early-sync-of-the-log)*
 

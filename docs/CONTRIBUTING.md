@@ -412,7 +412,7 @@ TMPDIR=/var/tmp fuzz/run.sh frame 60
 - **Checksums** are put in by the targets ([targets.rs](../fuzz/src/targets.rs)). Otherwise nearly every input would end at the first one.
 - **The first inputs** come from a small database with every kind of object ([seeds.rs](../fuzz/src/seeds.rs)). After a new kind of object or record, add it to `OBJECTS`.
 - **If a target fails,** it writes the input to `fuzz/artifacts/<target>/`. Fix the cause, and copy the input to `tests/data/fuzz/<target>-<what>`. [fuzz_findings_tests.rs](../tests/fuzz_findings_tests.rs) then runs it with every `cargo test`.
-- **Resources:** a target uses one processor and up to 2 GiB of memory. Run at most three at a time. What it has learned stays in `fuzz/corpus/`, which git ignores, and its other files go to a directory in `TMPDIR`, which is removed at the end. It must not be in memory or on NFS.
+- **Resources:** a target uses one processor and up to 2 GiB of memory. Run as many at a time as half of the free processors and memory allow. What it has learned stays in `fuzz/corpus/`, which git ignores, and its other files go to a directory in `TMPDIR`, which is removed at the end. It must not be in memory or on NFS.
 
 ---
 

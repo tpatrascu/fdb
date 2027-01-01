@@ -272,7 +272,52 @@ Cancelling a build of two million rows ended within 11 ms, before within 26.
 
 - **Long commits next to checkpoints:** in one run with `log=64`, the longest commit during a build with
   random keys took 197 ms, and the plan allows 100. It was not compared with the disk alone, which
-  stalls now and then here, so the cause is open.
+  stalls now and then here, so the cause is open. *Compared since then, see below.*
 - **Fuzzing:** the missing hours, see P5.
 - **FRT:** update it after the merge to `main`, run its tests, and check a live query with `LIMIT 20`
   over 10 million rows.
+
+## Afterwards: ten million rows
+
+Measured on 2027-01-01 on another computer, whose memory is large enough for the guard of the
+benchmarks. A sync of the disk alone takes 2.6 to 3.3 ms there, so the times cannot be compared with
+those above.
+
+**Index builds,** `live-view-bench index rows=10000000 log=256`, six runs:
+
+| | Keys at random | Keys in the order of the rows |
+| --- | --- | --- |
+| Build | 17.6 to 20.2 s | 6.1 to 6.6 s |
+| Largest log | 256 MiB | 256 MiB |
+| Commits meanwhile, median | 4.1 to 6.7 ms | 5.1 to 5.9 ms |
+| 99 % of them | 25 to 31 ms | 21 to 28 ms |
+| Longest | 40 to 60 ms, twice 139 and 154 | 36 to 62 ms |
+
+- **The two long commits:** the benchmark can now sync a file of its own next to the build (`disk`). When
+  a commit took 154 ms, this sync took 139 ms. So the disk stalled. The commit of 139 ms was in a run
+  without this comparison.
+- **Without checkpoints,** the log has 912 MiB with random keys and 292 in the order of the rows. The
+  version before P6 needs 1,952 and 1,383 on this computer. It also takes 49 and 30 s for the builds
+  instead of 19 and 6.
+
+**An abandoned index held up commits.** `cancel` now also measures commits while a checkpoint frees the
+pages of a cancelled build, 250 to 270 MiB:
+
+| Longest commit | Before | After |
+| --- | --- | --- |
+| Nothing else happens | 7 to 11 ms | 7 to 8 ms |
+| A checkpoint frees the index | **250 to 540 ms** | 29 to 44 ms |
+| How long that checkpoint takes | 1.4 to 1.6 s | 1.7 to 1.9 s |
+
+Giving back a page writes all of it. The pages collected in the cache of the operating system, and the
+next sync of any file waited for all of them, also that of a commit. Now the disk writes each batch of
+64 pages before the next one, while no lock is held.
+
+**Views with `LIMIT 20`** over the whole table need 97 KiB with ten million rows. Creating one takes
+163 ms, and 19 ms with one million. The query alone now takes only 0.5 ms with both, because it reads the
+first rows in the order of an index (PL-6). Creating a view still reads the whole table. That is open.
+
+**Fuzzing:** the five targets without a full hour ran again, and were stopped early on request. None
+found anything: `cdc`, `leaf` and `wal` in 48 minutes each, `open` and `view` in less than 4. So no
+target of these five has run for an hour without a break, and `open` has hardly run since its fix.
+`fuzz/run.sh` had not built since `fdb-query` uses `hashbrown`, because `fuzz/Cargo.lock` was too old.

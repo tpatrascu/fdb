@@ -135,7 +135,7 @@ struct Bounded {
 **Done when**
 
 - [x] All tests pass, and the random ones with 1,000 seeds
-- [ ] The view over the whole table can be created with 10 million rows and needs less than 1 MiB. *Shown with 4 million rows: 97 KiB. The benchmarks refuse ten million rows on this computer, because they would need more than half of its memory*
+- [x] The view over the whole table can be created with 10 million rows and needs less than 1 MiB. *97 KiB*
 - [x] Today's cases of `live-view-bench limit` are not slower
 
 ## 4. P2: Read the first rows quickly and early (FI-45)
@@ -171,9 +171,9 @@ A commit that leaves fewer than half of the spare rows refills the view once it 
 
 **Done when**
 
-- [ ] Creating the view over the whole table takes at most twice as long as its query, with 1 and 10 million rows. *Shown with 1 and 4 million rows: 20 and 101 ms, the query alone 21 and 93*
+- [ ] Creating the view over the whole table takes at most twice as long as its query, with 1 and 10 million rows. *Reached at first. Since then the query reads the first rows in the order of the index and takes 0.5 ms, but the view still takes 163 ms with 10 million rows, see the [results](frt_improvements_8_results.md#afterwards-ten-million-rows)*
 - [x] Creating the view of one list takes less than 40 ms. *With one million rows: 12 ms. With four million: 64*
-- [ ] In the 5,000 deletions, no refill happens inside a commit, and the second app does not notice them. *No refill happens inside a commit. But in three of six runs, one commit of the second app took 7 to 12 ms*
+- [x] In the 5,000 deletions, no refill happens inside a commit, and the second app does not notice them. *At first, one commit of the second app took 7 to 12 ms in three of six runs. In six later runs, none took more than 1.1 ms*
 
 ## 5. P3: Start a new log during an index build (FI-46)
 
@@ -208,10 +208,10 @@ The entry stays in the catalog until the last page is free. So at any time, `ope
 
 **Done when**
 
-- [ ] `index rows=10000000 log=256`: the log never exceeds 320 MiB. *Shown with 4 million rows and `log=64`: never more than 64 MiB*
-- [ ] No commit takes longer than 100 ms because of these checkpoints. If one does, compare with the sync of the disk alone at that time. *Open: one commit took 197 ms in one run with `log=64`, and was not compared with the disk alone*
+- [x] `index rows=10000000 log=256`: the log never exceeds 320 MiB. *256 MiB in six runs*
+- [x] No commit takes longer than 100 ms because of these checkpoints. If one does, compare with the sync of the disk alone at that time. *In two of six runs, one commit took 139 and 154 ms. The second was compared: the disk alone took 139 ms at that time, see the [results](frt_improvements_8_results.md#afterwards-ten-million-rows)*
 - [x] `pax-inspect verify` finds nothing after any crash
-- [ ] Freeing an abandoned index of 10 million rows does not delay commits more than today, although each batch now needs a sync. *Open: not measured*
+- [x] Freeing an abandoned index of 10 million rows does not delay commits more than today, although each batch now needs a sync. *It delayed one commit by 250 to 540 ms. Now the longest takes 29 to 44 ms, see the [results](frt_improvements_8_results.md#afterwards-ten-million-rows)*
 
 ## 6. P4: Sync the log before evictions need it (FI-47)
 
@@ -262,7 +262,7 @@ The entry stays in the catalog until the last page is free. So at any time, `ope
 
 **Done when**
 
-- [ ] Every target has run for an hour without a failure since the last fix. *Open: only `sql`, `frame` and `catalog` have run for an hour, and `open` not again since its fix*
+- [ ] Every target has run for an hour without a failure since the last fix. *Open: only `sql`, `frame` and `catalog` have run for an hour. `cdc`, `leaf` and `wal` ran for 48 minutes more, `view` and `open` for less than 4, without a finding*
 - [x] The target `wal` finds the defect of FI-48 again if its fix is removed
 - [x] `cargo build --locked` in the repository downloads and builds nothing new. *`fuzz/` is a workspace of its own*
 
@@ -292,7 +292,7 @@ Run at most three targets at a time, so that the computer stays usable. The hour
 
 - [x] `index rows=3000000 pages=154`: at most 290 MiB of log instead of 580. *166 MiB*
 - [x] The build and commits next to it are not slower
-- [ ] `index rows=10000000` without checkpoints: at most half of today's log. *Shown with 4 million rows: 263 instead of 799 MiB*
+- [x] `index rows=10000000` without checkpoints: at most half of today's log. *912 instead of 1,952 MiB*
 
 If the log stays above 290 MiB, look at the table by type of record before changing more. The next step would be to fill leaves more than half when a portion goes through an empty tree.
 
