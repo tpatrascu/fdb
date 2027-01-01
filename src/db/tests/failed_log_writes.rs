@@ -7,7 +7,7 @@ use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use super::crash_copy::crash_copy;
-use super::maintenance::{Fixture, Rows, check_index, check_pages, config, read};
+use super::maintenance::{Fixture, Recorder, Rows, check_index, check_pages, config, read};
 use super::*;
 use crate::SqlSession;
 
@@ -343,6 +343,56 @@ fn a_split_that_was_not_logged_loses_no_page() {
     assert!(failures > 100, "{failures}");
     assert!(read(&fx.db, table) == rows);
     fx.close();
+}
+
+/// At each moment, the list of free pages, the pages themselves or the log say that they are free.
+#[test]
+fn checkpoints_lose_no_page_that_was_given_back() {
+    for stays_full in [false, true] {
+        let fx = Fixture::new(&format!("given_back_{stays_full}"));
+        let db = &fx.db;
+        let table = fx.table("t");
+        db.checkpoint().unwrap();
+        let full = || {
+            *db.disk.test_write_hook.lock().unwrap() =
+                Some(Box::new(|| Err(std::io::ErrorKind::StorageFull.into())));
+        };
+        let mut pages = db.disk.split_pages();
+        pages.allocate().unwrap();
+        // Takes the next ones, so that this one is not the last.
+        fx.table("other");
+        full();
+        drop(pages);
+        assert_eq!(db.disk.unwritten_pages().len(), 1);
+        db.wal.flush_sync().unwrap();
+        db.disk.sync().unwrap();
+
+        let recorder = Recorder::start(&fx, ());
+        if stays_full {
+            // While somebody writes, a checkpoint goes on with the same log.
+            let mut txn = db.begin_txn();
+            txn.insert(table, row(1, 10)).unwrap();
+            full();
+            db.checkpoint().unwrap();
+            assert!(db.wal.read_all_frames().unwrap().0.len() > 3);
+            txn.commit().unwrap();
+            full();
+            db.checkpoint().unwrap();
+            // The checkpoint, the meta page and the free page.
+            assert_eq!(db.wal.read_all_frames().unwrap().0.len(), 3);
+            assert_eq!(db.disk.unwritten_pages().len(), 1);
+        }
+        db.checkpoint().unwrap();
+        assert_eq!(db.disk.unwritten_pages().len(), 0);
+        assert_eq!(check_pages(db).1, 0);
+        // A write of the log that is not part of a checkpoint.
+        let mut txn = db.begin_txn();
+        txn.insert(table, row(2, 10)).unwrap();
+        txn.commit().unwrap();
+        db.wal.flush_sync().unwrap();
+        recorder.crash_everywhere(&fx, |_, _, _| ());
+        fx.close();
+    }
 }
 
 /// Let writes of `data.pax` fail after the next `skip` ones: one, or all until the hook is removed.

@@ -2327,7 +2327,7 @@ mod tests {
         std::thread::scope(|scope| {
             let replaced = scope.spawn(|| {
                 wal.flush_sync().unwrap();
-                wal.reset_with_checkpoint(checkpoint, vec![0; 8192])
+                wal.reset_with_checkpoint(checkpoint, vec![0; 8192], None)
             });
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert!(

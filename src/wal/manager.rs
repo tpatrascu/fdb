@@ -1026,6 +1026,7 @@ impl WalManager {
         &self,
         checkpoint_record: WalRecord,
         meta_image: Vec<u8>,
+        free: Option<WalRecord>,
     ) -> Result<(Lsn, File)> {
         let mut file_state = self.io_file.lock().unwrap();
         let mut app = self.append_buf.lock().unwrap();
@@ -1048,21 +1049,28 @@ impl WalManager {
             &mut frame_bytes,
         )?;
 
+        let mut last_lsn = meta_lsn;
+        if let Some(free) = &free {
+            last_lsn.0 += 1;
+            encode_wal_frame(last_lsn, TxnId::NONE, free, &mut frame_bytes)?;
+        }
+
         let old = self.replace_file(&mut file_state, |new| new.write_all(&frame_bytes))?;
-        self.records_appended.fetch_add(2, Ordering::Relaxed);
+        self.records_appended
+            .fetch_add(last_lsn.0 + 1 - lsn.0, Ordering::Relaxed);
         self.bytes_written
             .fetch_add(frame_bytes.len() as u64, Ordering::Relaxed);
         self.set_log_start(lsn);
         // The replacement file was synced before rename; only its directory is pending.
-        file_state.written_lsn = meta_lsn.0;
-        file_state.synced_lsn = meta_lsn.0;
+        file_state.written_lsn = last_lsn.0;
+        file_state.synced_lsn = last_lsn.0;
         file_state.written_unsynced_commits = 0;
-        app.next_lsn = meta_lsn.0 + 1;
+        app.next_lsn = last_lsn.0 + 1;
         if let Some(usage) = self.usage.get() {
             // Nothing is pending.
             usage.set_log(frame_bytes.len() as u64);
         }
-        self.flushed_lsn.fetch_max(meta_lsn.0, Ordering::Release);
+        self.flushed_lsn.fetch_max(last_lsn.0, Ordering::Release);
         drop(app);
         self.publish_durable_lsn(&mut file_state)?;
         Ok((lsn, old))
@@ -1708,7 +1716,7 @@ mod tests {
             let fail = || Err(std::io::Error::other("injected directory barrier failure"));
             *wal.test_directory_sync_hook.lock().unwrap() = Some(Box::new(fail));
             assert!(
-                wal.reset_with_checkpoint(checkpoint, vec![0; 8192])
+                wal.reset_with_checkpoint(checkpoint, vec![0; 8192], None)
                     .is_err()
             );
             assert_eq!(wal.durable_lsn(), old);

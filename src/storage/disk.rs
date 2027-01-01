@@ -443,26 +443,31 @@ impl DiskManager {
         pages
     }
 
-    /// Which pages from `first` on were never written completely, for example because the disk was
-    /// full. For recovery, which has restored all pages that the log names: those that `is_known`.
+    /// Which pages from `first` on are free: those that were never written completely, for example
+    /// because the disk was full, and those that a checkpoint wrote as free before it failed. For
+    /// recovery, which has restored all pages that the log names: those that `is_known`.
     /// All from `first` on have to be newer than the last checkpoint, so nothing refers to others.
-    pub(crate) fn find_unwritten_pages(
+    pub(crate) fn find_new_free_pages(
         &self,
         first: u32,
         is_known: impl Fn(PageId) -> bool,
     ) -> Result<Vec<PageId>> {
-        let mut unwritten = Vec::new();
+        let mut free = Vec::new();
         for id in (first.max(2)..self.num_pages_on_disk()?).map(PageId) {
             if is_known(id) {
                 continue;
             }
             match self.read_page(id) {
-                Ok(_) => {}
-                Err(Error::CorruptPage { .. }) => unwritten.push(id),
+                Ok(page) => {
+                    if PageHeader::read_from(&page, Some(id))?.page_type == PageType::Free {
+                        free.push(id);
+                    }
+                }
+                Err(Error::CorruptPage { .. }) => free.push(id),
                 Err(err) => return Err(err),
             }
         }
-        Ok(unwritten)
+        Ok(free)
     }
 
     /// Push a freed page onto the on-disk free list.

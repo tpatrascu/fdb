@@ -413,6 +413,17 @@ impl Database {
             aborted: aborted_txns,
         } = self.txn_mgr.checkpoint_snapshot();
         let committed_head = self.committed_ts();
+        let keeps_log = self.keeps_log();
+        // Until a checkpoint can put them on the free list, only the log knows that they are free.
+        let unwritten = self.disk.unwritten_pages();
+        let mut free = (!unwritten.is_empty()).then_some(WalRecord::FreePages {
+            table_id: TableId(0),
+            pages: unwritten,
+        });
+        if keeps_log && let Some(free) = free.take() {
+            // In front of the new checkpoint, so that a torn write cannot leave only that.
+            self.wal.append(TxnId::NONE, free)?;
+        }
         let approx_lsn = Lsn(self.wal.current_lsn().0 + 1);
         let ck_record = WalRecord::Checkpoint {
             checkpoint_lsn: approx_lsn,
@@ -451,8 +462,8 @@ impl Database {
         meta_buf.with_mut(|b| meta.write_to(b));
         let image = meta_buf.to_vec();
 
-        let (ck_lsn, old_log) = if !self.keeps_log() {
-            let (lsn, old) = self.wal.reset_with_checkpoint(ck_record, image)?;
+        let (ck_lsn, old_log) = if !keeps_log {
+            let (lsn, old) = self.wal.reset_with_checkpoint(ck_record, image, free)?;
             (lsn, Some(old))
         } else {
             let lsn = self.wal.append(TxnId::NONE, ck_record)?;
@@ -468,28 +479,11 @@ impl Database {
         };
 
         let wal_truncated = old_log.is_some();
-        // Until a checkpoint can put them on the free list, only the log knows that they are free.
-        let unwritten = self.disk.unwritten_pages();
-        let has_unwritten = !unwritten.is_empty();
-        if has_unwritten {
-            let record = WalRecord::FreePages {
-                table_id: TableId(0),
-                pages: unwritten,
-            };
-            self.wal.append_buffered(TxnId::NONE, record)?;
-        }
 
         // The log has a copy of this page, which recovery prefers as long as it is newer. So
         // commits need not wait for it. `pass` keeps the next checkpoint out.
         drop(gate);
         drop(old_log);
-        if has_unwritten {
-            match self.wal.flush_sync() {
-                // The next commit writes it.
-                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::StorageFull => {}
-                result => drop(result?),
-            }
-        }
         self.disk
             .write_page_prechecksummed(PageId::META, &meta_buf)?;
         self.disk.sync()?;

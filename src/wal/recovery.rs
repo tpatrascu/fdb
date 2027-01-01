@@ -652,7 +652,9 @@ pub fn recover(
                 pages
             }
             WalRecord::FreePages { table_id, pages } => {
-                if frame.lsn > meta.lsn {
+                // The record directly in front of a checkpoint belongs to it.
+                let is_first = frame.lsn.0 + 1 == meta.checkpoint_lsn.0;
+                if frame.lsn > meta.lsn || (is_first && *table_id == TableId(0)) {
                     for &page_id in pages {
                         retired_pages.insert(page_id, (*table_id, frame.lsn));
                         max_page_id_seen = max_page_id_seen.max(page_id.0.saturating_add(1));
@@ -1104,9 +1106,9 @@ pub fn recover(
     wal.set_next_lsn(Lsn(max_lsn + 1));
     wal.set_log_start(log_start.unwrap_or(Lsn(max_lsn + 1)));
     let is_known = |page_id| page_cache.contains_key(&page_id);
-    let unwritten = disk.find_unwritten_pages(meta.next_page_id, is_known)?;
+    let new_free = disk.find_new_free_pages(meta.next_page_id, is_known)?;
     if !retired_pages.is_empty()
-        || !unwritten.is_empty()
+        || !new_free.is_empty()
         || (!meta.free_list_head.is_none() && max_lsn > meta.lsn.0)
     {
         recover_free_list(
@@ -1115,7 +1117,7 @@ pub fn recover(
             final_next_page_id,
             &meta,
             retired_pages,
-            &unwritten,
+            &new_free,
         )?;
     } else {
         disk.set_alloc_state(final_next_page_id, meta.free_list_head, meta.free_pages);
@@ -1171,7 +1173,7 @@ fn recover_free_list(
     next_page_id: u32,
     checkpoint: &MetaPageData,
     retired_pages: HashMap<PageId, (TableId, Lsn)>,
-    unwritten: &[PageId],
+    new_free: &[PageId],
 ) -> Result<()> {
     // Redo may have overwritten the checkpoint's head (and its next link)
     // with an image for a later owner. Rebuild from surviving pages and WAL
@@ -1181,10 +1183,11 @@ fn recover_free_list(
     } else {
         Vec::new()
     };
-    let unwritten = unwritten
+    let found: HashSet<_> = free_pages.iter().map(|&(page_id, _)| page_id).collect();
+    let new_free = new_free
         .iter()
-        .filter(|id| !retired_pages.contains_key(id));
-    free_pages.extend(unwritten.map(|&page_id| (page_id, Lsn::ZERO)));
+        .filter(|id| !retired_pages.contains_key(id) && !found.contains(id));
+    free_pages.extend(new_free.map(|&page_id| (page_id, Lsn::ZERO)));
     for (&page_id, &(table_id, drop_lsn)) in &retired_pages {
         let free_lsn = match disk.read_page(page_id) {
             Ok(page) => {
