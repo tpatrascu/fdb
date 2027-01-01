@@ -1147,15 +1147,22 @@ impl BufferPool {
         if let Some(wal) = &self.wal {
             wal.syncs().check()?;
         }
+        // Also pages that another thread is writing out to make room. If that fails, the page stays
+        // dirty, and only the other thread gets the error. The latch below waits for its write.
         let (mut entries, target_evict_seq): (Vec<(PageId, usize)>, u64) = {
             let st = self.state.lock().unwrap();
-            let ready = st
+            let resident = st
                 .page_table
                 .iter()
-                .filter(|&(_, &f)| st.frame_states[f] == FrameState::Ready)
+                .filter(|&(_, &f)| {
+                    matches!(
+                        st.frame_states[f],
+                        FrameState::Ready | FrameState::Evicting { .. }
+                    )
+                })
                 .map(|(&p, &f)| (p, f))
                 .collect();
-            (ready, st.next_evict_seq)
+            (resident, st.next_evict_seq)
         };
         entries.sort_unstable_by_key(|&(pid, _)| pid);
 
@@ -1831,6 +1838,46 @@ mod tests {
             assert_eq!(pool.disk.allocate_page().unwrap(), head);
             drop(pins);
         }
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A checkpoint replaces the log afterwards, which has the only other copy of the page.
+    #[test]
+    fn flushing_writes_a_page_whose_eviction_fails_meanwhile() {
+        let (dir, pool) = test_pool("flush_failed_eviction");
+        let head = pool.write_overflow_chain(TableId(1), b"value").unwrap();
+        let others: Vec<_> = (0..16)
+            .map(|_| pool.write_overflow_chain(TableId(1), b"other").unwrap())
+            .collect();
+        pool.flush_all().unwrap();
+        // Only the frame of `head` can be evicted.
+        let last = pool.page_size() - 1;
+        (pool.fetch_write(head).unwrap()).with_mut(|page| page[last] = 7);
+        let pins: Vec<_> = (others.iter())
+            .take(15)
+            .map(|&page| pool.fetch_read(page).unwrap())
+            .collect();
+        let (evicting, wait) = std::sync::mpsc::channel();
+        let (go_on, blocked) = std::sync::mpsc::channel::<()>();
+        *pool.disk.test_write_hook.lock().unwrap() = Some(Box::new(move || {
+            evicting.send(()).unwrap();
+            blocked.recv().unwrap();
+            Err(std::io::Error::other("write failed"))
+        }));
+        std::thread::scope(|scope| {
+            let evict = scope.spawn(|| pool.fetch_read(others[15]).map(|_| ()));
+            wait.recv().unwrap();
+            let flush = scope.spawn(|| pool.flush_all());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert!(!flush.is_finished());
+            go_on.send(()).unwrap();
+            assert!(matches!(evict.join().unwrap(), Err(Error::Io(_))));
+            flush.join().unwrap().unwrap();
+        });
+        assert_eq!(pool.disk.read_page(head).unwrap()[last], 7);
+        assert_eq!(pool.dirty_pages(), 0);
+        drop(pins);
         drop(pool);
         std::fs::remove_dir_all(dir).unwrap();
     }

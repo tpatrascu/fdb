@@ -760,7 +760,7 @@ stateDiagram
 ```
 
 - **Deduplicated misses:** A second thread requesting a `page_id` in `Loading` or `Evicting` sleeps on `io_cv` instead of issuing duplicate disk I/O.
-- **No stale reads during writeback:** A dirty victim stays mapped under `old_pid` in `FrameState::Evicting { seq }` until `flush_victim` finishes writing it to `data.pax`, preventing any concurrent reader from loading older disk bytes. `flush_all()` records `target_evict_seq` at entry and waits for all earlier in-flight `Evicting` frames to finish before calling `disk.sync()`.
+- **No stale reads during writeback:** A dirty victim stays mapped under `old_pid` in `FrameState::Evicting { seq }` until `flush_victim` finishes writing it to `data.pax`, preventing any concurrent reader from loading older disk bytes. `flush_all()` records `target_evict_seq` at entry and waits for all earlier in-flight `Evicting` frames to finish before calling `disk.sync()`. It also takes the latch of these frames, and writes the page itself if the other write has failed.
 
 ### Pinning and Arrow Copy-on-Write
 
