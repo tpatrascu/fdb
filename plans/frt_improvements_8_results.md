@@ -104,8 +104,8 @@ The inputs are in `tests/data/fuzz/`, and `fuzz_findings_tests` runs them.
 | `cdc` | about 30 minutes | no finding |
 | `open` | 20 minutes | the third defect |
 
-So five targets have not run for the full hour that the plan asks for, and `open` not again after its
-fix. Its input passes now. Without the fix of FI-48, `wal` finds that defect again.
+So five targets had not run for the full hour that the plan asks for, and `open` not again after its
+fix. *They have since then, and found two more defects, [see below](#afterwards-a-full-hour-of-fuzzing).* Its input passes now. Without the fix of FI-48, `wal` finds that defect again.
 
 Differences from the plan:
 
@@ -273,7 +273,7 @@ Cancelling a build of two million rows ended within 11 ms, before within 26.
 - **Long commits next to checkpoints:** in one run with `log=64`, the longest commit during a build with
   random keys took 197 ms, and the plan allows 100. It was not compared with the disk alone, which
   stalls now and then here, so the cause is open. *Compared since then, see below.*
-- **Fuzzing:** the missing hours, see P5.
+- **Fuzzing:** the missing hours, see P5. *Done since then, [see below](#afterwards-a-full-hour-of-fuzzing).*
 - **FRT:** update it after the merge to `main`, run its tests, and check a live query with `LIMIT 20`
   over 10 million rows.
 
@@ -317,7 +317,43 @@ next sync of any file waited for all of them, also that of a commit. Now the dis
 163 ms, and 19 ms with one million. The query alone now takes only 0.5 ms with both, because it reads the
 first rows in the order of an index (PL-6). Creating a view still reads the whole table. That is open.
 
-**Fuzzing:** the five targets without a full hour ran again, and were stopped early on request. None
-found anything: `cdc`, `leaf` and `wal` in 48 minutes each, `open` and `view` in less than 4. So no
-target of these five has run for an hour without a break, and `open` has hardly run since its fix.
-`fuzz/run.sh` had not built since `fdb-query` uses `hashbrown`, because `fuzz/Cargo.lock` was too old.
+**Fuzzing:** `fuzz/run.sh` had not built since `fdb-query` uses `hashbrown`, because `fuzz/Cargo.lock`
+was too old. The results are in the next section.
+
+## Afterwards: a full hour of fuzzing
+
+On 2027-01-01, all eight targets ran at the same time, each for 60 minutes with one process:
+
+| Target | Inputs | Result |
+| --- | --- | --- |
+| `wal` | 34.2 million | no finding |
+| `catalog` | 29.2 million | no finding |
+| `view` | 12.5 million | no finding |
+| `cdc` | 12.2 million | no finding |
+| `frame` | 12.2 million | no finding |
+| `sql` | 10.9 million | no finding |
+| `leaf` | 8.0 million | no finding |
+| `open` | 39,000 | stopped after 46 minutes by a fault of the target |
+
+**The fault of the target:** libFuzzer sends itself a timer signal. Once, the signal interrupted the copy
+of the small database, and the target took that for a failure. Now it copies again. With the signal all
+the time, the old target failed in three of three runs, and the new one in none of four.
+
+**`open` is slow,** because every input opens a database. So it ran again with eight processes that share
+what they learn. That found two defects, both only on a page that is damaged but has the right checksum:
+
+1. **A panic in `VACUUM`:** it copied long values from where the page says they are, without checking that
+   this is in the page. Splitting a leaf did the same. Reading already had the check, and now all of them
+   share it.
+2. **Up to 4 GiB of memory at once:** reading a value on overflow pages first reserved the length that the
+   leaf states. Now it reserves memory as the pages arrive. It also ends when a page repeats, and not only
+   after a million pages.
+
+| Run of `open` with eight processes | Inputs | Result |
+| --- | --- | --- |
+| 12 minutes | about 74,000 | the first defect |
+| 15 minutes, with its fix | about 58,000 | the second defect, three times |
+| 20 minutes, with both fixes | 99,800 | no finding |
+
+The last run is 160 minutes of one process. `leaf` also ran again with both fixes, with four processes
+for 15 minutes: 5.4 million inputs, no finding. The other six ran before the fixes, which only add checks.

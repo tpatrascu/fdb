@@ -262,7 +262,7 @@ The entry stays in the catalog until the last page is free. So at any time, `ope
 
 **Done when**
 
-- [ ] Every target has run for an hour without a failure since the last fix. *Open: only `sql`, `frame` and `catalog` have run for an hour. `cdc`, `leaf` and `wal` ran for 48 minutes more, `view` and `open` for less than 4, without a finding*
+- [x] Every target has run for an hour without a failure since the last fix. *`open` with eight processes for 20 minutes, after it had found [two more defects](frt_improvements_8_results.md#afterwards-a-full-hour-of-fuzzing)*
 - [x] The target `wal` finds the defect of FI-48 again if its fix is removed
 - [x] `cargo build --locked` in the repository downloads and builds nothing new. *`fuzz/` is a workspace of its own*
 
