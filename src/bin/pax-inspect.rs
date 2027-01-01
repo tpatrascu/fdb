@@ -839,7 +839,9 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
             None,
             &mut walk,
         )?;
-        let IndexWalk { leaves, visited } = walk;
+        let IndexWalk {
+            leaves, visited, ..
+        } = walk;
         for page_id in visited {
             if let Some(previous) =
                 index_page_owners.insert(page_id, (idx.def.table_id, idx.def.index_id))
@@ -918,7 +920,10 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
                 .collect(),
         };
         for (table_id, index_id, root) in pending_indexes {
-            let mut walk = IndexWalk::default();
+            let mut walk = IndexWalk {
+                is_dropped: true,
+                ..IndexWalk::default()
+            };
             verify_index_tree_node(&disk, root, table_id, index_id, None, None, &mut walk)?;
             for page_id in walk.visited {
                 index_page_owners.insert(page_id, (table_id, index_id));
@@ -1500,6 +1505,11 @@ type IndexLeafMeta = (PageId, PageId, PageId, Option<Vec<u8>>);
 struct IndexWalk {
     leaves: Vec<IndexLeafMeta>,
     visited: HashSet<PageId>,
+    /// Some leaves may be free already, and in use for something else. They are given back before the
+    /// rest, in several steps.
+    is_dropped: bool,
+    /// The next page has to be a leaf.
+    expects_leaf: bool,
 }
 
 fn verify_index_tree_node(
@@ -1520,6 +1530,13 @@ fn verify_index_tree_node(
         });
     }
     let buf = disk.read_page(page_id)?;
+    if walk.is_dropped
+        && walk.expects_leaf
+        && index_page_owner(&buf) != Some((expected_table, expected_index))
+    {
+        walk.visited.remove(&page_id);
+        return Ok(());
+    }
     let hdr = PageHeader::read_from(&buf, Some(page_id))?;
     if hdr.table_id != expected_table {
         return Err(fdb::Error::CorruptPage {
@@ -1613,6 +1630,8 @@ fn verify_index_tree_node(
             } else {
                 expected_max
             };
+            let has_leaves = internal.level() == 1;
+            walk.expects_leaf = has_leaves;
             verify_index_tree_node(
                 disk,
                 internal.leftmost_child(),
@@ -1629,6 +1648,7 @@ fn verify_index_tree_node(
                 } else {
                     expected_max
                 };
+                walk.expects_leaf = has_leaves;
                 verify_index_tree_node(
                     disk,
                     internal.child_at(i),

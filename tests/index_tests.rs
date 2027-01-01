@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use fdb::index::key::encode_scan_bounds;
 use fdb::{ColumnDef, DataType, Database, DbConfig, Error, RowId, Value};
@@ -27,6 +28,94 @@ fn run_pax_inspect_verify(dir: &Path) {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// A dropped index gives back its leaves in several steps, and the catalog names it until the end. This
+/// makes the files of a moment in between.
+#[test]
+fn pax_inspect_accepts_an_index_that_is_partly_freed() {
+    use fdb::page::index_page::IndexInternalRef;
+    use fdb::page::meta::{CatalogData, MetaPageData};
+    use fdb::page::pax_leaf::PaxLeafRef;
+    use fdb::storage::disk::DiskManager;
+    use fdb::types::PageId;
+
+    let dir = temp_dir("partly_freed");
+    let copy = dir.with_extension("copy");
+    let _ = std::fs::remove_dir_all(&copy);
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg.clone()).unwrap());
+    let mut session = fdb::SqlSession::new(Arc::clone(&db));
+    session
+        .execute_batch(
+            "CREATE TABLE t (id BIGINT, k BIGINT);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 5000) AS g(i);
+             CREATE INDEX t_k ON t (k);",
+        )
+        .unwrap();
+    let reader = db.begin_owned_txn();
+    session.execute_batch("DROP INDEX t_k; CHECKPOINT").unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    for file in ["data.pax", "wal.log"] {
+        std::fs::copy(dir.join(file), copy.join(file)).unwrap();
+    }
+    reader.finish_readonly().unwrap();
+    drop((session, db));
+    let _ = std::fs::remove_dir_all(&dir);
+    run_pax_inspect_verify(&copy);
+
+    // Without a log, the checkpoint is all there is.
+    std::fs::remove_file(copy.join("wal.log")).unwrap();
+    let (disk, created) = DiskManager::open_or_create(copy.join("data.pax"), 8192).unwrap();
+    assert!(!created);
+    let mut meta = MetaPageData::read_from(&disk.read_page(PageId::META).unwrap()).unwrap();
+    let catalog = CatalogData::read_from(&disk.read_page(PageId::CATALOG).unwrap()).unwrap();
+    let root = catalog.pending_drops[0].root_page_id;
+    let (free, used, inner) = {
+        let page = disk.read_page(root).unwrap();
+        let node = IndexInternalRef::new(&page).unwrap();
+        assert_eq!(node.level(), 1);
+        (node.leftmost_child(), node.child_at(1), root)
+    };
+    disk.set_alloc_state(meta.next_page_id, meta.free_list_head, meta.free_pages);
+    disk.free_page(free, meta.lsn).unwrap();
+    (_, meta.free_list_head, meta.free_pages) = disk.alloc_state();
+    let write_meta = |meta: &MetaPageData| {
+        let mut page = disk.read_page(PageId::META).unwrap();
+        page.with_mut(|bytes| meta.write_to(bytes));
+        disk.write_page(PageId::META, &mut page).unwrap();
+    };
+    write_meta(&meta);
+    run_pax_inspect_verify(&copy);
+
+    // The leaf of a table in place of another one.
+    let leaf = catalog.tables.iter().find(|t| t.schema.name == "t");
+    let mut page = disk.read_page(leaf.unwrap().root_page_id).unwrap();
+    if PaxLeafRef::new(&page).is_err() {
+        let node = fdb::page::btree_internal::BTreeInternalRef::new(&page).unwrap();
+        page = disk.read_page(node.leftmost_child()).unwrap();
+    }
+    let mut header = fdb::page::PageHeader::read_from(&page, None).unwrap();
+    header.page_id = used;
+    page.with_mut(|bytes| header.write_to(bytes));
+    disk.write_page(used, &mut page).unwrap();
+    run_pax_inspect_verify(&copy);
+
+    // An inner page is only given back at the end.
+    disk.free_page(inner, meta.lsn).unwrap();
+    (_, meta.free_list_head, meta.free_pages) = disk.alloc_state();
+    write_meta(&meta);
+    let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+        .arg(&copy)
+        .arg("verify")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    std::fs::remove_dir_all(&copy).unwrap();
 }
 
 #[test]
