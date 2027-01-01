@@ -734,6 +734,42 @@ fn a_unique_index_that_is_dropped_just_before_the_snapshot_is_noticed() {
     fx.close();
 }
 
+/// Then the query has run already, and the table exists.
+#[test]
+fn a_table_gets_its_rows_if_an_index_is_dropped_just_before_they_are_inserted() {
+    let fx = Fixture::new("index_drop_before_insert");
+    let db = &fx.db;
+    let mut sql = SqlSession::new(Arc::clone(db));
+    sql.execute_batch("CREATE TABLE src (k BIGINT); INSERT INTO src VALUES (1), (2)")
+        .unwrap();
+    for text in [
+        "CREATE TABLE IF NOT EXISTS copy AS SELECT k FROM src",
+        "CREATE TABLE copy AS SELECT k FROM src",
+        "SELECT k INTO copy FROM src",
+    ] {
+        sql.execute("CREATE INDEX src_k ON src (k)").unwrap();
+        let other = Arc::clone(db);
+        let set = |hook| *db.test_before_snapshot_hook.lock().unwrap() = Some(hook);
+        set(Box::new(move || {
+            let db = Arc::clone(&other);
+            let drop_index = move || {
+                let mut other = SqlSession::new(other);
+                other.execute("DROP INDEX src_k").unwrap();
+            };
+            *db.test_before_snapshot_hook.lock().unwrap() = Some(Box::new(drop_index));
+        }));
+        sql.execute(text).unwrap();
+        assert!(!db.index_exists("src_k"), "{text}");
+        let SqlResult::Query { rows, .. } = sql.execute("SELECT k FROM copy").unwrap() else {
+            panic!("{text}");
+        };
+        assert_eq!(rows.len(), 2, "{text}");
+        sql.execute("DROP TABLE copy").unwrap();
+    }
+    drop(sql);
+    fx.close();
+}
+
 #[test]
 fn a_build_waits_only_for_transactions_that_decide_about_a_duplicate() {
     let fx = Fixture::new("index_wait");

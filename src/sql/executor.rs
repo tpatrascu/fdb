@@ -577,7 +577,7 @@ pub(crate) struct Execution<'a> {
     pub reads: &'a [TableRead],
     /// Set before a transaction is committed.
     pub committing: &'a Cell<bool>,
-    /// Set if the plan is out of date, and nothing has been executed.
+    /// Set if the plan is out of date, and nothing has been executed. Then it runs again from the start.
     pub outdated: &'a Cell<bool>,
 }
 
@@ -1128,6 +1128,12 @@ fn execute_plan_inner(
 
             let tid = create_permanent_table(db, caller, name, columns, Vec::new())?;
             if !coerced_rows.is_empty() {
+                // The rows are there already, so an index that is gone by now does not matter. It must
+                // not start the statement again either, because that would find the table.
+                let execution = Execution {
+                    reads: &[],
+                    ..execution
+                };
                 let mut txn = begin_session_txn(db, temp, execution)?;
                 let own = txn.txn_id();
                 // The table exists by now, and it can only be dropped again while no other
