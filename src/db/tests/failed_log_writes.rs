@@ -345,6 +345,85 @@ fn a_split_that_was_not_logged_loses_no_page() {
     fx.close();
 }
 
+/// Let writes of `data.pax` fail after the next `skip` ones: one, or all until the hook is removed.
+fn fail_data_writes(disk: Weak<DiskManager>, skip: usize, once: bool, failed: Arc<AtomicBool>) {
+    let Some(this) = disk.upgrade() else { return };
+    *this.test_write_hook.lock().unwrap() = Some(Box::new(move || {
+        if skip > 0 {
+            fail_data_writes(disk.clone(), skip - 1, once, failed);
+            return Ok(());
+        }
+        failed.store(true, SeqCst);
+        if !once {
+            fail_data_writes(disk.clone(), 0, once, failed);
+        }
+        Err(std::io::ErrorKind::StorageFull.into())
+    }));
+}
+
+/// The pages that were written before the error are given back, also by recovery.
+#[test]
+fn a_long_value_that_fails_loses_no_page() {
+    let mut config = config(true);
+    config.group_commit.auto_flush_bytes = 4096;
+    config.buffer_pool_pages = 24;
+    for (name, in_log, once) in [
+        ("value_log", true, true),
+        ("value_evict", false, true),
+        ("value_full", false, false),
+    ] {
+        let fx = Fixture::with(name, config.clone());
+        let db = &fx.db;
+        let table = fx.table("t");
+        let mut rows = Rows::new();
+        write(db, table, &mut rows, 0, 50, 200);
+        let mut failures = 0;
+        for skip in 0..100 {
+            let copy = fx.dir.with_extension("copy");
+            db.checkpoint().unwrap();
+            let failed = Arc::new(AtomicBool::new(false));
+            if in_log {
+                set_hook(Arc::downgrade(&db.wal), skip, Arc::clone(&failed));
+            } else {
+                fail_data_writes(Arc::downgrade(&db.disk), skip, once, Arc::clone(&failed));
+            }
+            let mut txn = db.begin_txn();
+            let result = txn.insert(table, row(1, 300_000));
+            *db.wal.test_write_hook.lock().unwrap() = None;
+            let context = format!("{name} {skip}");
+            match result {
+                Ok(id) => {
+                    txn.commit().unwrap();
+                    rows.insert(id.0, (1, "v".repeat(300_000)));
+                }
+                Err(err) => {
+                    assert!(failed.load(SeqCst), "{context}: {err}");
+                    drop(txn);
+                    failures += 1;
+                }
+            }
+            *db.disk.test_write_hook.lock().unwrap() = None;
+            let unwritten = db.disk.unwritten_pages().len();
+            assert_eq!(check_pages(db).1, unwritten, "{context}");
+            db.wal.flush_sync().unwrap();
+            crash_copy(&fx.dir, &copy);
+            let opened = Database::open(&copy, config.clone()).unwrap();
+            assert_eq!(check_pages(&opened).1, 0, "{context}: after a crash");
+            assert!(read(&opened, table) == rows, "{context}");
+            drop(opened);
+            std::fs::remove_dir_all(&copy).unwrap();
+            db.checkpoint().unwrap();
+            assert_eq!(check_pages(db).1, 0, "{context}: after a checkpoint");
+            if !failed.load(SeqCst) {
+                break;
+            }
+        }
+        assert!(failures > 10, "{name}: {failures}");
+        assert!(read(db, table) == rows);
+        fx.close();
+    }
+}
+
 /// An error of a statement is the last that one hears of it, and a later flush adds nothing.
 #[test]
 fn a_record_that_failed_is_not_written_later() {

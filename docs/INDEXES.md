@@ -818,7 +818,7 @@ Every secondary index WAL record is logged under **`TxnId::NONE`** (structural /
 | `IndexInsertMany` | `23` | `index_insert_sorted` during `CREATE INDEX`, for all new entries of a leaf that has room for them | Like `IndexInsert`, for one key after the other |
 | `IndexDelete` | `10` | `index_delete` (rollback of inserted row) or `prune_index_entries` (`VACUUM`) | Replayed idempotently via `IndexLeafMut::delete_key` in pass 2 if `page.lsn < frame.lsn`. Its old bytes are used in the same way |
 | `IndexTreeUnlink` | `22` | `free_empty_index_leaves` (`VACUUM`) | Page images are replayed in pass 1, and the freed pages go to the free list |
-| `FreePages` | `21` | A batch of leaves of a build that was given up | The pages go to the free list |
+| `FreePages` | `21` | A batch of leaves of a build that was given up, or pages of a long value that could not be written | The pages go to the free list |
 | `IndexTreeSplit` | `11` | Multi-level split in `insert_under_smo_write`, or splits of several neighbouring leaves in `index_insert_sorted` | Installs all page images atomically in pass 1; records `(TableId, IndexId) -> new_root` |
 | `DropIndex` | `12` | `Database::drop_index`, and the end of a build that was given up | Installs post-drop `CATALOG` image; retires all index pages; skips pre-drop leaf deltas |
 | `DropTable` | `8` | `Database::drop_table` | Installs post-drop `CATALOG` image; retires all table + overflow + index pages atomically |

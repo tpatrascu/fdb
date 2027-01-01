@@ -1208,13 +1208,33 @@ impl BufferPool {
         let cap = overflow_page_capacity(self.page_size());
         let chunks: Vec<&[u8]> = data.chunks(cap).collect();
         let _room = self.admit(chunks.len(), chunks.len(), 0)?;
-        // Given back after an error, except for those that the pool has already. An image of them in
-        // the log does no harm, because nothing refers to it.
+        // Given back after an error, except for those that the log has already.
         let mut allocations = self.disk.split_pages();
         let page_ids = (chunks.iter())
             .map(|_| allocations.allocate())
             .collect::<Result<Vec<_>>>()?;
 
+        let mut logged = 0;
+        let written = self.write_overflow_pages(table_id, &chunks, &page_ids, || {
+            logged += 1;
+            allocations.publish_first();
+        });
+        if let Err(err) = written {
+            drop(allocations);
+            self.abandon_pages(table_id, &page_ids[..logged]);
+            return Err(err);
+        }
+        Ok(page_ids[0])
+    }
+
+    /// Calls `is_logged` once the log has the next page.
+    fn write_overflow_pages(
+        &self,
+        table_id: TableId,
+        chunks: &[&[u8]],
+        page_ids: &[PageId],
+        mut is_logged: impl FnMut(),
+    ) -> Result<()> {
         for (i, chunk) in chunks.iter().enumerate() {
             let pid = page_ids[i];
             let next = if i + 1 < page_ids.len() {
@@ -1232,15 +1252,47 @@ impl BufferPool {
                 page_id: pid,
                 image: buf.as_slice().to_vec(),
             })?;
+            is_logged();
             buf.with_mut(|b| {
                 PageHeader::write_lsn(b, lsn);
                 stamp_page_checksum(b);
             });
             self.replace_page(pid, buf, lsn)?;
-            allocations.publish_first();
         }
+        Ok(())
+    }
 
-        Ok(page_ids[0])
+    /// Give back pages that have an image in the log, and that nothing refers to because the rest has
+    /// failed. The disk may be full, so this works without writing to it.
+    fn abandon_pages(&self, table_id: TableId, pages: &[PageId]) {
+        if pages.is_empty() {
+            return;
+        }
+        let _shield = stop::shield();
+        // Otherwise, recovery would restore the images, and the pages would be in use for good. This
+        // only fails once the database has to be opened again anyway.
+        let mut pages = pages.to_vec();
+        pages.sort_unstable();
+        let logged = self.append_wal_buffered(crate::types::TxnId::NONE, || WalRecord::FreePages {
+            table_id,
+            pages: pages.clone(),
+        });
+        let Ok(lsn) = logged else { return };
+        let is_synced = self.sync_wal_up_to(lsn).is_ok();
+        let mut state = self.state.lock().unwrap();
+        while pages.iter().any(|&page| Self::in_transit(&state, page)) {
+            state = self.io_cv.wait(state).unwrap();
+        }
+        for &page in &pages {
+            let free = || {
+                if !is_synced || self.disk.free_page(page, lsn).is_err() {
+                    self.disk.keep_unwritten(page);
+                }
+                Ok(())
+            };
+            let freed = self.reclaim_page_locked(&mut state, page, free);
+            debug_assert!(freed.is_ok());
+        }
     }
 
     /// Read an entire overflow page chain starting at `first_page`.
@@ -1330,22 +1382,32 @@ impl BufferPool {
     ) -> Result<()> {
         self.sync_wal_up_to(lsn)?;
         for &page_id in pages {
-            if let Some(&fid) = state.page_table.get(&page_id) {
-                let frame = &self.frames[fid];
-                // Flush-all can latch a frame without a pin. Exclude its write-back
-                // until the disk page is free and the cache entry is retired.
-                let _data = frame.data.write().unwrap();
-                self.disk.free_page(page_id, lsn)?;
-                frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
-                frame.dirty.store(false, Ordering::Release);
-                state.page_table.remove(&page_id);
-                state.frame_states[fid] = FrameState::Free;
-                state.bulk_ring.retain(|&x| x != fid);
-                state.free_frames.push(fid);
-            } else {
-                self.disk.free_page(page_id, lsn)?;
-            }
+            self.reclaim_page_locked(state, page_id, || self.disk.free_page(page_id, lsn))?;
         }
+        Ok(())
+    }
+
+    /// Give back a page with `free`, and forget what the pool has of it.
+    fn reclaim_page_locked(
+        &self,
+        state: &mut PoolState,
+        page_id: PageId,
+        free: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let Some(&fid) = state.page_table.get(&page_id) else {
+            return free();
+        };
+        let frame = &self.frames[fid];
+        // Flush-all can latch a frame without a pin. Exclude its write-back
+        // until the disk page is free and the cache entry is retired.
+        let _data = frame.data.write().unwrap();
+        free()?;
+        frame.page_id.store(INVALID_PAGE_RAW, Ordering::Release);
+        frame.dirty.store(false, Ordering::Release);
+        state.page_table.remove(&page_id);
+        state.frame_states[fid] = FrameState::Free;
+        state.bulk_ring.retain(|&x| x != fid);
+        state.free_frames.push(fid);
         Ok(())
     }
 

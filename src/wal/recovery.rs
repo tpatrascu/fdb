@@ -1193,7 +1193,8 @@ fn recover_free_list(
                     header.lsn.max(drop_lsn)
                 } else if header.lsn > drop_lsn {
                     continue;
-                } else if header.table_id == table_id {
+                } else if header.table_id == table_id || table_id == TableId(0) {
+                    // Nobody owned the page any more when 0 was logged.
                     drop_lsn
                 } else {
                     return Err(Error::CorruptPage {

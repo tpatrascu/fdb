@@ -23,8 +23,8 @@ struct AllocState {
     free_list_head: PageId,
     /// The length of the free list.
     free_pages: u32,
-    /// Pages that are free, but could not be written as such, because nothing was ever written to
-    /// them and the disk was full. They are used first.
+    /// Pages that are free, but could not be written as such, because the disk was full. Most were
+    /// never written. They are used first.
     unwritten: Vec<PageId>,
 }
 
@@ -347,8 +347,11 @@ impl DiskManager {
     pub fn write_page_prechecksummed(&self, page_id: PageId, buf: &[u8]) -> Result<()> {
         debug_assert_eq!(buf.len(), self.page_size);
         #[cfg(test)]
-        if let Some(hook) = self.test_write_hook.lock().unwrap().take() {
-            hook()?;
+        {
+            let hook = self.test_write_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
         }
         let offset = self.page_offset(page_id);
         self.file.write_all_at(buf, offset)?;
@@ -408,8 +411,13 @@ impl DiskManager {
             }
         }
         if self.free_page(page_id, Lsn::ZERO).is_err() {
-            self.alloc.lock().unwrap().unwritten.push(page_id);
+            self.keep_unwritten(page_id);
         }
+    }
+
+    /// The page is free, but cannot be written as such now.
+    pub(crate) fn keep_unwritten(&self, page_id: PageId) {
+        self.alloc.lock().unwrap().unwritten.push(page_id);
     }
 
     /// Put the pages on the free list that could not be written when they were given back. If the
