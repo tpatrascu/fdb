@@ -414,8 +414,6 @@ fn a_derived_filter_changes_the_estimate_of_a_scan_and_not_of_a_join() {
     assert_eq!(of("Join"), of("table=tasks"), "{plan}");
 }
 
-/// Queries of up to four tables with filters on their keys, and the values where equality is not
-/// obvious. `FDB_JOIN_STEPS` is the number of queries of each thread, and `FDB_JOIN_SEED` the first seed.
 /// `NaN` and `-NaN` are different values, so what holds for one branch of a union does not hold for
 /// the other.
 #[test]
@@ -455,6 +453,8 @@ fn a_union_of_both_signs_of_nan_keeps_the_rows_of_both() {
     }
 }
 
+/// Queries of up to four tables with filters on their keys, and the values where equality is not
+/// obvious. `FDB_JOIN_STEPS` is the number of queries of each thread, and `FDB_JOIN_SEED` the first seed.
 #[test]
 fn random_joins_with_filters_on_keys_give_the_same_rows_with_every_plan_and_as_views() {
     let number = |name: &str, default: u64| -> u64 {

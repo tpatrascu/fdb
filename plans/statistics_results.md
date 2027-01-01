@@ -234,7 +234,7 @@ No query took more than twice as long as with B4. 200,000 inserts, eight threads
 | Tasks with many votes and their lists | 9.0 | 8.6 | 12.4 |
 | The newest tasks, joined to themselves | 2.5 | 29 | 27 |
 
-- **The workaround makes no difference anymore,** so FRT can remove it.
+- **The workaround is not needed anymore,** so FRT can remove it. Four of the six queries take the same time without it. The number of tasks in each list took 25 instead of 19 ms, and the tasks with many votes 12.4 instead of 8.6 ms. Three turns are too few to tell whether that is more than chance, and the plans were not compared.
 - **Tasks of a list** have the same plan as before. Without the store, both versions take 0.17 to 0.19 ms.
 - **The last query got slower.** Its filter is `a.id >= $1` without an index that begins with `id`. The statement does not know that the value matches only 20 rows, and joins as if it were a third of the table. `execute_params` knows it. The query is from a test, not from an app. An app names the space too, and then the key of the table shows how many rows match.
 

@@ -287,6 +287,8 @@ SELECT EXISTS (SELECT 1 FROM even JOIN odd ON even.v = odd.v) AS not_bipartite;
 
 For `SELECT ... FROM r LIMIT n [OFFSET m]` without `ORDER BY`, where `r` is a Mode F `UNION ALL` CTE used once, the driver stops after `m + n` result rows have been produced ("find any path / k paths"). Only column expressions may stand between `r` and the `LIMIT`. A `WHERE`, join or aggregate there prevents the early stop. `EXPLAIN` shows `stop_after`.
 
+The [planner](planner.md) has extended this since: `UNION` and `USING KEY` can end early as well, and a `WHERE` may be in between. [SQL.md](../docs/SQL.md) describes what holds now.
+
 ---
 
 ## 5. Types and Expressions

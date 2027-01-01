@@ -111,12 +111,12 @@ A plan remembers two numbers for each table that it was made for. Each execution
 | Number | Goes up | Which statements compare it |
 | --- | --- | --- |
 | `index_epoch` in the [`TableStatistics`](statistics.md#31-the-service) of the table | An index of the table becomes usable or is dropped | All |
-| [Edition](statistics.md#31-the-service) of the statistics (ST-5) | The table has twice as many rows, or half as many, or as many rows have changed as there were | Those whose plan depends on the statistics |
+| [Edition](statistics.md#31-the-service) of the statistics (ST-5) | The table has twice as many rows, or half as many, or half as many rows were written as there were | Those whose plan depends on the statistics |
 
 - **The two are separate, because only the first is about correct results.** The statistics are estimates, and their [thread](statistics.md#31-the-service) (ST-14) may be late with a new edition. `index_epoch` may not be late. It changes under the same lock as the list of indexes, in `drop_index` and when a build is published. Otherwise a new plan could remember the new number with the old indexes.
 - **A plan depends on the statistics of the tables whose sizes were asked for while it was made** (ST-6). An `INSERT ... VALUES` asks for none, so it is never planned again because of growth. A read by the complete key asks and is planned again, which costs 0.06 ms for each doubling of the table.
 - **Both numbers are remembered from before planning.** So a change meanwhile is noticed the next time.
-- **How often:** a table that grows to 10 million rows has at most 18 editions. After that, an edition can come every 10 seconds at most, and only with many changes.
+- **How often:** a table that grows to 10 million rows has about 18 to 30 editions, depending on how fast it grows. After that, an edition can come every 10 seconds at most, and only with many changes.
 - **A materialized view has no edition.** The plan remembers its number of rows instead, which is always known (ST-10). Twice as many lead to a new plan at once, half as many at most every 10 seconds.
 
 **Joins need ST-9 to ST-12 of the service first.** Today's planner does not ask the statistics how to join, so a new plan can be much worse than the early one:
@@ -232,7 +232,7 @@ Planning a statement on one table again takes 0.06 to 0.3 ms and never samples i
 | Reading rows by their key, and commands that do | Fast from the first row on (FI-51). Before the store worked around this, one row took 14 ms with 10,000 rows, and a command that reads a row first took 18.2 ms instead of 4.5 ms |
 | Other queries and commands on one table | Keep up with the table by themselves (FI-52), and are no longer held up by samples ([statistics service](statistics.md)) |
 | Joins | Many get faster, also if they were prepared with full tables. In the trial, tables with keys that begin with `space` were joined about 1.5 to 22 times as fast. One of the five joins was as slow as before, until it got plans for its parameters (ST-13) |
-| Workaround in the store | Since `088cfad`, it prepares its statements again after 64 new rows in a table and whenever that number has doubled. **With FI-51 alone it should stay,** although it can make a join worse, as above. With FI-52 and ST-9 to ST-12 it is no longer needed. Its joins [were measured](../plans/statistics_results.md) with and without it, and take the same time. The branch `fdb-plans` of FRT removes it |
+| Workaround in the store | Since `088cfad`, it prepares its statements again after 64 new rows in a table and whenever that number has doubled. **With FI-51 alone it should stay,** although it can make a join worse, as above. With FI-52 and ST-9 to ST-12 it is no longer needed. Its joins [were measured](../plans/statistics_results.md) with and without it. Four of the six took the same time. The other two were slower without it, 25 instead of 19 ms and 12.4 instead of 8.6 ms, but only three turns were measured. FRT removed it in `16f2a78` |
 
 FRT does not have to change anything else.
 

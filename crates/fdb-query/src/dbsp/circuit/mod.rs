@@ -530,13 +530,17 @@ impl DbspCircuit {
         false
     }
 
-    /// Evaluate the entire circuit DAG without mutating any live spine, returning a pre-admitted
-    /// [`PreparedCircuitStep`] ready for infallible Stage-3 publication.
-    ///
-    /// Every operator, spine scan, compaction and window replay polls the circuit's
-    /// cancellation token ([`Self::cancellation`]) and returns [`Error::Cancelled`] once it is
-    /// set. Preparation mutates no live spine, so a cancelled step leaves the circuit exactly as
-    /// it was.
+    /// A delta says nothing about a circuit that never got the rows before it.
+    fn check_bootstrapped(&self) -> Result<()> {
+        match self.bootstrapped {
+            true => Ok(()),
+            false => Err(Error::InvalidSchema(
+                "DBSP circuit requires snapshot bootstrap before its first delta".into(),
+            )),
+        }
+    }
+
+    /// [`Self::prepare_step`] for a commit, which can read `rows` for a `LIMIT` that has run out of them.
     #[doc(hidden)]
     pub fn prepare_with_rows(
         &self,
@@ -545,6 +549,7 @@ impl DbspCircuit {
         rows: &dyn FirstRows,
         cache: &FirstRowsCache,
     ) -> Result<PreparedCircuitStep> {
+        self.check_bootstrapped()?;
         let batches = |id: &TableId| tables.get(id).map_or(&[][..], std::slice::from_ref);
         crate::stack::charging(Some(self.factory.memory.clone()), || {
             self.prepare_inputs(
@@ -557,6 +562,13 @@ impl DbspCircuit {
         })
     }
 
+    /// Evaluate the entire circuit DAG without mutating any live spine, returning a pre-admitted
+    /// [`PreparedCircuitStep`] ready for infallible Stage-3 publication.
+    ///
+    /// Every operator, spine scan, compaction and window replay polls the circuit's
+    /// cancellation token ([`Self::cancellation`]) and returns [`Error::Cancelled`] once it is
+    /// set. Preparation mutates no live spine, so a cancelled step leaves the circuit exactly as
+    /// it was.
     pub fn prepare_step(
         &self,
         table_deltas: &HashMap<TableId, ExecBatch>,
@@ -572,11 +584,7 @@ impl DbspCircuit {
         table_deltas: &dyn Fn(&TableId) -> &'b [ExecBatch],
         view_deltas: &HashMap<ViewId, SpineSnapshot>,
     ) -> Result<PreparedCircuitStep> {
-        if !self.bootstrapped {
-            return Err(Error::InvalidSchema(
-                "DBSP circuit requires snapshot bootstrap before its first delta".into(),
-            ));
-        }
+        self.check_bootstrapped()?;
         crate::stack::charging(Some(Arc::clone(&self.factory.memory)), || {
             self.prepare_inputs(
                 table_deltas,

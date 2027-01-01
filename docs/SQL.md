@@ -959,9 +959,9 @@ FROM nodes n, LATERAL (
 
 The optimizer runs the recursions of all distinct outer rows as one. The round and row limits apply to that combined recursion.
 
-**Filters outside.** A view can hold a whole recursion, such as the distances between all nodes, and a query with `WHERE root = 5 AND d <= 2` still computes only what it needs. This works for a column that every step passes on unchanged, and for upper limits on a column that grows by a constant in every step. A recursion with `USING KEY` has to exclude known keys for a limit on the depth, as in the examples above, and all first rows must start with the same depth.
+**Filters outside.** A view can hold a whole recursion, such as the distances between all nodes, and a query with `WHERE root = 5 AND d <= 2` still computes only what it needs. This works for a column that every step passes on unchanged, and for upper limits on a column that grows by a constant in every step. A recursion with `USING KEY` has to exclude known keys for a limit on the depth, as in the examples above, and all first rows must start with the same depth. Such a condition can also decide whether the query succeeds: a recursion that never ends for root 2 ends with `WHERE root = 1`.
 
-**Early stop.** A recursion ends as soon as the answer is complete, even if it has no end of its own. The query must be the only reader of the CTE, and rows that are there must not change anymore: that is always so with `UNION` and `UNION ALL`, and with `USING KEY` if every step excludes known keys. It then ends early
+**Early stop.** A recursion ends as soon as the answer is complete, even if it has no end of its own, or if a later round would fail. The query must be the only reader of the CTE, and rows that are there must not change anymore: that is always so with `UNION` and `UNION ALL`, and with `USING KEY` if every step excludes known keys. It then ends early
 
 - with `LIMIT`, once there are `OFFSET + LIMIT` rows. Conditions and calculations may be in between, but no join, aggregate or `ORDER BY`;
 - in `EXISTS (SELECT … FROM r WHERE …)`, once there is a row, if the subquery does not refer to the query around it;

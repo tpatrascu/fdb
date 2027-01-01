@@ -144,7 +144,7 @@ A statement only reads the number. The thread checks a table when it is woken: i
 
 - **The first statement that asks for the edition records the rows.** Without that, the first check would have nothing to compare with. It would have to give a new edition, and every statement would be planned twice after opening.
 - **Fewer than 64 rows count as 64.** In such a table every plan is fast.
-- **Growth has no delay,** because an early plan gets slower with each row. It is limited anyway: at most 18 editions on the way from empty to 10 million rows.
+- **Growth has no delay,** because an early plan gets slower with each row. It is limited anyway. New rows also count as changes, so a table that grows slowly gets an edition whenever it is half as large again, at most every 10 seconds. That is about 30 editions on the way from empty to 10 million rows, and 18 if it grows fast.
 - **The delay is for tables that are filled and emptied by turns.** Otherwise their plans would be computed again all the time.
 - **A delayed edition is not forgotten.** If the second or third row of the table applies too early, the thread remembers when the 10 seconds end, and checks the table again then. Without this rule, nobody would look again if the writes stop in the meantime: after an `UPDATE` of all rows, a prepared statement still took 27 ms, and 0.008 ms with the rule.
 - **Half of the rows are enough for the third row,** because their number is an estimate, and the thread always comes a little late. Before, as many changes as rows were needed, and a single `UPDATE` of all rows usually gave no edition.
@@ -340,7 +340,7 @@ Service:
 - a table grows row by row to 60,000 rows, and a join as SQL text runs after every tenth. There are at most 12 samples, only the first by a statement, and the estimated rows in `EXPLAIN LOGICAL` keep up with the table;
 - after opening, reads by key, `UPDATE` and `DELETE` on one table, and prepared ranges take no sample at all. The numbers in `DatabaseStats` show it;
 - `long_values_count_as_distinct_in_column_statistics` and the unit tests of `TableSample` pass unchanged. A sample that is scaled later gives the same numbers as one with today's formula;
-- the edition goes up for a doubling, and not before. It does not go up more than once within 10 seconds for a table that shrinks and grows by turns below its largest size;
+- the edition goes up for a doubling at once, and for growth by half after 10 seconds. It does not go up more than once within 10 seconds for a table that shrinks and grows by turns below its largest size;
 - **all rows are updated within 10 seconds of an edition, and then nothing is written anymore.** After the 10 seconds there is a new edition, without any statement in between, and then the thread sleeps without a timer. The same for a table of which half is deleted. The test sets the clock of the service instead of waiting;
 - a table that is no longer joined loses its sample with the next edition, and the thread takes no more for it;
 - a database that is only read never wakes the thread;

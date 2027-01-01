@@ -358,7 +358,7 @@ fn ctes_and_derived_tables_equivalence() {
         // Multi-use CTE self-join with asymmetric consumer filters (verifying shared-node isolation!)
         let r = assert_opt_equiv(
             &mut s,
-            "WITH base AS (SELECT id, grp, val FROM items WHERE grp IS NOT NULL)
+            "WITH base AS MATERIALIZED (SELECT id, grp, val FROM items WHERE grp IS NOT NULL)
              SELECT a.id, b.id FROM base a JOIN base b ON a.grp = b.grp
              WHERE a.val = 10 AND b.val = 20
              ORDER BY a.id, b.id",
@@ -4475,6 +4475,8 @@ fn the_method_of_a_join_follows_its_cost() {
          CREATE TABLE lists (space BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (space, id));
          CREATE TABLE tasks (id BIGINT PRIMARY KEY, space BIGINT NOT NULL, list BIGINT NOT NULL);
          CREATE TABLE one (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL);
+         CREATE TABLE numbers (id BIGINT PRIMARY KEY);
+         INSERT INTO numbers SELECT i FROM generate_series(0, 249999) AS g(i);
          INSERT INTO customers SELECT i, 'c' || i FROM generate_series(0, 19999) AS g(i);
          INSERT INTO orders SELECT i, CASE WHEN i < 20000 THEN 0 ELSE i % 20000 END, i % 100
              FROM generate_series(0, 59999) AS g(i);
@@ -4545,6 +4547,20 @@ fn the_method_of_a_join_follows_its_cost() {
         cost[..cost.find(']').unwrap()].parse().unwrap()
     };
     assert!(cost(&format!("{all} LIMIT 10")) * 4.0 < cost(all));
+    // Building a hash table of a large table is more work than two batches of lookups.
+    let numbers = "SELECT * FROM orders o LEFT JOIN numbers n ON n.id = o.customer";
+    let method = |sql: &str| {
+        let plan = s.prepare(sql).unwrap().plan().explain();
+        join_methods(&plan)
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(method(numbers), ["hash"]);
+    assert_eq!(method(&format!("{numbers} LIMIT 10")), ["numbers"]);
+    // Maybe no order passes, and then all are looked up.
+    let without = format!("{numbers} WHERE n.id IS NULL LIMIT 10");
+    assert_eq!(method(&without), ["hash"]);
     // Also if they are sorted first, but not if that needs the customers.
     let sorted = |by: &str| cost(&format!("{all} ORDER BY {by} LIMIT 10"));
     assert!(sorted("o.total") * 4.0 < cost(all));

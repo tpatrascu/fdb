@@ -115,10 +115,22 @@ impl RowReservoir {
         // Few rows, and all sessions use them. So this does not stop with the statement that needs them
         // first.
         let _shield = stop::shield();
-        let batch = rows_to_record_batch(&Arc::new(Schema::new(fields)), &self.rows).ok()?;
-        // Otherwise each column with texts keeps a buffer that is mostly empty.
-        let batch = compact_owned_byte_view_record_batch(batch).ok()?;
-        (batch.num_rows() > 0).then_some(SampleRows { batch, is_known })
+        let schema = Arc::new(Schema::new(fields));
+        loop {
+            let batch = rows_to_record_batch(&schema, &self.rows).ok()?;
+            // Otherwise each column with texts keeps a buffer that is mostly empty.
+            let batch = compact_owned_byte_view_record_batch(batch).ok()?;
+            if batch.num_rows() == 0 {
+                return None;
+            }
+            // The size above is an estimate, which can be too low for lists and for many columns.
+            let bytes = batch.get_array_memory_size();
+            if bytes <= MAX_BYTES {
+                return Some(SampleRows { batch, is_known });
+            }
+            let fitting = self.rows.len() * MAX_BYTES / bytes;
+            self.rows.truncate(fitting.min(self.rows.len() - 1));
+        }
     }
 }
 
@@ -482,7 +494,7 @@ mod tests {
     fn rows_are_chosen_at_random_and_fit_in_their_memory() {
         let rows = |sample: TableSample| sample.summary(&TYPES).values_bytes();
         assert_eq!(rows(sample(0)), 0);
-        assert!(rows(sample(20_000)) <= MAX_BYTES * 3 / 2);
+        assert!(rows(sample(20_000)) <= MAX_BYTES);
         // Every tenth row has the state 1, which rows at regular distances could miss or prefer.
         let found = share(20_000, 1e6, &[compare(1, BinaryOp::Eq, number(1))]);
         assert!((0.05..0.16).contains(&found), "{found}");
@@ -498,6 +510,19 @@ mod tests {
             }
         }
         let bytes = wide.summary(&[DataType::VarChar; 100]).values_bytes();
-        assert!((1..=MAX_BYTES * 2).contains(&bytes), "{bytes}");
+        assert!((1..=MAX_BYTES).contains(&bytes), "{bytes}");
+        let list = || Value::List {
+            elem: crate::types::ScalarType::VarChar,
+            depth: std::num::NonZeroU8::MIN,
+            values: vec![Value::VarChar(String::new()); 8],
+        };
+        let mut lists = TableSample::new(100, 7);
+        for _ in 0..1000 {
+            lists.add_row();
+            (0..100).for_each(|column| lists.add_value(column, &list()));
+        }
+        let types = [DataType::list_of(DataType::VarChar).unwrap(); 100];
+        let bytes = lists.summary(&types).values_bytes();
+        assert!((1..=MAX_BYTES).contains(&bytes), "{bytes}");
     }
 }
