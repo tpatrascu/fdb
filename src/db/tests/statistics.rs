@@ -876,3 +876,28 @@ fn a_sample_is_the_same_for_the_same_state() {
     assert_eq!(summary(&first), summary(&second));
     fx.close();
 }
+
+/// Other sessions use the same sample.
+#[test]
+fn a_cancelled_statement_keeps_no_sample_without_rows() {
+    // The first reads find the leaves, and the last ones are for the index.
+    for read in 1..=8 {
+        let fx = Fixture::new(&format!("cancelled_{read}"), 5000);
+        fx.sql("CREATE INDEX t_n ON t (n)");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        fx.at_read(read, move || {
+            flag.store(true, AtomicOrdering::SeqCst);
+            Ok(())
+        });
+        let statistics = fx.statistics();
+        crate::exec::stop::polling(&cancelled, || statistics.sample(&fx.pages()));
+        fx.db.statistics.before_read(None);
+        if let Some(kept) = statistics.kept_sample() {
+            assert!(kept.rows() > 0 && kept.values_bytes() > 0, "read {read}");
+        }
+        let sample = statistics.sample(&fx.pages()).unwrap();
+        assert!(sample.values_bytes() > 0, "read {read}");
+        fx.close();
+    }
+}

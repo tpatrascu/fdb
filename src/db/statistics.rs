@@ -610,8 +610,11 @@ impl<'a> TablePages<'a> {
                     }
                     estimate_prefix_ndv(bp, &index, &[*data_type]).map(Some)
                 });
-                if let Ok(Some((_, distinct))) = known {
-                    sample.use_index(column, distinct, rows);
+                match known {
+                    Ok(Some((_, distinct))) => sample.use_index(column, distinct, rows),
+                    // The next one that needs the sample takes it.
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    _ => {}
                 }
             }
         }

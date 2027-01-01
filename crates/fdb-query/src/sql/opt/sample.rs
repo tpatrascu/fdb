@@ -1,5 +1,6 @@
 //! Rows of a table that are kept to try filters on (ST-12).
 
+use crate::exec::stop;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -111,6 +112,9 @@ impl RowReservoir {
             Field::new(format!("c{column}"), data_type.to_arrow_type(), true)
         };
         let fields: Vec<_> = types.iter().enumerate().map(field).collect();
+        // Few rows, and all sessions use them. So this does not stop with the statement that needs them
+        // first.
+        let _shield = stop::shield();
         let batch = rows_to_record_batch(&Arc::new(Schema::new(fields)), &self.rows).ok()?;
         // Otherwise each column with texts keeps a buffer that is mostly empty.
         let batch = compact_owned_byte_view_record_batch(batch).ok()?;
