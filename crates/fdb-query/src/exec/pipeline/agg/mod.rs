@@ -56,7 +56,7 @@ use crate::index::key::encode_row_key_columns;
 use crate::index::key::{encode_value_ordered, encoded_sort_key_column_total_bytes};
 use crate::sql::binder::AggKind;
 use crate::sql::ir::{ColId, ColInfo, MirAggExpr, MirExpr};
-use crate::sql::types::{ColumnReader, SqlNumber, coerce_value};
+use crate::sql::types::{ColumnReader, SqlNumber, coerce_implicitly, coerce_value};
 use crate::types::{DataType, Value, read_slice, read_u32};
 
 /// Vectorized aggregate specification for `HashAggregateSink`.
@@ -81,19 +81,32 @@ fn has_one_type(expr: &MirExpr) -> bool {
     )
 }
 
+/// Whether the type of `expr` is only a guess, because a parameter in it can be of any type.
+fn has_untyped_parameter(expr: &MirExpr) -> bool {
+    expr.any(|e| {
+        matches!(
+            e,
+            MirExpr::Param {
+                data_type: None,
+                ..
+            }
+        )
+    })
+}
+
 impl VecAggSpec {
     /// Compile the arguments of `agg`.
     ///
     /// `DISTINCT` keeps its values across batches. A `CASE` of `INT` and `BIGINT` may return either
-    /// of them in one batch, so such an argument is cast to its declared type. If it has none, see
-    /// [`Self::distinct_value`].
+    /// of them in one batch, so such an argument is cast to its declared type. If it has none or may
+    /// have another one, see [`Self::distinct_value`].
     pub(crate) fn compile_args(
         agg: &MirAggExpr,
         slots: &BTreeMap<ColId, usize>,
         cols: &[ColInfo],
     ) -> Result<Vec<VecExpr>> {
         let compile = |arg: &MirExpr| match arg.inferred_type(cols) {
-            Some(target) if agg.distinct && !has_one_type(arg) => {
+            Some(target) if agg.distinct && !has_one_type(arg) && !has_untyped_parameter(arg) => {
                 let expr = Box::new(arg.clone());
                 VecExpr::from_mir(&MirExpr::Cast { expr, target }, slots, cols)
             }
@@ -102,8 +115,8 @@ impl VecAggSpec {
         agg.args.iter().map(compile).collect()
     }
 
-    /// Whether `DISTINCT` gets an argument without a declared type, as `CASE` of `BIGINT` and
-    /// `DOUBLE`. Other aggregates than these convert their arguments to the type of the result.
+    /// Whether `DISTINCT` gets an argument without a declared type, as `CASE` with a
+    /// parameter. Other aggregates than these convert their arguments to the type of the result.
     fn mixes_types(&self) -> bool {
         matches!(self.kind, AggKind::Count | AggKind::Avg)
             && !matches!(

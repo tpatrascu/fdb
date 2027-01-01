@@ -8,7 +8,7 @@ use std::fmt;
 use crate::error::{Error, Result};
 use crate::exec::ColumnPredicate;
 use crate::sql::types::{
-    SqlNumber, coerce_value, format_value, infer_binary_type, infer_unary_type,
+    SqlNumber, coerce_implicitly, coerce_value, format_value, infer_binary_type, infer_unary_type,
     numeric_comparison_pivot, promote_numeric_type, unify_branch_types, value_data_type,
 };
 use crate::types::{DataType, TableSchema, Value};
@@ -2291,7 +2291,7 @@ pub(crate) fn eval_make_array_scalar(target_dt: DataType, raw: Vec<Value>) -> Re
     let child_dt = target_dt.element_type().unwrap();
     let mut values = Vec::with_capacity(raw.len());
     for item in raw {
-        values.push(coerce_value(item, child_dt)?);
+        values.push(coerce_implicitly(item, child_dt)?);
     }
     crate::types::validate_list_element_count(&values)?;
     Ok(Value::List {
@@ -2343,11 +2343,11 @@ pub(crate) fn eval_array_cat_scalar(a: Value, b: Value) -> Result<Value> {
         elem,
         depth,
         mut values,
-    } = coerce_value(a, target)?
+    } = coerce_implicitly(a, target)?
     else {
         unreachable!()
     };
-    let Value::List { values: bvals, .. } = coerce_value(b, target)? else {
+    let Value::List { values: bvals, .. } = coerce_implicitly(b, target)? else {
         unreachable!()
     };
     values.extend(bvals);
@@ -2375,7 +2375,7 @@ pub(crate) fn eval_array_append_scalar(a: Value, e: Value) -> Result<Value> {
         )));
     };
     let child_dt = DataType::List { elem, depth }.element_type().unwrap();
-    let coerced = coerce_value(e, child_dt)?;
+    let coerced = coerce_implicitly(e, child_dt)?;
     values.push(coerced);
     crate::types::validate_list_element_count(&values)?;
     Ok(Value::List {
@@ -2401,7 +2401,7 @@ pub(crate) fn eval_array_prepend_scalar(e: Value, a: Value) -> Result<Value> {
         )));
     };
     let child_dt = DataType::List { elem, depth }.element_type().unwrap();
-    let coerced = coerce_value(e, child_dt)?;
+    let coerced = coerce_implicitly(e, child_dt)?;
     let mut out = Vec::with_capacity(values.len() + 1);
     out.push(coerced);
     out.extend(values);

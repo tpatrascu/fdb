@@ -1020,7 +1020,7 @@ fn bind_post_agg_expr_node(
                     )?,
                 ));
             }
-            let el = else_result
+            let mut el = else_result
                 .as_ref()
                 .map(|e| {
                     bind_post_agg_expr_inner(
@@ -1035,6 +1035,7 @@ fn bind_post_agg_expr_node(
                     .map(Box::new)
                 })
                 .transpose()?;
+            unify_numeric_arms((wt.iter_mut().map(|(_, result)| result)).chain(el.as_deref_mut()));
             Ok(HirExpr::Case {
                 operand: op,
                 when_then: wt,

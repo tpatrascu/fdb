@@ -1221,7 +1221,7 @@ fn eval_substring(
     } else {
         args[1].eval_selected(batch, params, &active1)?
     };
-    let start_arr = start_sub.into_array(active1.len(), DataType::Int64)?;
+    let start_arr = start_sub.cast_into_array(active1.len(), DataType::Int64)?;
     let starts = start_arr.as_any().downcast_ref::<Int64Array>().unwrap();
 
     // Evaluate optional `length` only on rows where both `s` and `start` are non-null.
@@ -1240,7 +1240,7 @@ fn eval_substring(
         } else {
             args[2].eval_selected(batch, params, &active2_orig)?
         };
-        let arr = len_val.into_array(active2_orig.len(), DataType::Int64)?;
+        let arr = len_val.cast_into_array(active2_orig.len(), DataType::Int64)?;
         Some(arr.as_any().downcast_ref::<Int64Array>().unwrap().clone())
     } else {
         None

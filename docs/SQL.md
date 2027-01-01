@@ -176,6 +176,7 @@ Specific conversion rules:
 
 - **Float to integer (`float_to_integer`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):** Rounds to the nearest integer, and to the even one of two that are equally near (`-1.9 → -2`, `2.5 → 2`, `5.5 → 6`), like PostgreSQL. Rejects `NaN`, `±Infinity`, and out-of-range values with `Error::SqlExec`. For `UINT64`, any negative float (even `-0.5`) is rejected (`0.0 <= value < 2^64`).
 - **Too large for a float:** A finite number that would become infinite is an error, in `CAST(1e300 AS REAL)`, in `CAST('1e999' AS DOUBLE)` and as a literal (`1e999`). Write `CAST('Infinity' AS DOUBLE)` if you mean infinity.
+- **Decimals are only rounded on request:** A `CAST`, the type of a column that is written and a typed literal are such requests. If an expression of an integer type gets a value with decimals in any other way, for example from a parameter, the statement fails and asks for a `CAST`.
 - **String to `BOOL`:** Trims whitespace and matches ASCII case-insensitively: `'true'`, `'t'`, `'1'`, `'yes'` → `true`; `'false'`, `'f'`, `'0'`, `'no'` → `false`; anything else fails with `Error::SqlExec`.
 - **String to `TIMESTAMP` (`parse_timestamp_micros`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):**
   - Trims whitespace. If the whole string parses as a signed 64-bit integer, interprets it as raw microseconds since Unix epoch.
@@ -206,7 +207,8 @@ SELECT
   - Any other pair fails at bind time with `Error::SqlPlan`. If all rows in a `VALUES` column are untyped `NULL`, its column type defaults to `VARCHAR`.
 - **`CASE` and `COALESCE`:**
   - Binding, logical planning and vector evaluation share the [branch rules](../crates/fdb-query/src/sql/types.rs). Untyped NULLs do not constrain the result. Equal types stay unchanged. `INT32` and `INT64` widen to `INT64`. A float paired with `INT32` or a different float type widens to `FLOAT64`.
-  - A lossy pair such as `INT64` and `FLOAT64`, or a mix of text and numbers, has no single static type. Runtime values keep their original types until an explicit output conversion. Only active arms are evaluated.
+  - If all arms are numbers and at least one is a float, the result is `FLOAT64`, also for `INT64` and `UINT64`. The same holds for `GREATEST` and `LEAST`. Integers above 2^53 can lose their last digits there, as in PostgreSQL.
+  - A mix of text and numbers has no single static type. Runtime values keep their original types until an explicit output conversion. Only active arms are evaluated.
   - Unary negation of `UINT64` has checked `INT64` output.
 
 ### 4.5 NULL Semantics & Three-Valued Logic (3VL)

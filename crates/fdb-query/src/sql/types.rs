@@ -690,6 +690,31 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
     }
 }
 
+/// [`coerce_value`] where the statement does not ask for a conversion, as when a parameter without a
+/// type turns out to be a float in an expression of integers. Decimals would vanish silently there.
+pub(crate) fn coerce_implicitly(val: Value, target: DataType) -> Result<Value> {
+    if matches!(target, DataType::Int32 | DataType::Int64 | DataType::UInt64) {
+        match val {
+            Value::Float32(x) => check_integral(f64::from(x), target)?,
+            Value::Float64(x) => check_integral(x, target)?,
+            _ => {}
+        }
+    }
+    coerce_value(val, target)
+}
+
+/// Fails if `value` has decimals.
+pub(crate) fn check_integral(value: f64, target: DataType) -> Result<()> {
+    if value.fract() == 0.0 || !value.is_finite() {
+        // What is out of range fails in the conversion itself.
+        return Ok(());
+    }
+    Err(Error::SqlExec(format!(
+        "got {value} in an expression of type {}; add an explicit CAST",
+        target.name()
+    )))
+}
+
 /// The value with the precision of `FLOAT32`. A number must not become infinite.
 pub(crate) fn float_to_f32(value: f64) -> Result<f32> {
     let narrow = value as f32;

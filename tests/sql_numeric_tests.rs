@@ -839,6 +839,89 @@ fn interval_literals_and_checked_timestamp_arithmetic_gate() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// `BIGINT` and `DOUBLE` in the branches of an expression give a `DOUBLE`. Whoever reads the result
+/// once guessed an integer or a text.
+#[test]
+fn branches_with_integers_and_floats_keep_their_decimals() {
+    let (path, mut s) = session("mixed_branches");
+    s.execute_batch(
+        "CREATE TABLE t (id INT, q BIGINT, u UINT64, p DOUBLE, r REAL);
+         INSERT INTO t VALUES (1, 1, 1, 19.75, 0.5), (2, 3, 3, 5.5, 1.5), (3, 5, 5, 0.25, 2.5)",
+    )
+    .unwrap();
+    let float = Value::Float64;
+    for mixed in [
+        "CASE WHEN id = 3 THEN 0 ELSE p END",
+        "CASE id WHEN 3 THEN q - q ELSE p END",
+        "CASE WHEN id = 3 THEN u - u WHEN id = 9 THEN q ELSE p END",
+        "COALESCE(CASE WHEN id < 3 THEN p END, q - q)",
+        "GREATEST(CASE WHEN id < 3 THEN p END, q - q)",
+        "-LEAST(CASE WHEN id < 3 THEN -p END, q - q)",
+    ] {
+        let sql = format!(
+            "SELECT SUM({mixed}), MIN({mixed}), MAX({mixed}), SUM(DISTINCT {mixed}), \
+             SUM(q + {mixed}) FROM t"
+        );
+        let expected = [25.25, 0.0, 19.75, 25.25, 34.25].map(float);
+        assert_eq!(query(&mut s, &sql), [expected], "{sql}");
+        // Numbers are not sorted as texts.
+        let sql = format!("SELECT x FROM (SELECT {mixed} AS x FROM t) d ORDER BY x");
+        let expected = [0.0, 5.5, 19.75].map(|x| vec![float(x)]);
+        assert_eq!(query(&mut s, &sql), expected, "{sql}");
+        let sql = format!("SELECT MAX({mixed}) OVER (ORDER BY id) FROM t ORDER BY id");
+        let expected = [19.75, 19.75, 19.75].map(|x| vec![float(x)]);
+        assert_eq!(query(&mut s, &sql), expected, "{sql}");
+        let sql = format!("SELECT q + 0.0 FROM t WHERE id = 1 UNION ALL SELECT {mixed} FROM t");
+        let sql = format!("SELECT SUM(x) FROM ({sql}) d (x)");
+        assert_eq!(query(&mut s, &sql), [[float(26.25)]], "{sql}");
+    }
+    s.execute(
+        "CREATE MATERIALIZED VIEW v AS SELECT SUM(CASE WHEN id = 3 THEN 0 ELSE p END) AS a, \
+         MAX(CASE WHEN id = 3 THEN 0 ELSE p END) AS b FROM t",
+    )
+    .unwrap();
+    assert_eq!(
+        query(&mut s, "SELECT a, b FROM v"),
+        [[float(25.25), float(19.75)]]
+    );
+    s.execute("DELETE FROM t WHERE id = 1").unwrap();
+    assert_eq!(
+        query(&mut s, "SELECT a, b FROM v"),
+        [[float(5.5), float(5.5)]]
+    );
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The type of `q * $1` is the one of `q`, because nothing is known about the parameter.
+#[test]
+fn a_float_parameter_among_integers_is_not_cut() {
+    let (path, mut s) = session("float_parameter");
+    s.execute_batch("CREATE TABLE t (q BIGINT); INSERT INTO t VALUES (1), (2), (1)")
+        .unwrap();
+    let half = [Value::Float64(0.5)];
+    for sql in [
+        "SELECT SUM(q * $1) FROM t",
+        "SELECT SUM(DISTINCT q * $1) FROM t",
+        "SELECT MAX(q * $1) FROM t",
+        "SELECT q, SUM(q * $1) FROM t GROUP BY q",
+        "SELECT SUM(q * $1) OVER () FROM t",
+        "SELECT MIN(q * $1) OVER (ORDER BY q) FROM t",
+        "SELECT q * $1, COUNT(*) FROM t GROUP BY q * $1",
+    ] {
+        let error = s.execute_params(sql, &half).unwrap_err().to_string();
+        assert!(error.contains("add an explicit CAST"), "{sql}: {error}");
+        // Without decimals, nothing is lost.
+        s.execute_params(sql, &[Value::Float64(2.0)]).unwrap();
+        s.execute_params(sql, &[Value::Int64(2)]).unwrap();
+    }
+    let sql = "SELECT SUM(q * CAST($1 AS DOUBLE)) FROM t";
+    let result = s.execute_params(sql, &half).unwrap();
+    assert_eq!(rows(result), [[Value::Float64(2.0)]]);
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 /// Rounding, `FLOAT` and the limits of `REAL` are the same as in PostgreSQL.
 #[test]
 fn a_number_is_rounded_or_refused_if_its_column_cannot_hold_it() {

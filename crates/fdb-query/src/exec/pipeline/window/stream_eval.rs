@@ -648,7 +648,7 @@ impl StreamAggAcc {
             }
             Self::SumI64 { sum, seen } => {
                 if !matches!(v, Value::Null) {
-                    let Value::Int64(x) = coerce_value(v, DataType::Int64)? else {
+                    let Value::Int64(x) = coerce_implicitly(v, DataType::Int64)? else {
                         unreachable!()
                     };
                     *sum = sum
@@ -659,7 +659,7 @@ impl StreamAggAcc {
             }
             Self::SumU64 { sum, seen } => {
                 if !matches!(v, Value::Null) {
-                    let Value::UInt64(x) = coerce_value(v, DataType::UInt64)? else {
+                    let Value::UInt64(x) = coerce_implicitly(v, DataType::UInt64)? else {
                         unreachable!()
                     };
                     *sum = sum
@@ -705,7 +705,7 @@ impl StreamAggAcc {
             },
             Self::Min(cur) => {
                 if !matches!(v, Value::Null) {
-                    let v = coerce_value(v, output_type)?;
+                    let v = coerce_implicitly(v, output_type)?;
                     if cur
                         .as_ref()
                         .is_none_or(|c| OrdValue(v.clone()) < OrdValue(c.clone()))
@@ -716,7 +716,7 @@ impl StreamAggAcc {
             }
             Self::Max(cur) => {
                 if !matches!(v, Value::Null) {
-                    let v = coerce_value(v, output_type)?;
+                    let v = coerce_implicitly(v, output_type)?;
                     if cur
                         .as_ref()
                         .is_none_or(|c| OrdValue(v.clone()) > OrdValue(c.clone()))
@@ -727,12 +727,12 @@ impl StreamAggAcc {
             }
             Self::FirstValue { val, seen } => {
                 if !*seen {
-                    *val = Some(coerce_value(v, output_type)?);
+                    *val = Some(coerce_implicitly(v, output_type)?);
                     *seen = true;
                 }
             }
             Self::LastValue(cur) => {
-                *cur = Some(coerce_value(v, output_type)?);
+                *cur = Some(coerce_implicitly(v, output_type)?);
             }
         }
         Ok(())

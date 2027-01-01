@@ -49,9 +49,10 @@ use crate::sql::expr::{
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
-    ColumnReader, SqlNumber, bitwise_result_type, coerce_value, float_to_f32, float_to_integer,
-    format_value, infer_binary_type, infer_unary_type, is_bitwise_integer, lossless_common_type,
-    parse_float, parse_timestamp_micros, promote_numeric_type, unify_branch_types, value_data_type,
+    ColumnReader, SqlNumber, bitwise_result_type, check_integral, coerce_value, float_to_f32,
+    float_to_integer, format_value, infer_binary_type, infer_unary_type, is_bitwise_integer,
+    lossless_common_type, parse_float, parse_timestamp_micros, promote_numeric_type,
+    unify_branch_types, value_data_type,
 };
 use crate::types::{DataType, Value};
 
@@ -93,8 +94,43 @@ impl ColumnarValue {
         }
     }
 
-    /// Materialize into an Arrow `ArrayRef` of `len` rows coerced to `target_type`.
+    /// Materialize into an Arrow `ArrayRef` of `len` rows of `target_type`, which is what the
+    /// expression should give. Fails for a float with decimals if that is an integer, see
+    /// [`coerce_implicitly`].
     pub fn into_array(self, len: usize, target_type: DataType) -> Result<ArrayRef> {
+        if matches!(
+            target_type,
+            DataType::Int32 | DataType::Int64 | DataType::UInt64
+        ) {
+            self.check_integral(target_type)?;
+        }
+        self.cast_into_array(len, target_type)
+    }
+
+    fn check_integral(&self, target: DataType) -> Result<()> {
+        let check = |value: &Value| match value {
+            Value::Float32(x) => check_integral(f64::from(*x), target),
+            Value::Float64(x) => check_integral(*x, target),
+            _ => Ok(()),
+        };
+        match self {
+            ColumnarValue::Array(arr) => {
+                let any = arr.as_any();
+                if let Some(a) = any.downcast_ref::<Float64Array>() {
+                    (a.iter().flatten()).try_for_each(|x| check_integral(x, target))
+                } else if let Some(a) = any.downcast_ref::<Float32Array>() {
+                    (a.iter().flatten()).try_for_each(|x| check_integral(f64::from(x), target))
+                } else {
+                    Ok(())
+                }
+            }
+            ColumnarValue::Scalar(value) => check(value),
+            ColumnarValue::Dynamic(values) => values.iter().try_for_each(check),
+        }
+    }
+
+    /// Like [`Self::into_array`], but convert as an explicit `CAST` does.
+    fn cast_into_array(self, len: usize, target_type: DataType) -> Result<ArrayRef> {
         match self {
             ColumnarValue::Array(arr) => {
                 if matches!(arr.data_type(), ArrowDataType::Null) {
@@ -115,7 +151,7 @@ impl ColumnarValue {
     ///
     /// Dynamic values may widen to a common numeric type when every value can be preserved.
     /// Incompatible types and lossy promotions return `Error::SqlExec`. Untyped NULLs
-    /// produce a `NullArray` of `len` rows. To allow explicit coercion, use [`Self::into_array`].
+    /// produce a `NullArray` of `len` rows. To convert to a type, use [`Self::into_array`].
     pub fn into_array_inferred(self, len: usize) -> Result<ArrayRef> {
         match self {
             ColumnarValue::Array(arr) => Ok(arr),
@@ -1311,10 +1347,13 @@ impl VecExpr {
             }
             Self::Cast { expr, target } => {
                 let rt = child(expr).runtime_type;
+                // `FLOAT64` has a value for every number.
+                let widens =
+                    |dt| *target == DataType::Float64 && promote_numeric_type(dt, dt).is_some();
                 (
                     Some(*target),
                     rt.or_null(*target),
-                    !rt.accepts(|dt| dt == *target),
+                    !rt.accepts(|dt| dt == *target || widens(dt)),
                 )
             }
             Self::ScalarFunc {

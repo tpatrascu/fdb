@@ -310,10 +310,11 @@ fn bind_hir_expr_node(
                     bind_hir_expr_inner(ctx, &cw.result, scope, outer_scopes, flags)?,
                 ));
             }
-            let el = else_result
+            let mut el = else_result
                 .as_ref()
                 .map(|e| bind_hir_expr_inner(ctx, e, scope, outer_scopes, flags).map(Box::new))
                 .transpose()?;
+            unify_numeric_arms((wt.iter_mut().map(|(_, result)| result)).chain(el.as_deref_mut()));
             Ok(HirExpr::Case {
                 operand: op,
                 when_then: wt,
@@ -1144,6 +1145,12 @@ impl ScalarCall {
         match self {
             Self::Builtin(func) => {
                 validate_scalar_call(func, &args)?;
+                if matches!(
+                    func,
+                    ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least
+                ) {
+                    unify_numeric_arms(args.iter_mut());
+                }
                 Ok(HirExpr::ScalarFunc { func, args })
             }
             Self::Native(func) => {

@@ -59,7 +59,7 @@ impl GroupKeyCol {
             }
             (col, other) => {
                 let dt = col.data_type();
-                let coerced = coerce_value(other, dt)?;
+                let coerced = coerce_implicitly(other, dt)?;
                 return col.push_value(coerced);
             }
         }

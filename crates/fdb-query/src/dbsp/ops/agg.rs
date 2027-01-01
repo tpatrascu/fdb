@@ -36,7 +36,7 @@ use crate::exec::spill::{
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{encode_row_key_columns, encode_value_ordered};
 use crate::sql::binder::AggKind;
-use crate::sql::types::coerce_value;
+use crate::sql::types::{coerce_implicitly, coerce_value};
 use crate::types::{DataType, OrdValue, Value, value_heap_bytes};
 
 /// Leading cancelled-key threshold on a `MIN`/`MAX` prefix probe above which
@@ -253,7 +253,7 @@ impl AggAccState {
                 Ok(())
             }
             Self::SumI64 { sum, non_null } => {
-                let coerced = coerce_value(val.clone(), DataType::Int64)?;
+                let coerced = coerce_implicitly(val.clone(), DataType::Int64)?;
                 let Value::Int64(x) = coerced else {
                     return Err(Error::InvalidSchema(
                         "SUM(INT64) argument did not coerce to INT64".into(),
@@ -268,7 +268,7 @@ impl AggAccState {
                 Ok(())
             }
             Self::SumU64 { sum, non_null } => {
-                let coerced = coerce_value(val.clone(), DataType::UInt64)?;
+                let coerced = coerce_implicitly(val.clone(), DataType::UInt64)?;
                 let Value::UInt64(x) = coerced else {
                     return Err(Error::InvalidSchema(
                         "SUM(UINT64) argument did not coerce to UINT64".into(),
@@ -928,12 +928,12 @@ impl AggInput {
         } else {
             spec.output_type
         };
-        let val = coerce_value(self.args[0].value_at(row)?, ty)?;
+        let val = coerce_implicitly(self.args[0].value_at(row)?, ty)?;
         let mut key = Vec::new();
         let mut sep = None;
         match spec.kind {
             AggKind::ArgMin | AggKind::ArgMax => {
-                let k = coerce_value(self.args[1].value_at(row)?, spec.key_type.unwrap())?;
+                let k = coerce_implicitly(self.args[1].value_at(row)?, spec.key_type.unwrap())?;
                 if k == Value::Null {
                     return Ok(None);
                 }
@@ -941,7 +941,7 @@ impl AggInput {
             }
             AggKind::ArrayAgg | AggKind::StringAgg => {
                 if spec.kind == AggKind::StringAgg {
-                    let s = coerce_value(self.args[1].value_at(row)?, DataType::VarChar)?;
+                    let s = coerce_implicitly(self.args[1].value_at(row)?, DataType::VarChar)?;
                     if val == Value::Null || s == Value::Null {
                         return Ok(None);
                     }
@@ -1081,7 +1081,7 @@ fn encode_group_keys_for_batch(
             let coerced = if matches!(v, Value::Null) {
                 Value::Null
             } else {
-                coerce_value(v, group_types[col_idx])?
+                coerce_implicitly(v, group_types[col_idx])?
             };
             encode_value_ordered(&coerced, true, false, key_buf);
         }
@@ -1100,7 +1100,7 @@ fn extract_group_values_at(
         let coerced = if matches!(v, Value::Null) {
             Value::Null
         } else {
-            coerce_value(v, group_types[col_idx])?
+            coerce_implicitly(v, group_types[col_idx])?
         };
         vals.push(coerced);
     }
@@ -1113,7 +1113,7 @@ fn normalize_distinct_arg(val: Value, spec: &VecAggSpec) -> Result<Value> {
     }
     match spec.kind {
         AggKind::Sum | AggKind::BitXor | AggKind::Variance { .. } => {
-            coerce_value(val, spec.output_type)
+            coerce_implicitly(val, spec.output_type)
         }
         _ => Ok(spec.distinct_value(val)),
     }

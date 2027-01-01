@@ -587,6 +587,50 @@ pub(super) fn is_same_literal(a: &Value, b: &Value) -> bool {
     OrdValue::cmp_value(a, b) == std::cmp::Ordering::Equal
 }
 
+/// The common type of the results of a `CASE`, `COALESCE`, `GREATEST` or `LEAST`. It looks at each
+/// arm once, or nested expressions would take exponential time.
+fn arms_expr_type<'a>(arms: impl Iterator<Item = &'a HirExpr>) -> Option<ExprType> {
+    let arms: Vec<(&HirExpr, Option<ExprType>)> =
+        arms.map(|arm| (arm, arm.inferred_expr_type())).collect();
+    match unify_expr_types(arms.iter().map(|(_, ty)| *ty)) {
+        Some(ExprType::Duration)
+            if (arms.iter()).any(|(arm, ty)| ty.is_none() && !arm.is_known_null()) =>
+        {
+            None
+        }
+        unified => unified,
+    }
+}
+
+/// Give the results of a `CASE`, `COALESCE`, `GREATEST` or `LEAST` the type `FLOAT64` if there are
+/// integers and floats among them, as `UNION` and PostgreSQL do. Without it, `BIGINT` and a float
+/// have no common type, and whoever reads the result has to guess one.
+pub(crate) fn unify_numeric_arms<'a>(arms: impl Iterator<Item = &'a mut HirExpr>) {
+    let arms: Vec<&mut HirExpr> = arms.collect();
+    let types: Vec<ExprType> = (arms.iter())
+        .filter_map(|arm| arm.inferred_expr_type())
+        .collect();
+    let is_float =
+        |t: &ExprType| matches!(t, ExprType::Value(DataType::Float32 | DataType::Float64));
+    let is_number =
+        |t: &ExprType| matches!(t, ExprType::Value(t) if promote_numeric_type(*t, *t).is_some());
+    if unify_expr_types(types.iter().copied().map(Some)).is_some()
+        || !types.iter().any(is_float)
+        || !types.iter().all(is_number)
+    {
+        return;
+    }
+    for arm in arms {
+        if !matches!(arm.inferred_type(), None | Some(DataType::Float64)) {
+            let expr = Box::new(std::mem::replace(arm, HirExpr::Literal(Value::Null)));
+            *arm = HirExpr::Cast {
+                expr,
+                target: DataType::Float64,
+            };
+        }
+    }
+}
+
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
 /// in exact left-to-right order.
 pub(crate) fn collect_hir_chain<'a>(
@@ -745,33 +789,12 @@ impl HirExpr {
                 when_then,
                 else_expr,
                 ..
-            } => {
-                let branches: Vec<&HirExpr> = when_then
-                    .iter()
-                    .map(|(_, e)| e)
-                    .chain(else_expr.as_deref())
-                    .collect();
-                let has_unknown_non_null = branches
-                    .iter()
-                    .any(|b| b.inferred_expr_type().is_none() && !b.is_known_null());
-                let unified = unify_expr_types(branches.iter().map(|b| b.inferred_expr_type()));
-                match unified {
-                    Some(ExprType::Duration) if has_unknown_non_null => None,
-                    other => other,
-                }
-            }
+            } => arms_expr_type(when_then.iter().map(|(_, e)| e).chain(else_expr.as_deref())),
             HirExpr::Cast { target, .. } => Some(ExprType::Value(*target)),
             HirExpr::Udf { func, .. } => Some(ExprType::Value(func.result_type())),
             HirExpr::ScalarFunc { func, args } => match func {
                 ScalarFunc::Coalesce | ScalarFunc::Greatest | ScalarFunc::Least => {
-                    let has_unknown_non_null = args
-                        .iter()
-                        .any(|a| a.inferred_expr_type().is_none() && !a.is_known_null());
-                    let unified = unify_expr_types(args.iter().map(HirExpr::inferred_expr_type));
-                    match unified {
-                        Some(ExprType::Duration) if has_unknown_non_null => None,
-                        other => other,
-                    }
+                    arms_expr_type(args.iter())
                 }
                 ScalarFunc::NullIf | ScalarFunc::Abs => {
                     args.first().and_then(HirExpr::inferred_expr_type)

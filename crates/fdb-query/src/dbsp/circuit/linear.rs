@@ -861,7 +861,7 @@ pub(super) fn push_values_rows(
             bytes = bytes.saturating_add(fixed);
             let mut vals = Vec::with_capacity(row.len());
             for (expr, field) in row.iter().zip(schema.fields()) {
-                let v = crate::sql::types::coerce_value(
+                let v = crate::sql::types::coerce_implicitly(
                     eval_expr(expr, &[], &[])?,
                     crate::exec::batch::arrow_type_to_fdb(field.data_type())?,
                 )?;

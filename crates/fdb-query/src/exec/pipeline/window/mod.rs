@@ -42,7 +42,7 @@ use crate::exec::spill::{
 use crate::exec::stop::{self, Poller};
 use crate::exec::vec_expr::{ColumnarValue, SortKeyType, VecExpr};
 use crate::sql::binder::{WindowFrameBoundSpec, WindowFrameSpec, WindowFrameUnits, WindowFuncKind};
-use crate::sql::types::{ColumnReader, coerce_value};
+use crate::sql::types::{ColumnReader, coerce_implicitly, coerce_value};
 use crate::types::{DataType, OrdValue, Value};
 
 /// Compiled vectorized window function specification.
