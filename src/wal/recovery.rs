@@ -270,6 +270,21 @@ pub fn recover(
     let mut next_view_id = meta.next_view_id;
     let cdc_flushed_commit_ts = cdc_flushed_commit_ts.max(meta.cdc_flushed_commit_ts);
     let max_lsn = max_lsn.max(meta.lsn.0.max(meta.checkpoint_lsn.0));
+    committed_head = committed_head.max(meta.committed_head);
+    for status in txn_statuses.values() {
+        if let RecoveredTxnStatus::Committed(ts) = status {
+            committed_head = committed_head.max(*ts);
+        }
+    }
+    // A snapshot of such a head would see the commits that come after it.
+    if committed_head != 0 && committed_head >= next_commit_ts {
+        return Err(Error::CorruptPage {
+            page_id: PageId::META,
+            reason: format!(
+                "this page or the log has commit timestamp {committed_head}, but the next one is {next_commit_ts}"
+            ),
+        });
+    }
     for (name, number) in [
         ("LSN", max_lsn),
         ("transaction", next_txn_id),
@@ -370,12 +385,6 @@ pub fn recover(
     }
     // Resolve cancellations before considering TxnCommit. Allocation can end
     // above publication, and a paired DDL can be newer than every user commit.
-    committed_head = committed_head.max(meta.committed_head);
-    for status in txn_statuses.values() {
-        if let RecoveredTxnStatus::Committed(ts) = status {
-            committed_head = committed_head.max(*ts);
-        }
-    }
     for (commit_ts, offset) in recovered_ddls {
         committed_head = committed_head.max(commit_ts);
         if commit_ts <= cdc_projected_through {

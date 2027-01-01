@@ -960,7 +960,37 @@ fn a_vacuum_frees_the_empty_leaves_of_an_index() {
 fn numbers_that_nothing_reaches_are_refused_on_opening() {
     use crate::wal::recovery::MAX_COUNTER;
     type Damage = fn(&Database, TableId);
-    let damage: [(&str, Damage); 2] = [
+    // A checkpoint with these numbers, and otherwise as it has to be.
+    fn log_checkpoint(db: &Database, next_txn: u64, next_ts: u64, head: u64, cdc: u64) {
+        let number = |number: u64, real: u64| if number == 0 { real } else { number };
+        let real = db.latest_commit_ts();
+        let record = WalRecord::Checkpoint {
+            checkpoint_lsn: Lsn(1),
+            next_txn_id: TxnId(number(next_txn, 1)),
+            next_commit_ts: number(next_ts, real + 1),
+            committed_head: number(head, real),
+            cdc_flushed_commit_ts: cdc,
+            settled_before: TxnId(1),
+            committed_txns: Vec::new(),
+            aborted_txns: Vec::new(),
+        };
+        db.wal.append(TxnId::NONE, record).unwrap();
+    }
+    const TOO_MUCH: u64 = MAX_COUNTER + 1;
+    let damage: [(&str, Damage); 7] = [
+        ("transaction", |db, _| log_checkpoint(db, TOO_MUCH, 0, 0, 0)),
+        ("commit timestamp", |db, _| {
+            log_checkpoint(db, 0, TOO_MUCH, 0, 0);
+        }),
+        ("commit timestamp", |db, _| {
+            log_checkpoint(db, 0, 0, TOO_MUCH, 0);
+        }),
+        ("commit timestamp", |db, _| {
+            log_checkpoint(db, 0, 0, db.latest_commit_ts() + 100, 0);
+        }),
+        ("commit timestamp", |db, _| {
+            log_checkpoint(db, 0, 0, 0, TOO_MUCH);
+        }),
         ("LSN", |db, _| db.wal.set_next_lsn(Lsn(MAX_COUNTER + 1))),
         ("row", |db, table| {
             let table = db.get_table_handle(table).unwrap();
@@ -969,8 +999,8 @@ fn numbers_that_nothing_reaches_are_refused_on_opening() {
                 .store(MAX_COUNTER + 1, AtomicOrdering::Release);
         }),
     ];
-    for (name, damage) in damage {
-        let fx = Fixture::new(&format!("impossible_{name}"));
+    for (i, (name, damage)) in damage.into_iter().enumerate() {
+        let fx = Fixture::new(&format!("impossible_{i}"));
         let table = fx.table("t");
         damage(&fx.db, table);
         fx.insert(table, &mut Rows::new(), 1, 1);
@@ -984,7 +1014,7 @@ fn numbers_that_nothing_reaches_are_refused_on_opening() {
                 "{error}"
             );
         }
-        if name == "LSN" {
+        if name != "row" {
             assert_eq!(std::fs::read(dir.join("wal.log")).unwrap(), log);
         }
         std::fs::remove_dir_all(dir).unwrap();
