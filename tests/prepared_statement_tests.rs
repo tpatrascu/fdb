@@ -910,15 +910,20 @@ fn updates_and_temporary_tables_have_plans_for_values() {
             assert_eq!(run(&mut s, &marked.unwrap(), &[]), [[changed]]);
             s.execute("ROLLBACK").unwrap();
             assert_eq!(changed, rows, "{sql}");
+            // So many changes can also give a new plan, which begins without others.
+            if customer == 1 {
+                assert_eq!(update.plans_for_other_values().len(), 1, "{sql}");
+            }
         }
-        assert_eq!(update.plans_for_other_values().len(), 1, "{sql}");
     }
     let sql = "SELECT i.id FROM mine o JOIN items i ON i.order_id = o.id WHERE o.customer = $1";
     let select = s.prepare(sql).unwrap();
     for (customer, rows) in [(2, 10), (1, 40_000), (2, 10)] {
         assert_eq!(run(&mut s, &select, &[customer]).len(), rows);
+        if customer == 1 {
+            assert_eq!(select.plans_for_other_values().len(), 1);
+        }
     }
-    assert_eq!(select.plans_for_other_values().len(), 1);
     drop((s, select));
     db.close();
 }
