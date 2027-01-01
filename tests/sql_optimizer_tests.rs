@@ -5345,6 +5345,7 @@ fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {
              FROM generate_series(1, 1000) AS g;",
     )
     .unwrap();
+    let by_code = "SELECT c.name, c.code FROM c JOIN o ON o.code = c.code GROUP BY c.name, c.code";
     let by_id =
         "SELECT c.id, c.name, COUNT(*) AS n FROM c JOIN o ON o.c = c.id GROUP BY c.id, c.name";
     let mut queries = vec![
@@ -5353,6 +5354,13 @@ fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {
         format!(
             "SELECT g.id, g.name, COUNT(*) FROM ({by_id}) g JOIN o ON o.c = g.id GROUP BY g.id, g.name"
         ),
+        // Columns that are found by position.
+        format!("({by_code} ORDER BY c.code LIMIT 2) UNION ALL SELECT 'x', 'y'"),
+        format!("{by_code} UNION ALL SELECT 'x', 'y'"),
+        format!("SELECT name, code FROM c EXCEPT {by_code}"),
+        format!("{by_code} EXCEPT SELECT name, code FROM c WHERE id < 9"),
+        format!("SELECT name, code FROM c WHERE id < 9 INTERSECT {by_code}"),
+        format!("SELECT code FROM ({by_code} UNION ALL SELECT 'x', 'y') u"),
         // The right side of an `ASOF JOIN` keeps all its columns.
         "SELECT q.id, q.name, COUNT(*) FROM t ASOF JOIN q MATCH_CONDITION (t.ts >= q.ts)
          GROUP BY q.id, q.name"

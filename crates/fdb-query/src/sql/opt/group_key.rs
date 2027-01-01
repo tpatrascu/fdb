@@ -35,9 +35,22 @@ pub(super) fn group_by_keys_only(
     let live = live_columns(graph, &order, &meta.output_schema);
     // They find their columns by position.
     let mut positional = BTreeSet::new();
-    for node in &graph.nodes {
-        if let RelNode::UnionAll { .. } | RelNode::RecursiveGroup { .. } = node {
-            positional.extend(node.children());
+    for &id in order.iter().rev() {
+        match graph.node(id) {
+            node @ (RelNode::UnionAll { .. } | RelNode::RecursiveGroup { .. }) => {
+                positional.extend(node.children());
+            }
+            // These return the columns of their input as they are.
+            node @ (RelNode::Filter { .. }
+            | RelNode::Distinct { .. }
+            | RelNode::TopK { .. }
+            | RelNode::Negate { .. }
+            | RelNode::Boundary { .. })
+                if positional.contains(&id) =>
+            {
+                positional.extend(node.children());
+            }
+            _ => {}
         }
     }
     // Everything is decided before the graph changes, because `meta` only knows the old one.
@@ -104,18 +117,23 @@ pub(super) fn group_by_keys_only(
     }
     for (id, leave, fetch) in changes {
         let RelNode::Aggregate {
-            input, group_by, ..
+            input,
+            group_by,
+            aggs,
         } = graph.node_mut(id)
         else {
             unreachable!("a change only replaces the readers of an aggregate")
         };
         let input = *input;
+        let columns: Vec<ColId> = (group_by.iter().copied())
+            .chain(aggs.iter().map(|(col, _)| *col))
+            .collect();
         group_by.retain(|col| !leave.contains(col));
         if !fetch.is_empty() {
             let fetched = fetch.iter().flat_map(|(_, _, others)| others);
             let fetched = fetched.map(|(col, _)| *col).collect();
             rename_below(graph, id, input, fetched);
-            add_joins(graph, id, fetch);
+            add_joins(graph, id, &columns, fetch);
         }
     }
     graph.compact()?;
@@ -340,17 +358,19 @@ fn rename_below(graph: &mut PlanGraph, id: NodeId, input: NodeId, columns: BTree
     }
 }
 
-/// Fetch the columns that have left the aggregate `id` from their tables again.
+/// Fetch the columns that have left the aggregate `id` from their tables again. The result has those of
+/// `columns` that are left, in this order.
 fn add_joins(
     graph: &mut PlanGraph,
     id: NodeId,
+    columns: &[ColId],
     fetch: Vec<(NodeId, Vec<ColumnOfTable>, Vec<ColumnOfTable>)>,
 ) {
     let aggregate = graph.add_node(graph.node(id).clone());
-    let mut exprs: Vec<_> = match graph.node(id) {
+    let mut sources: BTreeMap<ColId, ColId> = match graph.node(id) {
         RelNode::Aggregate { group_by, aggs, .. } => (group_by.iter())
             .chain(aggs.iter().map(|(col, _)| col))
-            .map(|&col| (col, MirExpr::Col(col)))
+            .map(|&col| (col, col))
             .collect(),
         _ => unreachable!("the caller found an aggregate"),
     };
@@ -380,7 +400,7 @@ fn add_joins(
             })
             .collect();
         for column in others {
-            exprs.push((column.0, MirExpr::Col(again(graph, column))));
+            sources.insert(column.0, again(graph, column));
         }
         let right = graph.add_node(RelNode::Scan {
             table_id,
@@ -402,6 +422,9 @@ fn add_joins(
             method: None,
         });
     }
+    let exprs = (columns.iter())
+        .filter_map(|col| Some((*col, MirExpr::Col(*sources.get(col)?))))
+        .collect();
     let top = graph.add_node(RelNode::Project { input: left, exprs });
     replace_node_uses(graph, id, top);
 }
