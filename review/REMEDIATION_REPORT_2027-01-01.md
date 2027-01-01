@@ -147,7 +147,7 @@ The 18 commits from `4dfb228` to `f42999d` were each built with their tests. Mos
 
 ## Afterwards: reports on commits from December 2 to 4
 
-Commits `0be76ef` and `de80f0f` added reports on 27 old commits. About 30 of their findings were marked as still fully or partly present at `f0f6a3f`, four of them critical. These four and what has the same cause were fixed first. Each new test was also run on the old code, and failed.
+Commits `0be76ef` and `de80f0f` added reports on 27 old commits. About 30 of their findings were marked as still fully or partly present at `f0f6a3f`, four of them critical. These four and what has the same cause were fixed first, and then the high ones. Each new test was also run on the old code, and failed.
 
 | Review | Finding | Severity | State | Commit or reason |
 | --- | --- | --- | --- | --- |
@@ -159,7 +159,19 @@ Commits `0be76ef` and `de80f0f` added reports on 27 old commits. About 30 of the
 | [`e15dc63`](e15dc63/AUDIT_REPORT.md) | F-001: An update that meets an `ALTER TABLE` can delete the row and still be committed | Medium | Fixed | `8369fae` |
 | [`c2aa358`](c2aa358/AUDIT_REPORT.md) | F-002: A crash between the new schema and its catalog record can also leave a log that is refused | Medium | Fixed | `8369fae`. The review did not reproduce it, and no test shows it |
 | [`8ae3d5c`](8ae3d5c/AUDIT_REPORT.md) | F-039: A damaged chain of overflow pages can use all memory | Low | Fixed earlier | `5b19d1f` |
+| [`281ef10`](281ef10/AUDIT_REPORT.md) | F-009: The schema in a table name is ignored, so another table is changed or dropped | High | Fixed | `16d7892` |
+| [`281ef10`](281ef10/AUDIT_REPORT.md) | F-007: Clauses of `SELECT` and of functions are ignored, and the result is wrong | High | Fixed | `7eca864` |
+| [`281ef10`](281ef10/AUDIT_REPORT.md) | F-008: Constraints and options of `CREATE TABLE` are accepted without effect | High | Fixed | `f44c448`. The length in `VARCHAR(n)` is still ignored, as `docs/SQL.md` says |
+| [`281ef10`](281ef10/AUDIT_REPORT.md) | F-014: Values change silently when they are stored or cast | High | Fixed | `b278979`. Floats are rounded like in PostgreSQL, and `FLOAT` has 64 bits |
+| [`281ef10`](281ef10/AUDIT_REPORT.md) | F-011: `CASE` and `COALESCE` take the type of the first branch, and `SUM` cuts the other values | High | Fixed | `91c0f42` |
+| [`8ae3d5c`](8ae3d5c/AUDIT_REPORT.md) | F-016: Valid rows with several long strings are refused | High | Fixed | `621ec6a` |
+| [`8ae3d5c`](8ae3d5c/AUDIT_REPORT.md) | F-005: Writes fail after a column with a long default is added to full pages | Critical | Fixed | `621ec6a`. The panic was fixed earlier |
+| [`8ae3d5c`](8ae3d5c/AUDIT_REPORT.md) | F-023: A failed update can be committed as a deletion | High | Fixed earlier | `e15dc63` and `8369fae`. `tests/mvcc_tests.rs` covers it |
 
 On `34bf9c9`: formatting, lint with and without `--all-targets`, and all 2,283 tests passed, and so did the 91 tests for concurrency, recovery and torn pages in release mode.
 
-**What remains:** The other open findings of these reports were not looked at yet. A database whose log already has a row with too few columns still does not open. Rows that already got wrong values keep them.
+On `621ec6a`: formatting, lint with and without `--all-targets`, and all 2,293 tests passed, and so did the 91 release tests. Each commit before it was compiled with its tests. The six new SQL tests were run on `99cfa85`, and failed. Two of the three cases of F-016 were tried there with the command-line tool, and failed too. Inserts and updates of short rows take the same time as before, to within 2 %.
+
+These changes are deliberate, and a statement that relied on the old behaviour now gives another result or an error: floats are rounded instead of cut, `FLOAT` has 64 bits, and what was ignored is refused.
+
+**What remains:** The open medium and low findings of these reports were not looked at yet, for example F-027 of `281ef10` (`ROLLBACK TO SAVEPOINT`). Of the high ones, F-004 of `281ef10` was not seen again, and nothing was changed for it. A database whose log already has a row with too few columns still does not open. Rows that already got wrong values keep them.
