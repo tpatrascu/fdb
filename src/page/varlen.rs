@@ -3,10 +3,11 @@
 //!
 //! Bit-for-bit identical to Arrow's `StringView` / `BinaryView` 128-bit view format:
 //! - `len <= 12`: `len: u32`, followed by 12 inline bytes (zero-padded).
-//! - `12 < len <= page_size / 8`: `len: u32`, `prefix: [u8; 4]`, `buf_idx = 0`, `offset = heap_off`.
+//! - `12 < len <= page_size / 8`, unless the row has too many such values: `len: u32`,
+//!   `prefix: [u8; 4]`, `buf_idx = 0`, `offset = heap_off`.
 //!   Because `buf_idx == 0` points directly to the PAX page's own `arrow_buffer::Buffer`,
 //!   `StringViewArray` / `BinaryViewArray` projection is 100% zero-copy!
-//! - `len > page_size / 8`: `len: u32`, `prefix: [u8; 4]`, `buf_idx = OVERFLOW_BUF_IDX (u32::MAX)`,
+//! - all others: `len: u32`, `prefix: [u8; 4]`, `buf_idx = OVERFLOW_BUF_IDX (u32::MAX)`,
 //!   `offset = first_overflow_page_id`.
 
 use crate::error::{Error, Result};
@@ -24,9 +25,9 @@ pub const OVERFLOW_DATA_OFFSET: usize = PAGE_HEADER_SIZE + OVERFLOW_HEADER_SIZE;
 pub enum VarKind {
     /// `len <= 12`: stored inline inside the 16-byte Arrow ByteView.
     Inline,
-    /// `12 < len <= page_size / 8`: stored in this leaf page's local heap (`buf_idx == 0`).
+    /// `12 < len <= page_size / 8`, unless the row has too many such values: stored in this leaf page's local heap (`buf_idx == 0`).
     Heap,
-    /// `len > page_size / 8`: stored in a chained `OverflowPage` sequence (`buf_idx == u32::MAX`).
+    /// All others: stored in a chained `OverflowPage` sequence (`buf_idx == u32::MAX`).
     Overflow,
 }
 
@@ -143,7 +144,8 @@ impl VarSlot {
     }
 }
 
-/// Maximum byte size stored inside a PAX leaf's local heap before spilling to overflow pages.
+/// Maximum byte size stored inside a PAX leaf's local heap before spilling to overflow pages. A row
+/// with several long values spills shorter ones too, see `longest_in_leaf` in `pax_leaf.rs`.
 #[inline]
 pub const fn overflow_threshold(page_size: usize) -> usize {
     page_size / 8

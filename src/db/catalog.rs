@@ -3,6 +3,7 @@ use arrow_array::types::UInt64Type;
 
 use super::*;
 use crate::page::meta::ViewTrigger;
+use crate::page::pax_leaf::PaxLayout;
 use crate::rights::Action;
 use crate::types::UserId;
 
@@ -723,6 +724,8 @@ impl Database {
         candidate.columns.push(col.clone());
         candidate.version += 1;
         candidate.validate()?;
+        // The next write to a leaf adds the column to its rows.
+        PaxLayout::compute(self.bp.page_size(), &candidate, handle.avg_varlen_budget)?;
         // The live handle only adopts the longer schema once the log has it. A write upgrades a PAX
         // leaf to the schema, and recovery rejects a leaf that has more columns than the catalog.
         let image = self.prospective_catalog_page(

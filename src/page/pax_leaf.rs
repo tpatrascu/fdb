@@ -196,9 +196,73 @@ impl PaxLayout {
     }
 }
 
-/// Callback used when writing a value larger than `overflow_threshold(page_size)`.
+/// Most bytes that one row keeps in the heap of its leaf. Its longest values go to overflow pages
+/// if it has more.
+///
+/// A leaf keeps all versions of a row, so an update needs room for two of them.
+fn row_heap_limit(page_size: usize, schema: &TableSchema) -> usize {
+    let empty = PaxLayout::try_for_capacity(page_size, schema, MIN_SLOT_CAPACITY);
+    (page_size / 4).min(page_size.saturating_sub(empty.heap_lower) / 3)
+}
+
+/// The longest value that a row with `values` keeps in its leaf. All longer ones go to overflow
+/// pages.
+pub(crate) fn longest_in_leaf<'v>(
+    page_size: usize,
+    schema: &TableSchema,
+    values: impl IntoIterator<Item = &'v Value, IntoIter: Clone>,
+) -> usize {
+    let values = values.into_iter();
+    let mut longest = overflow_threshold(page_size);
+    let in_heap = |longest: usize| {
+        (values.clone().map(varlen_bytes))
+            .filter(move |&len| len > INLINE_MAX_LEN && len <= longest)
+    };
+    let mut total: usize = in_heap(longest).sum();
+    // Usually a row is so short that the exact limit does not matter.
+    let fixed_at_most = 512 + 128 * schema.columns.len();
+    if total <= page_size / 4 && 3 * total + fixed_at_most <= page_size {
+        return longest;
+    }
+    let limit = row_heap_limit(page_size, schema);
+    while total > limit {
+        longest = in_heap(longest).max().expect("the total is not zero") - 1;
+        total = in_heap(longest).sum();
+    }
+    longest
+}
+
+/// The longest default of `added` columns that the rows of a leaf keep in it, see
+/// [`longest_in_leaf`]. So a row has room for its own values, these, and another version.
+fn longest_default_in_leaf(page_size: usize, schema: &TableSchema, added: &[ColumnDef]) -> usize {
+    let defaults = added.iter().filter_map(|column| column.default.as_ref());
+    longest_in_leaf(page_size, schema, defaults)
+}
+
+/// The row for which a leaf is rebuilt or split.
+#[derive(Debug, Clone, Copy)]
+pub struct IncomingRow {
+    pub row_id: RowId,
+    /// What it needs in the heap of the leaf.
+    pub heap_bytes: usize,
+}
+
+impl IncomingRow {
+    pub fn new(page_size: usize, schema: &TableSchema, row_id: RowId, values: &[Value]) -> Self {
+        let longest = longest_in_leaf(page_size, schema, values);
+        let heap_bytes = values.iter().map(|v| value_heap_bytes(v, longest)).sum();
+        Self { row_id, heap_bytes }
+    }
+}
+
+/// Callback used when writing a value that does not stay in the leaf, see [`longest_in_leaf`].
 pub trait OverflowWriter {
     fn write_overflow(&mut self, table_id: TableId, data: &[u8]) -> Result<PageId>;
+
+    /// Whether there can be overflow pages. Recovery repeats only writes that had none.
+    fn is_available(&self) -> bool {
+        true
+    }
 
     /// Release a chain written for a slot that failed before publication.
     fn discard_overflow(&mut self, _first: PageId) -> Result<()> {
@@ -214,6 +278,10 @@ pub trait OverflowReader {
 /// No-op overflow writer for contexts that do not expect overflow values.
 pub struct NoOverflowWriter;
 impl OverflowWriter for NoOverflowWriter {
+    fn is_available(&self) -> bool {
+        false
+    }
+
     fn write_overflow(&mut self, _table_id: TableId, data: &[u8]) -> Result<PageId> {
         Err(Error::Unsupported(format!(
             "overflow write of {} bytes attempted without OverflowWriter",
@@ -1228,19 +1296,64 @@ impl<'a> PaxLeafRef<'a> {
     pub fn fits_schema(&self, schema: &TableSchema, default_avg_varlen: u32) -> Result<bool> {
         self.validate_for_schema(schema)?;
         let slots = collect_occupied_slots(self);
-        Ok(fitting_layout(self, &slots, schema, default_avg_varlen)?.is_some())
+        Ok(fitting_layout(self, &slots, schema, default_avg_varlen, None)?.is_some())
+    }
+
+    /// Whether the leaf lacks a column of `schema` whose default needs overflow pages.
+    pub(crate) fn lacks_long_default(&self, schema: &TableSchema) -> bool {
+        let added = schema.columns.get(self.num_columns()..).unwrap_or_default();
+        let longest = longest_default_in_leaf(self.buf.len(), schema, added);
+        (added.iter().filter_map(|column| column.default.as_ref()))
+            .any(|default| varlen_bytes(default) > longest)
+    }
+
+    /// Whether a split would not help, because the leaf has less than two rows, and another layout
+    /// makes room for `incoming`. A layout that fits short rows has little room for values.
+    pub(crate) fn needs_layout_for(
+        &self,
+        schema: &TableSchema,
+        default_avg_varlen: u32,
+        incoming: IncomingRow,
+    ) -> Result<bool> {
+        self.validate_for_schema(schema)?;
+        let slots = collect_occupied_slots(self);
+        Ok(!has_several_rows(self, &slots)
+            && fitting_layout(self, &slots, schema, default_avg_varlen, Some(incoming))?.is_some())
     }
 
     /// Rebuild this page into a compacted Arrow-backed `PageBuf`, upgrading to the latest `schema`
     /// and optionally adapting `slot_capacity` `N` to observed varlen density.
     ///
     /// If the rows do not fit with the columns added since, the page keeps the columns it has.
-    /// Splitting it makes room for them.
+    /// Splitting it makes room for them. It also keeps them if a default of the others needs
+    /// overflow pages: each row would get its own, and nobody writes a row here.
     pub fn build_compacted(
         &self,
         schema: &TableSchema,
         default_avg_varlen: u32,
         adaptive_resize: bool,
+        lsn: Lsn,
+    ) -> Result<PageBuf> {
+        let mut overflow = NoOverflowWriter;
+        self.build_compacted_for(
+            schema,
+            default_avg_varlen,
+            adaptive_resize,
+            None,
+            &mut overflow,
+            lsn,
+        )
+    }
+
+    /// [`Self::build_compacted`] with room for `incoming`, if that is possible. `overflow` gets
+    /// the long defaults of columns added since.
+    pub fn build_compacted_for(
+        &self,
+        schema: &TableSchema,
+        default_avg_varlen: u32,
+        adaptive_resize: bool,
+        incoming: Option<IncomingRow>,
+        overflow: &mut dyn OverflowWriter,
         lsn: Lsn,
     ) -> Result<PageBuf> {
         let r = self;
@@ -1259,7 +1372,7 @@ impl<'a> PaxLeafRef<'a> {
             default_avg_varlen
         };
 
-        let (schema, layout) = rebuild_layout(r, &live_slots, schema, budget)?;
+        let (schema, layout) = rebuild_layout(r, &live_slots, schema, budget, incoming)?;
         let schema = schema.as_ref();
 
         let mut new_buf = PageBuf::new(page_size);
@@ -1277,7 +1390,14 @@ impl<'a> PaxLeafRef<'a> {
             );
             dst.bump_max_commit_ts(r.max_commit_ts());
             for (dst_slot, &src_slot) in live_slots.iter().enumerate() {
-                copy_slot_between_leaves(r, src_slot as usize, &mut dst, dst_slot, schema)?;
+                copy_slot_between_leaves(
+                    r,
+                    src_slot as usize,
+                    &mut dst,
+                    dst_slot,
+                    schema,
+                    overflow,
+                )?;
             }
             stamp_page_checksum(b);
             Ok(())
@@ -1289,12 +1409,16 @@ impl<'a> PaxLeafRef<'a> {
     ///
     /// Like [`Self::build_compacted`], a half that has no room for the columns added since keeps
     /// the columns of this page. It has to be split again before it can take a row.
+    ///
+    /// The half for `incoming` has room for it if that is possible. It may have no other row.
+    /// `overflow` gets the long defaults of columns added since.
     pub fn split(
         &self,
         schema: &TableSchema,
         right_page_id: PageId,
         default_avg_varlen: u32,
-        insert_hint: RowId,
+        incoming: IncomingRow,
+        overflow: &mut dyn OverflowWriter,
         lsn: Lsn,
     ) -> Result<(RowId, PageBuf, PageBuf)> {
         let r = self;
@@ -1309,18 +1433,25 @@ impl<'a> PaxLeafRef<'a> {
             by_row_id.entry(rid).or_default().push(slot);
         }
 
-        if by_row_id.len() < 2 {
-            let rid = by_row_id.keys().next().map(|k| k.0).unwrap_or(0);
+        let groups: Vec<(RowId, Vec<u16>)> = by_row_id.into_iter().collect();
+        let (Some(&(first_key, _)), Some(&(last_key, _))) = (groups.first(), groups.last()) else {
+            return Err(Error::PageFull {
+                page_id: r.page_id(),
+            });
+        };
+        if first_key == last_key && incoming.row_id == last_key {
             return Err(Error::PageVersionChainFull {
                 page_id: r.page_id(),
-                row_id: rid,
+                row_id: last_key.0,
             });
         }
 
-        let groups: Vec<(RowId, Vec<u16>)> = by_row_id.into_iter().collect();
-        let last_key = groups.last().unwrap().0;
-
-        let split_idx = if insert_hint >= last_key && groups.len() >= 4 {
+        let split_idx = if incoming.row_id > last_key && groups.len() < 4 {
+            // Few rows fill the page, and it stays full if further rows come in order.
+            groups.len()
+        } else if groups.len() < 2 {
+            0
+        } else if incoming.row_id >= last_key && groups.len() >= 4 {
             ((groups.len() * 4) / 5).clamp(1, groups.len() - 1)
         } else {
             let weights: Vec<usize> = groups
@@ -1346,7 +1477,8 @@ impl<'a> PaxLeafRef<'a> {
             chosen
         };
 
-        let split_key = groups[split_idx].0;
+        let split_key = (groups.get(split_idx)).map_or(incoming.row_id, |(row_id, _)| *row_id);
+        let goes_left = incoming.row_id < split_key;
         let left_slots: Vec<u16> = groups[..split_idx]
             .iter()
             .flat_map(|(_, s)| s.iter().copied())
@@ -1369,7 +1501,9 @@ impl<'a> PaxLeafRef<'a> {
             right_page_id,
             r.min_key(),
             split_key,
+            goes_left.then_some(incoming),
             budget,
+            overflow,
             lsn,
             page_size,
         )?;
@@ -1382,7 +1516,9 @@ impl<'a> PaxLeafRef<'a> {
             r.next_leaf(),
             split_key,
             r.max_key(),
+            (!goes_left).then_some(incoming),
             budget,
+            overflow,
             lsn,
             page_size,
         )?;
@@ -1670,11 +1806,7 @@ impl<'a> PaxLeafMut<'a> {
 
     /// Calculate how many local in-page heap bytes `values` require (excluding ≤ 12B inline & overflow).
     pub fn required_heap_bytes(&self, schema: &TableSchema, values: &[Value]) -> usize {
-        let columns = schema.columns.iter().zip(values);
-        columns
-            .filter(|(col, _)| col.data_type.is_varlen())
-            .map(|(_, value)| value_heap_bytes(value, self.buf.len()))
-            .sum()
+        IncomingRow::new(self.buf.len(), schema, RowId(0), values).heap_bytes
     }
 
     /// Check if inserting `values` fits in this page right now (free slot + heap space + current schema).
@@ -1738,7 +1870,12 @@ impl<'a> PaxLeafMut<'a> {
                 page_id: r.page_id(),
             });
         }
-        let needed_heap = self.required_heap_bytes(schema, values);
+        let longest = if overflow.is_available() {
+            longest_in_leaf(self.buf.len(), schema, values)
+        } else {
+            overflow_threshold(self.buf.len())
+        };
+        let needed_heap: usize = values.iter().map(|v| value_heap_bytes(v, longest)).sum();
         if r.free_heap_bytes() < needed_heap {
             return Err(Error::PageFull {
                 page_id: r.page_id(),
@@ -1752,7 +1889,7 @@ impl<'a> PaxLeafMut<'a> {
         let overflow_count = r.overflow_ref_count();
         for (c, (col, val)) in schema.columns.iter().zip(values.iter()).enumerate() {
             if let Err(err) =
-                self.write_column_value(c, col, slot_usize, val, was_occupied, overflow)
+                self.write_column_value(c, col, slot_usize, val, was_occupied, longest, overflow)
             {
                 // A later overflow column can hit the file limit after earlier columns
                 // have allocated chains. An unoccupied slot is invisible to row undo.
@@ -1839,11 +1976,12 @@ impl<'a> PaxLeafMut<'a> {
 
         for &(col_idx, ref val) in updates {
             let col = &schema.columns[col_idx];
-            self.write_column_value(col_idx, col, slot_usize, val, true, overflow)?;
+            self.write_column_value(col_idx, col, slot_usize, val, true, ovf, overflow)?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_column_value(
         &mut self,
         col_idx: usize,
@@ -1851,6 +1989,7 @@ impl<'a> PaxLeafMut<'a> {
         slot: usize,
         val: &Value,
         was_occupied: bool,
+        longest_in_leaf: usize,
         overflow: &mut dyn OverflowWriter,
     ) -> Result<()> {
         // Account for old varlen heap/overflow reference being overwritten.
@@ -1914,16 +2053,16 @@ impl<'a> PaxLeafMut<'a> {
                 self.col_slice_mut::<i64>(col_idx)[slot] = *v;
             }
             (DataType::VarChar, Value::VarChar(s)) => {
-                let vs = self.store_varbytes(s.as_bytes(), overflow)?;
+                let vs = self.store_varbytes(s.as_bytes(), longest_in_leaf, overflow)?;
                 self.col_slice_mut::<VarSlot>(col_idx)[slot] = vs;
             }
             (DataType::List { .. }, Value::List { values, .. }) => {
                 let bytes = super::list::encode_pax_list(values)?;
-                let vs = self.store_varbytes(&bytes, overflow)?;
+                let vs = self.store_varbytes(&bytes, longest_in_leaf, overflow)?;
                 self.col_slice_mut::<VarSlot>(col_idx)[slot] = vs;
             }
             (DataType::VarBytes, Value::VarBytes(b)) => {
-                let vs = self.store_varbytes(b, overflow)?;
+                let vs = self.store_varbytes(b, longest_in_leaf, overflow)?;
                 self.col_slice_mut::<VarSlot>(col_idx)[slot] = vs;
             }
             _ => {
@@ -1940,14 +2079,14 @@ impl<'a> PaxLeafMut<'a> {
     fn store_varbytes(
         &mut self,
         bytes: &[u8],
+        longest_in_leaf: usize,
         overflow: &mut dyn OverflowWriter,
     ) -> Result<VarSlot> {
         let len = bytes.len();
         if len <= INLINE_MAX_LEN {
             return Ok(VarSlot::inline(bytes));
         }
-        let ovf = overflow_threshold(self.buf.len());
-        if len <= ovf {
+        if len <= longest_in_leaf {
             let upper = self.as_ref().heap_upper();
             let lower = self.as_ref().heap_lower();
             if upper.saturating_sub(lower) < len {
@@ -2171,11 +2310,18 @@ impl<'a> PaxLeafMut<'a> {
         schema: &TableSchema,
         right_page_id: PageId,
         default_avg_varlen: u32,
-        insert_hint: RowId,
+        incoming: IncomingRow,
+        overflow: &mut dyn OverflowWriter,
         lsn: Lsn,
     ) -> Result<(RowId, PageBuf, PageBuf)> {
-        self.as_ref()
-            .split(schema, right_page_id, default_avg_varlen, insert_hint, lsn)
+        self.as_ref().split(
+            schema,
+            right_page_id,
+            default_avg_varlen,
+            incoming,
+            overflow,
+            lsn,
+        )
     }
 }
 
@@ -2189,11 +2335,13 @@ fn build_split_half(
     next_leaf: PageId,
     min_key: RowId,
     max_key: RowId,
+    incoming: Option<IncomingRow>,
     budget: u32,
+    overflow: &mut dyn OverflowWriter,
     lsn: Lsn,
     page_size: usize,
 ) -> Result<PageBuf> {
-    let (schema, layout) = rebuild_layout(src, slots, schema, budget)?;
+    let (schema, layout) = rebuild_layout(src, slots, schema, budget, incoming)?;
     let schema = schema.as_ref();
 
     let mut buf = PageBuf::new(page_size);
@@ -2203,7 +2351,7 @@ fn build_split_half(
         );
         dst.bump_max_commit_ts(src.max_commit_ts());
         for (dst_slot, &src_slot) in slots.iter().enumerate() {
-            copy_slot_between_leaves(src, src_slot as usize, &mut dst, dst_slot, schema)?;
+            copy_slot_between_leaves(src, src_slot as usize, &mut dst, dst_slot, schema, overflow)?;
         }
         stamp_page_checksum(b);
         Ok(())
@@ -2211,17 +2359,37 @@ fn build_split_half(
     Ok(buf)
 }
 
+/// Whether `slots` has versions of more than one row.
+fn has_several_rows(src: &PaxLeafRef<'_>, slots: &[u16]) -> bool {
+    let mut rows = slots.iter().map(|&slot| src.row_ids()[slot as usize]);
+    let first = rows.next();
+    rows.any(|row| Some(row) != first)
+}
+
 /// The schema and layout for a page that takes over `slots` of `src`.
 ///
 /// This is `schema` if the rows fit with all its columns, and otherwise the columns that `src`
-/// stores. Those always fit, because `src` holds the same rows in a page of the same size.
+/// stores. Without `incoming` it is also those if a default of the others needs overflow pages.
+/// Those always fit, because `src` holds the same rows in a page of the same size.
+///
+/// It also has room for `incoming` if there is such a layout and less than two rows. With more,
+/// the last free slot would go to `incoming`, and the next row would need a new layout again.
 fn rebuild_layout<'s>(
     src: &PaxLeafRef<'_>,
     slots: &[u16],
     schema: &'s TableSchema,
     budget: u32,
+    incoming: Option<IncomingRow>,
 ) -> Result<(Cow<'s, TableSchema>, PaxLayout)> {
-    if let Some(layout) = fitting_layout(src, slots, schema, budget)? {
+    if incoming.is_some()
+        && !has_several_rows(src, slots)
+        && let Some(layout) = fitting_layout(src, slots, schema, budget, incoming)?
+    {
+        return Ok((Cow::Borrowed(schema), layout));
+    }
+    if (incoming.is_some() || !src.lacks_long_default(schema))
+        && let Some(layout) = fitting_layout(src, slots, schema, budget, None)?
+    {
         return Ok((Cow::Borrowed(schema), layout));
     }
     if src.num_columns() < schema.columns.len() {
@@ -2230,7 +2398,7 @@ fn rebuild_layout<'s>(
             version: src.schema_version(),
             ..schema.clone()
         };
-        if let Some(layout) = fitting_layout(src, slots, &stored, budget)? {
+        if let Some(layout) = fitting_layout(src, slots, &stored, budget, None)? {
             return Ok((Cow::Owned(stored), layout));
         }
     }
@@ -2239,33 +2407,37 @@ fn rebuild_layout<'s>(
     })
 }
 
-/// A layout with room for `slots` of `src` in the columns of `schema`, if there is one. Prefers
-/// free slots for further rows.
+/// A layout with room for `slots` of `src` and `incoming` in the columns of `schema`, if there is
+/// one. Prefers free slots for further rows.
 fn fitting_layout(
     src: &PaxLeafRef<'_>,
     slots: &[u16],
     schema: &TableSchema,
     budget: u32,
+    incoming: Option<IncomingRow>,
 ) -> Result<Option<PaxLayout>> {
     let page_size = src.buf.len();
     let added = schema.columns.get(src.num_columns()..).unwrap_or_default();
+    let longest_default = longest_default_in_leaf(page_size, schema, added);
     let defaults: usize = added
         .iter()
         .filter_map(|col| col.default.as_ref())
-        .map(|value| value_heap_bytes(value, page_size))
+        .map(|value| value_heap_bytes(value, longest_default))
         .sum();
     let heap: usize = slots
         .iter()
         .map(|&s| defaults + slot_heap_bytes(src, s as usize, schema))
+        .chain(incoming.map(|row| row.heap_bytes))
         .sum();
+    let needed_slots = slots.len() + usize::from(incoming.is_some());
     let fits = |layout: &PaxLayout| {
-        layout.slot_capacity >= slots.len() && layout.heap_lower + heap <= page_size
+        layout.slot_capacity >= needed_slots && layout.heap_lower + heap <= page_size
     };
     let roomy = PaxLayout::compute(page_size, schema, budget)?;
     if fits(&roomy) {
         return Ok(Some(roomy));
     }
-    let tight = PaxLayout::try_for_capacity(page_size, schema, slots.len().max(MIN_SLOT_CAPACITY));
+    let tight = PaxLayout::try_for_capacity(page_size, schema, needed_slots.max(MIN_SLOT_CAPACITY));
     Ok(fits(&tight).then_some(tight))
 }
 
@@ -2283,7 +2455,7 @@ fn arrow_payload_bytes(data_type: DataType, len: usize) -> usize {
 }
 
 /// Stored length of a value of variable length, `0` for all others.
-fn varlen_bytes(value: &Value) -> usize {
+pub(crate) fn varlen_bytes(value: &Value) -> usize {
     match value {
         Value::VarChar(s) => s.len(),
         Value::VarBytes(b) => b.len(),
@@ -2293,9 +2465,9 @@ fn varlen_bytes(value: &Value) -> usize {
 }
 
 /// Bytes that `value` takes in the heap of a leaf, besides its slot.
-fn value_heap_bytes(value: &Value, page_size: usize) -> usize {
+fn value_heap_bytes(value: &Value, longest_in_leaf: usize) -> usize {
     let len = varlen_bytes(value);
-    if len > INLINE_MAX_LEN && len <= overflow_threshold(page_size) {
+    if len > INLINE_MAX_LEN && len <= longest_in_leaf {
         len
     } else {
         0
@@ -2341,14 +2513,19 @@ fn copy_slot_between_leaves(
     dst: &mut PaxLeafMut<'_>,
     dst_slot: usize,
     schema: &TableSchema,
+    overflow: &mut dyn OverflowWriter,
 ) -> Result<()> {
     let src_cols = src.num_columns();
+    let added = schema.columns.get(src_cols..).unwrap_or_default();
+    let longest_default = match added {
+        [] => 0,
+        _ => longest_default_in_leaf(dst.buf.len(), schema, added),
+    };
 
     for (c, col) in schema.columns.iter().enumerate() {
         if c >= src_cols {
             let def = col.default.clone().unwrap_or(Value::Null);
-            let mut no_ovf = NoOverflowWriter;
-            dst.write_column_value(c, col, dst_slot, &def, false, &mut no_ovf)?;
+            dst.write_column_value(c, col, dst_slot, &def, false, longest_default, overflow)?;
             continue;
         }
         if src.is_null(c, src_slot) {

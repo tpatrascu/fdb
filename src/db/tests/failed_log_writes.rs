@@ -182,7 +182,7 @@ fn crash(fx: &Fixture) -> Database {
 }
 
 /// Add so much to the log that the next record has to write it first.
-fn fill_log(db: &Database) {
+pub(super) fn fill_log(db: &Database) {
     db.wal.append_buffered(TxnId::NONE, page(db)).unwrap();
 }
 
@@ -246,6 +246,66 @@ fn an_update() {
             Ok(())
         });
     }
+}
+
+/// `PageImage` for each long default that a leaf gets, and then `LeafCompaction`. If anything fails
+/// before that, the pages of the defaults are given back.
+#[test]
+fn a_write_after_a_long_default_was_added() {
+    let (mut added, mut failed_later) = (0, 0);
+    at_every_write_of("default", 200, |context, fx, table, rows, failed| {
+        let default = "d".repeat(6000);
+        let column = ColumnDef::new("pad", crate::DataType::VarChar, false)
+            .with_default(Value::VarChar(default.clone()));
+        let change = |db: &Database, rows: &mut Rows, by: i64| {
+            let mut txn = db.begin_txn();
+            let mut new = rows.clone();
+            for (&id, value) in new.iter_mut().step_by(40) {
+                value.0 += by;
+                txn.update(table, RowId(id), &[(0, Value::Int64(value.0))])?;
+            }
+            txn.commit()?;
+            *rows = new;
+            Ok(())
+        };
+        let altered = fx.db.alter_table_add_column(table, column);
+        let changed = match &altered {
+            Ok(_) => change(&fx.db, rows, 10),
+            Err(_) => Ok(()),
+        };
+        let failed = failed();
+        for result in [altered.as_ref().map(|_| ()), changed.as_ref().map(|_| ())] {
+            assert!(
+                result.is_ok() || matches!(result, Err(Error::Io(_))) && failed,
+                "{context}: {result:?}"
+            );
+        }
+        added += usize::from(altered.is_ok());
+        failed_later += usize::from(changed.is_err());
+        assert!(read(&fx.db, table) == *rows, "{context}: before the crash");
+        check_pages(&fx.db);
+        change(&fx.db, rows, 100).unwrap();
+
+        let db = crash(fx);
+        assert_eq!(check_pages(&db).1, 0, "{context}: lost pages");
+        assert!(read(&db, table) == *rows, "{context}: after the crash");
+        check_index(&db, table, rows);
+        if altered.is_ok() {
+            let txn = db.begin_txn();
+            for &id in rows.keys() {
+                let row = txn.get(table, RowId(id)).unwrap().unwrap();
+                assert!(
+                    row.values[2] == Value::VarChar(default.clone()),
+                    "{context}"
+                );
+            }
+            txn.abort().unwrap();
+        }
+        while !db.vacuum_step(table, 100).unwrap().done {}
+        assert!(read(&db, table) == *rows, "{context}: after a vacuum");
+        check_pages(&db);
+    });
+    assert!(added > 20 && failed_later > 20, "{added} {failed_later}");
 }
 
 /// `MarkDeleted`, then `LeafCompaction`, `TreeUnlink`, `IndexDelete` and `IndexTreeUnlink`.

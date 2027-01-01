@@ -255,7 +255,7 @@ Total-ordering wrapper around `Value` (`RowTuple = Vec<OrdValue>`) that orders f
 - **Docs:** [DBSP_ZSETS.md](DBSP_ZSETS.md), [INDEXES.md](INDEXES.md)
 
 ### Overflow page (`OverflowPage`)
-Page type (`PageType::Overflow = 3`) storing variable-length `VarChar` or `VarBytes` payloads larger than `page_size / 8` bytes as a singly-linked chain of pages. Each overflow page carries an 8-byte header (`next_page: u32`, `data_len: u32`) after the 32-byte common `PageHeader`, referenced from a `PaxLeaf` `VarSlot` with `buf_idx = OVERFLOW_BUF_IDX` (`u32::MAX`) and `offset = first_overflow_page_id`. Compaction retires abandoned overflow chains atomically inside `WalRecord::LeafCompaction`.
+Page type (`PageType::Overflow = 3`) storing variable-length `VarChar` or `VarBytes` payloads larger than `page_size / 8` bytes, and the longest ones of a row that would keep more than a quarter of a page in its leaf, as a singly-linked chain of pages. Each overflow page carries an 8-byte header (`next_page: u32`, `data_len: u32`) after the 32-byte common `PageHeader`, referenced from a `PaxLeaf` `VarSlot` with `buf_idx = OVERFLOW_BUF_IDX` (`u32::MAX`) and `offset = first_overflow_page_id`. Compaction retires abandoned overflow chains atomically inside `WalRecord::LeafCompaction`.
 - **Code:** [src/page/varlen.rs](../src/page/varlen.rs) (`OVERFLOW_BUF_IDX`, `OVERFLOW_HEADER_SIZE`, `read_overflow_page`, `write_overflow_page`), [src/wal/record.rs](../src/wal/record.rs) (`WalRecord::LeafCompaction`)
 - **Docs:** [STORAGE_FORMAT.md](STORAGE_FORMAT.md), [ARCHITECTURE.md](ARCHITECTURE.md)
 

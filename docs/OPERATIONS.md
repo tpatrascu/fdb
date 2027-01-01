@@ -152,7 +152,8 @@ What `Database::vacuum` actually does ([`db.rs`](../src/db/mod.rs), [`btree/mod.
    - At least one dead slot is reclaimable (`reclaimed > 0`),
    - At least one aborted `xmax` can be cleared (`aborted_xmax_cleared > 0`),
    - Reclaimable varlen heap bytes reach `page_size / 8` (`heap_dead_bytes >= page_size / 8`), or
-   - The leaf has an older schema (`leaf.num_columns() < schema.columns.len()` after `ALTER TABLE ADD COLUMN`) and its rows fit in one page with the added columns.
+   - The leaf has an older schema (`leaf.num_columns() < schema.columns.len()` after `ALTER TABLE ADD COLUMN`) and its rows fit in one page with the added columns,
+     and no added column has a default that needs overflow pages.
 4. Compaction frees abandoned overflow chains (enumerating every page of each chain in the
    `LeafCompaction` WAL record and pushing them onto the `data.pax` free list), adaptively resizes
    `slot_capacity` (`N`) to observed average varlen size, and stamps exact `xmin_committed_hint`
@@ -289,6 +290,8 @@ Not everything goes away like this:
 - **Variable-length overflow threshold:** Any `VarChar`/`VarBytes` value longer than `page_size / 8`
   (1024 B on 8 KiB pages, 4096 B on 32 KiB pages, 8192 B on 64 KiB pages) is stored in chained
   `Overflow` pages (`page_size - 40` payload bytes per page; [`varlen.rs`](../src/page/varlen.rs)).
+  The values of a row together keep at most a quarter of a page in the leaf, and less if the table
+  has very many columns. If they have more, the longest of them go to `Overflow` pages too.
   Values `<= 12` bytes live inline inside the 16-byte Arrow `ByteView` slot (`VarSlot`) with zero
   heap usage.
 - **Unbounded WAL growth without checkpoints:** Because there is no background checkpointer, a

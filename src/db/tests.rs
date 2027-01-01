@@ -519,6 +519,10 @@ fn failed_schema_compaction_preserves_unhinted_leaf_until_reopen() {
         let cfg = DbConfig {
             page_size: 8192,
             sync_on_commit: false,
+            group_commit: GroupCommitConfig {
+                auto_flush_bytes: 4096,
+                ..Default::default()
+            },
             hint_sweeper: HintSweeperConfig {
                 enabled: false,
                 quiet_read_stamping: false,
@@ -542,25 +546,32 @@ fn failed_schema_compaction_preserves_unhinted_leaf_until_reopen() {
         let root = db.get_table_handle(tid).unwrap().root_page();
         let before = db.bp.fetch_read(root).unwrap().to_vec();
         assert_eq!(PaxLeafRef::new(&before).unwrap().hinted_xmin_count(), 0);
-        // Compaction cannot write defaults that need overflow pages.
+        // For an insert, the compaction writes defaults that need overflow pages to the log first.
+        // A vacuum leaves the leaf without the column, and fails at the image of the leaf.
         db.alter_table_add_column(
             tid,
             ColumnDef::new("pad", crate::DataType::VarChar, false)
                 .with_default(Value::VarChar("x".repeat(2000))),
         )
         .unwrap();
+        if !insert_path {
+            let mut txn = db.begin_txn();
+            assert!(txn.delete(tid, rids.pop().unwrap()).unwrap());
+            txn.commit().unwrap();
+        }
+        let rows = rids.len();
+        let before = db.bp.fetch_read(root).unwrap().to_vec();
+        failed_log_writes::fill_log(&db);
+        let fail = failed_log_writes::fail_write(&db.wal, 0);
         if insert_path {
             let mut txn = db.begin_txn();
-            assert!(matches!(
-                txn.insert(
-                    tid,
-                    vec![Value::Int64(99), Value::VarChar("x".repeat(2000))]
-                ),
-                Err(Error::Unsupported(_))
-            ));
+            let values = vec![Value::Int64(99), Value::VarChar("x".repeat(2000))];
+            assert!(matches!(txn.insert(tid, values), Err(Error::Io(_))));
+            assert!(fail.came());
             txn.abort().unwrap();
         } else {
-            assert!(matches!(db.vacuum(tid), Err(Error::Unsupported(_))));
+            assert!(matches!(db.vacuum(tid), Err(Error::Io(_))));
+            assert!(fail.came());
         }
         assert_eq!(&*db.bp.fetch_read(root).unwrap(), before.as_slice());
         // Force the failed page to disk, then verify the absence of speculative hints
@@ -581,7 +592,7 @@ fn failed_schema_compaction_preserves_unhinted_leaf_until_reopen() {
                 .iter()
                 .map(|b| b.visible_count())
                 .sum::<usize>(),
-            35
+            rows
         );
         drop(txn);
         drop(db);

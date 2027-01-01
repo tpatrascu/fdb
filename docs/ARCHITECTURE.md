@@ -149,7 +149,7 @@ Variable-length columns (`VarChar` / `VarBytes`) use Apache Arrow's exact 16-byt
 | :--- | :--- | :--- | :--- | :--- |
 | **Inline** | `len ≤ 12 B` | Inside the 16-byte `VarSlot` (`bytes 4..16`, zero-padded) | N/A (inline) | 0 heap bytes, 0 pointer chasing, 0 fragmentation |
 | **In-Page Heap** | `12 B < len ≤ page_size / 8` | Downward-growing heap at bottom of PAX leaf | `buf_idx = 0`, `offset = heap_offset` + 4-byte inline `prefix` | Zero-copy Arrow `StringViewArray` (`buffers[0] = page_buf`); fast 4-byte prefix reject; lazy compaction |
-| **Overflow Chain** | `len > page_size / 8` | Singly-linked chain of `OverflowPage`s | On disk: `buf_idx = u32::MAX`, `offset = first_overflow_page_id` | Supports large values; materialized into `buffers[1..]` on Arrow scan |
+| **Overflow Chain** | `len > page_size / 8`, and the longest values of a row with more than a quarter of a page | Singly-linked chain of `OverflowPage`s | On disk: `buf_idx = u32::MAX`, `offset = first_overflow_page_id` | Supports large values; materialized into `buffers[1..]` on Arrow scan |
 
 For exact byte offsets, bitmasks, and annotated hex dumps of every page type, see [STORAGE_FORMAT.md](STORAGE_FORMAT.md).
 

@@ -4,7 +4,9 @@
 
 use arrow_array::{Array, BooleanArray, Float64Array, Int32Array, StringViewArray, UInt64Array};
 
-use fdb::page::pax_leaf::{NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef};
+use fdb::page::pax_leaf::{
+    IncomingRow, NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef,
+};
 use fdb::page::varlen::{VarKind, overflow_threshold};
 use fdb::page::{PageBuf, stamp_page_checksum, verify_page_checksum};
 use fdb::{
@@ -15,6 +17,14 @@ fn test_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("fdb_test_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
+}
+
+/// A row that needs nothing but its slot.
+fn short_row(row_id: u64) -> IncomingRow {
+    IncomingRow {
+        row_id: RowId(row_id),
+        heap_bytes: 0,
+    }
 }
 
 fn sample_schema() -> TableSchema {
@@ -630,8 +640,15 @@ fn assert_every_schema_aware_op_rejects(page: &PageBuf, case: &str) {
     );
     expect_corrupt(
         "split",
-        leaf.split(&schema, PageId(3), 32, RowId(1), Lsn::ZERO)
-            .map(|_| ()),
+        leaf.split(
+            &schema,
+            PageId(3),
+            32,
+            short_row(1),
+            &mut NoOverflowWriter,
+            Lsn::ZERO,
+        )
+        .map(|_| ()),
     );
 
     let mut mut_page = PageBuf::from_bytes(page);
@@ -776,8 +793,15 @@ fn compacting_and_splitting_refuse_a_value_outside_of_the_heap() {
         [
             leaf.build_compacted(&schema, 32, false, Lsn::ZERO)
                 .map(drop),
-            leaf.split(&schema, PageId(3), 32, RowId(1), Lsn::ZERO)
-                .map(drop),
+            leaf.split(
+                &schema,
+                PageId(3),
+                32,
+                short_row(1),
+                &mut NoOverflowWriter,
+                Lsn::ZERO,
+            )
+            .map(drop),
             leaf.read_value(&schema, DESC, 2, &NoOverflowReader)
                 .map(drop),
         ]
@@ -1096,11 +1120,224 @@ fn a_leaf_without_room_for_added_columns_keeps_its_own() {
             done.extend(rows(&page));
             continue;
         }
-        let (_, left, right) = leaf.split(&wide, PageId(3), 32, RowId(0), Lsn(3)).unwrap();
+        let (_, left, right) = leaf
+            .split(
+                &wide,
+                PageId(3),
+                32,
+                short_row(0),
+                &mut NoOverflowWriter,
+                Lsn(3),
+            )
+            .unwrap();
         splits += 1;
         open.extend([left, right]);
     }
     assert!(splits > 1);
     done.sort_unstable();
     assert_eq!(done, (0..layout.slot_capacity as u64).collect::<Vec<_>>());
+}
+
+/// The values of each row with its ID, in one transaction.
+type Rows = Vec<(RowId, Vec<Value>)>;
+
+fn check_rows(db: &Database, table: TableId, rows: &Rows, case: &str) {
+    let txn = db.begin_txn();
+    for (id, values) in rows {
+        let row = txn.get(table, *id).unwrap();
+        assert!(
+            row.is_some_and(|row| row.values == *values),
+            "{case}: {id:?}"
+        );
+    }
+    let seen = txn.scan_all_arrow(table, None).unwrap();
+    let seen: usize = seen.iter().map(|batch| batch.visible_count()).sum();
+    assert_eq!(seen, rows.len(), "{case}");
+    txn.abort().unwrap();
+}
+
+fn text_table(db: &Database, columns: usize) -> TableId {
+    let mut schema = vec![ColumnDef::new("id", DataType::Int64, false)];
+    schema.extend((0..columns).map(|i| ColumnDef::new(format!("s{i}"), DataType::VarChar, true)));
+    db.create_table("t", schema).unwrap()
+}
+
+fn text_row(id: usize, lengths: &[usize]) -> Vec<Value> {
+    let texts = lengths.iter().enumerate().map(|(i, &len)| {
+        let letter = char::from(b'a' + ((id + i) % 26) as u8);
+        Value::VarChar(letter.to_string().repeat(len))
+    });
+    std::iter::once(Value::Int64(id as i64))
+        .chain(texts)
+        .collect()
+}
+
+/// Each value is short enough for its page, but not all of a row, or not next to the rows that are
+/// there already.
+#[test]
+fn rows_with_several_long_values_are_stored() {
+    for page_size in [8192, 16_384, 32_768] {
+        let eighth = page_size / 8;
+        // Short rows before them, and the lengths of the values.
+        let cases = [
+            (0, vec![eighth * 5 / 6; 3]),
+            (600, vec![eighth * 3 / 4; 2]),
+            (0, vec![eighth; 9]),
+            (600, vec![eighth; 30]),
+            (
+                1,
+                vec![eighth, 40, eighth - 1, 0, 13, eighth / 2, eighth + 1],
+            ),
+        ];
+        for (number, (short, lengths)) in cases.into_iter().enumerate() {
+            let case = format!("page size {page_size}, case {number}");
+            let dir = test_dir("several_long_values");
+            let config = DbConfig {
+                page_size,
+                sync_on_commit: false,
+                ..Default::default()
+            };
+            let db = Database::open(&dir, config.clone()).unwrap();
+            let table = text_table(&db, lengths.len());
+            let mut txn = db.begin_txn();
+            let mut rows = Rows::new();
+            for id in 0..short + 40 {
+                let values = match id < short {
+                    true => text_row(id, &vec![3; lengths.len()]),
+                    false => text_row(id, &lengths),
+                };
+                let row_id = txn
+                    .insert(table, values.clone())
+                    .unwrap_or_else(|e| panic!("{case}, row {id}: {e}"));
+                rows.push((row_id, values));
+            }
+            txn.commit().unwrap();
+            check_rows(&db, table, &rows, &case);
+
+            // Short rows become long ones, in the middle of the table too, while a reader still
+            // needs the old versions.
+            let before = rows.clone();
+            let reader = db.begin_txn();
+            for (id, (row_id, values)) in rows.iter_mut().enumerate().step_by(7) {
+                let mut txn = db.begin_txn();
+                *values = text_row(id + 1, &lengths);
+                let changes: Vec<_> = values.iter().cloned().enumerate().collect();
+                let updated = txn.update(table, *row_id, &changes);
+                assert!(updated.unwrap_or_else(|e| panic!("{case}, update {id}: {e}")));
+                txn.commit().unwrap();
+            }
+            for (row_id, values) in &before {
+                let row = reader.get(table, *row_id).unwrap().unwrap();
+                assert!(row.values == *values, "{case}: old version of {row_id:?}");
+            }
+            reader.abort().unwrap();
+            check_rows(&db, table, &rows, &case);
+
+            // From the log alone, and after a vacuum.
+            drop(db);
+            let db = Database::open(&dir, config).unwrap();
+            check_rows(&db, table, &rows, &case);
+            db.vacuum(table).unwrap();
+            check_rows(&db, table, &rows, &case);
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A row that does not fit must not cost the pages of the rows before it.
+#[test]
+fn long_rows_in_order_fill_their_pages() {
+    let dir = test_dir("long_rows_in_order");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let page_size = config.page_size;
+    let db = Database::open(&dir, config).unwrap();
+    let table = text_table(&db, 2);
+    // Four rows need a little more than one page, so three fit.
+    let lengths = [page_size / 8; 2];
+    let rows = 300;
+    let mut txn = db.begin_txn();
+    for id in 0..rows {
+        txn.insert(table, text_row(id, &lengths)).unwrap();
+    }
+    txn.commit().unwrap();
+    db.checkpoint().unwrap();
+    let pages = std::fs::metadata(dir.join("data.pax")).unwrap().len() as usize / page_size;
+    assert!((rows / 3..rows / 2).contains(&pages), "{pages} pages");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each row of a page gets the default when the next row is written there, and long defaults do not
+/// fit into the page.
+#[test]
+fn rows_stay_writable_after_columns_with_long_defaults_are_added() {
+    let dir = test_dir("long_default");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let longest = overflow_threshold(config.page_size);
+    for (case, old_rows, old_lengths, lengths) in [
+        ("short rows", 2000, [3; 2], vec![5 * longest]),
+        ("long rows", 200, [longest; 2], vec![longest; 4]),
+    ] {
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Database::open(&dir, config.clone()).unwrap();
+        let table = text_table(&db, 2);
+        let mut txn = db.begin_txn();
+        let mut rows = Rows::new();
+        for id in 0..old_rows {
+            let values = text_row(id, &old_lengths);
+            rows.push((txn.insert(table, values.clone()).unwrap(), values));
+        }
+        txn.commit().unwrap();
+        for (i, len) in lengths.iter().enumerate() {
+            let default = Value::VarChar("d".repeat(*len));
+            for (_, values) in &mut rows {
+                values.push(default.clone());
+            }
+            let column = ColumnDef::new(format!("d{i}"), DataType::VarChar, false);
+            db.alter_table_add_column(table, column.with_default(default))
+                .unwrap();
+        }
+        check_rows(&db, table, &rows, case);
+
+        // No row is written, so no row needs its own default.
+        let size = || std::fs::metadata(dir.join("data.pax")).unwrap().len();
+        db.checkpoint().unwrap();
+        let before = size();
+        db.vacuum(table).unwrap();
+        db.checkpoint().unwrap();
+        assert_eq!(size(), before, "{case}");
+        check_rows(&db, table, &rows, case);
+
+        for (id, (row_id, values)) in rows.iter_mut().enumerate().step_by(171) {
+            let mut txn = db.begin_txn();
+            values[0] = Value::Int64(id as i64 + 10_000);
+            let updated = txn.update(table, *row_id, &[(0, values[0].clone())]);
+            assert!(updated.unwrap_or_else(|e| panic!("{case}, update {id}: {e}")));
+            txn.commit().unwrap();
+        }
+        let mut txn = db.begin_txn();
+        let values = rows[0].1.clone();
+        rows.push((txn.insert(table, values.clone()).unwrap(), values));
+        txn.commit().unwrap();
+        check_rows(&db, table, &rows, case);
+
+        drop(db);
+        let db = Database::open(&dir, config.clone()).unwrap();
+        check_rows(&db, table, &rows, case);
+        let mut txn = db.begin_txn();
+        for (row_id, _) in rows.drain(..100) {
+            assert!(txn.delete(table, row_id).unwrap());
+        }
+        txn.commit().unwrap();
+        db.vacuum(table).unwrap();
+        check_rows(&db, table, &rows, case);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }

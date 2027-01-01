@@ -287,7 +287,7 @@ Because slots inside a PAX leaf are unsorted, inserting a row avoids shifting `K
 | Operation | Condition | Page mutation | WAL record(s) |
 | --- | --- | --- | --- |
 | **Insert** ([btree/mod.rs](../src/btree/mod.rs)) | No overflow values | Allocates free slot, sets `xmin = own_txn_id, xmax = 0` | `InsertSlot { table_id, page_id, slot, row_id, values }` |
-| **Insert with overflow** | Any varlen column `> page_size / 8` | Writes overflow chain (`PageImage` per overflow page), inserts leaf slot | `InsertSlot { values: [] }` (undo anchor with `txn_id`) + `PageImage(leaf)` |
+| **Insert with overflow** | Any varlen column that [does not stay in the leaf](STORAGE_FORMAT.md#35-free-space--variable-length-heap) | Writes overflow chain (`PageImage` per overflow page), inserts leaf slot | `InsertSlot { values: [] }` (undo anchor with `txn_id`) + `PageImage(leaf)` |
 | **Same-txn update** (Fast path A) | `xmin == own_txn_id && xmax == 0`, no overflow in new row, fits in local heap | `PaxLeafMut::update_in_place` overwrites changed columns in the same slot (old heap bytes counted in `heap_dead_bytes`) | `UpdateColumns { table_id, page_id, slot, updates }` |
 | **Cross-txn update** (Fast path B) | Different `xmin` (or same-txn that needs overflow/space) and new version fits on same leaf | Under one exclusive leaf latch: `mark_deleted(old_slot, own_txn_id)` then `insert_row` into a free slot on the same leaf | `MarkDeleted` + `InsertSlot` (or anchor + `PageImage` if overflow) |
 | **Cross-txn update** (Slow path) | Leaf full after `MarkDeleted` | Drops shared SMO lock, upgrades to `smo_lock.write()`, runs inline vacuum/compaction or leaf split via `insert_row` | `MarkDeleted`, then `LeafCompaction` / `TreeSplit`, then `InsertSlot` |
@@ -295,9 +295,9 @@ Because slots inside a PAX leaf are unsorted, inserting a row avoids shifting `K
 
 ### Version co-location and `Error::PageVersionChainFull`
 
-Every PAX leaf carries half-open `RowId` fence keys `[min_key, max_key)`. When a leaf splits (`PaxLeafRef::split` in [pax_leaf.rs](../src/page/pax_leaf.rs)), occupied slots are grouped by `RowId` in a `BTreeMap<RowId, Vec<u16>>` before choosing a split point (80/20 right-biased for sequential inserts when `insert_hint >= last_key && groups.len() >= 4`, or 50/50 byte-weighted otherwise). Consequently, **all MVCC versions of a `RowId` always stay together on the same leaf page**—point lookups never need to chase versions across sibling pages.
+Every PAX leaf carries half-open `RowId` fence keys `[min_key, max_key)`. When a leaf splits (`PaxLeafRef::split` in [pax_leaf.rs](../src/page/pax_leaf.rs)), occupied slots are grouped by `RowId` in a `BTreeMap<RowId, Vec<u16>>` before choosing a split point (80/20 right-biased for sequential inserts if the page has at least four rows, or 50/50 byte-weighted otherwise). If less than four rows fill the page and the new one comes after them, they all stay, and the new row gets an empty page. So does a row next to a page that one other row fills. Consequently, **all MVCC versions of a `RowId` always stay together on the same leaf page**—point lookups never need to chase versions across sibling pages.
 
-This invariant has one hard boundary: if a leaf is full of versions of a single `RowId` that somebody can still see, `PaxLeafRef::split` cannot partition them across two leaves and returns `Error::PageVersionChainFull { page_id, row_id }`.
+This invariant has one hard boundary: if a leaf is full of versions of the `RowId` that is written, and somebody can still see them, `PaxLeafRef::split` cannot partition them across two leaves and returns `Error::PageVersionChainFull { page_id, row_id }`.
 
 How often the row changes does not matter. Each open transaction or query needs one version of the row at most, and those that began between the same two changes need the same one. All others are [dead](#which-versions-are-dead) and make room for the next change. So the limit is **the number of open queries that each see a different version of the same row**, and the length of the versions. A page of 32 KiB holds about 800 versions of a row with two numbers, and 230 with a text of 50 bytes added. Ending some of the queries resolves the condition. A transaction that itself changes the row again and again needs no further versions, unless the row has overflow values or no longer fits its slot.
 
@@ -701,7 +701,7 @@ Note that CDC slot lag is governed separately by CDC segment retention ([CDC.md]
 
 1. **Clustered PAX table vacuum (`vacuum_table_with_sweeper`, [btree/mod.rs](../src/btree/mod.rs)):**
    - For each batch (`vacuum_leaves`, up to 16 leaves or about 1 ms), acquires `table.smo_lock.write()`, descends to the `RowId` where the last batch stopped, and follows `next_leaf`.
-   - If a leaf has `reclaimed > 0 || aborted_xmax_cleared > 0 || heap_dead_bytes >= page_size / 8 || num_columns < schema.columns.len()`:
+   - If a leaf has `reclaimed > 0 || aborted_xmax_cleared > 0 || heap_dead_bytes >= page_size / 8 || num_columns < schema.columns.len()` (except if the default of a missing column needs overflow pages, because each row would get its own):
      - Stages a copy of the page, clears dead slots (collecting abandoned overflow chain heads) and aborted `xmax` marks, runs `plan_hint_stamps_exact` (tightening `max_commit_ts`), rebuilds with adaptive `slot_capacity` (`build_compacted`), and publishes via `publish_compacted_leaf` (`WalRecord::LeafCompaction`).
      - When `retired_overflow` is non-empty, `publish_compacted_leaf` calls `wal.sync_up_to(lsn)` before installing the image and calling `bp.free_pages(&retired_overflow, lsn)`. When no overflow chains are retired, it avoids forcing an `fdatasync`.
    - Otherwise, stamps any missing `xmin` hints in place (`plan_hint_stamps` + `bump_wal_lsn`) with zero WAL writes.

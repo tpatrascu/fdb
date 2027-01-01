@@ -1276,7 +1276,7 @@ impl BufferPool {
 
     /// Give back pages that have an image in the log, and that nothing refers to because the rest has
     /// failed. The disk may be full, so this works without writing to it.
-    fn abandon_pages(&self, table_id: TableId, pages: &[PageId]) {
+    pub(crate) fn abandon_pages(&self, table_id: TableId, pages: &[PageId]) {
         if pages.is_empty() {
             return;
         }

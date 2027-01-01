@@ -48,9 +48,10 @@ use crate::mvcc::hint_sweeper::{HintSweepResult, HintSweeper};
 use crate::mvcc::txn::{KeyClaim, Snapshot, TxnManager, UniqueSlotState};
 use crate::page::btree_internal::{BTreeInternalMut, BTreeInternalRef};
 use crate::page::pax_leaf::{
-    NoOverflowReader, NoOverflowWriter, PaxLayout, PaxLeafMut, PaxLeafRef, bitmap_get,
+    IncomingRow, NoOverflowReader, NoOverflowWriter, OverflowWriter, PaxLayout, PaxLeafMut,
+    PaxLeafRef, bitmap_get, longest_in_leaf, varlen_bytes,
 };
-use crate::page::varlen::{VarKind, overflow_threshold, read_overflow_page};
+use crate::page::varlen::{VarKind, read_overflow_page};
 use crate::page::{Descent, PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::sql::opt::stats::TableSample;
 use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
@@ -953,12 +954,67 @@ fn publish_compacted_leaf(
     page_id: PageId,
     compacted: PageBuf,
     freed_chain_heads: &[PageId],
+    new_chains: &mut DefaultChains<'_>,
 ) -> Result<Lsn> {
     let mut retired_overflow = Vec::new();
     for &head in freed_chain_heads {
         bp.collect_overflow_chain(head, &mut retired_overflow)?;
     }
-    publish_leaf_image(bp, guard, table, page_id, compacted, retired_overflow)
+    publish_leaf_image(
+        bp,
+        guard,
+        table,
+        page_id,
+        compacted,
+        retired_overflow,
+        new_chains,
+    )
+}
+
+/// The overflow chains of long defaults in a leaf that is rebuilt. They are given back unless the
+/// log gets the leaf.
+struct DefaultChains<'a> {
+    bp: &'a BufferPool,
+    table_id: TableId,
+    heads: Vec<PageId>,
+}
+
+impl<'a> DefaultChains<'a> {
+    fn new(bp: &'a BufferPool, table_id: TableId) -> Self {
+        let heads = Vec::new();
+        Self {
+            bp,
+            table_id,
+            heads,
+        }
+    }
+
+    /// The log has a leaf that refers to them now.
+    fn publish(&mut self) {
+        self.heads.clear();
+    }
+}
+
+impl OverflowWriter for DefaultChains<'_> {
+    fn write_overflow(&mut self, table_id: TableId, data: &[u8]) -> Result<PageId> {
+        let head = self.bp.write_overflow_chain(table_id, data)?;
+        self.heads.push(head);
+        Ok(head)
+    }
+}
+
+impl Drop for DefaultChains<'_> {
+    fn drop(&mut self) {
+        let mut pages = Vec::new();
+        for &head in &self.heads {
+            // A chain that cannot be read any more stays. `pax-inspect verify` reports its pages.
+            let known = pages.len();
+            if self.bp.collect_overflow_chain(head, &mut pages).is_err() {
+                pages.truncate(known);
+            }
+        }
+        self.bp.abandon_pages(self.table_id, &pages);
+    }
 }
 
 /// The part of [`publish_compacted_leaf`] after the abandoned pages are known.
@@ -969,6 +1025,7 @@ fn publish_leaf_image(
     page_id: PageId,
     mut compacted: PageBuf,
     mut retired: Vec<PageId>,
+    new_chains: &mut DefaultChains<'_>,
 ) -> Result<Lsn> {
     // Ascending and unique is the record encoding's contract.
     retired.sort_unstable();
@@ -980,6 +1037,7 @@ fn publish_leaf_image(
         image: compacted.as_slice().to_vec(),
         retired_overflow: retired.clone(),
     })?;
+    new_chains.publish();
     compacted.with_mut(|b| {
         PageHeader::write_lsn(b, lsn);
         stamp_page_checksum(b);
@@ -999,18 +1057,8 @@ pub(crate) fn page_list_bytes(pages: &[PageId]) -> u64 {
 }
 
 fn row_has_overflow(page_size: usize, schema: &TableSchema, values: &[Value]) -> bool {
-    let ovf = overflow_threshold(page_size);
-    schema.columns.iter().zip(values.iter()).any(|(col, val)| {
-        if !col.data_type.is_varlen() {
-            return false;
-        }
-        match val {
-            Value::VarChar(s) => s.len() > ovf,
-            Value::VarBytes(b) => b.len() > ovf,
-            Value::List { values, .. } => crate::page::list::packed_len(values) > ovf,
-            _ => false,
-        }
-    })
+    let longest = longest_in_leaf(page_size, schema, values);
+    values.iter().any(|value| varlen_bytes(value) > longest)
 }
 
 /// Insert a new row version `(row_id, values)` under `txn_id`.
@@ -1151,6 +1199,7 @@ fn insert_row_under_smo_write(
     txn_id: TxnId,
 ) -> Result<InsertOutcome> {
     let mut root_changed = false;
+    let incoming = IncomingRow::new(bp.page_size(), schema, row_id, values);
 
     // Each round splits the leaf. Usually one is enough, but a leaf of narrow rows needs several
     // if many columns were added since.
@@ -1193,7 +1242,12 @@ fn insert_row_under_smo_write(
             let needs_compact = reclaimed > 0
                 || aborted_xmax_cleared > 0
                 || PaxLeafRef::new(&guard)?.heap_dead_bytes() > 0
-                || can_widen(&PaxLeafRef::new(&guard)?, table, schema)?;
+                || can_widen(&PaxLeafRef::new(&guard)?, table, schema)?
+                || PaxLeafRef::new(&guard)?.needs_layout_for(
+                    schema,
+                    table.avg_varlen_budget,
+                    incoming,
+                )?;
 
             if needs_compact {
                 // Keep the live frame unchanged until the compacted image is WAL-logged.
@@ -1220,10 +1274,13 @@ fn insert_row_under_smo_write(
                         Ok(())
                     })?;
                 }
-                let mut compacted = PaxLeafRef::new(&staged)?.build_compacted(
+                let mut chains = DefaultChains::new(bp, table.table_id);
+                let mut compacted = PaxLeafRef::new(&staged)?.build_compacted_for(
                     schema,
                     table.avg_varlen_budget,
                     true,
+                    Some(incoming),
+                    &mut chains,
                     Lsn::ZERO,
                 )?;
                 if let Some(exact_max_commit_ts) = hint_plan.exact_max_commit_ts {
@@ -1233,7 +1290,15 @@ fn insert_row_under_smo_write(
                         Ok(())
                     })?;
                 }
-                publish_compacted_leaf(bp, &mut guard, table, leaf_id, compacted, &freed_ovfs)?;
+                publish_compacted_leaf(
+                    bp,
+                    &mut guard,
+                    table,
+                    leaf_id,
+                    compacted,
+                    &freed_ovfs,
+                    &mut chains,
+                )?;
 
                 // Retry insert after compaction!
                 let mut ovf = bp.overflow_store();
@@ -1267,6 +1332,7 @@ fn insert_row_under_smo_write(
         let _room = admit_split(bp, path.len())?;
         let mut allocations = bp.disk().split_pages();
         let right_page_id = allocations.allocate()?;
+        let mut chains = DefaultChains::new(bp, table.table_id);
         // The hint sweeper does not take the SMO lock. Keep these leaf latches from snapshot
         // through installation so a late hint stamp cannot be overwritten by a stale image.
         let mut left_guard = bp.fetch_write(leaf_id)?;
@@ -1277,7 +1343,8 @@ fn insert_row_under_smo_write(
                 schema,
                 right_page_id,
                 table.avg_varlen_budget,
-                row_id,
+                incoming,
+                &mut chains,
                 Lsn::ZERO,
             )?;
             (sk, lb, rb, old_next, leaf.estimated_live_rows())
@@ -1318,6 +1385,7 @@ fn insert_row_under_smo_write(
             pages: pages.iter().map(|(id, buf)| (*id, buf.to_vec())).collect(),
         })?;
         allocations.publish();
+        chains.publish();
         for (page_id, mut buf) in pages {
             buf.with_mut(|bytes| {
                 PageHeader::write_lsn(bytes, split_lsn);
@@ -1658,7 +1726,16 @@ pub(crate) fn undo_rows(
             }
             Ok(())
         })?;
-        publish_compacted_leaf(bp, &mut guard, table, page_id, image, &freed_overflows)?;
+        let mut chains = DefaultChains::new(bp, table.table_id);
+        publish_compacted_leaf(
+            bp,
+            &mut guard,
+            table,
+            page_id,
+            image,
+            &freed_overflows,
+            &mut chains,
+        )?;
         undone.push(page_id);
     }
     Ok(undone)
@@ -1854,7 +1931,11 @@ fn vacuum_leaf<'a>(
     let mut freed_ovfs = Vec::new();
     let (dead_bytes, widen) = {
         let r = PaxLeafRef::new(&guard)?;
-        (r.heap_dead_bytes(), can_widen(&r, table, schema)?)
+        (
+            r.heap_dead_bytes(),
+            // Each row would get its own copy of a long default.
+            !r.lacks_long_default(schema) && can_widen(&r, table, schema)?,
+        )
     };
 
     if reclaimed > 0 || aborted_xmax_cleared > 0 || dead_bytes >= bp.page_size() / 8 || widen {
@@ -1899,7 +1980,16 @@ fn vacuum_leaf<'a>(
             stats.pages_hinted += 1;
             stats.hints_stamped += hint_plan.slots_hinted;
         }
-        publish_compacted_leaf(bp, &mut guard, table, page_id, compacted, &freed_ovfs)?;
+        let mut chains = DefaultChains::new(bp, table.table_id);
+        publish_compacted_leaf(
+            bp,
+            &mut guard,
+            table,
+            page_id,
+            compacted,
+            &freed_ovfs,
+            &mut chains,
+        )?;
         stats.slots_reclaimed += reclaimed;
         stats.overflow_chains_freed += freed_ovfs.len();
         stats.pages_compacted += 1;
@@ -2162,7 +2252,8 @@ pub(crate) fn collapse_tree(bp: &BufferPool, table: &TableHandle) -> Result<bool
     let mut retired = collect_table_pages_locked(bp, table)?;
     retired.retain(|&page| page != root);
     let mut guard = bp.fetch_write(root)?;
-    publish_leaf_image(bp, &mut guard, table, root, image, retired).map(|_| true)
+    let mut chains = DefaultChains::new(bp, table.table_id);
+    publish_leaf_image(bp, &mut guard, table, root, image, retired, &mut chains).map(|_| true)
 }
 
 /// Synchronously sweep all PAX leaf pages of `table`, stamping committed `xmin_committed_hint`
@@ -2575,7 +2666,7 @@ mod tests {
         // Height 3: push beyond 508 leaves in an 8 KiB internal node (each row fills ~1/4 of
         // the leaf heap without spilling to overflow pages, reaching height 3 in ~1,600 rows).
         let snap3 = manager.begin();
-        let wide_val = "z".repeat(overflow_threshold(8192));
+        let wide_val = "z".repeat(crate::page::varlen::overflow_threshold(8192));
         let mut inserted = 0usize;
         while PageHeader::read_from(&bp.fetch_read(table.root_page()).unwrap(), None)
             .unwrap()

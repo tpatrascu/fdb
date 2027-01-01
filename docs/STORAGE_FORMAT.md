@@ -389,7 +389,8 @@ Note how the remaining layout offsets follow directly from `N = 62` (`W = ceil(6
 ### 3.5 Free Space & Variable-Length Heap
 
 - Free space spans `heap_lower..heap_upper`.
-- New heap allocations (`12 < len <= page_size / 8`) decrement `heap_upper` by `len` and write raw bytes at `heap_upper..heap_upper + len`.
+- New heap allocations (`12 < len <= page_size / 8`, see below for rows with several long values) decrement `heap_upper` by `len` and write raw bytes at `heap_upper..heap_upper + len`.
+- A row keeps at most `row_heap_limit` bytes in the heap: a quarter of the page, or a third of what an otherwise empty leaf with four slots has, if that is less. Above that, `longest_in_leaf` sends its longest values to overflow chains, however short they are. So a leaf can always hold two versions of a row.
 - Compaction copies only live heap payloads into a contiguous region at the top of the page (`page_size` downward), resetting `heap_dead_bytes = 0` and optionally adapting `slot_capacity` `N` to observed average varlen size.
 
 ### 3.6 16-Byte Arrow `ByteView` (`VarSlot`) Descriptor
@@ -402,13 +403,13 @@ If len <= 12 (Inline):
   bytes  0..4  : len: u32
   bytes  4..16 : inline payload bytes (zero-padded to byte 16)
 
-If 12 < len <= page_size / 8 (In-Page Heap):
+If 12 < len <= page_size / 8 and the row is within its limit (In-Page Heap):
   bytes  0..4  : len: u32
   bytes  4..8  : prefix: [u8; 4]   (first 4 bytes for fast vectorized filtering)
   bytes  8..12 : buf_idx: u32 = 0  (references buffers[0] == this page's Arrow Buffer!)
   bytes 12..16 : offset: u32       (byte offset within this page buffer)
 
-If len > page_size / 8 (Overflow Chain):
+Otherwise (Overflow Chain):
   bytes  0..4  : len: u32
   bytes  4..8  : prefix: [u8; 4]
   bytes  8..12 : buf_idx: u32 = 0xFFFF_FFFF (OVERFLOW_BUF_IDX sentinel on disk)
@@ -421,7 +422,7 @@ Unoccupied slots always hold `0u128` (valid 0-length inline view).
 
 ### 3.7 Packed list payloads
 
-The [V1 list codec](../src/page/list.rs) places a payload of at most 12 bytes inline. Larger payloads up to `page_size / 8` occupy the leaf heap. Longer values use an overflow chain. The column validity bitmap distinguishes a NULL list from a non-NULL empty list. Scans skip the slots and overflow chains of unselected rows.
+The [V1 list codec](../src/page/list.rs) places a payload of at most 12 bytes inline. Larger payloads up to `page_size / 8` occupy the leaf heap, within the [limit of the row](#35-free-space--variable-length-heap). Longer values use an overflow chain. The column validity bitmap distinguishes a NULL list from a non-NULL empty list. Scans skip the slots and overflow chains of unselected rows.
 
 Each level starts with a little-endian `u32` element count and a `u8` flags byte. Bit 0 indicates null elements. Other bits must be zero. If bit 0 is set, the next `ceil(count / 8)` bytes hold validity bits in element order, least significant bit first, with 1 for valid elements. Only valid elements occupy the following data region, in order with no padding between elements.
 

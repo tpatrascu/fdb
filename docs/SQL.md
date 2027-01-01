@@ -309,7 +309,7 @@ ALTER TABLE table_name RESET CDC RETENTION;
 ```
 
 - `RENAME TO` preserves the table ID, rows and indexes, and increments the schema version. A permanent rename fails if a table or view already owns the target name or if an ordinary or materialized view depends on the source. A temporary rename can shadow a permanent object. Only `RENAME TO` is supported on temporary tables.
-- `ADD COLUMN` uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable). Only one `ALTER TABLE` operation per statement is supported; adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead).
+- `ADD COLUMN` uses `fdb`'s lazy schema evolution without rewriting existing PAX leaf pages (existing rows read the new column's `DEFAULT`, or `NULL` if nullable). Only one `ALTER TABLE` operation per statement is supported; adding `PRIMARY KEY` or `UNIQUE` inline is rejected (use `CREATE UNIQUE INDEX` instead). Once a row is written to an old page, all rows there get the default. If it is longer than an eighth of a page (4 KiB by default), each of them gets its own [overflow pages](STORAGE_FORMAT.md#35-free-space--variable-length-heap), so give large tables short defaults.
 - `ENABLE CDC` / `DISABLE CDC` add or remove the table from `CdcConfig::capture` (`DISABLE CDC` is rejected when database capture is `ALL TABLES`).
 - `SET CDC RETENTION (...)` / `RESET CDC RETENTION` configure per-table `min_retention_secs`, `max_retention_secs`, and `max_retention_bytes` overrides (passing `DEFAULT` clears an individual field back to the database default). Must run outside an explicit transaction.
 
