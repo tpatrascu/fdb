@@ -14,6 +14,11 @@
 //! [`TableHandle::unique_lock`] -> `TableHandle::smo_lock` -> `IndexHandle::smo_lock` ->
 //! page latches.
 //!
+//! The locks in `TableStatistics` come before all of these: `basis` and `first_sample` are held while
+//! pages are read, which takes `checkpoint_gate`. So never ask for an edition or a sample while holding
+//! the gate. `TableStatistics::sample` and `index_keys` are only held for a moment, `sample` while
+//! `Database::catalog` is taken for reading.
+//!
 //! The statistics thread takes `checkpoint_gate` and `smo_lock` for one page at a time. A writer wakes
 //! it while it holds any of these locks. So nobody takes one of them while holding the lock of the
 //! thread's queue.

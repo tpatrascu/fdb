@@ -5347,16 +5347,35 @@ fn eight_threads_write_read_and_change_tables() {
     )
     .unwrap();
     let stop = AtomicBool::new(false);
-    let done: [AtomicUsize; 3] = Default::default();
+    const CHANGES: [&str; 6] = [
+        "TRUNCATE a",
+        "CREATE TABLE c AS SELECT id, n FROM b",
+        "VACUUM a",
+        "SELECT COUNT(*) FROM c JOIN b ON b.n = c.n",
+        "DROP TABLE c",
+        "VACUUM b",
+    ];
+    // Writes, queries, and then one for each of the others.
+    let done: [AtomicUsize; 8] = Default::default();
+    // `TRUNCATE` does not wait for writers, and would never find a moment without one.
+    let is_truncating = AtomicBool::new(false);
     thread::scope(|scope| {
         for n in 0..8usize {
             let (db, stop, done) = (&db, &stop, &done);
+            let is_truncating = &is_truncating;
             scope.spawn(move || {
                 let _stop = StopOnDrop(stop);
                 let mut s = SqlSession::new(Arc::clone(db));
                 let mut round = 0;
                 while !stop.load(Ordering::Relaxed) {
+                    if n < 7 && is_truncating.load(Ordering::Relaxed) {
+                        thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
                     round += 1;
+                    if n == 7 {
+                        is_truncating.store(round % 6 == 0, Ordering::Relaxed);
+                    }
                     let from = n * 10_000_000 + round * 100;
                     let (kind, sql) = match n {
                         0..3 => (
@@ -5371,29 +5390,20 @@ fn eight_threads_write_read_and_change_tables() {
                             1,
                             format!("SELECT COUNT(*) FROM a JOIN b ON a.n = b.n WHERE b.id = {}", round % 500),
                         ),
-                        _ => (
-                            2,
-                            [
-                                "TRUNCATE a",
-                                "CREATE TABLE c AS SELECT id, n FROM b",
-                                "VACUUM a",
-                                "SELECT COUNT(*) FROM c JOIN b ON b.n = c.n",
-                                "DROP TABLE c",
-                                "VACUUM b",
-                            ][round % 6]
-                                .to_string(),
-                        ),
+                        _ => (2 + round % 6, CHANGES[round % 6].to_string()),
                     };
                     match s.execute(&sql) {
                         Ok(_) => _ = done[kind].fetch_add(1, Ordering::Relaxed),
-                        // `TRUNCATE` does not wait for writers, and two of them can meet.
+                        Err(Error::TransactionsActive(_)) if sql == CHANGES[0] => round -= 1,
+                        // Two writers can meet.
                         Err(
                             Error::TransactionsActive(_)
                             | Error::WriteConflict { .. }
                             | Error::StatementInvalidated(_),
                         ) => {}
                         // The statement that creates or drops the table was the one that failed.
-                        Err(_) if n == 7 && sql.contains(" c") => {}
+                        Err(Error::TableAlreadyExists(_) | Error::TableNotFound(_))
+                            if n == 7 && sql.contains(" c") => {}
                         Err(error) => panic!("{sql}: {error:?}"),
                     }
                 }

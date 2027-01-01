@@ -679,6 +679,8 @@ fn dropping_the_database_ends_the_thread() {
     fx.settle();
     fx.edition();
     fx.sql("UPDATE t SET n = 5; UPDATE t SET n = 6");
+    fx.settle();
+    assert!(fx.db.statistics.activity().1);
     fx.close();
     // At work.
     for round in 0..10 {
@@ -691,6 +693,96 @@ fn dropping_the_database_ends_the_thread() {
         fx.close();
         assert!(start.elapsed() < Duration::from_secs(20));
         assert!(thread.upgrade().is_none(), "the thread still runs");
+    }
+}
+
+/// The first reads find the leaves, and each further one reads a leaf.
+#[test]
+fn a_table_that_changes_between_two_leaves_gives_no_wrong_sample() {
+    let sample_while = |name: &str, sql: &'static str| {
+        let fx = Fixture::new(name, 5000);
+        let db = Arc::clone(&fx.db);
+        fx.at_read(4, move || {
+            (SqlSession::new(Arc::clone(&db)).execute_batch(sql)).unwrap();
+            Ok(())
+        });
+        let statistics = fx.statistics();
+        let sample = statistics.sample(&fx.pages());
+        fx.db.statistics.before_read(None);
+        (fx, statistics, sample)
+    };
+    for (name, sql) in [
+        ("between_drop", "DROP TABLE t"),
+        ("between_truncate", "TRUNCATE t"),
+    ] {
+        let (fx, statistics, sample) = sample_while(name, sql);
+        assert!(sample.is_none(), "{sql}");
+        assert!(statistics.kept_sample().is_none(), "{sql}");
+        fx.close();
+    }
+    // The next one that asks gets a sample with the new column.
+    let (fx, _, sample) = sample_while("between_add", "ALTER TABLE t ADD COLUMN extra BIGINT");
+    assert_eq!(sample.unwrap().columns(), 2);
+    let sample = fx.statistics().sample(&fx.pages()).unwrap();
+    assert_eq!(sample.columns(), 3);
+    fx.close();
+}
+
+#[test]
+fn statements_wait_for_the_first_sample_and_an_edition_for_its_own() {
+    let mut fx = Fixture::new("first_sample", 1000);
+    assert_eq!(fx.edition(), 1);
+    let (db, table) = (Arc::clone(&fx.db), fx.table);
+    let (waiting, other) = std::sync::mpsc::channel();
+    fx.at_read(2, move || {
+        let db = Arc::clone(&db);
+        let thread = std::thread::spawn(move || {
+            let statistics = Arc::clone(&db.get_table_handle(table).unwrap().statistics);
+            statistics.sample(&db.table_pages(table)).unwrap()
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!thread.is_finished());
+        waiting.send(thread).unwrap();
+        Ok(())
+    });
+    let sample = fx.statistics().sample(&fx.pages()).unwrap();
+    assert!(Arc::ptr_eq(&sample, &other.recv().unwrap().join().unwrap()));
+    assert_eq!(fx.db.stats().statistics.samples_by_statements, 1);
+
+    // Who sees the new number finds the new sample.
+    fx.insert(3000);
+    fx.now += EDITION_DELAY;
+    let statistics = fx.statistics();
+    let seen = Arc::clone(&statistics);
+    let during = move || {
+        assert_eq!(seen.current_edition(), 1);
+        Ok(())
+    };
+    fx.db.statistics.before_read(Some(Box::new(during)));
+    assert_eq!(fx.check(), Checked::NewEdition);
+    fx.db.statistics.before_read(None);
+    assert_eq!(statistics.current_edition(), 2);
+    assert!(!Arc::ptr_eq(&sample, &statistics.kept_sample().unwrap()));
+    fx.close();
+}
+
+/// Neither of them writes a row.
+#[test]
+fn vacuum_and_truncate_wake_the_thread() {
+    for sql in ["VACUUM t", "TRUNCATE t"] {
+        let fx = Fixture::with_thread(&format!("wakes_{}", &sql[..3]), 3000);
+        fx.edition();
+        fx.sql("DELETE FROM t WHERE id % 10 > 0");
+        fx.settle();
+        fx.db.statistics.advance_clock(EDITION_DELAY * 2);
+        fx.wait_for_timer();
+        let (before, _) = fx.db.statistics.activity();
+        let checks = fx.db.stats().statistics.checks;
+        fx.sql(sql);
+        fx.settle();
+        assert!(fx.db.statistics.activity().0 > before, "{sql}");
+        assert!(fx.db.stats().statistics.checks > checks, "{sql}");
+        fx.close();
     }
 }
 
