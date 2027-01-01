@@ -228,9 +228,12 @@ pub(super) fn filter_share(
             TableColRef::RowId => None,
         })
         .collect();
-    // One of the distinct values of the column.
+    // One of the distinct values of the column, unless their number is unknown.
     let one_value = |filter: &MirExpr| {
         let column = columns.get(*table_columns.get(&fixed_column(filter)?)?)?;
+        if column.has_unread {
+            return None;
+        }
         Some((1.0 - column.null_frac) / column.ndv?.max(1.0))
     };
     let fixed = |filter: &MirExpr| {
@@ -284,7 +287,7 @@ pub(super) fn filter_share(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sql::opt::stats::{StaticStatsProvider, TableSample};
+    use crate::sql::opt::stats::{SampleSummary, StaticStatsProvider, TableSample};
 
     /// `rows` rows: a number, a state that nine of ten have, a text that is NULL in every fourth
     /// row, and a note of which one is long.
@@ -310,7 +313,10 @@ mod tests {
     ];
 
     fn share(sampled: i64, table_rows: f64, filters: &[MirExpr]) -> f64 {
-        let summary = sample(sampled).summary(&TYPES);
+        share_of(&sample(sampled).summary(&TYPES), table_rows, filters)
+    }
+
+    fn share_of(summary: &SampleSummary, table_rows: f64, filters: &[MirExpr]) -> f64 {
         let cols: Vec<_> = (0..4)
             .map(|i| (TableColRef::User(i), ColId(i as u32)))
             .collect();
@@ -448,6 +454,28 @@ mod tests {
             let found = share(400, 100_000.0, std::slice::from_ref(&filter));
             assert_eq!(found, fixed(&filter), "{filter:?}");
         }
+    }
+
+    /// The sample has the numbers of their pages, which are all different.
+    #[test]
+    fn values_on_overflow_pages_do_not_count_as_different_ones() {
+        let mut sample = TableSample::new(4, 7);
+        for page in 0..4000 {
+            sample.add_row();
+            sample.add_value(0, &Value::Int64(page % 5));
+            sample.add_value(2, &Value::UInt64(page as u64));
+        }
+        let mut summary = sample.summary(&TYPES);
+        for value in [text("xxx"), PARAM] {
+            let filter = compare(2, BinaryOp::Eq, value);
+            let fixed = estimate_filter_selectivity(std::slice::from_ref(&filter), 1e5, &[]);
+            let found = share_of(&summary, 1e5, std::slice::from_ref(&filter));
+            assert_eq!(found, fixed, "{filter:?}");
+        }
+        // An index knows how many there are.
+        summary.use_index(2, 4.0, 1e5);
+        let found = share_of(&summary, 1e5, &[compare(2, BinaryOp::Eq, PARAM)]);
+        assert!((found - 0.25).abs() < 1e-9, "{found}");
     }
 
     #[test]

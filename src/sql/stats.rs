@@ -531,12 +531,17 @@ mod tests {
             ndv: Some(ndv),
             max_freq: Some(max_freq),
             null_frac,
+            has_unread: false,
         };
         assert_eq!(stats[0], of(8.0, 0.125, 0.0));
-        assert_eq!(stats[1], of(5.0, 0.25, 0.25));
-        assert_eq!(stats[2], of(5.0, 0.25, 0.25));
+        let unread = |stats| ColumnStats {
+            has_unread: true,
+            ..stats
+        };
+        assert_eq!(stats[1], unread(of(5.0, 0.25, 0.25)));
+        assert_eq!(stats[2], unread(of(5.0, 0.25, 0.25)));
         assert_eq!(stats[3], of(1.0, 1.0, 0.0));
-        assert_eq!(stats[4], of(1.0, 1.0, 0.0));
+        assert_eq!(stats[4], unread(of(1.0, 1.0, 0.0)));
         drop(s);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

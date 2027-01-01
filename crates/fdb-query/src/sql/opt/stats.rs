@@ -39,6 +39,9 @@ pub struct ColumnStats {
     pub max_freq: Option<f64>,
     /// Share of NULL rows.
     pub null_frac: f64,
+    /// Some values are on overflow pages. The sample does not read them, so equal ones count as
+    /// different, and `ndv` is too high.
+    pub has_unread: bool,
 }
 
 /// PAX leaves sampled per table for column statistics, spread over the `RowId` range.
@@ -67,6 +70,8 @@ pub struct TableSample {
 struct ColumnSample {
     counts: HashMap<Vec<u8>, u64>,
     non_null: usize,
+    /// Has a number, which stands for a long value in columns of other types.
+    has_number: bool,
 }
 
 impl TableSample {
@@ -102,6 +107,7 @@ impl TableSample {
         }
         let column = &mut self.columns[column];
         column.non_null += 1;
+        column.has_number |= matches!(value, Value::UInt64(_));
         match column.counts.get_mut(self.key.as_slice()) {
             Some(count) => *count += 1,
             None => {
@@ -113,16 +119,17 @@ impl TableSample {
     /// What is worth keeping of a table with columns of these types: a few numbers for each, and some
     /// rows.
     pub fn summary(self, types: &[DataType]) -> SampleSummary {
-        let summary = |column: &ColumnSample| ColumnSummary {
+        let summary = |(at, column): (usize, &ColumnSample)| ColumnSummary {
             non_null: column.non_null as u64,
             distinct: column.counts.len() as u64,
             once: column.counts.values().filter(|&&count| count == 1).count() as u64,
             most: column.counts.values().copied().max().unwrap_or(0),
             in_index: None,
+            has_unread: column.has_number && types.get(at) != Some(&DataType::UInt64),
         };
         SampleSummary {
             rows: self.rows as u64,
-            columns: self.columns.iter().map(summary).collect(),
+            columns: self.columns.iter().enumerate().map(summary).collect(),
             values: self.chosen.into_rows(types),
         }
     }
@@ -149,6 +156,7 @@ struct ColumnSummary {
     most: u64,
     /// The distinct values that an index has, and what the sample alone said at that time.
     in_index: Option<(f64, f64)>,
+    has_unread: bool,
 }
 
 impl SampleSummary {
@@ -239,6 +247,8 @@ impl ColumnSummary {
             ndv: Some(ndv),
             max_freq: (self.non_null > 0).then_some(self.most as f64 / sampled as f64),
             null_frac,
+            // An index has read them.
+            has_unread: self.has_unread && self.in_index.is_none(),
         }
     }
 }
