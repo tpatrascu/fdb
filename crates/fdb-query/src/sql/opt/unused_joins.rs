@@ -9,8 +9,8 @@ use crate::sql::binder::JoinKind;
 use crate::sql::expr::BinaryOp;
 use crate::sql::ir::{ColId, MirExpr, NodeId, PlanGraph, PlanMeta, RelNode};
 use crate::sql::opt::rewrite::{live_columns, prune_columns, replace_node_uses};
-use crate::sql::opt::stats::node_any_expr;
-use crate::types::{DataType, Value};
+use crate::sql::opt::stats::{is_same_value, node_any_expr};
+use crate::types::Value;
 
 pub(super) fn has_candidates(graph: &PlanGraph) -> bool {
     let is_candidate = |node: &RelNode| {
@@ -105,18 +105,6 @@ fn keeps_each_row(graph: &PlanGraph, meta: &PlanMeta, id: NodeId) -> bool {
             add_fixed_columns(graph, *right, &mut fixed);
             has_one_row_per_key(&fixed)
         }
-    }
-}
-
-/// Whether only one value of the column can be equal to the other one. For numbers of different
-/// types, that is only sure if both are integers.
-fn is_same_value(graph: &PlanGraph, column: &MirExpr, other: &MirExpr) -> bool {
-    let types = [column, other].map(|e| e.inferred_type(&graph.cols));
-    let is_integer =
-        |ty: DataType| matches!(ty, DataType::Int32 | DataType::Int64 | DataType::UInt64);
-    match types {
-        [Some(a), Some(b)] => a == b || (is_integer(a) && is_integer(b)),
-        _ => false,
     }
 }
 

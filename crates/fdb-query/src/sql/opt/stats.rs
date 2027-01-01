@@ -775,19 +775,17 @@ pub(crate) fn compute_meta_with(
                 let l_rows = stats[l_idx].est_rows;
                 let r_rows = stats[r_idx].est_rows;
 
-                let l_key_cols: BTreeSet<ColId> = eq_keys
-                    .iter()
-                    .filter_map(|k| match k.left {
-                        MirExpr::Col(c) => Some(c),
-                        _ => None,
-                    })
+                // Two different texts can be equal to one time, so a unique key of texts does not find
+                // only one of them.
+                let key_col = |key: &MirExpr, other: &MirExpr| match key {
+                    MirExpr::Col(c) if is_same_value(graph, key, other) => Some(*c),
+                    _ => None,
+                };
+                let l_key_cols: BTreeSet<ColId> = (eq_keys.iter())
+                    .filter_map(|k| key_col(&k.left, &k.right))
                     .collect();
-                let r_key_cols: BTreeSet<ColId> = eq_keys
-                    .iter()
-                    .filter_map(|k| match k.right {
-                        MirExpr::Col(c) => Some(c),
-                        _ => None,
-                    })
+                let r_key_cols: BTreeSet<ColId> = (eq_keys.iter())
+                    .filter_map(|k| key_col(&k.right, &k.left))
                     .collect();
                 let left_key_unique = unique_keys[l_idx]
                     .iter()
@@ -1635,6 +1633,18 @@ pub fn is_unique_on(unique_keys: &[Vec<ColId>], cols: &[ColId]) -> bool {
 /// Helper to check whether `id` is a `Scan` whose estimated rows are known.
 pub fn node_est_rows(meta: &PlanMeta, id: NodeId) -> f64 {
     meta.stats.get(id.0 as usize).map_or(100.0, |s| s.est_rows)
+}
+
+/// Whether only one value of the column can be equal to the other one. For numbers of different
+/// types, that is only sure if both are integers.
+pub(super) fn is_same_value(graph: &PlanGraph, column: &MirExpr, other: &MirExpr) -> bool {
+    let types = [column, other].map(|e| e.inferred_type(&graph.cols));
+    let is_integer =
+        |ty: DataType| matches!(ty, DataType::Int32 | DataType::Int64 | DataType::UInt64);
+    match types {
+        [Some(a), Some(b)] => a == b || (is_integer(a) && is_integer(b)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

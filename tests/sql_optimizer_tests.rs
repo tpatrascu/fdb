@@ -5326,6 +5326,57 @@ fn a_view_leaves_out_left_joins_that_nobody_needs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A text is parsed before it is compared with a time. So two texts of a unique column can both be equal
+/// to one time, and such a join doubles rows.
+#[test]
+fn a_unique_text_does_not_make_a_join_with_a_time_unique() {
+    let dir = temp_dir("text_and_time");
+    let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+    s.execute_batch(
+        "CREATE TABLE event (id BIGINT PRIMARY KEY, at TIMESTAMP);
+         CREATE TABLE day (d VARCHAR PRIMARY KEY);
+         CREATE TABLE t (id BIGINT PRIMARY KEY);
+         INSERT INTO event VALUES (1, TIMESTAMP '2024-01-01 00:00:00');
+         INSERT INTO day VALUES ('2024-01-01'), ('2024-01-01 00:00:00');
+         INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    let inner = "SELECT e.id FROM event e JOIN day ON day.d = e.at";
+    let swapped = "SELECT e.id FROM day JOIN event e ON e.at = day.d";
+    for inner in [inner, swapped] {
+        for (sql, rows) in [
+            (
+                format!("SELECT t.id FROM t LEFT JOIN ({inner}) x ON x.id = t.id"),
+                2,
+            ),
+            (format!("SELECT DISTINCT id FROM ({inner}) x"), 1),
+            (format!("{inner} EXCEPT SELECT id FROM t"), 0),
+            (format!("{inner} INTERSECT SELECT id FROM t"), 1),
+        ] {
+            assert_opt_equiv(&mut s, &sql, false);
+            assert_eq!(query_rows(s.execute(&sql).unwrap()).len(), rows, "{sql}");
+        }
+        let sql =
+            format!("SELECT t.id, (SELECT x.id FROM ({inner}) x WHERE x.id = t.id) AS y FROM t");
+        let unread = format!("SELECT id FROM ({sql}) q");
+        assert!(s.execute(&unread).is_err(), "{unread}");
+    }
+    // Views leave out unused joins on their own.
+    s.execute_batch(
+        "CREATE MATERIALIZED VIEW v AS SELECT t.id FROM t LEFT JOIN (
+             SELECT a.id FROM (SELECT id, MAX(at) AS at FROM event GROUP BY id) a
+             LEFT JOIN (SELECT d, COUNT(*) AS n FROM day GROUP BY d) c ON c.d = a.at
+         ) x ON x.id = t.id",
+    )
+    .unwrap();
+    let view = "SELECT id FROM v";
+    assert_eq!(query_rows(s.execute(view).unwrap()).len(), 2);
+    s.execute("DELETE FROM day WHERE d = '2024-01-01'").unwrap();
+    assert_eq!(query_rows(s.execute(view).unwrap()).len(), 1);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cases in which the columns that leave the grouping are easily mixed up with others.
 #[test]
 fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {
