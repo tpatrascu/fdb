@@ -742,29 +742,27 @@ impl<'a> PaxLeafRef<'a> {
         }
     }
 
-    /// Borrow heap slice directly (zero-copy) for a `VarKind::Heap` slot.
+    /// Borrow the bytes of a `VarKind::Heap` slot (zero-copy). The position and length come from the
+    /// page and can be damaged: [`Self::new`] and [`Self::validate_for_schema`] do not check them.
     #[inline]
-    pub fn heap_slice(&self, vs: VarSlot) -> &'a [u8] {
+    pub fn heap_slice(&self, vs: VarSlot) -> Result<&'a [u8]> {
         debug_assert_eq!(vs.kind(), VarKind::Heap);
         let off = vs.heap_offset();
-        &self.buf[off..off + vs.len()]
+        let end = off + vs.len();
+        if off < self.heap_upper() || end > self.buf.len() {
+            return Err(Error::CorruptPage {
+                page_id: self.page_id(),
+                reason: format!("varlen heap slice [{off}..{end}) out of bounds"),
+            });
+        }
+        Ok(&self.buf[off..end])
     }
 
     /// Read any `VarSlot` value, transparently following overflow chains when needed.
     pub fn read_varbytes(&self, vs: VarSlot, overflow: &dyn OverflowReader) -> Result<Vec<u8>> {
         match vs.kind() {
             VarKind::Inline => Ok(vs.inline_slice().to_vec()),
-            VarKind::Heap => {
-                let off = vs.heap_offset();
-                let len = vs.len();
-                if off + len > self.buf.len() || off < self.heap_upper() {
-                    return Err(Error::CorruptPage {
-                        page_id: self.page_id(),
-                        reason: format!("varlen heap slice [{off}..{}) out of bounds", off + len),
-                    });
-                }
-                Ok(self.buf[off..off + len].to_vec())
-            }
+            VarKind::Heap => Ok(self.heap_slice(vs)?.to_vec()),
             VarKind::Overflow => overflow.read_overflow(vs.overflow_page(), vs.len()),
         }
     }
@@ -2401,7 +2399,7 @@ fn copy_slot_between_leaves(
                         vs
                     }
                     VarKind::Heap => {
-                        let bytes = src.heap_slice(vs);
+                        let bytes = src.heap_slice(vs)?;
                         let upper = dst.as_ref().heap_upper();
                         let lower = dst.as_ref().heap_lower();
                         if upper.saturating_sub(lower) < bytes.len() {

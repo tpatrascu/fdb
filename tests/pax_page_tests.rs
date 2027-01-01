@@ -736,6 +736,75 @@ fn undersized_column_extents_report_corrupt_page_instead_of_panicking() {
     assert_every_schema_aware_op_rejects(&past_end, "varlen column running past the buffer");
 }
 
+/// `VACUUM` and a split copied long values without checking where the page says they are.
+#[test]
+fn compacting_and_splitting_refuse_a_value_outside_of_the_heap() {
+    const PAGE_SIZE: usize = 8192;
+    const LONG: &str = "longer than twelve bytes";
+    const DESC: usize = 4;
+    let schema = sample_schema();
+    let layout = PaxLayout::compute(PAGE_SIZE, &schema, 32).unwrap();
+    let mut valid = PageBuf::new(PAGE_SIZE);
+    valid.with_mut(|bytes| {
+        let mut leaf = PaxLeafMut::init(
+            bytes,
+            PageId(2),
+            &schema,
+            &layout,
+            PageId::NONE,
+            PageId::NONE,
+            RowId(0),
+            RowId(u64::MAX),
+            Lsn::ZERO,
+        );
+        for id in 1..=4 {
+            let row = [
+                Value::Null,
+                Value::Int32(1),
+                Value::Null,
+                Value::VarChar("x".into()),
+                Value::VarChar(LONG.into()),
+            ];
+            leaf.insert_row(&schema, RowId(id), TxnId(1), &row, &mut NoOverflowWriter)
+                .unwrap();
+        }
+        stamp_page_checksum(bytes);
+    });
+    let copies = |page: &PageBuf| {
+        let leaf = PaxLeafRef::new(page).unwrap();
+        leaf.validate_for_schema(&schema).unwrap();
+        [
+            leaf.build_compacted(&schema, 32, false, Lsn::ZERO)
+                .map(drop),
+            leaf.split(&schema, PageId(3), 32, RowId(1), Lsn::ZERO)
+                .map(drop),
+            leaf.read_value(&schema, DESC, 2, &NoOverflowReader)
+                .map(drop),
+        ]
+    };
+    assert!(copies(&valid).iter().all(Result::is_ok));
+
+    let heap = PaxLeafRef::new(&valid).unwrap().heap_upper();
+    for (case, position) in [
+        ("far behind the page", u32::MAX),
+        ("over the end of the page", (PAGE_SIZE - 5) as u32),
+        ("before the heap", (heap - 1) as u32),
+    ] {
+        let mut damaged = PageBuf::from_bytes(&valid);
+        damaged.with_mut(|bytes| {
+            let slot = layout.col_dir[DESC].value_offset as usize + 2 * 16;
+            bytes[slot + 12..slot + 16].copy_from_slice(&position.to_le_bytes());
+            stamp_page_checksum(bytes);
+        });
+        for result in copies(&damaged) {
+            assert!(
+                matches!(result, Err(fdb::Error::CorruptPage { page_id, .. }) if page_id == PageId(2)),
+                "{case}: {result:?}"
+            );
+        }
+    }
+}
+
 /// Pins the schema-free extent invariant `PaxLeafRef::col_value_extent` (and therefore the
 /// F-042 `try_*` accessors' `end - start` capacity) depends on: `PaxLeafRef::new` rejects a
 /// column directory whose offsets do not strictly ascend, so a column's extent can never be

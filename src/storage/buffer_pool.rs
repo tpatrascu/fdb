@@ -1315,12 +1315,15 @@ impl BufferPool {
 
     /// Read an entire overflow page chain starting at `first_page`.
     pub fn read_overflow_chain(&self, first_page: PageId, total_len: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(total_len);
+        /// Memory for a value is reserved in steps of at least this size.
+        const STEP: usize = 1 << 20;
+        // `total_len` comes from a page and can be damaged, so it does not decide alone how much is
+        // reserved.
+        let mut out = Vec::with_capacity(total_len.min(STEP));
+        let mut seen = HashSet::new();
         let mut cur = first_page;
-        let mut hops = 0usize;
         while !cur.is_none() {
-            hops += 1;
-            if hops > 1_000_000 {
+            if !seen.insert(cur) {
                 return Err(Error::CorruptPage {
                     page_id: cur,
                     reason: "cycle detected in overflow page chain".into(),
@@ -1328,6 +1331,16 @@ impl BufferPool {
             }
             let guard = self.fetch_read(cur)?;
             let (next, chunk) = read_overflow_page(&guard, cur)?;
+            let missing = total_len - out.len();
+            if chunk.len() > missing {
+                return Err(Error::CorruptPage {
+                    page_id: first_page,
+                    reason: format!("overflow chain is longer than the {total_len} bytes expected"),
+                });
+            }
+            if chunk.len() > out.capacity() - out.len() {
+                out.reserve_exact(missing.min(out.len().max(STEP)));
+            }
             out.extend_from_slice(chunk);
             cur = next;
         }
@@ -1722,6 +1735,40 @@ mod tests {
         let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
         let wal = WalManager::open_or_create(dir.join("wal.log"), true).unwrap();
         (dir, BufferPool::new(16, Arc::new(disk), Arc::new(wal)))
+    }
+
+    #[test]
+    fn a_long_value_with_a_damaged_length_or_a_circle_is_refused() {
+        let (dir, pool) = test_pool("damaged_long_value");
+        let value: Vec<u8> = (0..3_000_000u32).map(|i| i as u8).collect();
+        let head = pool.write_overflow_chain(TableId(1), &value).unwrap();
+        let read = pool.read_overflow_chain(head, value.len()).unwrap();
+        assert!(read == value);
+        assert_eq!(read.capacity(), value.len());
+
+        let refused = |len: usize, reason: &str| {
+            let err = pool.read_overflow_chain(head, len).unwrap_err();
+            assert!(matches!(err, Error::CorruptPage { .. }), "{err}");
+            assert!(err.to_string().contains(reason), "{err}");
+        };
+        refused(value.len() - 1, "longer");
+        refused(10, "longer");
+        refused(value.len() + 1, "mismatch");
+        refused(u32::MAX as usize, "mismatch");
+
+        let second = read_overflow_page(&pool.fetch_read(head).unwrap(), head)
+            .unwrap()
+            .0;
+        let mut page = pool.fetch_write(second).unwrap();
+        page.change(|bytes| -> Result<()> {
+            bytes[32..36].copy_from_slice(&head.0.to_le_bytes());
+            Ok(())
+        })
+        .unwrap();
+        drop(page);
+        refused(u32::MAX as usize, "cycle");
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// For example, if a long value needs more pages than there are. Nobody logs what has changed until
