@@ -2,12 +2,14 @@
 //! when a table has become another one.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::Instant;
 
 use super::SqlSession;
 use super::statement_plan::{PhysicalPlan, PlannedStatement};
+use super::stats::KnownValues;
 use super::temp_store::{SessionCatalog, SessionTempStore};
 use crate::db::{Database, EDITION_DELAY, FEW_ROWS};
 use crate::error::{Error, Result};
@@ -322,7 +324,11 @@ impl SqlSession {
             self.validate_prepared(&planned, caller)?;
             if self.is_in_snapshot_before(planned.unique_from) {
                 // The others still need the plan that relies on the index.
-                return Ok(Arc::new(self.plan_again(stmt, &planned, None)?));
+                return Ok(Arc::new(self.plan_again(
+                    stmt,
+                    &planned,
+                    KnownValues::None,
+                )?));
             }
             if self.is_current(&planned) {
                 return Ok(planned);
@@ -358,7 +364,7 @@ impl SqlSession {
                 // Others will plan again. This one would do it for each execution.
                 return Ok(planned);
             }
-            let new = match self.plan_again(stmt, &planned, None) {
+            let new = match self.plan_again(stmt, &planned, KnownValues::None) {
                 Ok(new) => Arc::new(new),
                 Err(Error::StatementInvalidated(_)) if !now.contains(&TableNow::IndexMissing) => {
                     self.validate_now(&planned)?;
@@ -442,7 +448,11 @@ impl SqlSession {
         if let Some(plan) = known(&usual) {
             return Ok(plan.unwrap_or(usual));
         }
-        let new = match self.plan_again(stmt, &usual, Some(params)) {
+        let mut in_indexes = BTreeSet::new();
+        for value in usual.probes.iter().flat_map(|probe| probe.keys.values()) {
+            value.collect_params(&mut in_indexes);
+        }
+        let new = match self.plan_again(stmt, &usual, KnownValues::OfIndexes(params, &in_indexes)) {
             Ok(new) => Some(Arc::new(new)),
             // The usual plan still works. Do not try again.
             Err(Error::StatementInvalidated(_)) => {
@@ -481,10 +491,10 @@ impl SqlSession {
         &self,
         stmt: &PreparedStatement,
         old: &PlannedStatement,
-        params: Option<&[Value]>,
+        known: KnownValues<'_>,
     ) -> Result<PlannedStatement> {
         let new = reached(Moment::Planning)
-            .and_then(|()| self.prepare_inner(&stmt.sql, stmt.optimize, params, &Cell::new(false)));
+            .and_then(|()| self.prepare_inner(&stmt.sql, stmt.optimize, known, &Cell::new(false)));
         let reason = match new {
             Ok(new) if new.depends_on_same(old) => return Ok(new),
             Ok(_) => "something that it depends on was changed",

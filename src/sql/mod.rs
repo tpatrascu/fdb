@@ -61,6 +61,7 @@ use crate::sql::kept_plans::KeptPlans;
 use crate::sql::prepared::PreparedStatement;
 pub use crate::sql::settings::{SessionSettings, SettingKey};
 use crate::sql::statement_plan::{NameStamp, PhysicalPlan, PlannedStatement, plan_statement};
+use crate::sql::stats::KnownValues;
 use crate::sql::types::{ColumnMeta, format_value};
 pub use crate::sql::view_reader::{ViewChange, ViewReader, ViewRows};
 use crate::types::{UserId, Value};
@@ -373,10 +374,11 @@ impl SqlSession {
         optimize: bool,
         params: Option<&[Value]>,
     ) -> Result<PreparedStatement> {
+        let known = params.map_or(KnownValues::None, KnownValues::All);
         self.clear_last_original_error();
         let reads_views = Cell::new(false);
         let statement = Self::cancellable(self.cancel.as_ref(), || {
-            self.prepare_inner(sql, optimize, params, &reads_views)
+            self.prepare_inner(sql, optimize, known, &reads_views)
         });
         // Planning only starts once `reads_views` is set.
         let call = match reads_views.get() {
@@ -398,12 +400,12 @@ impl SqlSession {
         &self,
         sql: &str,
         optimize: bool,
-        params: Option<&[Value]>,
+        known: KnownValues<'_>,
         reads_views: &Cell<bool>,
     ) -> Result<PlannedStatement> {
         let rights = self.rights()?;
         let caller = rights.as_ref().map(caller);
-        let answers = stats::PlanAnswers::new(params);
+        let answers = stats::PlanAnswers::new(known);
         let catalog = temp_store::SessionCatalog {
             db: &self.db,
             temp: self.visible_temp().map(Arc::as_ref),

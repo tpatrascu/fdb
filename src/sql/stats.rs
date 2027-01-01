@@ -1,7 +1,7 @@
 //! What the optimizer and the planner learn about the tables of a database.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -66,7 +66,7 @@ impl TableStatsProvider for Database {
 pub(crate) struct PlanAnswers<'a> {
     /// The parameters that the plan is made for. Only estimates see them, so the plan is right for
     /// all others too.
-    params: Option<&'a [Value]>,
+    params: KnownValues<'a>,
     /// The keys with parameters whose matches were estimated without their values.
     probes: RefCell<Vec<Probe>>,
     /// The keys with parameters whose matches were looked up with their values.
@@ -82,6 +82,34 @@ pub(crate) struct PlanAnswers<'a> {
     views: RefCell<HashMap<u64, Option<f64>>>,
 }
 
+/// The values of the parameters that the estimates may use.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum KnownValues<'a> {
+    #[default]
+    None,
+    /// Only the parameters at these positions, which are in the keys of indexes. The plan is used again
+    /// for all values that match about as many entries, so it must not depend on the others.
+    OfIndexes(&'a [Value], &'a BTreeSet<usize>),
+    All(&'a [Value]),
+}
+
+impl<'a> KnownValues<'a> {
+    fn for_indexes(self) -> Option<&'a [Value]> {
+        match self {
+            Self::None => None,
+            Self::OfIndexes(params, _) | Self::All(params) => Some(params),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<Value> {
+        match self {
+            Self::None => None,
+            Self::OfIndexes(_, known) if !known.contains(&index) => None,
+            Self::OfIndexes(params, _) | Self::All(params) => params.get(index).cloned(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct TableAnswers {
     /// The indexes, and the [number](crate::db::TableStatistics) of this list.
@@ -95,7 +123,7 @@ struct TableAnswers {
 }
 
 impl<'a> PlanAnswers<'a> {
-    pub(crate) fn new(params: Option<&'a [Value]>) -> Self {
+    pub(crate) fn new(params: KnownValues<'a>) -> Self {
         Self {
             params,
             ..Self::default()
@@ -110,7 +138,7 @@ impl<'a> PlanAnswers<'a> {
     pub(crate) fn values(&self) -> Values {
         let probes = self.known_probes.take();
         match self.params {
-            Some(params) if self.uses_values.get() => Values::Only(params.to_vec()),
+            KnownValues::All(params) if self.uses_values.get() => Values::Only(params.to_vec()),
             _ if probes.is_empty() => Values::All,
             _ => Values::AboutAsMany(probes),
         }
@@ -217,10 +245,15 @@ impl SessionCatalog<'_> {
             return None;
         }
         let with_params = scan.filters.iter().any(MirExpr::has_params);
-        let Some(params) = self.params().filter(|_| with_params) else {
+        let answers = self.answers.filter(|_| with_params);
+        let known = answers.map_or(KnownValues::None, |answers| answers.params);
+        if let KnownValues::None = known {
             return Some(sample.filter_share(scan, &table, self));
-        };
-        let filters = scan.filters.iter().map(|filter| filter.with_params(params));
+        }
+        if let Some(answers) = answers {
+            answers.uses_values.set(true);
+        }
+        let filters = (scan.filters.iter()).map(|f| f.with_params(&|index| known.get(index)));
         let scan = ScanFilters {
             filters: &filters.collect::<Vec<_>>(),
             ..*scan
@@ -281,7 +314,7 @@ impl SessionCatalog<'_> {
         // `EXPLAIN` can come without values.
         if can_be_known
             && let Some(answers) = self.answers
-            && let Some(params) = answers.params
+            && let Some(params) = answers.params.for_indexes()
         {
             if let Some(matches) = self.matches_of_keys(index.index_id, keys, params) {
                 let probe = Probe::new(index.index_id, probe, matches);
@@ -335,7 +368,9 @@ impl TableStatsProvider for SessionCatalog<'_> {
 
     fn params(&self) -> Option<&[Value]> {
         let answers = self.answers?;
-        let params = answers.params?;
+        let KnownValues::All(params) = answers.params else {
+            return None;
+        };
         answers.uses_values.set(true);
         Some(params)
     }

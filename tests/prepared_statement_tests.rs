@@ -666,6 +666,46 @@ fn a_frequent_value_gets_a_plan_of_its_own() {
     db.close();
 }
 
+/// `status` has no index. So a plan for a frequent customer must not depend on the status that
+/// happens to come first.
+#[test]
+fn a_plan_for_a_frequent_value_ignores_parameters_without_an_index() {
+    let db = TestDb::new("other_parameter");
+    let mut s = db.session();
+    // Customer 1 has 20,000 orders, of which 20 have the status 0 and the others 1.
+    s.execute_batch(
+        "CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT, status BIGINT);
+         CREATE TABLE items (id BIGINT PRIMARY KEY, order_id BIGINT, quantity BIGINT);
+         INSERT INTO orders SELECT i, CASE WHEN i <= 20000 THEN 1 ELSE 2 + i % 3999 END,
+             CASE WHEN i % 1000 = 0 THEN 0 ELSE 1 END FROM generate_series(1, 40000) AS g(i);
+         INSERT INTO items SELECT i, 1 + i % 40000, i % 9 FROM generate_series(1, 80000) AS g(i);
+         CREATE INDEX orders_customer ON orders (customer);
+         CREATE INDEX items_order ON items (order_id);",
+    )
+    .unwrap();
+    for table in ["orders", "items"] {
+        db.db
+            .refresh_statistics(db.db.table_id(table).unwrap())
+            .unwrap();
+    }
+    let sql = "SELECT o.id, i.quantity FROM orders o JOIN items i ON i.order_id = o.id
+               WHERE o.customer = $1 AND o.status = $2";
+    let plans = [[0, 1], [1, 0]].map(|order| {
+        let statement = s.prepare(sql).unwrap();
+        for status in order {
+            let rows = run(&mut s, &statement, &[1, status]);
+            assert_eq!(rows.len(), [40, 39_960][status as usize]);
+        }
+        let plans = statement.plans_for_other_values();
+        assert_eq!(plans.len(), 1);
+        plans[0].explain()
+    });
+    assert_eq!(plans[0], plans[1]);
+    assert!(!plans[0].contains("index=items_order"), "{}", plans[0]);
+    drop(s);
+    db.close();
+}
+
 /// Every plan returns the right rows for every value, whatever it was made for.
 #[test]
 fn a_plan_for_one_value_is_right_for_all_others() {

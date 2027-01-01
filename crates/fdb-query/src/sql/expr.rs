@@ -388,6 +388,16 @@ impl BoundExpr {
         found
     }
 
+    /// Add the parameters in the expression, as positions in the list of their values.
+    #[doc(hidden)]
+    pub fn collect_params(&self, params: &mut std::collections::BTreeSet<usize>) {
+        self.visit_nodes(&mut |leaf| {
+            if let BoundExpr::Param { index } = leaf {
+                params.insert(*index);
+            }
+        });
+    }
+
     /// Whether the value can be worked out before a statement runs, if its parameters are known.
     /// That must not call a native function.
     #[doc(hidden)]

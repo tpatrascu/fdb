@@ -606,9 +606,9 @@ impl MirExpr {
 
     /// With the values of the parameters, as far as there are any.
     #[doc(hidden)]
-    pub fn with_params(&self, params: &[Value]) -> MirExpr {
+    pub fn with_params(&self, known: &dyn Fn(usize) -> Option<Value>) -> MirExpr {
         self.replace_leaves(&|leaf| match leaf {
-            MirExpr::Param { index, .. } => params.get(*index).cloned().map(MirExpr::Literal),
+            MirExpr::Param { index, .. } => known(*index).map(MirExpr::Literal),
             _ => None,
         })
     }
