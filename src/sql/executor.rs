@@ -2630,8 +2630,8 @@ fn create_permanent_table(
 ///
 /// Re-checking is necessary rather than belt-and-braces, because the two DDL operations that
 /// can invalidate a stamp are not blocked by a live read snapshot. `Database::drop_table` and
-/// `drop_index` refuse while any transaction is active, but `alter_table_add_column` only takes
-/// `commit_ddl_gate.write()` and bumps `schema.version` in place, and `drop_view` is ungated.
+/// `drop_index` refuse while any transaction is active, but `alter_table_add_column` only waits
+/// for the row that is being written and bumps `schema.version` in place, and `drop_view` is ungated.
 /// Without this re-check a stream keeps emitting batches shaped by its captured projection
 /// after the schema it was planned against is gone.
 #[derive(Debug, Clone, Default)]
@@ -2981,11 +2981,10 @@ pub(super) fn execute_write_plan(
             let Some(row_id) = eval_row_id(row_id_expr, params)? else {
                 return finish_dml_result(0, returning.as_ref(), Vec::new());
             };
-            let Some(row) = txn.get(*table_id, row_id)? else {
+            let Some(mut full_row) = get_planned_row(txn, *table_id, schema, row_id)? else {
                 return finish_dml_result(0, returning.as_ref(), Vec::new());
             };
             last_stats.rows_scanned = 1;
-            let mut full_row = row.values;
             full_row.push(Value::UInt64(row_id.0));
 
             if let Some(pred) = residual_filter
@@ -3149,11 +3148,10 @@ pub(super) fn execute_write_plan(
             };
             let need_fetch = residual_filter.is_some() || returning.is_some();
             let fetched = if need_fetch {
-                let Some(row) = txn.get(*table_id, row_id)? else {
+                let Some(mut full_row) = get_planned_row(txn, *table_id, schema, row_id)? else {
                     return finish_dml_result(0, returning.as_ref(), Vec::new());
                 };
                 last_stats.rows_scanned = 1;
-                let mut full_row = row.values;
                 full_row.push(Value::UInt64(row_id.0));
                 if let Some(pred) = residual_filter
                     && !eval_predicate(pred, &full_row, params)?
@@ -3394,6 +3392,21 @@ fn execute_merge(
     finish_dml_result(affected, merge.returning.as_ref(), ret_rows)
 }
 
+/// A row with the columns that the plan knows. `ALTER TABLE` does not wait for running statements,
+/// and adds columns at the end. The expressions of the plan expect something else in their place.
+fn get_planned_row(
+    txn: &OwnedTransaction,
+    table_id: crate::types::TableId,
+    schema: &TableSchema,
+    row_id: RowId,
+) -> Result<Option<Vec<Value>>> {
+    let row = txn.get(table_id, row_id)?;
+    Ok(row.map(|mut row| {
+        row.values.truncate(schema.columns.len());
+        row.values
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_insert_or_upsert_row(
     txn: &mut OwnedTransaction,
@@ -3475,13 +3488,13 @@ fn execute_insert_or_upsert_row(
                     "ON CONFLICT DO UPDATE command cannot affect row a second time".into(),
                 ));
             }
-            let Some(existing) = txn.get(table_id, conflict_rid)? else {
+            let Some(mut existing) = get_planned_row(txn, table_id, schema, conflict_rid)? else {
                 return Err(Error::SqlExec(
                     "conflicting row is no longer visible during ON CONFLICT DO UPDATE".into(),
                 ));
             };
             let mut combined = Vec::with_capacity(schema.columns.len() * 2 + 1);
-            combined.extend_from_slice(&existing.values);
+            combined.extend_from_slice(&existing);
             combined.push(Value::UInt64(conflict_rid.0));
             combined.extend_from_slice(&values);
 
@@ -3499,11 +3512,10 @@ fn execute_insert_or_upsert_row(
             updated_in_stmt.insert(conflict_rid);
             *affected += 1;
             if let Some(ret) = returning {
-                let mut new_vals = existing.values;
                 for (cidx, val) in updates {
-                    new_vals[cidx] = val;
+                    existing[cidx] = val;
                 }
-                ret_rows.push(eval_returning_row(ret, new_vals, conflict_rid, params)?);
+                ret_rows.push(eval_returning_row(ret, existing, conflict_rid, params)?);
             }
             Ok(())
         }

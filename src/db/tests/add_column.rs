@@ -3,6 +3,7 @@
 use super::crash_copy::crash_copy;
 use super::maintenance::{Fixture, config};
 use super::*;
+use crate::{SqlResult, SqlSession};
 
 const DEFAULT: i64 = 7;
 
@@ -94,5 +95,64 @@ fn rows_written_while_columns_are_added_are_whole_and_survive_a_crash() {
     check(&crashed, table, &written);
     drop(crashed);
     std::fs::remove_dir_all(&copy).unwrap();
+    fx.close();
+}
+
+/// `ALTER TABLE` does not wait for the end of a statement. The plan of an upsert has the columns of
+/// the new row right behind those of the existing one.
+#[test]
+fn an_upsert_writes_the_right_columns_while_one_is_added() {
+    const ROWS: i64 = 1_000;
+    let fx = Fixture::with("add_column_upsert", config(false));
+    let db = &fx.db;
+    let mut session = SqlSession::new(Arc::clone(db));
+    (session.execute("CREATE TABLE t (id BIGINT PRIMARY KEY, qty BIGINT, other BIGINT)")).unwrap();
+    let fill = format!("INSERT INTO t SELECT g, 0, -g FROM generate_series(1, {ROWS}) AS s(g)");
+    session.execute(&fill).unwrap();
+    let table = db.table_id("t").unwrap();
+    let mut in_the_middle = 0;
+    for round in 1..=12 {
+        let upsert = format!(
+            "INSERT INTO t (id, qty, other) SELECT id, {round} * 1000000 + id, 0 FROM t \
+             ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty RETURNING id, qty, other"
+        );
+        let (start, started) = std::sync::mpsc::channel();
+        let (result, statement_end, added) = std::thread::scope(|scope| {
+            let add = scope.spawn(move || {
+                started.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(round % 6 * 2));
+                let column = ColumnDef::new(format!("c{round}"), DataType::Int64, true);
+                let begin = Instant::now();
+                db.alter_table_add_column(table, column).unwrap();
+                (begin, Instant::now())
+            });
+            start.send(()).unwrap();
+            let result = session.execute(&upsert);
+            let end = Instant::now();
+            (result, end, add.join().unwrap())
+        });
+        let rows = match result {
+            Ok(SqlResult::Query { rows, .. }) => rows,
+            // It was planned before, but had not begun yet.
+            Err(Error::StatementInvalidated(_)) => continue,
+            other => panic!("{other:?}"),
+        };
+        in_the_middle += usize::from(added.1 < statement_end);
+        let found = session.execute("SELECT id, qty, other FROM t ORDER BY id");
+        let Ok(SqlResult::Query { rows: found, .. }) = found else {
+            panic!("{found:?}");
+        };
+        for rows in [rows, found] {
+            assert_eq!(rows.len() as i64, ROWS);
+            for row in rows {
+                let Value::Int64(id) = row[0] else { panic!() };
+                let qty = round as i64 * 1_000_000 + id;
+                assert_eq!(row[1..], [Value::Int64(qty), Value::Int64(-id)]);
+            }
+        }
+    }
+    println!("{in_the_middle} columns were added in time");
+    assert!(in_the_middle > 0);
+    drop(session);
     fx.close();
 }
