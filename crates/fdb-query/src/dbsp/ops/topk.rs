@@ -524,6 +524,9 @@ impl SpineTopKOp {
         seed: bool,
         read: impl FnOnce(Wanted, Option<&Changes>) -> Result<Prefix>,
     ) -> Result<PreparedTopKStep> {
+        if !seed && delta.is_physically_empty() {
+            return self.unchanged(factory);
+        }
         let mut boundary = self.boundary.clone().unwrap();
         let (runs, deletes) = if seed {
             (Vec::new(), 0)
@@ -563,11 +566,14 @@ impl SpineTopKOp {
                     break;
                 }
             }
-            collector.discarded = true;
-            (update, boundary) = self.replacement(
-                collector.finish(factory)?,
-                &factory.empty_snapshot(self.schema.clone()),
-            )?;
+            // All of it can be copies of one row, which stay together.
+            if collector.rows < boundary.rows {
+                collector.discarded = true;
+                (update, boundary) = self.replacement(
+                    collector.finish(factory)?,
+                    &factory.empty_snapshot(self.schema.clone()),
+                )?;
+            }
         }
         let mut step = self.output(update, unaffected, factory)?;
         step.refill_early = !self.reading && self.low(&boundary);
@@ -609,7 +615,9 @@ struct Tracking {
 }
 
 pub struct PreparedTopKStep {
+    /// `None` ends the recording, and no change keeps it as it is.
     tracking: Option<Tracking>,
+    has_changes: bool,
     pub(crate) refill_early: bool,
     boundary: Option<Boundary>,
     spine_update: PreparedSpineUpdate,
@@ -763,16 +771,7 @@ impl SpineTopKOp {
         factory: &SpineFactory,
     ) -> Result<PreparedTopKStep> {
         if self.limit == 0 || delta.is_physically_empty() {
-            return Ok(PreparedTopKStep {
-                tracking: None,
-                refill_early: false,
-                boundary: None,
-                spine_update: self
-                    .spine
-                    .prepare_delta(&ExecBatch::empty(Arc::clone(&self.schema)))?,
-                out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
-                window_end: NextWindowEnd::Keep,
-            });
+            return self.unchanged(factory);
         }
 
         let (staged_runs, _) = self
@@ -785,6 +784,21 @@ impl SpineTopKOp {
             .prepare_from_staged_runs_inner(staged_runs, true)?;
         self.output(spine_update, unaffected, factory)
     }
+
+    fn unchanged(&self, factory: &SpineFactory) -> Result<PreparedTopKStep> {
+        Ok(PreparedTopKStep {
+            tracking: None,
+            has_changes: false,
+            refill_early: false,
+            boundary: None,
+            spine_update: self
+                .spine
+                .prepare_delta(&ExecBatch::empty(Arc::clone(&self.schema)))?,
+            out_delta: factory.empty_snapshot(Arc::clone(&self.schema)),
+            window_end: NextWindowEnd::Keep,
+        })
+    }
+
     fn output(
         &self,
         spine_update: PreparedSpineUpdate,
@@ -795,6 +809,7 @@ impl SpineTopKOp {
         if unaffected {
             return Ok(PreparedTopKStep {
                 tracking: None,
+                has_changes: true,
                 refill_early: false,
                 boundary: None,
                 spine_update,
@@ -839,6 +854,7 @@ impl SpineTopKOp {
         let out_delta = consolidator.finish()?;
         Ok(PreparedTopKStep {
             tracking: None,
+            has_changes: true,
             refill_early: false,
             boundary: None,
             spine_update,
@@ -851,7 +867,9 @@ impl SpineTopKOp {
         &mut self,
         step: PreparedTopKStep,
     ) -> (SpineSnapshot, RetiredSpineResources) {
-        self.tracking = step.tracking;
+        if step.has_changes {
+            self.tracking = step.tracking;
+        }
         if let Some(state) = step.boundary {
             self.boundary = Some(state)
         }
@@ -970,6 +988,51 @@ mod tests {
         }
         drop(op);
         assert_eq!(factory.memory.used_bytes(), 0);
+    }
+
+    /// A step with these changes, for an operator that keeps only the first rows and has all of them.
+    fn step(op: &SpineTopKOp, factory: &SpineFactory, changes: &[(i64, i64)]) -> PreparedTopKStep {
+        let values = Int64Array::from_iter_values(changes.iter().map(|c| c.0));
+        let weights = Int64Array::from_iter_values(changes.iter().map(|c| c.1));
+        let batch = RecordBatch::try_new(Arc::clone(&op.schema), vec![Arc::new(values)]).unwrap();
+        let mut delta = factory.create_temp_consolidator(Arc::clone(&op.schema));
+        delta
+            .push_batch(&ExecBatch::with_weights(batch, weights).unwrap())
+            .unwrap();
+        let delta = delta.finish().unwrap();
+        (op.prepare_prefix(&delta, factory, false, |_, _| panic!("it has all rows"))).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_read_without_changes() {
+        let factory = factory();
+        let mut op = top(&factory, 10, 0);
+        op.bound(0);
+        op.apply_prepared(step(&op, &factory, &[(10, 1), (20, 1)]));
+        // The window is not full, so any row could move into it.
+        let empty = step(&op, &factory, &[]);
+        assert!(matches!(empty.window_end, NextWindowEnd::Keep));
+        assert!(empty.boundary.is_none() && empty.out_delta.is_physically_empty());
+        op.apply_prepared(empty);
+        assert!(matches!(
+            step(&op, &factory, &[(30, 1)]).window_end,
+            NextWindowEnd::Set(_)
+        ));
+    }
+
+    /// They cannot be cut in between, so each step would replace all of them.
+    #[test]
+    fn copies_of_one_row_are_not_replaced_by_themselves() {
+        let factory = factory();
+        let mut op = top(&factory, 10, 0);
+        op.bound(0);
+        for changes in [[(10, 5000)], [(10, -1)], [(10, 7)]] {
+            op.apply_prepared(step(&op, &factory, &changes));
+            // It would only have some of the rows after that.
+            assert!(!op.partial(), "{changes:?}");
+        }
+        op.apply_prepared(step(&op, &factory, &[(20, 1)]));
+        assert!(op.partial());
     }
 
     #[test]
