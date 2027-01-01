@@ -37,7 +37,7 @@ pub(crate) struct TableStatistics {
     check_at: AtomicU64,
     /// The thread will check the table, so writes need not wake it.
     queued: AtomicBool,
-    /// The last check found another table, but too early for a new edition.
+    /// The last check found another table, but too early for a new edition, or it failed.
     early: AtomicBool,
     /// Goes up when the table has become so different that another plan may be better. `0` until
     /// somebody asks for it.
@@ -71,7 +71,7 @@ struct Basis {
     changes: u64,
     /// When the edition was made. `None` before the first one.
     at: Option<Instant>,
-    /// The next check, if the last one was too early.
+    /// The next check, if the last one was too early or failed.
     again: Option<Again>,
 }
 
@@ -210,8 +210,8 @@ impl TableStatistics {
     /// Compare the table with the last edition. If a new one is due, replace the sample if somebody
     /// uses it, and then raise the number. `force` does that in any case.
     ///
-    /// After an error, edition and sample are as before, and the next check is as far away as after
-    /// a check without one.
+    /// After an error, edition and sample are as before, and the check is [repeated](Self::again_at)
+    /// later. So neither a write nor a statement repeats it at once.
     pub(crate) fn check(
         &self,
         pages: &TablePages<'_>,
@@ -229,9 +229,18 @@ impl TableStatistics {
         {
             return Ok(Checked::CheckAgain(again.at));
         }
-        let rows = pages.rows().map(|rows| rows.max(FEW_ROWS));
-        let quarter = rows.as_ref().map_or(basis.rows, |rows| *rows).div_ceil(4);
-        let mut next = changes + quarter.max(FEW_ROWS);
+        // First as if the check failed, because it can also panic. The longer it fails, the more rarely
+        // it is repeated.
+        let next = changes + basis.rows.div_ceil(4).max(FEW_ROWS);
+        self.check_at.store(next, AtomicOrdering::Relaxed);
+        basis.again = basis.at.map(|edition| Again {
+            at: now + EDITION_DELAY.max(now.saturating_duration_since(edition)),
+            changes: next,
+        });
+        self.early
+            .store(basis.again.is_some(), AtomicOrdering::Relaxed);
+        let rows = pages.rows()?.max(FEW_ROWS);
+        let mut next = changes + rows.div_ceil(4).max(FEW_ROWS);
         // Half of the rows, like for a table that shrinks. An `UPDATE` of all rows has to count, but
         // their number is an estimate. If rows were deleted before, it can be half as large again as
         // the real one.
@@ -241,9 +250,6 @@ impl TableStatistics {
             next = next.min(many);
         }
         self.check_at.store(next, AtomicOrdering::Relaxed);
-        self.early.store(false, AtomicOrdering::Relaxed);
-        basis.again = None;
-        let rows = rows?;
         match basis.at {
             _ if force => {}
             // Nobody has asked for the edition, so nobody has to know about another one.
@@ -252,6 +258,8 @@ impl TableStatistics {
                 let doubled = rows >= basis.rows * 2;
                 let other = rows * 2 <= basis.rows || changes >= many;
                 if !doubled && !other {
+                    self.early.store(false, AtomicOrdering::Relaxed);
+                    basis.again = None;
                     return Ok(Checked::Same);
                 }
                 let due = at + EDITION_DELAY;
@@ -260,20 +268,15 @@ impl TableStatistics {
                         at: due,
                         changes: next,
                     });
-                    self.early.store(true, AtomicOrdering::Relaxed);
                     return Ok(Checked::CheckAgain(due));
                 }
             }
         }
         // First the sample, then the number: who plans again because of the number finds the sample.
-        if self.sample_used.swap(false, AtomicOrdering::Relaxed) {
-            match pages.sample() {
-                Ok(sampled) => self.keep(pages, sampled),
-                Err(error) => {
-                    self.sample_used.store(true, AtomicOrdering::Relaxed);
-                    return Err(error);
-                }
-            }
+        if self.sample_used.load(AtomicOrdering::Relaxed) {
+            let sampled = pages.sample()?;
+            self.sample_used.store(false, AtomicOrdering::Relaxed);
+            self.keep(pages, sampled);
         } else {
             self.remove_sample();
         }
@@ -283,8 +286,14 @@ impl TableStatistics {
             at: Some(now),
             again: None,
         };
+        self.early.store(false, AtomicOrdering::Relaxed);
         self.edition.fetch_add(1, AtomicOrdering::Release);
         Ok(Checked::NewEdition)
+    }
+
+    /// When the table has to be checked again, even if nobody writes.
+    fn again_at(&self) -> Option<Instant> {
+        lock(&self.basis).again.map(|again| again.at)
     }
 
     /// Entries of an index and different values of its first `columns` columns, from `count` unless
@@ -497,7 +506,15 @@ impl<'a> TablePages<'a> {
             } if stop.load(AtomicOrdering::Relaxed) => {
                 return Err(Error::Cancelled);
             }
+            #[cfg(not(test))]
             Place::Database { bp, gate, .. } => (bp, Some(gate.read().unwrap())),
+            #[cfg(test)]
+            Place::Database {
+                bp, gate, counters, ..
+            } => {
+                counters.before_read.run()?;
+                (bp, Some(gate.read().unwrap()))
+            }
             Place::Session(store) => (&store.bp, None),
         };
         if !Arc::ptr_eq(&self.table()?, table) {
@@ -626,8 +643,38 @@ pub struct StatisticsStats {
     pub plans_renewed_for_data: u64,
 }
 
+#[cfg(test)]
+pub(super) type BeforeRead = Box<dyn FnMut() -> Result<()> + Send>;
+
+/// What a test wants to happen before the next pages are read.
+#[cfg(test)]
+#[derive(Default)]
+struct ReadHook(Mutex<Option<BeforeRead>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for ReadHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadHook")
+    }
+}
+
+#[cfg(test)]
+impl ReadHook {
+    fn run(&self) -> Result<()> {
+        // Not while it is locked, because the hook may change tables.
+        let Some(mut hook) = lock(&self.0).take() else {
+            return Ok(());
+        };
+        let result = hook();
+        *lock(&self.0) = Some(hook);
+        result
+    }
+}
+
 #[derive(Debug, Default)]
 struct Counters {
+    #[cfg(test)]
+    before_read: ReadHook,
     samples_by_statements: AtomicU64,
     samples_by_thread: AtomicU64,
     sampling_nanos: AtomicU64,
@@ -645,7 +692,7 @@ struct Counters {
 struct Control {
     stop: bool,
     queue: VecDeque<TableId>,
-    /// Tables whose new edition came too early, and when to check them again.
+    /// Tables whose new edition came too early or whose check failed, and when to check them again.
     later: BTreeMap<TableId, Instant>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// How often the thread had something to do.
@@ -762,12 +809,9 @@ impl StatisticsThread {
         while let Some((id, now)) = self.next() {
             // A panic must not end the thread. The locks of a table are only held for reading.
             let checked = catch_unwind(AssertUnwindSafe(|| self.check(id, now, false, true)));
+            self.check_later(id);
             let error = match checked {
-                Ok(Ok(Checked::CheckAgain(at))) => {
-                    lock(&self.control).later.insert(id, at);
-                    continue;
-                }
-                Ok(Ok(Checked::Same | Checked::NewEdition)) => continue,
+                Ok(Ok(_)) => continue,
                 // The table is gone, or the database closes.
                 Ok(Err(Error::TableIdNotFound(_) | Error::Cancelled)) => continue,
                 Ok(Err(error)) => error.to_string(),
@@ -775,6 +819,15 @@ impl StatisticsThread {
             };
             self.counters.failures.fetch_add(1, AtomicOrdering::Relaxed);
             *lock(&self.counters.last_error) = Some(format!("table {}: {error}", id.0));
+        }
+    }
+
+    /// If the last check was too early or failed, let the thread repeat it.
+    fn check_later(&self, id: TableId) {
+        let table = self.pages(id, false).table();
+        if let Some(at) = table.ok().and_then(|table| table.statistics.again_at()) {
+            lock(&self.control).later.insert(id, at);
+            self.wake.notify_all();
         }
     }
 
@@ -857,6 +910,11 @@ impl StatisticsThread {
         self.wake.notify_all();
     }
 
+    /// Call `hook` before the pages of a table are read, each time. Afterwards, `None` ends that.
+    pub(super) fn before_read(&self, hook: Option<BeforeRead>) {
+        *lock(&self.counters.before_read.0) = hook;
+    }
+
     /// Whether it has done everything, apart from what has to wait.
     pub(super) fn is_idle(&self) -> bool {
         let control = lock(&self.control);
@@ -883,9 +941,11 @@ impl Database {
     /// that does not grow. Use it if you have just replaced most values of a table, and the next query
     /// must have the best plan.
     pub fn refresh_statistics(&self, table_id: TableId) -> Result<()> {
-        self.statistics
-            .check(table_id, Instant::now(), true, false)?;
-        Ok(())
+        let checked = (self.statistics).check(table_id, Instant::now(), true, false);
+        if checked.is_err() {
+            self.statistics.check_later(table_id);
+        }
+        checked.map(|_| ())
     }
 
     /// The memory that the rows of all samples need, for [`SessionTempStore`].

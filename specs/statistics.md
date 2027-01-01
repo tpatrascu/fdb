@@ -162,12 +162,12 @@ A statement only reads the number. The thread checks a table when it is woken: i
 - `DatabaseStats` gets `statistics: StatisticsStats` with the number of samples by statements and by the thread, the time they took, the checks, the new editions, and the last error of the thread.
 - `Database::refresh_statistics(table_id)` checks the table at once, without waiting for the 10 seconds or for the thread. When it returns, the new sample and edition are there. This is for tests, and for a host that has just replaced most values of a table.
 
-**ST-8. An estimate never makes a statement fail.** As today, a statement is planned without a sample if a page cannot be read. A check that fails leaves the edition and the old sample as they are and still moves `check_at`, so that not every write wakes the thread.
+**ST-8. An estimate never makes a statement fail.** As today, a statement is planned without a sample if a page cannot be read. A check that fails leaves the edition and the old sample as they are and still moves `check_at`, so that not every write wakes the thread. It is repeated after 10 seconds, or later if the last edition is older than that: after as much time as has passed since then. So a passing error does not cost a due edition, and a damaged page does not keep the thread busy.
 
 **ST-14. The thread.** There is one for each open database, `fdb-statistics`. It works like the [thread for the TTL of views](../src/db/view_ttl.rs).
 
 - **Work:** a queue of tables, one after the other. For each, it checks the edition, and takes a new sample if the old one is in use.
-- **Sleep:** without work, it waits for a signal and has no timer. Only if an edition is delayed, it wakes up once more, at most 10 seconds after the last writes. So an idle app stays idle. Reading never wakes it.
+- **Sleep:** without work, it waits for a signal and has no timer. Only if an edition is delayed or a check failed, it wakes up once more, at most 10 seconds after the last writes. So an idle app stays idle. Reading never wakes it.
 - **Start:** when the database opens. If the system cannot start it, opening fails with `Error::Io`, as for the hint sweeper.
 - **Stop:** dropping the last `Database` stops and joins it, before the buffer pool goes. It looks at the stop signal before each page, so closing waits for one page at most.
 - **References:** it holds the buffer pool, the checkpoint gate, the catalog and its queue, but not the `Database`, which would then never close. The queue holds the IDs of tables. The thread looks up the current handle, because `TRUNCATE` replaces it, and skips a table that is gone.

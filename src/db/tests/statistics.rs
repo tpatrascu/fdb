@@ -96,6 +96,25 @@ impl Fixture {
         (self.statistics().check(&self.pages(), self.now, false)).unwrap()
     }
 
+    /// Let the `n`th read from now on give what `result` gives, once.
+    fn at_read(&self, mut n: usize, mut result: impl FnMut() -> Result<()> + Send + 'static) {
+        let hook = move || {
+            n = n.wrapping_sub(1);
+            if n == 0 { result() } else { Ok(()) }
+        };
+        self.db.statistics.before_read(Some(Box::new(hook)));
+    }
+
+    /// Wait until the thread has no timer any more.
+    fn wait_for_timer(&self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.db.statistics.activity().1 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.settle();
+    }
+
     fn sampled_rows(&self) -> u64 {
         self.statistics().sample(&self.pages()).unwrap().rows()
     }
@@ -173,6 +192,74 @@ fn an_early_change_is_not_forgotten() {
     assert_eq!(fx.edition(), 3);
     assert_eq!(fx.check(), Checked::Same);
     fx.close();
+}
+
+#[test]
+fn a_check_that_fails_is_repeated() {
+    // The first read is for the rows, and the others are for the sample.
+    for failing_read in [1, 2, 3] {
+        let mut fx = Fixture::new(&format!("fails_{failing_read}"), 1000);
+        assert_eq!(fx.edition(), 1);
+        fx.sampled_rows();
+        let statistics = fx.statistics();
+        let sample = statistics.kept_sample().unwrap();
+        fx.sql("UPDATE t SET n = 5; UPDATE t SET n = 6");
+        let mut due = fx.now + EDITION_DELAY;
+        assert_eq!(fx.check(), Checked::CheckAgain(due));
+        for wait in [EDITION_DELAY, EDITION_DELAY * 2] {
+            fx.now = due;
+            fx.at_read(failing_read, || Err(Error::BufferPoolFull));
+            let checked = statistics.check(&fx.pages(), fx.now, false);
+            assert!(matches!(checked, Err(Error::BufferPoolFull)), "{checked:?}");
+            assert_eq!(statistics.current_edition(), 1);
+            assert!(Arc::ptr_eq(&sample, &statistics.kept_sample().unwrap()));
+            due += wait;
+            assert_eq!(fx.check(), Checked::CheckAgain(due));
+        }
+        fx.now = due;
+        assert_eq!(fx.check(), Checked::NewEdition);
+        assert!(!Arc::ptr_eq(&sample, &statistics.kept_sample().unwrap()));
+        assert!(!statistics.is_due());
+        fx.close();
+    }
+}
+
+#[test]
+fn the_thread_repeats_a_check_that_fails_or_panics() {
+    for panics in [false, true] {
+        let fx = Fixture::with_thread(&format!("repeats_{panics}"), 1000);
+        fx.settle();
+        let statistics = fx.statistics();
+        let first = statistics.edition(&fx.pages(), Instant::now());
+        fx.sampled_rows();
+        let fail = move || match panics {
+            true => panic!("the test wants it"),
+            false => Err(Error::BufferPoolFull),
+        };
+        fx.db.statistics.before_read(Some(Box::new(fail)));
+        // Nothing is written after that.
+        fx.sql("UPDATE t SET n = id");
+        fx.settle();
+        fx.db.statistics.before_read(None);
+        let stats = fx.db.stats().statistics;
+        let failures = stats.failures;
+        assert!(failures > 0);
+        let error = stats.last_error.unwrap();
+        assert!(error.contains("panicked") == panics, "{error}");
+        assert_eq!(statistics.current_edition(), first);
+        fx.db.statistics.advance_clock(EDITION_DELAY * 2);
+        fx.wait_for_timer();
+        assert!(statistics.current_edition() > first);
+
+        // The thread looks again after a failed refresh too.
+        fx.at_read(1, || Err(Error::BufferPoolFull));
+        assert!(fx.db.refresh_statistics(fx.table).is_err());
+        assert!(fx.db.statistics.activity().1);
+        fx.db.statistics.advance_clock(EDITION_DELAY * 8);
+        fx.wait_for_timer();
+        assert_eq!(fx.db.stats().statistics.failures, failures);
+        fx.close();
+    }
 }
 
 #[test]
@@ -365,7 +452,8 @@ fn a_damaged_page_leads_to_a_plan_without_a_sample() {
     let later = fx.now + EDITION_DELAY;
     assert!(statistics.is_due());
     assert!(statistics.check(&fx.pages(), later, false).is_err());
-    assert!(!statistics.is_due());
+    let waits = Checked::CheckAgain(later + EDITION_DELAY);
+    assert_eq!(statistics.check(&fx.pages(), later, false).unwrap(), waits);
     assert_eq!(statistics.current_edition(), 1);
     session.prepare(join).unwrap();
     drop(session);
@@ -419,12 +507,7 @@ fn a_new_edition_comes_without_a_statement_and_then_the_thread_sleeps() {
         let (_, has_timer) = fx.db.statistics.activity();
         assert!(has_timer || edition > first, "{rows}: {first} -> {edition}");
         fx.db.statistics.advance_clock(EDITION_DELAY);
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while fx.db.statistics.activity().1 {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        fx.settle();
+        fx.wait_for_timer();
         assert!(statistics.current_edition() > first, "{rows}");
         fx.close();
     }
