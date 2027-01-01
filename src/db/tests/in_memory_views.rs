@@ -1119,6 +1119,40 @@ fn other_consumers_begin_and_end_while_a_view_reads() {
     }
 }
 
+/// The log has the changes of `t` since the view began to read, although the slot for all tables came
+/// later.
+#[test]
+fn a_dropped_slot_for_all_tables_keeps_older_changes_for_a_view() {
+    let fx = Fixture::new("all_then_some");
+    let table = fx.db.table_id("t").unwrap();
+    let seed = fx.db.latest_commit_ts();
+    let db = Arc::downgrade(&fx.db);
+    while_seeding(&fx.db, move || {
+        let db = db.upgrade().unwrap();
+        let mut session = SqlSession::new(Arc::clone(&db));
+        let mut insert = |id| {
+            let sql = format!("INSERT INTO t VALUES ({id}, 1, NULL)");
+            session.execute(&sql).unwrap();
+        };
+        insert(10);
+        insert(11);
+        let from = db.latest_commit_ts() + 1;
+        let all = db.create_cdc_slot("all", from, CdcSubscription::AllTables);
+        insert(12);
+        let some = || CdcSubscription::tables([table]);
+        db.create_cdc_slot("some", from, some()).unwrap();
+        db.drop_cdc_slot("all", all.unwrap().generation).unwrap();
+        assert_eq!(db.cdc.test_table_recording_floor(table), seed + 1);
+        db.create_cdc_slot("early", seed + 1, some()).unwrap();
+        assert_eq!(recorded(&db, table, seed + 1).len(), 3);
+    });
+    fx.db
+        .create_in_memory_view("v", QUERIES[0].1, ViewRefreshMode::Sync, None)
+        .unwrap();
+    assert_eq!(fx.rows("SELECT * FROM v"), fx.rows(QUERIES[0].1));
+    fx.close();
+}
+
 /// A slot can begin at a change that was only recorded for a view that is still reading.
 #[test]
 fn a_slot_can_begin_with_changes_that_were_recorded_for_a_view() {

@@ -940,7 +940,8 @@ impl CdcLog {
                 if prev_all != 0 {
                     disabled_all = true;
                     for &tid in enabled {
-                        candidate.set_table_complete_from_min(tid, prev_all);
+                        let from = min_nonzero(view_pins.in_memory_from_of(tid), prev_all);
+                        candidate.set_table_complete_from_min(tid, from);
                     }
                     candidate.all_tables_complete_from = 0;
                 }
