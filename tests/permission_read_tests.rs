@@ -1564,3 +1564,35 @@ fn get_by_key_and_get_many_by_key_enforce_rights_and_match_select() {
         );
     }
 }
+
+/// The recursion fails in a late round, and a row that it has found before ends it.
+#[test]
+fn a_hidden_row_does_not_end_a_recursion() {
+    let db = TestDb::new("hidden_end");
+    db.sql(
+        "CREATE TABLE edges (src BIGINT NOT NULL, dst BIGINT NOT NULL, owner VARCHAR NOT NULL);
+         INSERT INTO edges SELECT i, i + 1, CASE WHEN i = 2 THEN 'y' ELSE 'x' END
+             FROM generate_series(1, 20) AS g(i);
+         CREATE VIEW distances AS
+             WITH RECURSIVE r(node, owner, d) USING KEY (node) AS (
+                 SELECT CAST(1 AS BIGINT), 'x', 0 UNION
+                 SELECT e.dst, MAX(e.owner), MIN(r.d) + 1 FROM r JOIN edges e ON e.src = r.node
+                 WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.node = e.dst)
+                     AND 10 / (6 - r.d) > 0
+                 GROUP BY e.dst)
+             SELECT * FROM r;
+         CREATE USER u;
+         GRANT SELECT ON distances TO u WHERE owner = 'x'",
+    );
+    let get = |node: i64| {
+        let sql = format!("SELECT node, d FROM distances WHERE node = {node}");
+        match session(&db, Some("u")).execute(&sql) {
+            Ok(rows) => Ok(lines(Ok(rows))),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    assert_eq!(get(2), Ok(vec!["2|1".to_string()]));
+    let (hidden, missing) = (get(3), get(99));
+    assert_eq!(hidden, missing);
+    assert!(missing.is_err(), "{missing:?}");
+}

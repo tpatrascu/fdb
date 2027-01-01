@@ -6029,11 +6029,7 @@ fn a_recursion_stops_when_its_answer_is_complete() {
         (5, keyed("e.dst", known, "SELECT * FROM r WHERE v = 5")),
         (
             5,
-            keyed(
-                "e.dst",
-                known,
-                "SELECT MAX(d) FROM r WHERE v = 5 AND d > 30",
-            ),
+            keyed("e.dst", known, "SELECT MAX(d) FROM r WHERE v = 5 AND d > 3"),
         ),
         (
             5,
@@ -6041,6 +6037,15 @@ fn a_recursion_stops_when_its_answer_is_complete() {
                 "e.dst",
                 known,
                 "SELECT EXISTS (SELECT 1 FROM r WHERE v IN (5, 6))",
+            ),
+        ),
+        // The row with this key does not count, as if it was not there.
+        (
+            all,
+            keyed(
+                "e.dst",
+                known,
+                "SELECT MAX(d) FROM r WHERE v = 5 AND d > 30",
             ),
         ),
         // Nobody is there, so every round has to run.

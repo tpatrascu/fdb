@@ -82,8 +82,11 @@ pub(crate) fn final_rows(graph: &PlanGraph, refs: &[u32], mut id: NodeId) -> Opt
     }
 }
 
-/// The recursion below a filter that fixes its whole key, with the filters on the key. At most one
-/// row passes them, and no later round changes it.
+/// The recursion below a filter that fixes its whole key, with all its conditions. At most one row
+/// passes them, and no later round changes it.
+///
+/// A row that has the key and fails another condition does not end the recursion. The condition can be
+/// that of a right, and then the user could tell a hidden row from a missing one.
 pub(crate) fn one_row(
     graph: &PlanGraph,
     refs: &[u32],
@@ -115,10 +118,12 @@ pub(crate) fn one_row(
             (is(left, right) || is(right, left)) && is_infallible_pred(predicate, &graph.cols)
         })
     };
-    let filters = (key_col_indices.iter())
-        .map(|&at| fixes(*recursion.cols.get(at)?).cloned())
-        .collect::<Option<Vec<_>>>()?;
-    has_final_rows(graph, recursion.member).then_some((recursion.group, filters))
+    let fixes_key = (key_col_indices.iter())
+        .all(|&at| (recursion.cols.get(at)).is_some_and(|&col| fixes(col).is_some()));
+    // A recursion that ends early must not evaluate more than one that does not.
+    let cannot_fail = (predicates.iter()).all(|p| is_infallible_pred(p, &graph.cols));
+    (fixes_key && cannot_fail && has_final_rows(graph, recursion.member))
+        .then(|| (recursion.group, predicates.to_vec()))
 }
 
 /// Whether only one value of the column is equal to the other one. Different keys can be equal as
