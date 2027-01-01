@@ -200,8 +200,7 @@ impl SampleSummary {
     }
 
     /// An index has `distinct` values of `column` while the table has `rows` rows. That is better than
-    /// the estimate of the sample, whose leaves hold rows from the same time. The last index of a
-    /// column counts.
+    /// the estimate of the sample, whose leaves hold rows from the same time.
     pub fn use_index(&mut self, column: usize, distinct: f64, rows: f64) {
         let sampled = self.rows;
         if let Some(column) = self.columns.get_mut(column) {

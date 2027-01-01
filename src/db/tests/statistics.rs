@@ -642,6 +642,32 @@ fn a_second_index_on_a_column_does_not_change_its_distinct_values() {
     fx.close();
 }
 
+/// Long entries leave few neighbours to compare, so an index without them counts, whichever is newer.
+#[test]
+fn an_index_with_long_entries_does_not_replace_a_better_estimate() {
+    let mut found = Vec::new();
+    for (name, indexes) in [
+        ("narrow_first", ["w (n, id)", "w (n, path)"]),
+        ("wide_first", ["w (n, path)", "w (n, id)"]),
+    ] {
+        let mut fx = Fixture::new(name, 0);
+        fx.sql(&format!(
+            "CREATE TABLE w (id BIGINT PRIMARY KEY, n BIGINT NOT NULL, path VARCHAR NOT NULL);
+             INSERT INTO w SELECT i, i / 20, '{}' || i FROM generate_series(0, 9999) AS g(i)",
+            "p".repeat(1000)
+        ));
+        fx.table = fx.db.table_id("w").unwrap();
+        for (number, index) in indexes.iter().enumerate() {
+            fx.sql(&format!("CREATE INDEX w{number} ON {index}"));
+        }
+        let sample = fx.statistics().sample(&fx.pages()).unwrap();
+        found.push(sample.column_stats(10_000.0)[1].ndv.unwrap());
+        fx.close();
+    }
+    assert_eq!(found[0], found[1]);
+    assert!((400.0..=600.0).contains(&found[0]), "{found:?}");
+}
+
 #[test]
 fn the_thread_sleeps_while_nothing_is_written() {
     let fx = Fixture::with_thread("asleep", 3000);

@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::btree::{live_rows_of_leaf, sample_leaf};
+use crate::index::{PrefixNdv, sample_prefix_ndv};
 use crate::sql::opt::stats::{STATS_SAMPLE_LEAVES, SampleSummary, TableSample};
 use crate::sql::prepared::{TableNow, TableRead};
 use crate::sql::temp_store::SessionTempStore;
@@ -614,6 +615,8 @@ impl<'a> TablePages<'a> {
         let mut sample = sample.summary(&types);
         let rows = (plan.est_row_count as f64).max(1.0);
         if (sample.rows() as f64) < rows {
+            // By column. An index with long entries has few of them on the leaves that are read.
+            let mut best: BTreeMap<usize, PrefixNdv> = BTreeMap::new();
             for index in self.indexes() {
                 let Some(&column) = index.def.column_indices.first() else {
                     continue;
@@ -630,14 +633,24 @@ impl<'a> TablePages<'a> {
                     {
                         return Ok(None);
                     }
-                    estimate_prefix_ndv(bp, &index, &[*data_type]).map(Some)
+                    sample_prefix_ndv(bp, &index, &[*data_type]).map(Some)
                 });
                 match known {
-                    Ok(Some((_, distinct))) => sample.use_index(column, distinct, rows),
+                    Ok(Some(found)) => {
+                        if best
+                            .get(&column)
+                            .is_none_or(|best| found.pairs > best.pairs)
+                        {
+                            best.insert(column, found);
+                        }
+                    }
                     // The next one that needs the sample takes it.
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     _ => {}
                 }
+            }
+            for (column, found) in best {
+                sample.use_index(column, found.distinct, rows);
             }
         }
         let memory = match self.place {

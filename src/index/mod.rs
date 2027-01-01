@@ -1328,14 +1328,31 @@ pub(crate) fn estimate_range_entries(
 const NDV_SAMPLE_LEAVES: usize = 8;
 
 /// Estimate `(entries, distinct values)` of the first `types.len()` key columns.
-///
-/// Entries are sorted, so the share of neighbours on a leaf that differ is an estimate of
-/// distinct values per entry.
 pub(crate) fn estimate_prefix_ndv(
     bp: &BufferPool,
     index: &IndexHandle,
     types: &[DataType],
 ) -> Result<(f64, f64)> {
+    let estimate = sample_prefix_ndv(bp, index, types)?;
+    Ok((estimate.entries, estimate.distinct))
+}
+
+pub(crate) struct PrefixNdv {
+    pub entries: f64,
+    pub distinct: f64,
+    /// Neighbours that were compared. With more of them, the estimate is better.
+    pub pairs: usize,
+}
+
+/// Estimate the distinct values of the first `types.len()` key columns.
+///
+/// Entries are sorted, so the share of neighbours on a leaf that differ is an estimate of
+/// distinct values per entry.
+pub(crate) fn sample_prefix_ndv(
+    bp: &BufferPool,
+    index: &IndexHandle,
+    types: &[DataType],
+) -> Result<PrefixNdv> {
     let _smo = index.smo_lock.read().unwrap();
     let (mut entries, mut pairs, mut changes) = (0.0f64, 0usize, 0usize);
     let mut leaf_prefixes = HashSet::new();
@@ -1377,7 +1394,11 @@ pub(crate) fn estimate_prefix_ndv(
         }
     }
     let scaled = entries * changes as f64 / pairs.max(1) as f64;
-    Ok((entries, scaled.max(leaf_prefixes.len() as f64).max(1.0)))
+    Ok(PrefixNdv {
+        entries,
+        distinct: scaled.max(leaf_prefixes.len() as f64).max(1.0),
+        pairs,
+    })
 }
 
 /// Stream matching `RowId`s in the half-open byte range `[lower, upper)`.
