@@ -78,6 +78,22 @@ pub enum BinaryOp {
 }
 
 impl BinaryOp {
+    /// The comparison that is true where this one is false. Values have a total order, also floats, so both
+    /// agree about `NULL` and NaN.
+    pub(crate) fn negated(self) -> Option<Self> {
+        Some(match self {
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            Self::IsDistinctFrom => Self::IsNotDistinctFrom,
+            Self::IsNotDistinctFrom => Self::IsDistinctFrom,
+            _ => return None,
+        })
+    }
+
     /// Whether `self` is one of the integer bitwise operators (FN-4).
     pub(crate) fn is_bitwise(self) -> bool {
         matches!(

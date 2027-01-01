@@ -1594,7 +1594,7 @@ fn build_mapped_scan_for_dml(
     let stats = (prefix > 0).then(|| db.table_stats(table_id));
     let picked = stats.flatten().and_then(|stats| {
         let filters = &conjuncts[..prefix];
-        pick_table_index(&stats, filters, projected_bytes, row_id_bounds, db)
+        pick_table_index(&stats, n_user, filters, projected_bytes, row_id_bounds, db)
     });
     // An index whose range has a parameter compares its costs again when the statement runs.
     let recheck = (picked.as_ref()).is_some_and(|index| index.is_rechecked(BoundExpr::has_params));

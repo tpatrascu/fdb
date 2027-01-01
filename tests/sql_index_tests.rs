@@ -1746,6 +1746,14 @@ fn updates_and_deletes_read_a_table_like_a_query() {
             ("a = 7 AND id = 7", "index=t_pkey"),
             ("a = 7 AND b = 1 AND _row_id > 5", "index=t_a_b"),
             ("a = 7.0", "index=t_a_b"),
+            ("a IN (7)", "index=t_a_b"),
+            ("id IN ($1)", "index=t_pkey"),
+            ("NOT (a <> 7)", "index=t_a_b"),
+            (
+                "NOT (a < 4990) AND NOT (b IS NOT NULL AND name IS NULL)",
+                "index=t_a_b",
+            ),
+            ("NOT (name IS NOT NULL)", "PaxMorselSource [table=t"),
             // Half of all rows, which is cheaper to scan.
             ("b = 1", "not t_b"),
             ("a > 3", "not t_a_b"),

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
-use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc};
+use crate::sql::expr::{BinaryOp, BoundExpr, ScalarFunc, UnaryOp};
 use crate::sql::index_keys::{IndexKeys, IndexOrder, IndexPart, KeyColumn, MAX_KEY_RANGES};
 use crate::sql::ir::{
     ColId, ColInfo, IndexAccessPath, MirExpr, MirRowIdBounds, NodeId, PlanGraph, RelNode,
@@ -382,11 +382,14 @@ fn array_type_fits_index_col(array: Option<DataType>, col_type: DataType) -> boo
 }
 
 /// The index for reading the rows of one table that match all `filters`, for `UPDATE` and `DELETE`.
-/// Column `i` of the filters is column `i` of the table. The result compares its costs with reading
-/// `projected_bytes` of each row, as [`extract_access_paths`] does for queries.
+/// Column `i` of the filters is column `i` of the table, for the `columns` that the table had when they
+/// were bound. The next number is `_row_id` there, but may already be a new column in `stats`. The result
+/// compares its costs with reading `projected_bytes` of each row, as [`extract_access_paths`] does for
+/// queries.
 #[doc(hidden)]
 pub fn pick_table_index(
     stats: &TableStats,
+    columns: usize,
     filters: &[BoundExpr],
     projected_bytes: usize,
     row_id_bounds: usize,
@@ -395,9 +398,40 @@ pub fn pick_table_index(
     if stats.indexes.is_empty() || filters.is_empty() {
         return None;
     }
-    let columns = (0..stats.col_types.len()).map(|i| (ColId(i as u32), i));
-    let candidates = index_candidates(stats, &columns.collect(), filters, &[], provider);
+    let columns = (0..columns.min(stats.col_types.len())).map(|i| (ColId(i as u32), i));
+    let filters: Vec<BoundExpr> = filters.iter().map(simplified).collect();
+    let candidates = index_candidates(stats, &columns.collect(), &filters, &[], provider);
     pick_index(candidates, stats, projected_bytes, row_id_bounds)
+}
+
+/// The same condition in the form in which an index can use it. Queries get theirs from
+/// [`rewrite`](super::rewrite).
+fn simplified(condition: &BoundExpr) -> BoundExpr {
+    let binary = |left: &BoundExpr, op, right: &BoundExpr| BoundExpr::Binary {
+        left: Box::new(left.clone()),
+        op,
+        right: Box::new(right.clone()),
+    };
+    match condition {
+        BoundExpr::Unary {
+            op: UnaryOp::Not,
+            expr,
+        } => match expr.as_ref() {
+            BoundExpr::Binary { left, op, right } => match op.negated() {
+                Some(op) => binary(left, op, right),
+                None => condition.clone(),
+            },
+            BoundExpr::IsNull(expr) => BoundExpr::IsNotNull(expr.clone()),
+            BoundExpr::IsNotNull(expr) => BoundExpr::IsNull(expr.clone()),
+            _ => condition.clone(),
+        },
+        BoundExpr::InList {
+            expr,
+            list,
+            negated: false,
+        } if list.len() == 1 => binary(expr, BinaryOp::Eq, &list[0]),
+        _ => condition.clone(),
+    }
 }
 
 /// An expression in a filter whose values can become the key of an index: [`MirExpr`] in queries, and
@@ -1366,6 +1400,49 @@ mod tests {
     use super::*;
     use crate::sql::opt::stats::{StaticStatsProvider, TableStats};
     use crate::types::{IndexId, TableId, Value};
+
+    /// `ADD COLUMN` can come between binding a `DELETE` and reading the statistics.
+    #[test]
+    fn a_new_column_is_not_taken_for_the_row_id() {
+        let stats = TableStats {
+            est_rows: 100_000.0,
+            est_leaves: 1000.0,
+            cached_share: 1.0,
+            avg_row_bytes: 32,
+            indexes: vec![IndexDef {
+                index_id: IndexId(1),
+                table_id: TableId(1),
+                name: "added".into(),
+                column_indices: vec![1],
+                unique: true,
+                is_primary: false,
+            }],
+            col_types: vec![DataType::Int64; 2],
+            col_nullable: vec![true; 2],
+        };
+        let filter = BoundExpr::Binary {
+            left: Box::new(BoundExpr::ColumnRef {
+                index: 1,
+                name: "c".into(),
+                data_type: DataType::Int64,
+            }),
+            op: BinaryOp::Eq,
+            right: Box::new(BoundExpr::Literal(Value::Int64(5))),
+        };
+        let provider = StaticStatsProvider::default();
+        let pick = |columns| {
+            pick_table_index(
+                &stats,
+                columns,
+                std::slice::from_ref(&filter),
+                8,
+                0,
+                &provider,
+            )
+        };
+        assert!(pick(2).is_some());
+        assert!(pick(1).is_none());
+    }
 
     #[test]
     fn extracts_row_id_bounds_and_best_index_path() {

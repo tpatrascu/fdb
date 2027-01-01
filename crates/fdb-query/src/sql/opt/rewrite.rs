@@ -326,21 +326,8 @@ fn simplify_expr_node(expr: MirExpr, cols: &[ColInfo]) -> MirExpr {
                 ) if e.inferred_type(cols) == Some(DataType::Bool) => *e,
                 (UnaryOp::Not, MirExpr::IsNull(e)) => MirExpr::IsNotNull(e),
                 (UnaryOp::Not, MirExpr::IsNotNull(e)) => MirExpr::IsNull(e),
-                // Because `fdb` uses strict total order (`total_cmp`) on all types including floats,
-                // negating a comparison flips the operator identically across NULLs and floats.
                 (UnaryOp::Not, MirExpr::Binary { left, op, right }) => {
-                    let flipped = match op {
-                        BinaryOp::Eq => Some(BinaryOp::Ne),
-                        BinaryOp::Ne => Some(BinaryOp::Eq),
-                        BinaryOp::Lt => Some(BinaryOp::Ge),
-                        BinaryOp::Le => Some(BinaryOp::Gt),
-                        BinaryOp::Gt => Some(BinaryOp::Le),
-                        BinaryOp::Ge => Some(BinaryOp::Lt),
-                        BinaryOp::IsDistinctFrom => Some(BinaryOp::IsNotDistinctFrom),
-                        BinaryOp::IsNotDistinctFrom => Some(BinaryOp::IsDistinctFrom),
-                        _ => None,
-                    };
-                    if let Some(fop) = flipped {
+                    if let Some(fop) = op.negated() {
                         MirExpr::Binary {
                             left,
                             op: fop,
