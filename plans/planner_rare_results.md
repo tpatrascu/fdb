@@ -86,3 +86,23 @@ The goal was at most twice the time by hand, and all meet it, the first one only
 - **It must cost at most 0.8 times as much,** because the estimates are not exact.
 - **Tests:** 2,272 passed together with phase 4. Two failed. One needs a commit to take less than 25 ms, which did not happen on the busy computer, and it passed ten times afterwards. The other was the count in `random_sql_tests` of how often each rule is used: the tables there are too small for this one, so it changed only 12 plans.
 - **So the random queries now also use the rule where it does not pay off,** with the switch `NeededGroupsCost`, like `OrJoinCost`. 1,108 queries then had another plan, and the same rows. After that, all tests of `random_sql_tests` and `sql_optimizer_tests` passed.
+
+## Phase 6: all queries again
+
+`plan-bench` with 100,000 orders, the version before this plan and the one with phases 2 to 5, one after the other. The table has the queries that changed, in milliseconds:
+
+| | Before | After | By hand |
+| --- | --- | --- | --- |
+| The newest order of each customer | 41.8 | 25.5 | 14.1 |
+| The newest order of each status | 51.3 | 2.3 | 1.5 |
+| All customers with their newest order | 51.5 | 35.3 | 20.4 |
+| The newest order of each customer of a rare country | 42.4 | 1.7 | 1.0 |
+| Orders of a product, written with a left join first | 6.2 | 1.2 | 1.2 |
+| Customers and orders that contain a product | 6.0 | 1.2 | 1.2 |
+| Orders of a rare country, with `EXISTS` | 0.95 | 0.43 | 0.43 |
+| Customers of a rare country with their number of orders | 4.2 | 1.2 | 0.63 |
+| The same, also without orders | 4.5 | 1.3 | 0.76 |
+
+- **No query takes more than twice the time by hand any more,** except that one is right at the limit. Before, 9 of 29 did.
+- **The other 58 queries take as long as before,** within the noise of up to 20 %.
+- **Preparing them takes as long as before.** A statement that uses the new rules takes up to 0.15 ms longer.

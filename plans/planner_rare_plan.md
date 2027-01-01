@@ -17,6 +17,7 @@ One commit each. A phase is done when its own tests and [all checks](planner_acc
 | **7** | Native functions: one row, 4,096 rows, and commits after a pause | The goals of M5 that [are not met](native_udfs_results.md#the-goals-of-m5-one-by-one) are met, or the results say what prevents it |
 | **8** | FRT 7 and 8: what was [not shown](frt_improvements_8_plan.md) with 10 million rows, and the fuzz targets | Each open point has a measurement |
 | **9** | The newest rows of a table joined to itself, which got slower with [C3](statistics_results.md) | Its cause is known, and removed if that is possible |
+| **10** | The timing programs of FRT, with the fdb from before this plan and with this one | The results have both times, and everything that got slower has an explanation |
 
 PL-10 comes last of the three, because the semi join that it adds is only cheap once it can start from the inside.
 
