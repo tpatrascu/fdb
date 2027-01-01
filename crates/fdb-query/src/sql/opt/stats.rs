@@ -360,10 +360,12 @@ pub enum PlanRule {
     FirstOfPartition,
     /// `LEFT JOIN`, `EXISTS` and `NOT EXISTS` take part in the order of joins (PL-11).
     OuterJoinOrder,
+    /// `EXISTS` and `IN (SELECT …)` start from the inside if that is cheaper (PL-11).
+    InsideOut,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -383,6 +385,7 @@ impl PlanRule {
         Self::OrJoinCost,
         Self::FirstOfPartition,
         Self::OuterJoinOrder,
+        Self::InsideOut,
     ];
 }
 

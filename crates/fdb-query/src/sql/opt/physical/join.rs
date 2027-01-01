@@ -85,22 +85,8 @@ fn by_cost(
     needed: Needed,
     provider: &dyn TableStatsProvider,
 ) -> Option<JoinChoice> {
-    let input = |side: NodeId| {
-        let rows = stats[side.0 as usize].est_rows;
-        // The index of a scan knows how many rows there are at most.
-        let found = match graph.node(side) {
-            RelNode::Scan {
-                index_hint: Some(hint),
-                ..
-            } => hint.cost.map(|cost| cost.matches.max(1.0)),
-            _ => None,
-        };
-        Some(Input {
-            rows: found.map_or(rows, |found| found.min(rows)),
-            read: cost::read(graph, graph.node(side), provider)?,
-        })
-    };
-    let (left, right) = (input(sides.left)?, input(sides.right)?);
+    let left = input(graph, sides.left, stats, provider)?;
+    let right = input(graph, sides.right, stats, provider)?;
     // `None` inside if no index can do it.
     let look_up = |possible: bool, inner: NodeId, outer: JoinSide, keys: &[JoinEqKey]| {
         if !possible {
@@ -155,6 +141,28 @@ fn by_cost(
     Some(JoinChoice {
         method,
         cost: Some(cost),
+    })
+}
+
+/// The rows of one side of a join, and what reading them costs. `None` if that is not known.
+pub(super) fn input(
+    graph: &PlanGraph,
+    side: NodeId,
+    stats: &[PlanStats],
+    provider: &dyn TableStatsProvider,
+) -> Option<Input> {
+    let rows = stats[side.0 as usize].est_rows;
+    // The index of a scan knows how many rows there are at most.
+    let found = match graph.node(side) {
+        RelNode::Scan {
+            index_hint: Some(hint),
+            ..
+        } => hint.cost.map(|cost| cost.matches.max(1.0)),
+        _ => None,
+    };
+    Some(Input {
+        rows: found.map_or(rows, |found| found.min(rows)),
+        read: cost::read(graph, graph.node(side), provider)?,
     })
 }
 

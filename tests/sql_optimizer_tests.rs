@@ -6484,3 +6484,77 @@ fn joins_of_other_kinds_take_part_in_the_order() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// PL-11.
+#[test]
+fn a_subquery_with_few_rows_is_read_first() {
+    let dir = temp_dir("inside_out");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, customer BIGINT, short INT, rate DOUBLE, state BIGINT, name VARCHAR);
+         CREATE INDEX o_state ON o (state);
+         CREATE TABLE c (id BIGINT PRIMARY KEY, rate DOUBLE, name VARCHAR);
+         CREATE INDEX c_rate ON c (rate);
+         CREATE INDEX c_name ON c (name);
+         INSERT INTO o SELECT g, g % 300, g % 300, g % 300, g % 2000, 'c' || g % 300
+             FROM generate_series(1, 10000) AS g;
+         INSERT INTO c SELECT g, g, 'c' || g FROM generate_series(1, 20000) AS g",
+    )
+    .unwrap();
+    for (changes, sql) in [
+        (
+            true,
+            "SELECT name FROM c WHERE id IN (SELECT customer FROM o WHERE state = 7)",
+        ),
+        (
+            true,
+            "SELECT name FROM c WHERE EXISTS (SELECT 1 FROM o WHERE customer = c.id AND state = 7)",
+        ),
+        (
+            true,
+            "SELECT * FROM c WHERE id IN (SELECT short FROM o WHERE state = 7)",
+        ),
+        (
+            true,
+            "SELECT id FROM c WHERE name IN (SELECT name FROM o WHERE state = 7)",
+        ),
+        (
+            true,
+            "SELECT COUNT(*) FROM c WHERE id IN (SELECT customer + 1 FROM o WHERE state = 7)",
+        ),
+        // Nearly all rows have a match.
+        (false, "SELECT name FROM c WHERE id IN (SELECT id FROM o)"),
+        // 0.0 and -0.0 are two values that are equal.
+        (
+            false,
+            "SELECT id FROM c WHERE rate IN (SELECT rate FROM o WHERE state = 7)",
+        ),
+        (
+            false,
+            "SELECT name FROM c WHERE id NOT IN (SELECT id FROM o WHERE state = 7)",
+        ),
+        (
+            false,
+            "SELECT name FROM c WHERE EXISTS (SELECT 1 FROM o WHERE customer = c.id AND state = 7 AND o.name < c.name)",
+        ),
+        // The division is evaluated for the same rows in both plans.
+        (
+            true,
+            "SELECT name FROM c WHERE id IN (SELECT 10 / customer FROM o WHERE state = 7)",
+        ),
+    ] {
+        assert_opt_equiv(&mut s, sql, false);
+        let now = explain_logical(&mut s, sql);
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::InsideOut));
+        let before = explain_logical(&mut s, sql);
+        db.switch_off_for_tests(None);
+        assert_eq!(now != before, changes, "{sql}\n{now}\n{before}");
+        if changes {
+            assert!(!now.contains("kind=Semi"), "{now}");
+            assert!(now.contains("look up left side"), "{now}");
+        }
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

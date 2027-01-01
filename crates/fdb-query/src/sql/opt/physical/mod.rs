@@ -4,10 +4,12 @@
 //! and the planner builds what it says. It runs last, because the choice depends on the order of the
 //! joins, and on the filters and indexes of their inputs. Circuits do not run it. After it,
 //! [`order`] lets a `TopK`, `MIN` or `MAX` read an index in order, and [`groups`] lets a `Distinct` jump
-//! from one value to the next, and [`partitions`] limits the rows that a window keeps. Before it, [`or_joins`] turns joins with `OR` into several.
+//! from one value to the next, and [`partitions`] limits the rows that a window keeps. Before it, [`or_joins`] turns joins with `OR` into several. If a semi join is cheaper the other way
+//! around, [`inside_out`] replaces it, and the pass runs again.
 
 pub mod cost;
 pub mod groups;
+mod inside_out;
 pub mod join;
 pub(super) mod or_joins;
 pub mod order;
@@ -41,30 +43,43 @@ pub fn choose_join_methods(graph: &mut PlanGraph, provider: &dyn TableStatsProvi
     if !graph.nodes.iter().any(is_join) {
         return Ok(());
     }
-    let stats = compute_meta(graph, provider)?.stats;
+    let meta = compute_meta(graph, provider)?;
+    let stats = &meta.stats;
     let ref_counts = graph.compute_ref_counts();
     let order = graph.topological_order()?;
     let changing = depend_on_a_round(graph, &order);
     // From the root down.
     let mut needed = vec![Needed::ALL; graph.nodes.len()];
+    let mut to_turn = Vec::new();
     for id in order.into_iter().rev() {
         let of_node = needed[id.0 as usize];
         // Joins with the rows of a round choose again in each round.
         if is_join(graph.node(id)) && !changing[id.0 as usize] {
             let chosen =
-                join::choose(graph, id, &ref_counts, &stats, of_node, provider).map(Box::new);
+                join::choose(graph, id, &ref_counts, stats, of_node, provider).map(Box::new);
             if let RelNode::Join { method, .. } = graph.node_mut(id) {
                 *method = chosen;
+            }
+            if inside_out::is_cheaper(graph, id, &ref_counts, &meta, provider) {
+                to_turn.push(id);
             }
         }
         for child in graph.node(id).children() {
             // A shared node is computed completely before its first reader.
             if ref_counts[child.0 as usize] == 1 {
-                needed[child.0 as usize] = needed_of_child(graph.node(id), child, of_node, &stats);
+                needed[child.0 as usize] = needed_of_child(graph.node(id), child, of_node, stats);
             }
         }
     }
-    Ok(())
+    if to_turn.is_empty() {
+        return Ok(());
+    }
+    for id in to_turn {
+        inside_out::turn(graph, id, &meta);
+    }
+    // The new joins need a method, and the ones below them may do better with another one. No semi join
+    // becomes one again, so this ends.
+    choose_join_methods(graph, provider)
 }
 
 /// For each node, whether it reads the rows of a recursive query that is not complete there.

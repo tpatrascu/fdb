@@ -53,3 +53,18 @@ The goal was at most twice the time by hand, and both meet it. The other queries
 - **A mistake that the tests found:** the first version only connected tables by the columns of a condition. If a condition named no column of its own side, or needed two tables that nothing else connected, no order was found, and the query panicked. Now a right side is connected with everything that it needs. Three such queries are in the tests.
 - **Tests:** 2,271 passed. One failed, `workers_end_although_commits_go_on`, which has nothing to do with joins: on a busy computer, its worker ended after 200 ms of waiting, before the test looked at it. It then passed 12 times in a row. Phase 7 corrects the test.
 - **After that run** two needless `clone()` calls were removed for Clippy, and the tests of the optimizer were repeated.
+
+## Phase 4: PL-11, subqueries that are read first
+
+Medians in milliseconds, phases 3 and 4 in turns:
+
+| | Phase 3 | Now | By hand |
+| --- | --- | --- | --- |
+| Orders of a rare country, with `EXISTS` | 0.94 | **0.44** | 0.43 |
+| Customers and orders that contain a product | 1.75 | **1.23** | 1.23 |
+| Names of customers with a failed order | 1.64 | 1.54 | 1.97 |
+
+- **The last query stays as it is, on purpose.** The first version also started that one from the inside, because it estimated 609 instead of 755. It then took 2.5 ms instead of 1.5. If the values have to be made unique first, one thread looks them up, and about 100 of them already touch most pages of a small table. All threads share a scan.
+- **So the join must cost at most half as much if it needs a `DISTINCT`** (`MOST_COST_OF_VALUES`). In trials with 10 to several thousand values, starting from the inside was 5 to 60 % slower each time. It pays off if the other side is large, as in the second query, where the estimate is 0.27 of the usual cost.
+- **Values that are unique already** only have to be cheaper.
+- **Tests:** the tests of the optimizer, the layers and the documentation passed for this phase alone, and Clippy has no complaints. All other tests ran together with phase 5.

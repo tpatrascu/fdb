@@ -1973,6 +1973,29 @@ impl Reads<'_> {
         }
     }
 
+    /// A subquery in a condition, which can be read first if it has few rows (PL-11).
+    fn inside_out(&mut self, filter: &str) -> String {
+        let condition = match filter.strip_prefix(" WHERE ") {
+            Some(condition) => condition.to_string(),
+            None => "x = 7".into(),
+        };
+        // Only a large outer table is worth it.
+        let sql = match self.rng.below(7) {
+            0 => format!("id IN (SELECT x FROM r WHERE {condition})"),
+            1 => format!("id IN (SELECT x + a FROM r WHERE {condition})"),
+            2 => "id IN (SELECT number FROM l)".into(),
+            3 => "x IN (SELECT number FROM l WHERE name > 'o')".into(),
+            4 => "(id, a) IN (SELECT number * 9, list FROM l)".into(),
+            5 => "s IN (SELECT 'a' || SUBSTRING(name, 1, 0) FROM l)".into(),
+            _ => "EXISTS (SELECT 1 FROM l WHERE l.number = o.id AND l.list = 2)".into(),
+        };
+        let more = self
+            .rng
+            .pick(&["", "", " AND a IS NOT NULL", " AND x < 300"]);
+        let columns = self.rng.pick(&["*", "id, s", "COUNT(*), SUM(x)", "x"]);
+        format!("SELECT {columns} FROM r AS o WHERE {sql}{more}")
+    }
+
     /// Joins of several kinds, which can change their order (PL-11).
     fn outer_joins(&mut self, filter: &str) -> String {
         let mut from = format!("(SELECT * FROM r{filter}) AS r");
@@ -2088,9 +2111,10 @@ impl Reads<'_> {
 
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(22);
+        let kind = self.rng.below(24);
         let filter = self.filter();
         match kind {
+            22.. => (self.inside_out(&filter), false),
             20.. => (self.outer_joins(&filter), false),
             18.. => (self.first_of_groups(&filter), false),
             17 => (self.or_join(&filter), false),
@@ -2258,6 +2282,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                     }
                     0 | 1 if sql.starts_with("WITH") => PlanRule::CopyCte,
                     0..=2 if sql.contains(" AS j1 ") => PlanRule::OuterJoinOrder,
+                    0..=2 if sql.contains("FROM r AS o WHERE") => PlanRule::InsideOut,
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
                         PlanRule::GroupByKey
