@@ -396,6 +396,26 @@ impl Stored {
     }
 }
 
+/// The view needs 20 rows, however many the commit takes away.
+#[test]
+fn large_changes_need_no_memory_for_each_row_in_a_limit_view() {
+    for (name, change) in [
+        ("delete", "DELETE FROM tasks WHERE id < 39000"),
+        ("update", "UPDATE tasks SET votes = votes + 1000000"),
+    ] {
+        let mut view = Stored::new(
+            name,
+            8 << 20,
+            "SELECT i, i, 'task ' || i FROM generate_series(0, 39999) AS g(i)",
+            "SELECT id, votes, title FROM tasks ORDER BY votes, id LIMIT 20",
+        );
+        view.check(name);
+        view.session.execute(change).unwrap();
+        assert_eq!(view.db.stats().view_seeds.commit_refills, 1, "{name}");
+        view.check(change);
+    }
+}
+
 /// Rows that the commit adds, changes twice or takes away share sort values with those that stay.
 #[test]
 fn a_refill_counts_each_change_of_its_commit_once() {

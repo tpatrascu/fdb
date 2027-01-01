@@ -791,9 +791,11 @@ impl DbspCircuit {
                                 &stream_deltas[input.0],
                                 &self.factory,
                                 seed,
-                                |wanted| {
+                                |wanted, changes| {
                                     let (source, cache) = source.ok_or(Error::TopKNeedsRows)?;
-                                    cache.get(sid, || prefix.collect(source, wanted, &self.factory))
+                                    cache.get(sid, || {
+                                        prefix.collect(source, wanted, changes, &self.factory)
+                                    })
                                 },
                             )
                         } else {
@@ -1390,13 +1392,16 @@ mod tests;
 /// Snapshot supplied by storage. The projection is in base-table column order.
 #[doc(hidden)]
 pub trait FirstRows {
+    /// The first `count` rows in the order of the view, until `emit` returns `false`. Returns `false` if
+    /// another way is better.
     fn query(
         &self,
         node: NodeId,
         table: TableId,
         count: usize,
         cancelled: &AtomicBool,
-    ) -> Result<Option<Vec<ExecBatch>>>;
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool>;
     fn scan(
         &self,
         node: NodeId,
@@ -1406,10 +1411,9 @@ pub trait FirstRows {
     ) -> Result<()>;
 }
 
-use crate::dbsp::ops::topk::{FirstRowsCollector, Prefix, Wanted};
-use crate::exec::pipeline::sort::encode_order_keys;
+use crate::dbsp::ops::topk::{Changes, FirstRowsCollector, Prefix, SortedRowsCollector, Wanted};
 
-/// Shared only by attempts made under the same view's fallback lock.
+/// Shared only by attempts made under the same view's fallback lock, which are all for one commit.
 #[derive(Default)]
 #[doc(hidden)]
 pub struct FirstRowsCache(std::cell::RefCell<HashMap<StreamId, Prefix>>);
@@ -1436,7 +1440,7 @@ pub struct PrefixRead {
 
 impl PrefixRead {
     pub fn run(&mut self, rows: &dyn FirstRows) -> Result<()> {
-        self.result = Some(self.input.collect(rows, self.wanted, &self.factory)?);
+        self.result = Some(self.input.collect(rows, self.wanted, None, &self.factory)?);
         Ok(())
     }
 }
@@ -1570,66 +1574,66 @@ impl PrefixInput {
         }
     }
 
+    /// Let the engine sort the rows. `None` if it cannot, or if too few are left: of the last sort value
+    /// it may have returned any rows.
+    fn collect_sorted(
+        &self,
+        source: &dyn FirstRows,
+        wanted: Wanted,
+        changes: Option<&Changes>,
+        factory: &SpineFactory,
+    ) -> Result<Option<Prefix>> {
+        let most = (wanted.count)
+            .checked_add(changes.map_or(0, |c| c.deletes))
+            .and_then(|n| n.checked_add(1));
+        let Some(most) = most.filter(|_| !self.order.is_empty()) else {
+            return Ok(None);
+        };
+        let first = FirstRowsCollector::new(wanted.count, &self.schema, &self.order, factory);
+        let mut collector = SortedRowsCollector::new(first, changes);
+        let (mut rows, mut is_usable) = (0, true);
+        let has_rows = source.query(
+            self.node,
+            self.table,
+            most,
+            factory.cancelled(),
+            &mut |batch| {
+                let columns = batch.batch.columns();
+                let fields = self.schema.fields();
+                is_usable = columns.len() == fields.len()
+                    && columns.iter().zip(fields).all(|(column, field)| {
+                        column.data_type() == field.data_type()
+                            && (field.is_nullable() || column.null_count() == 0)
+                    });
+                if !is_usable {
+                    return Ok(false);
+                }
+                let batch = RecordBatch::try_new(self.schema.clone(), columns.to_vec())?;
+                rows += batch.num_rows();
+                let goes_on = collector.push(&ExecBatch::new(batch))?;
+                is_usable = goes_on.is_some();
+                Ok(goes_on == Some(true))
+            },
+        )?;
+        if !has_rows || !is_usable {
+            return Ok(None);
+        }
+        collector.finish(rows >= most, wanted.least, factory)
+    }
+
     fn collect(
         &self,
         source: &dyn FirstRows,
-        Wanted { count, least }: Wanted,
+        wanted: Wanted,
+        changes: Option<&Changes>,
         factory: &SpineFactory,
     ) -> Result<Prefix> {
-        let mut collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
-        // If there is an extra row, the engine may have left out rows with the same ORDER BY key that
-        // are before it by their other columns. So all rows with that key are left out.
-        if !self.order.is_empty()
-            && let Some(n) = count.checked_add(1)
-            && let Some(batches) = source.query(self.node, self.table, n, factory.cancelled())?
-            && batches.iter().all(|b| {
-                b.batch.schema().fields().len() == self.schema.fields().len()
-                    && b.batch
-                        .columns()
-                        .iter()
-                        .zip(self.schema.fields())
-                        .all(|(c, f)| {
-                            c.data_type() == f.data_type()
-                                && (f.is_nullable() || c.null_count() == 0)
-                        })
-            })
-        {
-            let batches = batches
-                .iter()
-                .map(|b| {
-                    RecordBatch::try_new(self.schema.clone(), b.batch.columns().to_vec())
-                        .map_err(Into::into)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-            let mut usable = rows;
-            if rows > count {
-                let (mut row, mut last) = (0, None);
-                for b in &batches {
-                    let keys = encode_order_keys(b, &self.order, &[], None)?;
-                    for i in 0..b.num_rows() {
-                        if last.as_deref() != Some(keys.key_at(i)) {
-                            last = Some(keys.key_at(i).to_vec());
-                            usable = row;
-                        }
-                        row += 1;
-                    }
-                }
-            }
-            if usable == rows || usable >= least.max(1) {
-                let mut left = usable;
-                for b in batches {
-                    let b = b.slice(0, left.min(b.num_rows()));
-                    left -= b.num_rows();
-                    collector.push(&ExecBatch::new(b))?;
-                }
-                if usable < rows {
-                    collector.set_cut();
-                }
-                return collector.finish(factory);
-            }
-            collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
+        if let Some(prefix) = self.collect_sorted(source, wanted, changes, factory)? {
+            return Ok(prefix);
         }
+        // Those that the commit deletes are still among them.
+        let count = (wanted.count).saturating_add(changes.map_or(0, |c| c.deletes));
+        let mut collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
         let ctx = factory.op_context(factory.cancelled());
         source.scan(self.node, self.table, &self.projection, &mut |batch| {
             ctx.check_cancelled()?;

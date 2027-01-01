@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use arrow_array::{Int64Array, UInt32Array};
 
@@ -16,11 +17,11 @@ use crate::dbsp::ops::{SlotRole, SpineFactory, StateSlots};
 use crate::error::{Error, Result};
 use crate::exec::batch::{ExecBatch, extract_value_at, rows_to_record_batch};
 use crate::exec::block::EncodedKeys;
-use crate::exec::pipeline::sort::{SortKeySpec, encode_view_keys};
+use crate::exec::pipeline::sort::{SortKeySpec, encode_order_keys, encode_view_keys};
 use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, MemoryReservation, OwnedEncodedKeys, PreparedSpineUpdate,
     ReservationKind, RetiredSpineResources, SortKeyDir, SpineKeySpec, SpineRun, SpineSnapshot,
-    SpineStats, exec_batch_memory_bytes,
+    SpineStats, SpineWeightProbe, exec_batch_memory_bytes,
 };
 use crate::types::{Value, row_bytes};
 
@@ -35,6 +36,8 @@ struct Boundary {
 pub(crate) struct Prefix {
     batch: ExecBatch,
     boundary: Boundary,
+    /// The rows are those after the changes of the commit, except for new ones.
+    has_changes: bool,
 }
 
 /// How many of the first rows to read.
@@ -43,6 +46,136 @@ pub(crate) struct Wanted {
     pub(crate) count: usize,
     /// With fewer, the next commits would have to read again soon.
     pub(crate) least: usize,
+}
+
+/// What the commit changes that reads the rows, in their order.
+pub(crate) struct Changes {
+    by_key: SpineSnapshot,
+    pub(crate) deletes: usize,
+}
+
+/// Collects rows that come in the order of the view, except that equal sort values can come in any
+/// order. So each group of them is finished before its deleted rows leave. Then a commit that deletes
+/// many rows needs no memory for them.
+pub(crate) struct SortedRowsCollector<'a> {
+    first: FirstRowsCollector<'a>,
+    gone: Option<SpineWeightProbe>,
+    deletes: u64,
+    /// The sort values of the group that is being read, and its rows.
+    group: Option<Vec<u8>>,
+    open: BTreeMap<Vec<u8>, (Vec<Value>, i64)>,
+    open_rows: u64,
+}
+
+impl<'a> SortedRowsCollector<'a> {
+    pub(crate) fn new(first: FirstRowsCollector<'a>, changes: Option<&Changes>) -> Self {
+        Self {
+            first,
+            gone: changes.map(|c| c.by_key.weight_probe()),
+            deletes: changes.map_or(0, |c| c.deletes as u64),
+            group: None,
+            open: BTreeMap::new(),
+            open_rows: 0,
+        }
+    }
+
+    /// Returns whether more rows are needed. `None` if they are not in order.
+    pub(crate) fn push(&mut self, batch: &ExecBatch) -> Result<Option<bool>> {
+        let groups = encode_order_keys(&batch.batch, self.first.order, &[], None)?;
+        let keys = encode_view_keys(&batch.batch, &[], self.first.order)?;
+        for i in 0..batch.num_rows() {
+            let group = groups.key_at(i);
+            if self.group.as_deref() != Some(group) {
+                if self.group.as_deref().is_some_and(|last| last > group) {
+                    return Ok(None);
+                }
+                self.end_group()?;
+                if self.first.rows >= self.first.target {
+                    self.first.discarded = true;
+                    return Ok(Some(false));
+                }
+                self.group = Some(group.to_vec());
+            }
+            self.push_open(batch, keys.key_at(i), i)?;
+        }
+        Ok(Some(true))
+    }
+
+    /// Keep a row of the group, if it can be among the first ones once the deleted ones are gone.
+    fn push_open(&mut self, batch: &ExecBatch, key: &[u8], row: usize) -> Result<()> {
+        let most = (self.first.target - self.first.rows).saturating_add(self.deletes);
+        if let Some((_, copies)) = self.open.get_mut(key) {
+            *copies += 1;
+        } else {
+            let last = self.open.last_key_value();
+            if self.open_rows >= most && last.is_some_and(|(last, _)| key > last.as_slice()) {
+                self.first.discarded = true;
+                return Ok(());
+            }
+            let values = (batch.batch.columns().iter())
+                .map(|column| extract_value_at(column.as_ref(), row))
+                .collect::<Result<Vec<_>>>()?;
+            (self.first.memory).try_grow(entry_bytes(key, &values))?;
+            self.open.insert(key.to_vec(), (values, 1));
+        }
+        self.open_rows += 1;
+        while let Some((_, (_, copies))) = self.open.last_key_value()
+            && self.open_rows - *copies as u64 >= most
+        {
+            let (key, (values, copies)) = self.open.pop_last().unwrap();
+            self.first.memory.shrink(entry_bytes(&key, &values));
+            self.open_rows -= copies as u64;
+            self.first.discarded = true;
+        }
+        Ok(())
+    }
+
+    /// All rows of the group are there, so their weights are, too.
+    fn end_group(&mut self) -> Result<()> {
+        for (key, (values, copies)) in std::mem::take(&mut self.open) {
+            let change = match &mut self.gone {
+                Some(gone) => gone.get_weight(&key)?,
+                None => 0,
+            };
+            let weight = i64::try_from(i128::from(copies) + change)
+                .map_err(|_| Error::InvalidSchema("LIMIT weight overflow".into()))?;
+            if weight > 0 {
+                self.first.rows += weight as u64;
+                self.first.entries.insert(key, (values, weight));
+            } else {
+                self.first.memory.shrink(entry_bytes(&key, &values));
+            }
+        }
+        self.open_rows = 0;
+        Ok(())
+    }
+
+    /// `is_cut` says that there may be more rows, also of the last group. `None` if too few are left.
+    pub(crate) fn finish(
+        mut self,
+        is_cut: bool,
+        least: usize,
+        factory: &SpineFactory,
+    ) -> Result<Option<Prefix>> {
+        if self.first.rows < self.first.target {
+            if is_cut {
+                self.first.discarded = true;
+            } else {
+                self.end_group()?;
+            }
+        }
+        let first = self.first;
+        if first.discarded && (first.entries.is_empty() || first.rows < least as u64) {
+            return Ok(None);
+        }
+        let mut prefix = first.finish(factory)?;
+        prefix.has_changes = self.gone.is_some();
+        Ok(Some(prefix))
+    }
+}
+
+fn entry_bytes(key: &[u8], row: &[Value]) -> usize {
+    128 + key.len() + row_bytes(row)
 }
 
 /// Keep owned values only for keys that survive selection. In particular a single
@@ -104,7 +237,7 @@ impl<'a> FirstRowsCollector<'a> {
                     .iter()
                     .map(|a| extract_value_at(a.as_ref(), i))
                     .collect::<Result<Vec<_>>>()?;
-                self.memory.try_grow(128 + key.len() + row_bytes(&row))?;
+                self.memory.try_grow(entry_bytes(key, &row))?;
                 self.entries.insert(key.to_vec(), (row, weight));
             }
             self.rows += weight as u64;
@@ -113,17 +246,12 @@ impl<'a> FirstRowsCollector<'a> {
                     break;
                 }
                 let (k, (row, n)) = self.entries.pop_last().unwrap();
-                self.memory.shrink(128 + k.len() + row_bytes(&row));
+                self.memory.shrink(entry_bytes(&k, &row));
                 self.rows -= n as u64;
                 self.discarded = true;
             }
         }
         Ok(())
-    }
-
-    /// There are more rows after those that it got.
-    pub(crate) fn set_cut(&mut self) {
-        self.discarded = true;
     }
 
     pub(crate) fn finish(self, factory: &SpineFactory) -> Result<Prefix> {
@@ -149,6 +277,7 @@ impl<'a> FirstRowsCollector<'a> {
                 end,
                 rows: self.rows,
             },
+            has_changes: false,
         })
     }
 }
@@ -264,6 +393,58 @@ impl SpineTopKOp {
         Ok((runs, deletes))
     }
 
+    /// The rows of `delta` up to the end that were not there before. `known` has all others, and the
+    /// changes of those already.
+    fn stage_new_rows(
+        &self,
+        delta: &SpineSnapshot,
+        state: &mut Boundary,
+        known: Option<&EncodedKeys>,
+    ) -> Result<Vec<SpineRun>> {
+        let is_known = |key: &[u8]| {
+            known.is_some_and(|known| {
+                let (mut low, mut high) = (0, known.len());
+                while low < high {
+                    let middle = low + (high - low) / 2;
+                    if known.key_at(middle) < key {
+                        low = middle + 1;
+                    } else {
+                        high = middle;
+                    }
+                }
+                low < known.len() && known.key_at(low) == key
+            })
+        };
+        // A row can be in the changes more than once, so they have to be put together first.
+        let (_, changes) = self.stage_changes(delta)?;
+        let mut stager = self.spine.run_stager();
+        let stop = AtomicBool::new(false);
+        let mut scan = changes.scan_all(&stop)?;
+        while let Some((eb, keys)) = scan.next_batch()? {
+            let mut selected = Vec::new();
+            let mut kept = EncodedKeys::new();
+            for i in 0..eb.num_rows() {
+                let weight = eb.weights_slice().map_or(1, |w| w[i]);
+                let key = keys.key_at(i);
+                let is_after = state.end.as_ref().is_some_and(|end| key > end.key_at(0));
+                if weight > 0 && !is_after && !is_known(key) {
+                    state.rows += weight as u64;
+                    selected.push(i as u32);
+                    kept.push_key(key)?;
+                }
+            }
+            if !selected.is_empty() {
+                stager.push(&eb.take_detached(&UInt32Array::from(selected))?, &kept)?;
+            }
+        }
+        stager.finish()
+    }
+
+    /// The changes in the order of the view.
+    fn stage_changes(&self, delta: &SpineSnapshot) -> Result<(Vec<SpineRun>, SpineSnapshot)> {
+        (self.spine).stage_snapshot_with_keys(delta, |eb| self.encode_topk_keys(eb))
+    }
+
     fn replacement(
         &self,
         prefix: Prefix,
@@ -272,9 +453,15 @@ impl SpineTopKOp {
         let Prefix {
             batch,
             mut boundary,
+            has_changes,
         } = prefix;
-        let (mut runs, _) = self.stage_prefix(delta, &mut boundary)?;
-        if let Some((batch, keys)) = self.encode_topk_keys(&batch)? {
+        let encoded = self.encode_topk_keys(&batch)?;
+        let mut runs = if has_changes {
+            self.stage_new_rows(delta, &mut boundary, encoded.as_ref().map(|(_, keys)| keys))?
+        } else {
+            self.stage_prefix(delta, &mut boundary)?.0
+        };
+        if let Some((batch, keys)) = encoded {
             let mut stager = self.spine.run_stager();
             stager.push(&batch, &keys)?;
             runs.extend(stager.finish()?);
@@ -335,7 +522,7 @@ impl SpineTopKOp {
         delta: &SpineSnapshot,
         factory: &SpineFactory,
         seed: bool,
-        read: impl FnOnce(Wanted) -> Result<Prefix>,
+        read: impl FnOnce(Wanted, Option<&Changes>) -> Result<Prefix>,
     ) -> Result<PreparedTopKStep> {
         let mut boundary = self.boundary.clone().unwrap();
         let (runs, deletes) = if seed {
@@ -347,10 +534,15 @@ impl SpineTopKOp {
         let unaffected = !refill && self.is_after_window(&runs);
         let (mut update, mut boundary) = if refill {
             drop(runs);
-            let prefix = read(Wanted {
-                count: self.target().saturating_add(deletes),
-                least: self.least().saturating_add(deletes),
-            })?;
+            let changes = match deletes {
+                0 => None,
+                deletes => Some(Changes {
+                    by_key: self.stage_changes(delta)?.1,
+                    deletes,
+                }),
+            };
+            let prefix = read(self.wanted(), changes.as_ref())?;
+            drop(changes);
             // A shared scan can have other consumers during bootstrap.
             let empty = factory.empty_snapshot(self.schema.clone());
             self.replacement(prefix, if seed { &empty } else { delta })?

@@ -2072,19 +2072,20 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
         table: TableId,
         count: usize,
         cancelled: &AtomicBool,
-    ) -> Result<Option<Vec<ExecBatch>>> {
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
         // `scan` uses the index, and can give up if that is dropped meanwhile. It is slower than an
         // index scan of a query, which the costs are made for.
         let seeds_faster =
             |plan: SeedIndexPlan| plan.est_matches * SEED_ROW_FETCH <= plan.cost.scan;
         if self.index_plan(node).is_some_and(seeds_faster) {
-            return Ok(None);
+            return Ok(false);
         }
         let db = self.db;
         let catalog = crate::sql::temp_store::SessionCatalog::permanent(db);
         let Some(plan) = crate::sql::planner::prefix_plan(self.graph, node, count, &catalog)?
         else {
-            return Ok(None);
+            return Ok(false);
         };
         let snapshot = self.snapshot();
         let tables = crate::exec::storage::SnapshotTable {
@@ -2097,9 +2098,10 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
         let ctx =
             crate::exec::ExecContext::new(db, &tables, &[], &db.config.exec, &stats, cancelled);
         let mut stream = crate::exec::pipeline::plan::open_pipeline_plan_stream(&plan, &ctx)?;
-        let mut batches = Vec::new();
-        while let Some(b) = stream.next_batch(&ctx)? {
-            batches.push(b);
+        while let Some(batch) = stream.next_batch(&ctx)? {
+            if !emit(batch)? {
+                break;
+            }
         }
         db.view_seeds.lock().unwrap().full_seeded_scans += 1;
         if self.recovering {
@@ -2107,7 +2109,7 @@ impl crate::dbsp::circuit::FirstRows for ViewRows<'_> {
             stats_guard.base_scans += 1;
             stats_guard.base_rows += stats.snapshot().rows_scanned;
         }
-        Ok(Some(batches))
+        Ok(true)
     }
 
     fn scan(

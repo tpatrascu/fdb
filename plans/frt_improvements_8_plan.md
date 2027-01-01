@@ -93,7 +93,7 @@ struct Bounded {
 | Too few rows are left | Refill |
 | More than twice `offset + limit + SPARE_ROWS` rows | Keep the first ones, and set `end` to the last of them |
 
-- **Refill.** Read the first `offset + limit + SPARE_ROWS` rows *plus as many as this commit deletes*, in the state before the commit. Then apply the changes up to the new `end`. So one refill is always enough. The output is the difference between the old and the new window, as today.
+- **Refill.** Read the rows in the state before the commit, leave out those that it deletes, and keep the first `offset + limit + SPARE_ROWS` of the others. Then add the new rows up to the new `end`. So one refill is always enough, and a large `DELETE` needs no memory for each of its rows. Only if the query engine cannot sort the rows, or too few are left without those of the last sort value, as many more are kept as the commit deletes. The output is the difference between the old and the new window, as today.
 - **Nothing changes before `apply_prepared`.** The new spine, `end` and `rows` belong to `PreparedTopKStep`, so a failed commit changes nothing.
 - **Applying must not allocate,** which `test_stage3_view_allocs` checks.
 - **Replacing the contents** works as in `retain_since`, which builds a `PreparedSpineUpdate` from an empty spine. Move that part into a function for both.
