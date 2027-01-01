@@ -580,6 +580,12 @@ struct Builder<'a> {
     fuel: i32,
 }
 
+/// Whether `=` can compare values of both types.
+fn comparable(a: Type, b: Type) -> bool {
+    let is_number = |of: Type| matches!(of, Big | Int | Double);
+    a == b || (is_number(a) && is_number(b))
+}
+
 const TABLES: [(&str, &[(&str, Type)]); 3] = [
     (
         "t",
@@ -894,7 +900,7 @@ impl Builder<'_> {
                 })
                 .collect::<Vec<_>>()
         };
-        match self.rng.below(12) {
+        match self.rng.below(13) {
             0..=2 if depth > 0 && self.fuel > 10 => {
                 let types = self.types();
                 let sql = self.query(&types, &[], depth - 1);
@@ -915,6 +921,24 @@ impl Builder<'_> {
                 (
                     format!("(VALUES ({a}, {b}), (2, 'a')) AS {alias}(v, w)"),
                     named(&[("v".into(), Big), ("w".into(), Text)]),
+                )
+            }
+            // Grouped twice, by columns that keep their names.
+            5 => {
+                let (table, columns) = self.rng.pick(&TABLES);
+                let (key, of) = self.rng.pick(columns);
+                let (other, _) = self.rng.pick(columns);
+                let inner = self.rng.pick(&["COUNT(*)", "MAX(a)", "COUNT(DISTINCT s)"]);
+                let outer = self.rng.pick(&["COUNT(*)", "MAX(n)", "MIN(n)"]);
+                let keys = match key == other {
+                    true => key.to_string(),
+                    false => format!("{other}, {key}"),
+                };
+                let sql = format!("SELECT {keys}, {inner} AS n FROM {table} GROUP BY {keys}");
+                let sql = format!("SELECT {key}, {outer} AS n FROM ({sql}) AS g GROUP BY {key}");
+                (
+                    format!("({sql}) AS {alias}"),
+                    named(&[(key.into(), of), ("n".into(), Big)]),
                 )
             }
             _ => {
@@ -948,7 +972,7 @@ impl Builder<'_> {
         };
         let same: Vec<_> = scope
             .iter()
-            .filter(|column| Some(column.of) == of)
+            .filter(|column| of.is_some_and(|of| comparable(column.of, of)))
             .collect();
         let on = match same.is_empty() || self.one_in(4) {
             true => "TRUE".into(),
@@ -981,6 +1005,25 @@ impl Builder<'_> {
                 columns.extend(more);
                 continue;
             }
+            let times: Vec<_> = columns.iter().filter(|c| c.of == Time).cloned().collect();
+            if !times.is_empty() && self.one_in(6) {
+                let (left, alias) = (self.rng.pick(&times).name, self.name("t"));
+                let more: Vec<_> = (TABLES[0].1.iter())
+                    .map(|(name, of)| Column {
+                        name: format!("{alias}.{name}"),
+                        of: *of,
+                    })
+                    .collect();
+                let on = match columns.iter().find(|column| column.of == Big) {
+                    Some(column) if self.one_in(2) => format!(" ON {} = {alias}.a", column.name),
+                    _ => String::new(),
+                };
+                sql = format!(
+                    "{sql} ASOF JOIN t AS {alias} MATCH_CONDITION ({left} >= {alias}.d){on}"
+                );
+                columns.extend(more);
+                continue;
+            }
             let (right, more) = self.source(depth);
             let kind = self
                 .rng
@@ -988,7 +1031,7 @@ impl Builder<'_> {
             // An equality first, as most joins have.
             let keys: Vec<_> = (columns.iter())
                 .flat_map(|left| more.iter().map(move |right| (left, right)))
-                .filter(|(left, right)| left.of == right.of && left.of != Bool)
+                .filter(|(left, right)| comparable(left.of, right.of) && left.of != Bool)
                 .map(|(left, right)| format!("{} = {}", left.name, right.name))
                 .collect();
             let mut on = match keys.is_empty() {
@@ -1043,6 +1086,27 @@ impl Builder<'_> {
                 "INTERSECT ALL",
             ]);
             return format!("({a}) {op} ({b})");
+        }
+        // Two readers of the same rows.
+        if depth > 0 && self.fuel > 15 && self.one_in(12) {
+            let name = self.name("w");
+            let sql = self.query(types, scope, depth - 1);
+            let how = self.rng.pick(&["", "MATERIALIZED ", "NOT MATERIALIZED "]);
+            let kind = self.rng.pick(&["JOIN", "LEFT JOIN", "FULL JOIN"]);
+            let columns: Vec<_> = (0..types.len())
+                .map(|i| format!("{}.c{i} AS c{i}", self.rng.pick(&["a", "b"])))
+                .collect();
+            let filter = match types[0] {
+                Big | Int => self
+                    .rng
+                    .pick(&["", " WHERE a.c0 > 1", " WHERE b.c0 IS NULL"]),
+                _ => "",
+            };
+            return format!(
+                "WITH {name} AS {how}({sql}) SELECT {} FROM {name} AS a {kind} {name} AS b
+                 ON a.c0 = b.c0{filter}",
+                columns.join(", ")
+            );
         }
         if depth > 0 && self.one_in(20) && types == [Big] {
             let name = self.name("w");
@@ -1243,12 +1307,31 @@ fn change(rng: &mut Rng, next: &mut usize) -> String {
     }
 }
 
+/// A query that joins `t` with the rows of `view`, which has columns of these types.
+fn view_over(rng: &mut Rng, types: &[Type], view: &str) -> String {
+    let column = match types[0] {
+        Big => rng.pick(&["a", "i", "f"]),
+        Int => rng.pick(&["i", "a", "f"]),
+        Double => "f",
+        Text => "s",
+        Bool => "m",
+        Time => "d",
+    };
+    let count = rng.pick(&["", ", o.n AS c1"]);
+    format!(
+        "SELECT a.id AS c0{count} FROM t AS a LEFT JOIN
+         (SELECT c0 AS k, COUNT(*) AS n FROM {view} GROUP BY c0) AS o ON o.k = a.{column}"
+    )
+}
+
 #[derive(Default)]
 struct Valid {
     ran: u64,
     succeeded: u64,
     /// Compared as a view after commits.
     views: u64,
+    /// Plans with a forced lookup in an index.
+    lookups: u64,
     errors: BTreeMap<String, u64>,
     /// How many plans change without a rule of the planner.
     rules: BTreeMap<String, u64>,
@@ -1296,7 +1379,7 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 let types = builder.types();
                 let sql = builder.query(&types, &[], 2);
                 seen.ran += 1;
-                match all_plans(runner, &db, &mut session, &sql, LIMIT) {
+                match all_plans(runner, &db, &mut session, &sql, LIMIT, &mut seen.lookups) {
                     Ok(Ok(_)) => seen.succeeded += 1,
                     Ok(Err(error)) if error.to_string().contains("PlanGraph") => {
                         seen.wrong.push((sql, error.to_string()));
@@ -1316,23 +1399,37 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 if number >= VIEWS {
                     continue;
                 }
-                let create = format!(
-                    "CREATE MATERIALIZED VIEW v{number} IN MEMORY (limit_bytes = 33554432) AS {sql}"
-                );
-                match runner.run(&mut session, &create, LIMIT, |s| s.execute(&create)) {
-                    Ok(Ok(_)) => views.push((number, sql)),
-                    Ok(Err(
-                        Error::ViewNotIncremental(_)
-                        | Error::Unsupported(_)
-                        | Error::ViewMemoryExceeded { .. }
-                        | Error::Cancelled
-                        // Another order of the conditions.
-                        | Error::SqlExec(_),
-                    )) => {}
-                    Ok(Err(error)) => seen.wrong.push((create, error.to_string())),
-                    Err(panic) => {
-                        seen.wrong.push((create, format!("PANIC {panic}")));
-                        session = SqlSession::new(Arc::clone(&db));
+                // Also a view that reads this one, and maybe does not need it.
+                let upper = view_over(&mut rng, &types, &format!("v{number}"));
+                let upper_query =
+                    upper.replace(&format!("FROM v{number} "), &format!("FROM ({sql}) AS q "));
+                for (name, definition, query) in [
+                    (format!("v{number}"), sql.clone(), sql),
+                    (format!("w{number}"), upper, upper_query),
+                ] {
+                    let refresh = rng.pick(&["", "REFRESH ASYNC "]);
+                    let create = format!(
+                        "CREATE MATERIALIZED VIEW {name} IN MEMORY (limit_bytes = 33554432) {refresh}AS {definition}"
+                    );
+                    match runner.run(&mut session, &create, LIMIT, |s| s.execute(&create)) {
+                        Ok(Ok(_)) => views.push((name, create, query)),
+                        Ok(Err(
+                            Error::ViewNotIncremental(_)
+                            | Error::Unsupported(_)
+                            | Error::ViewMemoryExceeded { .. }
+                            | Error::Cancelled
+                            // Another order of the conditions.
+                            | Error::SqlExec(_),
+                        )) => break,
+                        Ok(Err(error)) => {
+                            seen.wrong.push((create, error.to_string()));
+                            break;
+                        }
+                        Err(panic) => {
+                            seen.wrong.push((create, format!("PANIC {panic}")));
+                            session = SqlSession::new(Arc::clone(&db));
+                            break;
+                        }
                     }
                 }
             }
@@ -1342,25 +1439,33 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 db.sql(&sql);
                 history.push(sql);
             }
-            for (number, sql) in views {
-                let name = format!("SELECT * FROM v{number}");
-                let read = runner.run(&mut session, &name, LIMIT, |s| bag(s.execute(&name)));
-                let query = runner.run(&mut session, &sql, LIMIT, |s| bag(s.execute(&sql)));
+            let head = db.latest_commit_ts();
+            // Views over views come after the views that they read.
+            for (name, create, sql) in views.into_iter().rev() {
+                // An error also shows when the view is read.
+                let _ = db.wait_for_view_commit_ts(&name, head, Some(Duration::from_secs(20)));
+                let select = format!("SELECT * FROM {name}");
+                let read = runner.run(&mut session, &select, LIMIT, |s| bag(s.execute(&select)));
+                // Without the rules that the view has used as well.
+                let query = runner.run(&mut session, &sql, LIMIT, |s| {
+                    let plan = s.prepare_unoptimized(&sql)?;
+                    bag(s.execute_prepared(&plan, &[]))
+                });
                 match (read, query) {
                     (Ok(Ok(view)), Ok(Ok(query))) if view != query => {
                         let after = history[before..].join("; ");
                         if let Some(path) = &runner.last {
                             let (old, new) = history.split_at(before);
                             let (old, new) = (old.join(";\n"), new.join(";\n"));
-                            let view = format!("CREATE MATERIALIZED VIEW v IN MEMORY AS {sql}");
-                            let read = format!("SELECT * FROM v;\n{sql}");
-                            let script = format!("{old};\n{view};\n{new};\n{read};\n");
+                            let read = format!("SELECT * FROM {name};\n{sql}");
+                            let script = format!("{old};\n{create};\n{new};\n{read};\n");
                             let number = seen.wrong.len();
                             std::fs::write(path.with_extension(format!("wrong{number}")), script)
                                 .unwrap();
                         }
-                        let wrong =
-                            format!("after {after}\n    view {view:?}\n    query {query:?}");
+                        let wrong = format!(
+                            "after {after}\n    {create}\n    view {view:?}\n    query {query:?}"
+                        );
                         seen.wrong.push((sql, wrong));
                     }
                     (Ok(Ok(_)), Ok(Ok(_))) => seen.views += 1,
@@ -1376,7 +1481,7 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                     // A new row can make either of them fail.
                     _ => {}
                 }
-                db.sql(&format!("DROP MATERIALIZED VIEW v{number}"));
+                db.sql(&format!("DROP MATERIALIZED VIEW {name}"));
             }
             if seen.ran >= steps {
                 break;
@@ -1388,28 +1493,41 @@ fn valid(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
 }
 
 /// The rows of `sql`, or how two of its plans disagree: without the optimizer, and with it and each
-/// method for the joins. If only one of them fails, that is allowed: the
-/// optimizer may change the order in which conditions are evaluated.
+/// method for the joins. If only one of them fails while it runs, that is allowed: the
+/// optimizer may change the order in which conditions are evaluated. But each has to get a plan.
 fn all_plans(
     runner: &mut Runner<'_>,
     db: &Database,
     session: &mut SqlSession,
     sql: &str,
     limit: Duration,
+    lookups: &mut u64,
 ) -> Result<Result<Bag, Error>, String> {
+    // Whether there was a plan, and the rows.
     let mut run = |method: Option<ForcedJoin>| {
         db.set_join_method_for_tests(method.unwrap_or_default());
         let result = runner.run(session, sql, limit, |session| {
             let plan = match method {
-                Some(_) => session.prepare(sql)?,
-                None => session.prepare_unoptimized(sql)?,
+                Some(_) => session.prepare(sql),
+                None => session.prepare_unoptimized(sql),
             };
-            bag(session.execute_prepared(&plan, &[]))
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(error) => return (false, Err(error)),
+            };
+            if matches!(
+                method,
+                Some(ForcedJoin::LookUpLeft | ForcedJoin::LookUpRight)
+            ) {
+                *lookups += plan.plan().explain().contains("IndexNestedLoopJoin [") as u64;
+            }
+            (true, bag(session.execute_prepared(&plan, &[])))
         });
         db.set_join_method_for_tests(ForcedJoin::No);
         result
     };
-    let plain = run(None).map_err(|panic| format!("PANIC without the optimizer {panic}"))?;
+    let (has_plan, plain) =
+        run(None).map_err(|panic| format!("PANIC without the optimizer {panic}"))?;
     let mut chosen = None;
     for method in [
         ForcedJoin::No,
@@ -1417,7 +1535,16 @@ fn all_plans(
         ForcedJoin::LookUpLeft,
         ForcedJoin::LookUpRight,
     ] {
-        let optimized = run(Some(method)).map_err(|panic| format!("PANIC {method:?} {panic}"))?;
+        let (found_plan, optimized) =
+            run(Some(method)).map_err(|panic| format!("PANIC {method:?} {panic}"))?;
+        if let Err(error) = &optimized
+            && !matches!(error, Error::Cancelled)
+            && ((has_plan && !found_plan)
+                || matches!(error, Error::IndexIdNotFound(_))
+                || error.to_string().contains("PlanGraph"))
+        {
+            return Err(format!("{method:?} fails: {error}"));
+        }
         if let (Ok(a), Ok(b)) = (&optimized, &plain)
             && a != b
         {
@@ -1437,7 +1564,10 @@ fn valid_queries_give_the_same_rows_with_every_plan_and_as_views() {
     let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded, views) = (sum(|s| s.ran), sum(|s| s.succeeded), sum(|s| s.views));
-    println!("valid queries: {ran}, {succeeded} succeeded, {views} compared as views");
+    let lookups = sum(|s| s.lookups);
+    println!(
+        "valid queries: {ran}, {succeeded} succeeded, {views} compared as views, {lookups} lookups"
+    );
     let mut errors = BTreeMap::<&str, u64>::new();
     for (error, count) in seen.iter().flat_map(|seen| &seen.errors) {
         *errors.entry(error).or_default() += count;
@@ -1464,6 +1594,7 @@ fn valid_queries_give_the_same_rows_with_every_plan_and_as_views() {
     assert!(wrong.is_empty(), "{} queries", wrong.len());
     assert!(succeeded * 2 > ran, "{succeeded} of {ran}");
     assert!(views * 8 > ran, "{views} of {ran}");
+    assert!(lookups * 20 > ran, "{lookups} of {ran}");
 }
 
 // ============================================================================
