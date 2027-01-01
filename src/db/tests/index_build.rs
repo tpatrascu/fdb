@@ -1080,6 +1080,26 @@ fn a_large_build_that_was_cancelled_gives_back_its_pages_later() {
     let lost = check_pages(db).1;
     assert!(left() == 1 && lost > 256, "{lost}");
     recovers();
+    // A full disk only puts the rest off.
+    for at in 1..3 {
+        let mut freed = 0;
+        let mut step = |step| {
+            freed += usize::from(step == BatchFreed);
+            if step == BatchFreed && freed == at {
+                *db.wal.test_write_hook.lock().unwrap() =
+                    Some(Box::new(|| Err(std::io::ErrorKind::StorageFull.into())));
+            }
+        };
+        {
+            let _hook = hook(db, &mut step);
+            db.checkpoint().unwrap();
+        }
+        assert_eq!(freed, at);
+        assert_eq!(left(), 1);
+        recovers();
+    }
+    let lost = check_pages(db).1;
+    assert!(lost > 256, "{lost}");
     // The next build is cancelled while it frees the pages of the first one, and so is a checkpoint.
     assert_eq!(cancel_at(create, BatchFreed), 1);
     assert_eq!(cancel_at("CHECKPOINT", BatchFreed), 1);

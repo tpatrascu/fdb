@@ -22,6 +22,8 @@
 //!
 //! Recovery can reclaim an interrupted build from the catalog and the latest splits.
 
+use std::io::ErrorKind;
+
 use super::index_entries::IndexEntries;
 use super::*;
 use crate::btree::{leaf_index_entries, row_key_claim};
@@ -159,18 +161,31 @@ impl Database {
         }
     }
 
-    /// Give back the pages of builds that were cancelled. If this is cancelled too, the next call
-    /// goes on.
+    /// Give back the pages of builds that were cancelled. If this is cancelled too, or if there is no
+    /// room for the log, the next call goes on.
     pub(super) fn free_abandoned_index_builds(&self) -> Result<()> {
         loop {
             let next = self.abandoned_index_builds.lock().unwrap().pop();
             let Some(mut build) = next else {
                 return Ok(());
             };
-            if let Err(Error::Cancelled) = self.free_abandoned(&mut build) {
-                self.abandoned_index_builds.lock().unwrap().push(build);
-                return Err(Error::Cancelled);
-            }
+            let result = match self.free_abandoned(&mut build) {
+                Err(Error::Cancelled) => Err(Error::Cancelled),
+                // Nobody waits for these pages, so this is no reason to fail.
+                Err(Error::DatabaseFull { .. }) => Ok(()),
+                Err(Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+                    ) =>
+                {
+                    Ok(())
+                }
+                // After any other error, recovery does it.
+                _ => continue,
+            };
+            self.abandoned_index_builds.lock().unwrap().push(build);
+            return result;
         }
     }
 
