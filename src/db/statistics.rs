@@ -339,9 +339,12 @@ impl TableStatistics {
     pub(crate) fn sample(&self, pages: &TablePages<'_>) -> Option<Arc<KeptSample>> {
         let kept = || {
             let columns = pages.table().ok()?.schema.read().unwrap().columns.len();
-            // `ALTER TABLE` may have added a column while the sample was taken.
             let sample = lock(&self.sample).clone()?;
-            (sample.columns() == columns).then(|| {
+            // `ALTER TABLE` may have added a column while the sample was taken. An empty sample says
+            // nothing once there are rows.
+            let changes = self.changes.load(AtomicOrdering::Relaxed);
+            let is_useful = sample.rows() > 0 || changes < sample.changes + FEW_ROWS;
+            (sample.columns() == columns && is_useful).then(|| {
                 self.sample_used.store(true, AtomicOrdering::Relaxed);
                 sample
             })
@@ -359,14 +362,16 @@ impl TableStatistics {
         })
     }
 
-    /// Keep a sample, unless the table got another tree while it was taken. An empty one costs
-    /// nothing to take again, and says nothing once the table has rows.
+    /// Keep a sample, unless the table got another tree while it was taken. An empty one of a single
+    /// leaf costs nothing to take again. But if most rows are deleted and `VACUUM` has not run yet, all
+    /// leaves that were read can be without a row.
     fn keep(&self, pages: &TablePages<'_>, sampled: Sampled) {
         let mut sample = lock(&self.sample);
         // `tree_replaced` comes after the new tree. So either the table is another one here, or the
         // sample is removed later.
         let same = (pages.table()).is_ok_and(|table| Arc::ptr_eq(&table, &sampled.table));
-        *sample = (same && sampled.sample.rows() > 0).then_some(sampled.sample);
+        *sample =
+            (same && (sampled.sample.rows() > 0 || sampled.leaves > 1)).then_some(sampled.sample);
     }
 }
 
@@ -393,6 +398,8 @@ impl TableStatistics {
 #[derive(Debug)]
 pub(crate) struct KeptSample {
     summary: SampleSummary,
+    /// The changes of the table before it was taken.
+    changes: u64,
     _memory: SampledMemory,
 }
 
@@ -420,6 +427,7 @@ impl KeptSample {
     /// Counts its rows in `counter`, or removes them if there is no more room.
     pub(super) fn new(
         mut summary: SampleSummary,
+        changes: u64,
         counter: &Arc<AtomicUsize>,
         limit: usize,
     ) -> Self {
@@ -432,6 +440,7 @@ impl KeptSample {
         }
         Self {
             summary,
+            changes,
             _memory: SampledMemory {
                 counter: Arc::clone(counter),
                 bytes,
@@ -443,6 +452,7 @@ impl KeptSample {
 struct Sampled {
     table: Arc<TableHandle>,
     sample: Arc<KeptSample>,
+    leaves: usize,
 }
 
 /// Where a table can be found. While its pages are read, it can be dropped or truncated and its
@@ -556,6 +566,7 @@ impl<'a> TablePages<'a> {
 
     fn take_sample(&self) -> Result<Sampled> {
         let table = self.table()?;
+        let changes = (table.statistics.changes).load(AtomicOrdering::Relaxed);
         let types: Vec<_> = {
             let schema = table.schema.read().unwrap();
             schema
@@ -610,7 +621,8 @@ impl<'a> TablePages<'a> {
         };
         Ok(Sampled {
             table,
-            sample: Arc::new(KeptSample::new(sample, memory, MAX_SAMPLED_BYTES)),
+            sample: Arc::new(KeptSample::new(sample, changes, memory, MAX_SAMPLED_BYTES)),
+            leaves: leaves.len(),
         })
     }
 }

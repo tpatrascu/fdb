@@ -323,6 +323,27 @@ fn an_empty_sample_is_not_kept() {
     fx.close();
 }
 
+/// Like a queue whose rows were all processed. Reading its leaves again for each plan would be slow.
+#[test]
+fn an_empty_sample_of_many_leaves_is_kept_for_a_while() {
+    let fx = Fixture::new("only_deleted", 5000);
+    fx.sql("DELETE FROM t WHERE id > 0");
+    let samples = || {
+        fx.statistics().sample(&fx.pages()).unwrap();
+        fx.db.stats().statistics.samples_by_statements
+    };
+    let first = samples();
+    assert_eq!(fx.sampled_rows(), 0);
+    for _ in 0..10 {
+        fx.insert(6);
+        assert_eq!(samples(), first);
+    }
+    fx.insert(4);
+    assert_eq!(samples(), first + 1);
+    assert!(fx.sampled_rows() > 0);
+    fx.close();
+}
+
 /// Counting the keys of an index took more time than all the rest of planning (PL-21).
 #[test]
 fn the_keys_of_an_index_are_counted_once_for_each_edition() {
@@ -737,9 +758,9 @@ fn a_sample_without_room_has_no_rows() {
     assert!((4096..256 << 10).contains(&bytes), "{bytes}");
     assert_eq!(used(), bytes);
     let summary = || crate::sql::opt::stats::SampleSummary::clone(&sample);
-    let fits = KeptSample::new(summary(), &counter, bytes * 2);
+    let fits = KeptSample::new(summary(), 0, &counter, bytes * 2);
     assert_eq!((fits.values_bytes(), used()), (bytes, bytes * 2));
-    let too_much = KeptSample::new(summary(), &counter, bytes * 2);
+    let too_much = KeptSample::new(summary(), 0, &counter, bytes * 2);
     assert_eq!((too_much.values_bytes(), used()), (0, bytes * 2));
     assert_eq!(too_much.rows(), sample.rows());
     drop((fits, too_much));

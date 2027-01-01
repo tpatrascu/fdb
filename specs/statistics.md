@@ -121,7 +121,7 @@ What needs no database, such as scaling a sample or evaluating a filter on it, b
 Besides:
 
 - **Distinct values from an index** still replace those of the sample, for the first column of the index. They are taken together with the sample, and scaled by the same factor as the sample's own estimate.
-- **An empty sample is never kept.** Taking it costs nothing.
+- **An empty sample of a single leaf is never kept.** Taking it costs nothing. But if all rows on the 8 leaves are deleted and `VACUUM` has not run yet, the empty sample counts until 64 rows have changed.
 - **A sample that nobody has used since the last edition is removed** and not replaced. So a table that is no longer joined costs nothing, and a new statement takes the first sample again.
 - **Statements only wait for the first sample,** if another statement is taking it.
 - **Take the checkpoint gate and `smo_lock` for each page anew.** Today they are held for the whole sample, and a writer that has to split a page waits. If the tree changes in between, a page may be missing or be read twice. That does no harm. But the table can also be dropped or truncated, and its pages freed. So look up its handle again for each page, and stop if it is another one.
