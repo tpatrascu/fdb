@@ -32,8 +32,8 @@ use crate::page::meta::{
 use crate::rights::RightsStatement;
 use crate::sql::expr::{BoundExpr, eval_expr};
 use crate::sql::types::{
-    ColumnMeta, coerce_value, normalize_ident, normalize_object_name, sql_data_type_to_fdb,
-    value_data_type,
+    ColumnMeta, coerce_value, name_without_schema, normalize_ident, normalize_object_name,
+    sql_data_type_to_fdb, value_data_type,
 };
 use crate::sql::views::view_columns;
 use crate::types::{

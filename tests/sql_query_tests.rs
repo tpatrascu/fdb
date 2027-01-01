@@ -3636,3 +3636,66 @@ fn nullif_works_with_arrays() {
     let sql = "SELECT CARDINALITY(NULLIF(x, ARRAY['a'])) FROM t WHERE id = 3";
     assert_eq!(query_rows(s.execute(sql).unwrap()), [id(2)]);
 }
+
+/// Run each statement, which has to fail with a message that contains `expected`.
+fn check_refused(s: &mut SqlSession, expected: &str, statements: &[&str]) {
+    for sql in statements {
+        match s.execute(sql) {
+            Ok(result) => panic!("{sql}: accepted with {result:?}"),
+            Err(e) => assert!(e.to_string().contains(expected), "{sql}: {e}"),
+        }
+    }
+}
+
+#[test]
+fn a_statement_with_a_schema_does_not_touch_the_table_of_that_name() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE t (id INT PRIMARY KEY, x INT);
+         CREATE INDEX t_x ON t (x);
+         CREATE VIEW v AS SELECT id FROM t;
+         INSERT INTO t VALUES (1, 10), (2, 20)",
+    )
+    .unwrap();
+    check_refused(
+        &mut s,
+        "schemas are not supported",
+        &[
+            "DROP TABLE staging.t",
+            "DROP TABLE IF EXISTS staging.t",
+            "DROP VIEW staging.v",
+            "DROP INDEX staging.t_x",
+            "TRUNCATE staging.t",
+            "DELETE FROM staging.t",
+            "UPDATE staging.t SET x = 0",
+            "INSERT INTO staging.t VALUES (3, 30)",
+            "ALTER TABLE staging.t ADD COLUMN y INT",
+            "ALTER TABLE staging.t RENAME TO u",
+            "CREATE TABLE staging.u (id INT)",
+            "CREATE TABLE staging.u AS SELECT 1 AS id",
+            "CREATE VIEW staging.w AS SELECT 1 AS id",
+            "CREATE MATERIALIZED VIEW staging.w AS SELECT id FROM t",
+            "CREATE INDEX i ON staging.t (x)",
+            "SELECT * FROM staging.t",
+            "SELECT * FROM db.public.t",
+            "SELECT staging.abs(id) FROM t",
+            "MERGE INTO staging.t USING v ON t.id = v.id WHEN MATCHED THEN DELETE",
+        ],
+    );
+    // Everything is in `public`, as in PostgreSQL.
+    s.execute("UPDATE public.t SET x = 21 WHERE id = 2")
+        .unwrap();
+    check_all(
+        &mut s,
+        &[
+            ("SELECT id, x FROM public.t ORDER BY id", "1|10;2|21"),
+            ("SELECT id FROM public.v ORDER BY id", "1;2"),
+            ("WITH t AS (SELECT 7 AS id) SELECT id FROM t", "7"),
+            (
+                "WITH t AS (SELECT 7 AS id) SELECT id FROM public.t ORDER BY id",
+                "1;2",
+            ),
+        ],
+    );
+}

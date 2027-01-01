@@ -180,15 +180,28 @@ pub fn normalize_ident(ident: &ast::Ident) -> String {
     }
 }
 
-/// Normalize a single-part `ObjectName` (e.g., table or view name).
+/// Normalize the name of a table, view, function or column, see [`name_without_schema`].
 pub fn normalize_object_name(name: &ast::ObjectName) -> Result<String> {
-    if name.0.is_empty() {
-        return Err(Error::SqlPlan("empty object name".into()));
-    }
-    let last = name.0.last().unwrap();
-    match last.as_ident() {
-        Some(ident) => Ok(normalize_ident(ident)),
-        None => Ok(last.to_string().to_ascii_lowercase()),
+    let parts = name.0.iter().map(|part| match part.as_ident() {
+        Some(ident) => normalize_ident(ident),
+        None => part.to_string().to_ascii_lowercase(),
+    });
+    name_without_schema(parts.collect())
+}
+
+/// There are no schemas, so a name has one part. `public` is allowed in front of it, because
+/// PostgreSQL has everything there without a schema. Ignoring any other would use, change or drop
+/// something else than the statement says.
+#[doc(hidden)]
+pub fn name_without_schema(mut parts: Vec<String>) -> Result<String> {
+    match (parts.pop(), parts.as_slice()) {
+        (None, _) => Err(Error::SqlPlan("empty object name".into())),
+        (Some(name), []) => Ok(name),
+        (Some(name), [schema]) if schema == "public" => Ok(name),
+        (Some(name), schemas) => Err(Error::SqlPlan(format!(
+            "schemas are not supported: '{}.{name}'",
+            schemas.join(".")
+        ))),
     }
 }
 

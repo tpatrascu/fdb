@@ -206,6 +206,33 @@ pub fn bind_relation(
     Err(Error::TableNotFound(name.to_string()))
 }
 
+/// Where a name in `FROM` is looked up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RelationScope {
+    /// `r`: the `WITH` queries, then the tables and views.
+    Any,
+    /// `public.r`: only the tables and views.
+    Public,
+    /// `recurring.r`: all rows of the `USING KEY` query `r`.
+    Recurring,
+}
+
+pub(super) fn relation_name(name: &ast::ObjectName) -> Result<(String, RelationScope)> {
+    if let [schema, relation] = name.0.as_slice()
+        && let Some(schema) = schema.as_ident()
+        && schema.quote_style.is_none()
+        && schema.value.eq_ignore_ascii_case("recurring")
+    {
+        let relation = ast::ObjectName(vec![relation.clone()]);
+        return Ok((normalize_object_name(&relation)?, RelationScope::Recurring));
+    }
+    let scope = match name.0.len() {
+        1 => RelationScope::Any,
+        _ => RelationScope::Public,
+    };
+    Ok((normalize_object_name(name)?, scope))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reject_unsupported_table_modifiers(
     args: Option<&ast::TableFunctionArgs>,
@@ -663,11 +690,8 @@ pub fn bind_table_factor_query(
                 index_directives,
                 inheritance.as_ref(),
             )?;
-            let tname = normalize_object_name(name)?;
-            let recurring = name.0.len() == 2
-                && name.0[0].as_ident().is_some_and(|i| {
-                    i.quote_style.is_none() && i.value.eq_ignore_ascii_case("recurring")
-                });
+            let (tname, name_scope) = relation_name(name)?;
+            let recurring = name_scope == RelationScope::Recurring;
             if recurring
                 && !matches!(
                     ctx.lookup_cte(&tname),
@@ -681,7 +705,10 @@ pub fn bind_table_factor_query(
                     "recurring.{tname} is only visible inside its USING KEY step"
                 )));
             }
-            if let Some(entry) = ctx.lookup_cte(&tname).cloned() {
+            let cte = (name_scope != RelationScope::Public)
+                .then(|| ctx.lookup_cte(&tname).cloned())
+                .flatten();
+            if let Some(entry) = cte {
                 match entry {
                     CteEntry::Defined {
                         id,

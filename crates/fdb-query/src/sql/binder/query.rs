@@ -434,13 +434,8 @@ fn collect_cte_refs_in_table_factor(
                 }
                 return;
             }
-            let is_single = name.0.len() == 1;
-            let is_recurring = name.0.len() == 2
-                && name.0[0].as_ident().is_some_and(|i| {
-                    i.quote_style.is_none() && i.value.eq_ignore_ascii_case("recurring")
-                });
-            if (is_single || is_recurring)
-                && let Ok(tname) = normalize_object_name(name)
+            if let Ok((tname, scope)) = relation_name(name)
+                && scope != RelationScope::Public
                 && !shadowed.contains(&tname)
                 && let Some(&idx) = target_names.get(&tname)
             {

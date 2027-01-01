@@ -239,17 +239,17 @@ pub(super) fn consume_object_name(sig: &[&Token], mut idx: usize) -> Result<(Str
     if idx >= sig.len() {
         return Err(Error::SqlParse("expected object name".into()));
     }
-    let mut name = parse_pg_ident(sig[idx])?;
+    let mut parts = vec![parse_pg_ident(sig[idx])?];
     idx += 1;
     while idx < sig.len() && matches!(sig[idx], Token::Period) {
         idx += 1;
         if idx >= sig.len() {
             return Err(Error::SqlParse("expected identifier after '.'".into()));
         }
-        name = parse_pg_ident(sig[idx])?;
+        parts.push(parse_pg_ident(sig[idx])?);
         idx += 1;
     }
-    Ok((name, idx))
+    Ok((name_without_schema(parts)?, idx))
 }
 
 fn parse_u64_token(tok: &Token, key: &str) -> Result<u64> {
