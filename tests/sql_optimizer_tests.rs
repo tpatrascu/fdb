@@ -5377,6 +5377,36 @@ fn a_unique_text_does_not_make_a_join_with_a_time_unique() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Each row takes one of two random keys, and both of them find exactly one row. Joins that computed the
+/// keys on their own would find none or two.
+#[test]
+fn a_recursion_that_joins_a_random_key_with_or_keeps_one_join() {
+    let dir = temp_dir("or_join_random");
+    let mut s = SqlSession::new(Arc::new(Database::open(&dir, DbConfig::default()).unwrap()));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT NOT NULL, b BIGINT NOT NULL);
+         INSERT INTO t VALUES (1, 1, 2);
+         INSERT INTO t SELECT g, g + 100, g + 100 FROM generate_series(2, 5000) AS g;",
+    )
+    .unwrap();
+    for (key, name) in [("", "r(v, d)"), ("USING KEY (v)", "r(v, d)")] {
+        let sql = format!(
+            "WITH RECURSIVE {name} {key} AS (
+                 SELECT g, 0 FROM generate_series(1, 1000) AS g
+                 UNION ALL
+                 SELECT q.v, q.d + 1
+                 FROM (SELECT v, d, CASE WHEN random() < 0.5 THEN 1 ELSE 2 END AS k
+                       FROM r WHERE d < 1) q
+                 JOIN t x ON x.a = q.k OR x.b = q.k)
+             SELECT COUNT(*), COUNT(DISTINCT v) FROM r WHERE d = 1"
+        );
+        let rows = query_rows(s.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")));
+        assert_eq!(rows, [[Value::Int64(1000), Value::Int64(1000)]], "{sql}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Cases in which the columns that leave the grouping are easily mixed up with others.
 #[test]
 fn grouping_by_the_key_only_keeps_rows_and_columns_apart() {

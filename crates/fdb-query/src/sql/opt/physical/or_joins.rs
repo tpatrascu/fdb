@@ -20,7 +20,7 @@ use crate::sql::ir::inline::duplicate_subplan;
 use crate::sql::ir::{ColId, JoinEqKey, MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::inline_cte::is_simple;
 use crate::sql::opt::rewrite::is_infallible_pred;
-use crate::sql::opt::stats::{PlanRule, TableStatsProvider, compute_meta};
+use crate::sql::opt::stats::{PlanRule, TableStatsProvider, compute_meta, node_any_expr};
 
 /// More alternatives than this stay one join.
 const MAX_ALTERNATIVES: usize = 4;
@@ -245,6 +245,10 @@ fn place_of(graph: &PlanGraph, join: NodeId) -> Result<Option<Place>> {
         if !split.dependent_set.contains(&join) {
             continue;
         }
+        // In a round, each join may compute a side itself. Then all of them have to see the same rows.
+        if (graph.node(join).children().into_iter()).any(|side| is_volatile(graph, side)) {
+            return Ok(None);
+        }
         let ([member], [steps]) = (members.as_slice(), split.member_splits.as_slice()) else {
             return Ok(None);
         };
@@ -357,10 +361,23 @@ fn is_worth_it(
 }
 
 fn reads_recursion(graph: &PlanGraph, id: NodeId) -> bool {
+    any_below(graph, id, |node| {
+        matches!(node, RelNode::RecursiveSelfRef { .. })
+    })
+}
+
+/// Whether the rows may be different ones when they are computed again.
+fn is_volatile(graph: &PlanGraph, id: NodeId) -> bool {
+    any_below(graph, id, |node| {
+        node_any_expr(node, MirExpr::is_non_deterministic)
+    })
+}
+
+fn any_below(graph: &PlanGraph, id: NodeId, is_wanted: impl Fn(&RelNode) -> bool) -> bool {
     let mut open = vec![id];
     let mut seen = BTreeSet::new();
     while let Some(id) = open.pop() {
-        if matches!(graph.node(id), RelNode::RecursiveSelfRef { .. }) {
+        if is_wanted(graph.node(id)) {
             return true;
         }
         if seen.insert(id) {
