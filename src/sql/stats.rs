@@ -11,7 +11,7 @@ use crate::error::Result;
 use crate::exec::storage::{KeyRange, index_key_ranges};
 use crate::sql::expr::BoundExpr;
 use crate::sql::index_keys::IndexKeys;
-use crate::sql::ir::MirExpr;
+use crate::sql::ir::{ColId, MirExpr, TableColRef};
 use crate::sql::kept_plans::Values;
 use crate::sql::opt::sample::ScanFilters;
 use crate::sql::opt::stats::{
@@ -87,9 +87,9 @@ pub(crate) struct PlanAnswers<'a> {
 pub(crate) enum KnownValues<'a> {
     #[default]
     None,
-    /// Only the parameters at these positions, which are in the keys of indexes. The plan is used again
-    /// for all values that match about as many entries, so it must not depend on the others.
-    OfIndexes(&'a [Value], &'a BTreeSet<usize>),
+    /// Only the parameters at these positions, which are in [probes](Probe). The plan is used again for
+    /// all values that match about as many rows, so it must not depend on the others.
+    OfProbes(&'a [Value], &'a BTreeSet<usize>),
     All(&'a [Value]),
 }
 
@@ -97,15 +97,15 @@ impl<'a> KnownValues<'a> {
     fn for_indexes(self) -> Option<&'a [Value]> {
         match self {
             Self::None => None,
-            Self::OfIndexes(params, _) | Self::All(params) => Some(params),
+            Self::OfProbes(params, _) | Self::All(params) => Some(params),
         }
     }
 
     fn get(self, index: usize) -> Option<Value> {
         match self {
             Self::None => None,
-            Self::OfIndexes(_, known) if !known.contains(&index) => None,
-            Self::OfIndexes(params, _) | Self::All(params) => params.get(index).cloned(),
+            Self::OfProbes(_, known) if !known.contains(&index) => None,
+            Self::OfProbes(params, _) | Self::All(params) => params.get(index).cloned(),
         }
     }
 }
@@ -248,6 +248,9 @@ impl SessionCatalog<'_> {
         let answers = self.answers.filter(|_| with_params);
         let known = answers.map_or(KnownValues::None, |answers| answers.params);
         if let KnownValues::None = known {
+            if let Some(answers) = answers {
+                self.remember_filters(answers, scan, &table, &sample);
+            }
             return Some(sample.filter_share(scan, &table, self));
         }
         if let Some(answers) = answers {
@@ -259,6 +262,53 @@ impl SessionCatalog<'_> {
             ..*scan
         };
         Some(sample.filter_share(&scan, &table, self))
+    }
+
+    /// Filters with parameters can pass far more or fewer rows than usual. Those on the first column of an
+    /// index are left out, because the index has a better answer.
+    fn remember_filters(
+        &self,
+        answers: &PlanAnswers<'_>,
+        scan: &ScanFilters<'_>,
+        table: &TableStats,
+        sample: &Arc<KeptSample>,
+    ) {
+        let in_index = |col: &ColId| {
+            (scan.cols.iter()).any(|(column, id)| match column {
+                TableColRef::User(column) => {
+                    id == col
+                        && (table.indexes.iter())
+                            .any(|index| index.column_indices.first() == Some(column))
+                }
+                TableColRef::RowId => id == col,
+            })
+        };
+        let is_for_sample = |filter: &&MirExpr| {
+            let mut used = BTreeSet::new();
+            filter.collect_cols(&mut used);
+            let alone = ScanFilters {
+                filters: std::slice::from_ref(*filter),
+                ..*scan
+            };
+            filter.has_params()
+                && !used.is_empty()
+                && !used.iter().any(in_index)
+                && sample.compile_filters(&alone).is_some()
+        };
+        let filters: Vec<MirExpr> = (scan.filters.iter())
+            .filter(is_for_sample)
+            .cloned()
+            .collect();
+        if filters.is_empty() {
+            return;
+        }
+        let scan = ScanFilters {
+            filters: &filters,
+            ..*scan
+        };
+        let matches = sample.filter_share(&scan, table, self) * table.est_rows;
+        let probe = Probe::of_filters(sample, &scan, table.est_rows, matches);
+        answers.probes.borrow_mut().extend(probe);
     }
 
     fn read_table_stats(&self, table_id: TableId) -> Option<TableStats> {

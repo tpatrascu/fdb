@@ -7,6 +7,7 @@ use std::hash::{DefaultHasher, Hasher as _};
 use std::sync::Arc;
 
 use arrow_array::{BooleanArray, RecordBatch};
+use arrow_buffer::BooleanBuffer;
 use arrow_schema::{Field, Schema};
 
 use crate::exec::batch::{compact_owned_byte_view_record_batch, rows_to_record_batch};
@@ -161,10 +162,27 @@ impl SampleRows {
     /// Which rows pass. `None` if that cannot be tried: it must not cause an error, call a native
     /// function, or need a value that is only known later.
     fn try_filter(&self, filter: &MirExpr, scan: &ScanFilters<'_>) -> Option<BooleanArray> {
-        let can_be_tried = !filter.has_params()
-            && !filter.has_udf()
+        if filter.has_params() {
+            return None;
+        }
+        let filter = self.compile(filter, scan)?;
+        filter.eval_bool_mask(&self.batch, &[]).ok()
+    }
+
+    /// A filter that can be tried once its parameters are known, if they have the type of a column that
+    /// the filter uses.
+    fn compile(&self, filter: &MirExpr, scan: &ScanFilters<'_>) -> Option<VecExpr> {
+        let can_be_tried = !filter.has_udf()
             && !filter.is_non_deterministic()
-            && is_infallible_pred(filter, scan.col_infos);
+            && (is_infallible_pred(filter, scan.col_infos)
+                || filter.has_params() && {
+                    let mut used = BTreeSet::new();
+                    filter.collect_cols(&mut used);
+                    used.iter().any(|col| {
+                        let data_type = scan.col_infos[col.0 as usize].data_type;
+                        is_infallible_pred(&filter.with_param_type(data_type), scan.col_infos)
+                    })
+                });
         if !can_be_tried {
             return None;
         }
@@ -177,8 +195,36 @@ impl SampleRows {
             }
         }
         let filter = filter.to_bound_expr(&slots, scan.col_infos).ok()?;
-        let filter = VecExpr::from_bound(&filter);
-        filter.eval_bool_mask(&self.batch, &[]).ok()
+        Some(VecExpr::from_bound(&filter))
+    }
+}
+
+/// Filters with parameters, ready to be tried on one sample before each execution of a statement.
+#[derive(Debug)]
+pub struct SampledFilters(Vec<VecExpr>);
+
+impl SampledFilters {
+    /// Those of these filters that can be tried. `None` if there are none.
+    pub(super) fn new(rows: &SampleRows, scan: &ScanFilters<'_>) -> Option<Self> {
+        let filters = scan.filters.iter();
+        let filters: Vec<_> = (filters.filter_map(|filter| rows.compile(filter, scan))).collect();
+        (!filters.is_empty()).then_some(Self(filters))
+    }
+
+    /// The share of the rows that pass all of them, at least half a row. `None` if they fail, for
+    /// example because a parameter has the wrong type. The execution then returns that error.
+    pub(super) fn share(&self, rows: &SampleRows, params: &[Value]) -> Option<f64> {
+        let mut passing: Option<BooleanBuffer> = None;
+        for filter in &self.0 {
+            let mask = filter.eval_bool_mask(&rows.batch, params).ok()?;
+            // The masks have no NULL.
+            passing = Some(match passing {
+                Some(passing) => &passing & mask.values(),
+                None => mask.values().clone(),
+            });
+        }
+        let passing = passing?.count_set_bits() as f64;
+        Some(passing.max(0.5) / rows.batch.num_rows() as f64)
     }
 }
 

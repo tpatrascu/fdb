@@ -13,7 +13,9 @@ use crate::sql::ir::{
     ColId, ColumnEstimate, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RecMember,
     RecursiveMode, RelNode, Shape, TableColRef,
 };
-use crate::sql::opt::sample::{RowReservoir, SampleRows, ScanFilters, filter_share};
+use crate::sql::opt::sample::{
+    RowReservoir, SampleRows, SampledFilters, ScanFilters, filter_share,
+};
 use crate::types::{DataType, IndexDef, TableId, Value};
 
 /// Lightweight catalog & row-count metadata for a base table (zero leaf I/O for B+ trees of height >= 2).
@@ -192,6 +194,16 @@ impl SampleSummary {
     ) -> f64 {
         let columns = self.column_stats(table.est_rows);
         filter_share(scan, self.values.as_ref(), &columns, table, provider)
+    }
+
+    /// The filters of a scan that [`Self::share_of`] can try. `None` if there are none.
+    pub fn compile_filters(&self, scan: &ScanFilters<'_>) -> Option<SampledFilters> {
+        SampledFilters::new(self.values.as_ref()?, scan)
+    }
+
+    /// The share of the rows that pass `filters`, which were compiled for this sample.
+    pub fn share_of(&self, filters: &SampledFilters, params: &[Value]) -> Option<f64> {
+        filters.share(self.values.as_ref()?, params)
     }
 
     /// The number of columns that the table had.

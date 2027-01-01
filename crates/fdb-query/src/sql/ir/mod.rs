@@ -613,6 +613,20 @@ impl MirExpr {
         })
     }
 
+    /// With this type for all parameters whose type is not known.
+    pub(crate) fn with_param_type(&self, data_type: DataType) -> MirExpr {
+        self.replace_leaves(&|leaf| match leaf {
+            MirExpr::Param {
+                index,
+                data_type: None,
+            } => Some(MirExpr::Param {
+                index: *index,
+                data_type: Some(data_type),
+            }),
+            _ => None,
+        })
+    }
+
     /// `replace` gets columns and parameters. `None` keeps one as it is.
     fn replace_leaves(&self, replace: &dyn Fn(&MirExpr) -> Option<MirExpr>) -> MirExpr {
         crate::stack::guarded(|| self.replace_node(replace))

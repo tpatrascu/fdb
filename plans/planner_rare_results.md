@@ -110,3 +110,21 @@ The goal was at most twice the time by hand, and all meet it, the first one only
 ## Phase 7: native functions
 
 See [what changed afterwards](native_udfs_results.md#the-goals-of-m5-one-by-one). A commit after a pause now takes about 69 µs longer with a native function instead of 83. The goal of 50 is not met, and neither are those for one row and for the processor.
+
+## Phase 9: filters that no index knows
+
+**The cause.** Since [C3](statistics_results.md), a prepared join looks at the real values of its parameters before each execution, but only in indexes. For `a.id >= $1` with a key on `(space, id)`, no index has an answer. So the statement always expected a third of the table.
+
+**Now it asks the sample of the table too.** The filter is compiled once for the sampled rows, at most 512, and tried with the real values before each execution. If far more or fewer rows match than usual, the statement gets a plan for that, as it does with an index. Medians in milliseconds, three turns:
+
+| `plan-bench` | Before | Now |
+| --- | --- | --- |
+| The newest 70 tasks from `$1` on, joined to themselves | 2.9 to 4.8 | **1.2** |
+| Orders `$1` of a rare country `$2` | 1.6 | **0.48** |
+| A customer and its orders with a status, same plan as before | 0.12 to 0.13 | 0.11 to 0.13 |
+| About 3,400 tasks from `$1` on, joined to themselves | 4.6 to 5.4 | 9.6 to 10.4, **slower** |
+
+- **The last query got slower.** With these values, the costs of the two plans are estimated as almost equal (about 5,050 and 5,113), but looking up the rows takes twice as long. All of them are next to each other in the table, so one thread reads and looks up all of them, while all threads share a hash join. The same happens without this change if the value is written in the query. The costs do not know how the rows are spread over the threads. This is open.
+- **The check itself has to be cheap.** The first version read the statistics of the table and compiled the filter before each execution. That took 0.03 to 0.35 ms, and was noticeable with fast queries.
+- **A plan for a frequent customer now also depends on the status.** Before, [C3](statistics_results.md) kept parameters without an index unknown, so that the first execution did not decide for all later ones. Now each of them has its own plan, whichever comes first, and there are still at most four.
+- **Checks:** 2,275 tests without a failure, 39 concurrency tests in release mode, and Clippy with and without tests.

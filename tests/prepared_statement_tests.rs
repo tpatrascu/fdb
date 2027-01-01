@@ -705,10 +705,10 @@ fn a_frequent_value_gets_a_plan_of_its_own() {
     db.close();
 }
 
-/// `status` has no index. So a plan for a frequent customer must not depend on the status that
-/// happens to come first.
+/// `status` has no index, but the sample knows how frequent each one is. Each gets the plan that is good
+/// for it, whichever happens to come first.
 #[test]
-fn a_plan_for_a_frequent_value_ignores_parameters_without_an_index() {
+fn plans_for_frequent_values_do_not_depend_on_which_one_comes_first() {
     let db = TestDb::new("other_parameter");
     let mut s = db.session();
     // Customer 1 has 20,000 orders, of which 20 have the status 0 and the others 1.
@@ -736,11 +736,14 @@ fn a_plan_for_a_frequent_value_ignores_parameters_without_an_index() {
             assert_eq!(rows.len(), [40, 39_960][status as usize]);
         }
         let plans = statement.plans_for_other_values();
-        assert_eq!(plans.len(), 1);
-        plans[0].explain()
+        assert_eq!(plans.len(), 2);
+        // That of the rare status first.
+        order.map(|status| plans[status as usize].explain())
     });
     assert_eq!(plans[0], plans[1]);
-    assert!(!plans[0].contains("index=items_order"), "{}", plans[0]);
+    let [rare, frequent] = &plans[0];
+    assert!(rare.contains("index=items_order"), "{rare}");
+    assert!(!frequent.contains("index=items_order"), "{frequent}");
     drop(s);
     db.close();
 }
@@ -870,8 +873,11 @@ fn a_statement_has_few_plans_and_loses_them_with_its_tables() {
             sorted(rows.clone()),
             "{index}"
         );
+        // The sample still knows that the values are frequent, so there can be a plan for them.
+        for plan in join.plans_for_other_values() {
+            assert!(!plan.explain().contains(&format!("index={index}")));
+        }
     }
-    assert!(join.plans_for_other_values().is_empty());
     drop((join, s));
     db.close();
 }
@@ -994,6 +1000,58 @@ fn only_joins_have_plans_for_other_values() {
         assert_eq!(error, expected);
         assert!(s.execute_params(ITEMS_OF_CUSTOMER, &params).is_err());
     }
+    drop(s);
+    db.close();
+}
+
+/// Like a query of FRT for the newest tasks. No index begins with `id`, so only the sample of the table
+/// knows how many rows match.
+#[test]
+fn a_filter_without_an_index_gets_a_plan_for_its_value() {
+    let db = TestDb::new("filter_without_index");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE tasks (space BIGINT, id BIGINT, votes BIGINT, title VARCHAR, PRIMARY KEY (space, id));
+         INSERT INTO tasks SELECT g % 20, g, g % 1000, 'task ' || g FROM generate_series(1, 40000) AS g",
+    )
+    .unwrap();
+    db.db
+        .refresh_statistics(db.db.table_id("tasks").unwrap())
+        .unwrap();
+    let sql = "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id
+               WHERE a.id >= $1 AND a.votes <> $2";
+    let statement = s.prepare(sql).unwrap();
+    let plain = s.prepare_unoptimized(sql).unwrap();
+    let mut run = |first: Value, votes: i64| {
+        let params = [first, Value::Int64(votes)];
+        let rows = |result: fdb::Result<SqlResult>| match result.unwrap() {
+            SqlResult::Query { rows, .. } => {
+                let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+                rows.sort();
+                rows
+            }
+            other => panic!("{other:?}"),
+        };
+        let found = rows(s.execute_prepared(&statement, &params));
+        assert_eq!(
+            found,
+            rows(s.execute_prepared(&plain, &params)),
+            "{params:?}"
+        );
+        found.len()
+    };
+    // About as many as expected, so the usual plan is good.
+    assert_eq!(run(Value::Int64(25_001), -1), 15_000);
+    assert!(statement.plans_for_other_values().is_empty());
+    // Few rows are looked up, and the next ones use the same plan.
+    assert_eq!(run(Value::Int64(39_981), -1), 20);
+    assert_eq!(run(Value::Int64(39_991), 5), 10);
+    assert_eq!(run(Value::Null, 5), 0);
+    let plans = statement.plans_for_other_values();
+    assert_eq!(plans.len(), 1);
+    let (usual, other) = (statement.plan().explain(), plans[0].explain());
+    assert!(!usual.contains("index="), "{usual}");
+    assert!(other.contains("index="), "{other}");
     drop(s);
     db.close();
 }

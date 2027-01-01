@@ -218,10 +218,10 @@ If one side has a unique key, the result has at most the rows of the other one. 
 
 **ST-13. Have more than one plan if a parameter needs it.** `o.customer = $1` can match 5 orders or 1,250. No single plan is good for both.
 
-- **Which statements:** those with a join and with a parameter in the key of an index, unless the key is unique and complete. For one table, a second plan made no difference in the trial, so those do not pay for it.
+- **Which statements:** those with a join and with a parameter in the key of an index, unless the key is unique and complete. Since 2027-01-01 also those with a parameter in another filter, which the sample answers. For one table, a second plan made no difference in the trial, so those do not pay for it.
 - **The plan remembers the matches that it assumed for each such key.** Each execution estimates the matches of the real values, with two paths through the index. That takes 1.5 µs, or up to 11 µs for a large range.
 - **If all are within a factor of 8, the usual plan runs.** Fewer than 64 matches count as 64. Otherwise the statement gets a plan for these values, and keeps it for all that match about as many rows, in steps of 8. There are at most 4 such plans in a statement. After that, the usual one is used.
-- **Only the estimates see the values.** The plan itself is as general as every other one, and returns correct rows for all values. Parameters that are not in the key of an index stay unknown. At first the estimates saw them too, and the first execution decided for all later ones, although they can have another value there.
+- **Only the estimates see the values.** The plan itself is as general as every other one, and returns correct rows for all values. Parameters that are in no remembered key or filter stay unknown. Otherwise the first execution would decide for all later ones, although they can have another value there.
 - **A new edition removes all of them,** together with the usual plan.
 - **`execute_params` knows the values when it plans.** It uses them at once and needs no second plan.
 

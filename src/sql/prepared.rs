@@ -1,22 +1,23 @@
 //! [`PreparedStatement`]: a statement with a plan that is made again when an index comes or goes, or
 //! when a table has become another one.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError, Weak};
 use std::time::Instant;
 
 use super::SqlSession;
 use super::statement_plan::{PhysicalPlan, PlannedStatement};
 use super::stats::KnownValues;
 use super::temp_store::{SessionCatalog, SessionTempStore};
-use crate::db::{Database, EDITION_DELAY, FEW_ROWS};
+use crate::db::{Database, EDITION_DELAY, FEW_ROWS, KeptSample};
 use crate::error::{Error, Result};
 use crate::rights::Caller;
 use crate::sql::binder::StatementKind;
 use crate::sql::expr::BoundExpr;
 use crate::sql::index_keys::IndexKeys;
+use crate::sql::opt::sample::{SampledFilters, ScanFilters};
 use crate::sql::opt::stats::IndexProbe;
 use crate::types::{IndexId, TableId, Value};
 
@@ -227,20 +228,69 @@ impl ViewRead {
     }
 }
 
-/// The key of an index with parameters, and how many entries a plan expects to have it.
+/// Something with parameters that decides how many rows a plan reads, and how many it expects.
 #[derive(Debug)]
 pub(crate) struct Probe {
-    index: IndexId,
-    keys: IndexKeys<BoundExpr>,
+    of: ProbeOf,
     matches: f64,
+}
+
+#[derive(Debug)]
+enum ProbeOf {
+    /// The entries of an index with this key.
+    Key {
+        index: IndexId,
+        keys: IndexKeys<BoundExpr>,
+    },
+    /// The rows of a table that pass these filters, as far as its sample knows. No index has an answer.
+    Filters {
+        /// Gone when the table has a new one. Then the statement is planned again anyway.
+        sample: Weak<KeptSample>,
+        filters: SampledFilters,
+        table_rows: f64,
+        params: BTreeSet<usize>,
+    },
 }
 
 impl Probe {
     pub(crate) fn new(index: IndexId, key: &IndexProbe<'_>, matches: f64) -> Self {
+        let keys = key.keys.clone();
         Self {
-            index,
-            keys: key.keys.clone(),
+            of: ProbeOf::Key { index, keys },
             matches,
+        }
+    }
+
+    /// For those of these filters that can be tried. `None` if there are none.
+    pub(crate) fn of_filters(
+        sample: &Arc<KeptSample>,
+        scan: &ScanFilters<'_>,
+        table_rows: f64,
+        matches: f64,
+    ) -> Option<Self> {
+        let params = RefCell::new(BTreeSet::new());
+        for filter in scan.filters {
+            filter.with_params(&|index| {
+                params.borrow_mut().insert(index);
+                None
+            });
+        }
+        let of = ProbeOf::Filters {
+            filters: sample.compile_filters(scan)?,
+            sample: Arc::downgrade(sample),
+            table_rows,
+            params: params.into_inner(),
+        };
+        Some(Self { of, matches })
+    }
+
+    /// The positions of the parameters that the matches depend on.
+    fn collect_params(&self, found: &mut BTreeSet<usize>) {
+        match &self.of {
+            ProbeOf::Key { keys, .. } => {
+                keys.values().for_each(|value| value.collect_params(found));
+            }
+            ProbeOf::Filters { params, .. } => found.extend(params),
         }
     }
 
@@ -248,7 +298,20 @@ impl Probe {
     /// many. 0 if they are within a factor of 8, or if they are unknown.
     pub(super) fn steps(&self, catalog: &SessionCatalog<'_>, params: &[Value]) -> i8 {
         let few = FEW_ROWS as f64;
-        match catalog.matches_of_keys(self.index, &self.keys, params) {
+        let matches = match &self.of {
+            ProbeOf::Key { index, keys } => catalog.matches_of_keys(*index, keys, params),
+            ProbeOf::Filters {
+                sample,
+                filters,
+                table_rows,
+                ..
+            } => {
+                let sample = sample.upgrade();
+                let share = sample.and_then(|sample| sample.share_of(filters, params));
+                share.map(|share| share * table_rows)
+            }
+        };
+        match matches {
             Some(matches) => (matches.max(few) / self.matches.max(few)).log(8.0) as i8,
             None => 0,
         }
@@ -448,11 +511,9 @@ impl SqlSession {
         if let Some(plan) = known(&usual) {
             return Ok(plan.unwrap_or(usual));
         }
-        let mut in_indexes = BTreeSet::new();
-        for value in usual.probes.iter().flat_map(|probe| probe.keys.values()) {
-            value.collect_params(&mut in_indexes);
-        }
-        let new = match self.plan_again(stmt, &usual, KnownValues::OfIndexes(params, &in_indexes)) {
+        let mut in_probes = BTreeSet::new();
+        (usual.probes.iter()).for_each(|probe| probe.collect_params(&mut in_probes));
+        let new = match self.plan_again(stmt, &usual, KnownValues::OfProbes(params, &in_probes)) {
             Ok(new) => Some(Arc::new(new)),
             // The usual plan still works. Do not try again.
             Err(Error::StatementInvalidated(_)) => {

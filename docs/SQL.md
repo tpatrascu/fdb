@@ -1205,7 +1205,7 @@ For a costed parameterized index range, `EXPLAIN` marks the provisional choice w
 
 The statement is also planned again when one of its tables has become a different one, for example because it has twice as many rows, or because about as many rows were changed as there were. The database notices that by itself, usually within milliseconds, but at most every 10 seconds for a table that does not grow. Call `Database::refresh_statistics` if the next execution must have the best plan. If the statement reads a materialized view, it is also planned again once the view has twice as many rows, or half as many.
 
-**A statement with a join can have more than one plan.** If the parameters of an execution match more than 8 times as many rows in an index as usual, or fewer than an eighth, the statement is planned for them, and keeps up to four such plans next to the usual one. For example, a customer with 1,250 orders needs another plan than one with 5. All plans return the same rows. `execute_params` plans for its values from the start.
+**A statement with a join can have more than one plan.** If the parameters of an execution match more than 8 times as many rows as usual, or fewer than an eighth, according to an index or to the sample of the table, the statement is planned for them, and keeps up to four such plans next to the usual one. For example, a customer with 1,250 orders needs another plan than one with 5. All plans return the same rows. `execute_params` plans for its values from the start.
 
 ### SQL text that comes again
 

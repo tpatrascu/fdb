@@ -187,6 +187,13 @@ fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
         ("the first and the last task of a space",
          "SELECT MIN(id), MAX(id) FROM tasks WHERE space = 3",
          "SELECT (SELECT id FROM tasks WHERE space = 3 AND id = 1), (SELECT MAX(id) FROM tasks WHERE space = 3 AND id > {tasks})", vec![]),
+        // No index begins with the number of a task, so only the sample knows that these are few (ST-13).
+        ("the newest tasks from $1 on, joined to themselves",
+         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= $1",
+         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= 36600 AND $1 > 0", vec![INT(36600)]),
+        ("3,000 tasks from $1 on, joined to themselves",
+         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= $1",
+         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= 33300 AND $1 > 0", vec![INT(33300)]),
         ("all spaces with tasks",
          "SELECT DISTINCT space FROM tasks",
          "SELECT s FROM generate_series(0, 19) AS g(s) WHERE EXISTS (SELECT 1 FROM tasks WHERE space = s AND id = 1)", vec![]),
