@@ -28,6 +28,9 @@ pub(super) const INDEX_STARTUP: f64 = 20.0;
 const ORDERED_ENTRY: f64 = 1.5;
 /// Reading a row and comparing it with the rows that a `TopK` keeps.
 pub(super) const SORTED_ROW: f64 = 0.015;
+/// What a lookup may cost at most, as a part of the hash join, if only a sample knows the number of
+/// rows to look up. Each row more than expected costs a lookup, but almost nothing in a hash join.
+pub(super) const SAMPLED_LOOKUP: f64 = 0.8;
 /// A `LIMIT` stops a join between two batches, and the next one is under way already.
 const MIN_OUTER_ROWS: f64 = 2.0 * DEFAULT_TARGET_BATCH_SIZE as f64;
 

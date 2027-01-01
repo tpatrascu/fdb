@@ -6624,3 +6624,41 @@ fn only_the_groups_that_a_join_needs_are_computed() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A sample hardly knows how many rows pass a filter that only a few of its rows pass. So rows are
+/// not looked up if that is only cheaper when there are as few as expected.
+#[test]
+fn rows_are_not_looked_up_if_that_is_hardly_cheaper() {
+    let dir = temp_dir("hardly_cheaper");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE lists (space BIGINT, id BIGINT, name VARCHAR, PRIMARY KEY (space, id));
+         CREATE TABLE tasks (space BIGINT, id BIGINT, list BIGINT, votes BIGINT, PRIMARY KEY (space, id));
+         INSERT INTO lists SELECT 1 + g / 500, g % 500, 'list ' || g FROM generate_series(0, 999) AS g;
+         INSERT INTO tasks SELECT 1 + g / 50000, g, g % 500, g % 1000 FROM generate_series(0, 99999) AS g",
+    )
+    .unwrap();
+    for table in ["lists", "tasks"] {
+        db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
+    }
+    let explain = |s: &mut SqlSession, sql: &str| -> String {
+        let rows = query_rows(s.execute(&format!("EXPLAIN {sql}")).unwrap());
+        let lines = rows.iter().map(|row| format!("{:?}\n", row[0]));
+        lines.collect()
+    };
+    let sql = "SELECT t.id, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list
+               WHERE t.space = 1 AND t.votes > 990";
+    assert_eq!(assert_opt_equiv(&mut s, sql, false).len(), 450);
+    let plan = explain(&mut s, sql);
+    assert_eq!(join_methods(&plan), ["hash"], "{plan}");
+    // Reading the other table as a whole costs far more than some lookups too many.
+    let sql = "SELECT a.id, b.votes FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id
+               WHERE a.id >= 99980";
+    assert_eq!(assert_opt_equiv(&mut s, sql, false).len(), 20);
+    let plan = explain(&mut s, sql);
+    assert_ne!(join_methods(&plan), ["hash"], "{plan}");
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

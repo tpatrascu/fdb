@@ -125,8 +125,15 @@ fn by_cost(
         look_up_left: left_index.as_ref().map(|index| index_join(right, index.0)),
         look_up_right: right_index.as_ref().map(|index| index_join(left, index.0)),
     };
-    let left_cost = cost.look_up_left.unwrap_or(f64::INFINITY);
-    let right_cost = cost.look_up_right.unwrap_or(f64::INFINITY);
+    let compared = |outer: NodeId, rows: f64, cost: Option<f64>| {
+        let most = match is_sampled(graph, outer, rows) {
+            true => cost::SAMPLED_LOOKUP,
+            false => 1.0,
+        };
+        cost.map_or(f64::INFINITY, |cost| cost / most)
+    };
+    let left_cost = compared(sides.right, right.rows, cost.look_up_left);
+    let right_cost = compared(sides.left, left.rows, cost.look_up_right);
     let wanted = match provider.forced_join() {
         ForcedJoin::No if right_cost.min(left_cost) > cost.hash => ForcedJoin::Hash,
         ForcedJoin::No if left_cost < right_cost => ForcedJoin::LookUpLeft,
@@ -142,6 +149,20 @@ fn by_cost(
         method,
         cost: Some(cost),
     })
+}
+
+/// Whether only a sample knows that a side has just so many rows, because no index finds so few.
+fn is_sampled(graph: &PlanGraph, side: NodeId, rows: f64) -> bool {
+    let RelNode::Scan {
+        pushed_filters,
+        index_hint,
+        ..
+    } = graph.node(side)
+    else {
+        return false;
+    };
+    let found = index_hint.as_ref().and_then(|hint| hint.cost);
+    !pushed_filters.is_empty() && found.is_none_or(|cost| rows < cost.matches.max(1.0))
 }
 
 /// The rows of one side of a join, and what reading them costs. `None` if that is not known.
