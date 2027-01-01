@@ -1,6 +1,6 @@
 # What became of the review findings since 2026-12-27
 
-This covers all 111 findings of the reports on commits from 2026-12-27 to 2027-01-01. Each was checked against the code first. The work is on branch `review-fixes`, from `718c51b` on. Older reports were not looked at again.
+This covers all 111 findings of the reports on commits from 2026-12-27 to 2027-01-01. Each was checked against the code first. The work is on branch `review-fixes`, from `718c51b` on. Older reports were not looked at again, except for those [at the end](#afterwards-reports-on-commits-from-december-2-to-4).
 
 | | Critical | High | Medium | Low |
 | --- | ---: | ---: | ---: | ---: |
@@ -144,3 +144,22 @@ The 18 commits from `4dfb228` to `f42999d` were each built with their tests. Mos
 | [`d9b9078`](d9b9078/AUDIT_REPORT.md) | F-003: The documentation does not say that a filter can decide whether a recursion ends | Low | Fixed | `94132bc` |
 | [`dab1f4c`](dab1f4c/AUDIT_REPORT.md) | F-001: A `LEFT JOIN` goes away although it doubles rows, if text is joined with `TIMESTAMP` below it | High | Fixed | `b864892` |
 | [`dab1f4c`](dab1f4c/AUDIT_REPORT.md) | F-002: Some invalid plans still only count as an error in the random tests | Low | Fixed | `2a8d5b1` |
+
+## Afterwards: reports on commits from December 2 to 4
+
+Commits `0be76ef` and `de80f0f` added reports on 27 old commits. About 30 of their findings were marked as still fully or partly present at `f0f6a3f`, four of them critical. These four and what has the same cause were fixed first. Each new test was also run on the old code, and failed.
+
+| Review | Finding | Severity | State | Commit or reason |
+| --- | --- | --- | --- | --- |
+| [`0c0aaa4`](0c0aaa4/AUDIT_REPORT.md) | F-001: A checkpoint reports success although a page was not written, and a crash then loses confirmed changes | Critical | Fixed | `449e9a4` |
+| [`c2aa358`](c2aa358/AUDIT_REPORT.md) | F-001: A row that is inserted during `ALTER TABLE ADD COLUMN` can make the database impossible to open | Critical | Fixed | `8369fae` |
+| [`a209c47`](a209c47/AUDIT_REPORT.md) | F-003: `INSERT ... ON CONFLICT DO UPDATE` stores wrong values if a column is added meanwhile | Critical | Fixed | `464037a` |
+| [`1b27466`](1b27466/AUDIT_REPORT.md) | F-001: After a power failure during `CREATE INDEX`, the database may not open | Critical | Fixed | `34bf9c9` |
+| [`8ae3d5c`](8ae3d5c/AUDIT_REPORT.md) | F-015: Rows that are written during ADD COLUMN get wrong values in the new column | High | Fixed | `8369fae` |
+| [`e15dc63`](e15dc63/AUDIT_REPORT.md) | F-001: An update that meets an `ALTER TABLE` can delete the row and still be committed | Medium | Fixed | `8369fae` |
+| [`c2aa358`](c2aa358/AUDIT_REPORT.md) | F-002: A crash between the new schema and its catalog record can also leave a log that is refused | Medium | Fixed | `8369fae`. The review did not reproduce it, and no test shows it |
+| [`8ae3d5c`](8ae3d5c/AUDIT_REPORT.md) | F-039: A damaged chain of overflow pages can use all memory | Low | Fixed earlier | `5b19d1f` |
+
+On `34bf9c9`: formatting, lint with and without `--all-targets`, and all 2,283 tests passed, and so did the 91 tests for concurrency, recovery and torn pages in release mode.
+
+**What remains:** The other open findings of these reports were not looked at yet. A database whose log already has a row with too few columns still does not open. Rows that already got wrong values keep them.
