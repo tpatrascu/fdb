@@ -227,6 +227,8 @@ impl TableStatistics {
             && now < again.at
             && changes < again.changes
         {
+            // `check_soon` has changed it.
+            self.check_at.store(again.changes, AtomicOrdering::Relaxed);
             return Ok(Checked::CheckAgain(again.at));
         }
         // First as if the check failed, because it can also panic. The longer it fails, the more rarely

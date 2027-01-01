@@ -262,6 +262,28 @@ fn the_thread_repeats_a_check_that_fails_or_panics() {
     }
 }
 
+/// `VACUUM` asks for a check at once, but the next edition still has to wait.
+#[test]
+fn a_delayed_edition_does_not_wake_the_thread_for_each_write() {
+    let fx = Fixture::with_thread("vacuum_delayed", 8000);
+    fx.settle();
+    fx.edition();
+    fx.sql("DELETE FROM t WHERE id > 4000");
+    fx.settle();
+    assert!(fx.db.statistics.activity().1);
+    fx.sql("VACUUM t");
+    fx.settle();
+    let (before, _) = fx.db.statistics.activity();
+    for _ in 0..100 {
+        fx.insert(5);
+        fx.settle();
+    }
+    let (after, has_timer) = fx.db.statistics.activity();
+    assert!(after - before <= 2, "{} wakeups", after - before);
+    assert!(has_timer);
+    fx.close();
+}
+
 #[test]
 fn a_sample_that_nobody_used_is_removed() {
     let fx = Fixture::new("unused", 1000);
