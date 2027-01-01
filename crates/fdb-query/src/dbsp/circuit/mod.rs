@@ -791,9 +791,9 @@ impl DbspCircuit {
                                 &stream_deltas[input.0],
                                 &self.factory,
                                 seed,
-                                |count| {
+                                |wanted| {
                                     let (source, cache) = source.ok_or(Error::TopKNeedsRows)?;
-                                    cache.get(sid, || prefix.collect(source, count, &self.factory))
+                                    cache.get(sid, || prefix.collect(source, wanted, &self.factory))
                                 },
                             )
                         } else {
@@ -1406,7 +1406,8 @@ pub trait FirstRows {
     ) -> Result<()>;
 }
 
-use crate::dbsp::ops::topk::{FirstRowsCollector, Prefix};
+use crate::dbsp::ops::topk::{FirstRowsCollector, Prefix, Wanted};
+use crate::exec::pipeline::sort::encode_order_keys;
 
 /// Shared only by attempts made under the same view's fallback lock.
 #[derive(Default)]
@@ -1427,7 +1428,7 @@ impl FirstRowsCache {
 #[doc(hidden)]
 pub struct PrefixRead {
     input: Arc<PrefixInput>,
-    count: usize,
+    wanted: Wanted,
     factory: SpineFactory,
     id: StreamId,
     result: Option<Prefix>,
@@ -1435,7 +1436,7 @@ pub struct PrefixRead {
 
 impl PrefixRead {
     pub fn run(&mut self, rows: &dyn FirstRows) -> Result<()> {
-        self.result = Some(self.input.collect(rows, self.count, &self.factory)?);
+        self.result = Some(self.input.collect(rows, self.wanted, &self.factory)?);
         Ok(())
     }
 }
@@ -1452,12 +1453,12 @@ impl DbspCircuit {
         }
         for (&id, input) in &self.prefixes {
             if let CircuitOp::TopK { op, .. } = &mut self.ops[id.0]
-                && let Some(count) = op.start_read(&self.factory)
+                && let Some(wanted) = op.start_read(&self.factory)
             {
                 return Some(PrefixRead {
                     input: input.clone(),
                     id,
-                    count,
+                    wanted,
                     factory: self.factory.clone().with_cancellation(dropped),
                     result: None,
                 });
@@ -1572,12 +1573,12 @@ impl PrefixInput {
     fn collect(
         &self,
         source: &dyn FirstRows,
-        count: usize,
+        Wanted { count, least }: Wanted,
         factory: &SpineFactory,
     ) -> Result<Prefix> {
         let mut collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);
-        // The extra row must have a different ORDER BY key. Otherwise
-        // the engine may have omitted smaller full-row tie breakers.
+        // If there is an extra row, the engine may have left out rows with the same ORDER BY key that
+        // are before it by their other columns. So all rows with that key are left out.
         if !self.order.is_empty()
             && let Some(n) = count.checked_add(1)
             && let Some(batches) = source.query(self.node, self.table, n, factory.cancelled())?
@@ -1593,25 +1594,38 @@ impl PrefixInput {
                         })
             })
         {
-            let mut rows = 0;
-            let mut previous = None;
-            let mut tied = false;
-            for batch in batches {
-                let b = RecordBatch::try_new(self.schema.clone(), batch.batch.columns().to_vec())?;
-                if rows + b.num_rows() >= count {
-                    let keys =
-                        crate::exec::pipeline::sort::encode_order_keys(&b, &self.order, &[], None)?;
-                    if rows < count {
-                        previous = Some(keys.key_at(count - rows - 1).to_vec());
-                    }
-                    if rows + b.num_rows() > count {
-                        tied = previous.as_deref() == Some(keys.key_at(count - rows));
+            let batches = batches
+                .iter()
+                .map(|b| {
+                    RecordBatch::try_new(self.schema.clone(), b.batch.columns().to_vec())
+                        .map_err(Into::into)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            let mut usable = rows;
+            if rows > count {
+                let (mut row, mut last) = (0, None);
+                for b in &batches {
+                    let keys = encode_order_keys(b, &self.order, &[], None)?;
+                    for i in 0..b.num_rows() {
+                        if last.as_deref() != Some(keys.key_at(i)) {
+                            last = Some(keys.key_at(i).to_vec());
+                            usable = row;
+                        }
+                        row += 1;
                     }
                 }
-                rows += b.num_rows();
-                collector.push(&ExecBatch::new(b))?;
             }
-            if !tied {
+            if usable == rows || usable >= least.max(1) {
+                let mut left = usable;
+                for b in batches {
+                    let b = b.slice(0, left.min(b.num_rows()));
+                    left -= b.num_rows();
+                    collector.push(&ExecBatch::new(b))?;
+                }
+                if usable < rows {
+                    collector.set_cut();
+                }
                 return collector.finish(factory);
             }
             collector = FirstRowsCollector::new(count, &self.schema, &self.order, factory);

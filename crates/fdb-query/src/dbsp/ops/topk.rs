@@ -37,6 +37,14 @@ pub(crate) struct Prefix {
     boundary: Boundary,
 }
 
+/// How many of the first rows to read.
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted {
+    pub(crate) count: usize,
+    /// With fewer, the next commits would have to read again soon.
+    pub(crate) least: usize,
+}
+
 /// Keep owned values only for keys that survive selection. In particular a single
 /// surviving row never pins a whole scan page. Never split copies at the cutoff.
 pub(crate) struct FirstRowsCollector<'a> {
@@ -113,6 +121,11 @@ impl<'a> FirstRowsCollector<'a> {
         Ok(())
     }
 
+    /// There are more rows after those that it got.
+    pub(crate) fn set_cut(&mut self) {
+        self.discarded = true;
+    }
+
     pub(crate) fn finish(self, factory: &SpineFactory) -> Result<Prefix> {
         let end = if self.discarded {
             let key = self.entries.last_key_value().ok_or(Error::TopKNeedsRows)?.0;
@@ -167,6 +180,15 @@ impl SpineTopKOp {
     }
     fn target(&self) -> usize {
         self.needed().saturating_add(self.spare)
+    }
+    fn least(&self) -> usize {
+        self.needed().saturating_add(self.spare.div_ceil(2))
+    }
+    fn wanted(&self) -> Wanted {
+        Wanted {
+            count: self.target(),
+            least: self.least(),
+        }
     }
 
     pub(crate) fn restore_boundary(&mut self, partial: bool, factory: &SpineFactory) -> Result<()> {
@@ -264,10 +286,10 @@ impl SpineTopKOp {
         self.reading
     }
     fn low(&self, b: &Boundary) -> bool {
-        b.end.is_some() && b.rows < self.needed().saturating_add(self.spare.div_ceil(2)) as u64
+        b.end.is_some() && b.rows < self.least() as u64
     }
 
-    pub(crate) fn start_read(&mut self, factory: &SpineFactory) -> Option<usize> {
+    pub(crate) fn start_read(&mut self, factory: &SpineFactory) -> Option<Wanted> {
         if self.reading || !self.low(self.boundary.as_ref()?) {
             return None;
         }
@@ -279,7 +301,7 @@ impl SpineTopKOp {
                 .memory
                 .reserve_with_kind("topk_tail", ReservationKind::Spine, None),
         });
-        Some(self.target())
+        Some(self.wanted())
     }
 
     pub(crate) fn finish_read(
@@ -313,7 +335,7 @@ impl SpineTopKOp {
         delta: &SpineSnapshot,
         factory: &SpineFactory,
         seed: bool,
-        read: impl FnOnce(usize) -> Result<Prefix>,
+        read: impl FnOnce(Wanted) -> Result<Prefix>,
     ) -> Result<PreparedTopKStep> {
         let mut boundary = self.boundary.clone().unwrap();
         let (runs, deletes) = if seed {
@@ -325,7 +347,10 @@ impl SpineTopKOp {
         let unaffected = !refill && self.is_after_window(&runs);
         let (mut update, mut boundary) = if refill {
             drop(runs);
-            let prefix = read(self.target().saturating_add(deletes))?;
+            let prefix = read(Wanted {
+                count: self.target().saturating_add(deletes),
+                least: self.least().saturating_add(deletes),
+            })?;
             // A shared scan can have other consumers during bootstrap.
             let empty = factory.empty_snapshot(self.schema.clone());
             self.replacement(prefix, if seed { &empty } else { delta })?

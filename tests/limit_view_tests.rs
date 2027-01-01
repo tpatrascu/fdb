@@ -344,3 +344,118 @@ fn nullable_float_keys_and_mixed_directions_survive_refills() {
         txn.commit().unwrap();
     }
 }
+
+/// A stored view that keeps few rows, next to the query it has to equal.
+struct Stored {
+    db: Arc<Database>,
+    session: SqlSession,
+    query: &'static str,
+    _dir: TestDir,
+}
+
+impl Stored {
+    fn new(name: &str, memory: usize, rows: &str, query: &'static str) -> Self {
+        let dir =
+            TestDir(std::env::temp_dir().join(format!("fdb_limit_{name}_{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let mut config = DbConfig {
+            sync_on_commit: false,
+            ..DbConfig::default()
+        };
+        config.exec.memory_limit_bytes = memory;
+        let db = Arc::new(Database::open(&dir.0, config).unwrap());
+        let mut session = SqlSession::new(Arc::clone(&db));
+        for sql in [
+            "CREATE TABLE tasks (id BIGINT NOT NULL, votes BIGINT NOT NULL, title VARCHAR NOT NULL)",
+            &format!("INSERT INTO tasks {rows}"),
+            &format!("CREATE MATERIALIZED VIEW top REFRESH SYNC AS {query}"),
+        ] {
+            session.execute(sql).unwrap();
+        }
+        Self {
+            db,
+            session,
+            query,
+            _dir: dir,
+        }
+    }
+
+    fn rows(&mut self, sql: &str) -> Vec<String> {
+        let SqlResult::Query { rows, .. } = self.session.execute(sql).unwrap() else {
+            panic!("no rows")
+        };
+        let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    fn check(&mut self, context: &str) {
+        let expected = self.rows(self.query);
+        assert!(!expected.is_empty(), "{context}");
+        assert_eq!(self.rows("SELECT * FROM top"), expected, "{context}");
+    }
+}
+
+/// Rows that the commit adds, changes twice or takes away share sort values with those that stay.
+#[test]
+fn a_refill_counts_each_change_of_its_commit_once() {
+    let mut view = Stored::new(
+        "mixed",
+        64 << 20,
+        "SELECT i, i / 10, 'same' FROM generate_series(0, 2999) AS g(i)",
+        "SELECT votes, title FROM tasks ORDER BY votes, title LIMIT 7 OFFSET 2",
+    );
+    // All columns decide between equal sort values, so this has the same rows.
+    view.db.set_test_topk_spare(0);
+    view.session
+        .execute("CREATE MATERIALIZED VIEW small REFRESH SYNC AS SELECT votes, title FROM tasks ORDER BY votes LIMIT 7 OFFSET 2")
+        .unwrap();
+    for round in 0..40 {
+        for sql in [
+            "BEGIN".to_string(),
+            format!("DELETE FROM tasks WHERE votes <= {round} AND id % 7 <> 0"),
+            format!(
+                "INSERT INTO tasks VALUES (-1, {round}, 'same'), (-2, {}, 'new')",
+                round + 1
+            ),
+            format!("UPDATE tasks SET votes = votes + 2 WHERE votes = {round}"),
+            format!(
+                "UPDATE tasks SET votes = votes - 1 WHERE votes = {}",
+                round + 2
+            ),
+            "COMMIT".to_string(),
+        ] {
+            view.session.execute(&sql).unwrap();
+        }
+        let context = format!("round {round}");
+        view.check(&context);
+        assert_eq!(
+            view.rows("SELECT * FROM small"),
+            view.rows(view.query),
+            "{context}"
+        );
+    }
+    assert!(view.db.stats().view_seeds.commit_refills > 10);
+}
+
+/// Many rows share each sort value, so the first rows always end within such a group.
+#[test]
+fn equal_sort_values_at_the_end_do_not_read_the_table_twice() {
+    let mut view = Stored::new(
+        "ties",
+        64 << 20,
+        "SELECT i, i / 300, 'task ' || i FROM generate_series(0, 29999) AS g(i)",
+        "SELECT id, votes, title FROM tasks ORDER BY votes, id LIMIT 20",
+    );
+    let scans = |view: &Stored| view.db.stats().view_seeds.full_seeded_scans;
+    let before = scans(&view);
+    view.session
+        .execute("CREATE MATERIALIZED VIEW ties REFRESH SYNC AS SELECT votes, title FROM tasks ORDER BY votes LIMIT 20")
+        .unwrap();
+    assert_eq!(scans(&view) - before, 1);
+    assert_eq!(
+        view.rows("SELECT votes FROM ties"),
+        view.rows("SELECT votes FROM tasks ORDER BY votes LIMIT 20")
+    );
+    view.check("created");
+}
