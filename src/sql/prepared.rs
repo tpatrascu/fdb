@@ -307,7 +307,7 @@ impl SqlSession {
             let only_data =
                 (planned.reads.iter().zip(&now)).all(|(r, now)| r.has_same_indexes(*now));
             // The plan of an older transaction is right for everybody, but may be a slow one.
-            let is_old = self.is_in_snapshot_before(self.db.unique_from());
+            let is_old = self.is_older_than_an_index(&planned.reads);
             if only_data && is_old {
                 // Others will plan again. This one would do it for each execution.
                 return Ok(planned);
@@ -365,9 +365,7 @@ impl SqlSession {
         let probes = usual.probes.iter();
         let steps: Vec<i8> = probes.map(|probe| probe.steps(&catalog, params)).collect();
         // A transaction that is older than a unique index cannot use all plans.
-        if steps.iter().all(|&steps| steps == 0)
-            || self.is_in_snapshot_before(self.db.unique_from())
-        {
+        if steps.iter().all(|&steps| steps == 0) || self.is_older_than_an_index(&usual.reads) {
             return Ok(usual);
         }
         let known = |usual: &PlannedStatement| {
@@ -409,6 +407,15 @@ impl SqlSession {
     /// Whether the transaction of the session, if there is one, reads the state before a commit.
     pub(super) fn is_in_snapshot_before(&self, commit_ts: u64) -> bool {
         (self.active_txn.as_ref()).is_some_and(|txn| txn.read_ts() < commit_ts)
+    }
+
+    /// Whether one of these tables has an index that is not unique yet for the transaction of the
+    /// session. Then its plans are not like those of the others.
+    fn is_older_than_an_index(&self, reads: &[TableRead]) -> bool {
+        self.active_txn.is_some()
+            && self.is_in_snapshot_before(
+                (self.db).tables_unique_from(reads.iter().map(|read| read.table_id)),
+            )
     }
 
     /// Plan the statement in the current state of the database.
@@ -480,6 +487,46 @@ mod tests {
         }
         assert!(by_v.plan().explain().contains("t_v"));
         drop((s, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A transaction that is older than a unique index of another table still shares new plans. So does
+    /// one with a temporary table.
+    #[test]
+    fn a_unique_index_of_another_table_does_not_matter() {
+        let (dir, db) = open("other_index");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch("CREATE TABLE a (id BIGINT, v BIGINT); CREATE TABLE b (id BIGINT)")
+            .unwrap();
+        let mut old = SqlSession::new(Arc::clone(&db));
+        old.execute_batch("CREATE TEMP TABLE c (id BIGINT, v BIGINT); BEGIN")
+            .unwrap();
+        let text = "SELECT id FROM a WHERE v = $1";
+        let stmt = s.prepare(text).unwrap();
+        let temp = old.prepare("SELECT id FROM c WHERE v = $1").unwrap();
+        old.execute_prepared(&stmt, &[Value::Int64(1)]).unwrap();
+        s.execute_batch(
+            "CREATE UNIQUE INDEX b_id ON b (id);
+             INSERT INTO a SELECT i, i FROM generate_series(1, 1000) AS g(i);",
+        )
+        .unwrap();
+        db.refresh_statistics(db.table_id("a").unwrap()).unwrap();
+        // The other session plans for the new edition.
+        let first = stmt.plan();
+        s.execute_prepared(&stmt, &[Value::Int64(1)]).unwrap();
+        let plan = stmt.planned();
+        assert!(!Arc::ptr_eq(&first, &plan.plan));
+        for _ in 0..3 {
+            let used = old.plan_for(&stmt, &[Value::Int64(1)], None).unwrap();
+            assert!(Arc::ptr_eq(&used, &plan));
+        }
+
+        let first = temp.plan();
+        old.execute("INSERT INTO c SELECT i, i FROM generate_series(1, 1000) AS g(i)")
+            .unwrap();
+        old.execute_prepared(&temp, &[Value::Int64(1)]).unwrap();
+        assert!(!Arc::ptr_eq(&first, &temp.plan()));
+        drop((s, old, stmt, temp, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

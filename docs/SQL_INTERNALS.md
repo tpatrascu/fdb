@@ -776,7 +776,7 @@ A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `P
 
 - **It is not enough to look at the indexes that a plan reads.** A plan can leave out a `DISTINCT` because of a unique index, and scan the table. After `DROP INDEX`, it would return duplicates.
 - **`begin_session_txn` compares once more after it has taken the snapshot.** An index can be dropped in between, and the snapshot can contain a duplicate. `DROP INDEX` takes `checkpoint_gate` for writing and a snapshot takes it for reading, so a later drop does no harm. If an index is gone, nothing has been executed, and the statement starts again.
-- **A transaction that is older than a unique index** (`Database::unique_from`) plans for itself at each execution if the current plan may rely on that index. The others keep theirs. A new edition alone does not make such a transaction plan again, because it could not share the plan.
+- **A transaction that is older than a unique index of one of the tables** (`PlannedStatement::unique_from`) plans for itself at each execution if the current plan may rely on that index. The others keep theirs. A new edition alone does not make such a transaction plan again, because it could not share the plan.
 
 **Plans for frequent and rare values.** While a statement with a join is planned, `PlanAnswers` notes each key of an index that has parameters, with the matches that were expected for it (`Probe`). Before each execution, [`SqlSession::plan_for`](../src/sql/prepared.rs) looks up the matches of the real values, which reads two paths through the index:
 
@@ -784,7 +784,7 @@ A [`PreparedStatement`](../src/sql/prepared.rs) holds an `Arc` of its current `P
 - **Otherwise the statement is planned with these values.** Only the estimates see them (`index_matches` and `filter_share`), so the plan keeps its parameters and is right for all values. It stays in `PlannedStatement::variants`, for all values that are as many steps of 8 away. If there are four, or another thread is planning, the usual plan runs.
 - **They belong to the usual plan,** and are gone when a new edition or index replaces it. Each is also checked like that before it is used.
 - **The keys of a join are not parameters,** although their probes look like it. `IndexProbe::is_lookup` tells them apart.
-- **Recursive queries (`PlanStamps::has_recursion`), and transactions that are older than a unique index,** only have the usual plan.
+- **Recursive queries (`PlanStamps::has_recursion`), and transactions that are older than a unique index of one of the tables,** only have the usual plan.
 
 - **Materialized execution (`SqlSession::execute_prepared`):** `validate_prepared` calls [`validate_stamps`](../src/sql/executor.rs) in place (zero allocations on the fast path) before invoking `execute_plan`.
 - **Streaming execution (`SqlSession::execute_prepared_stream`):** Chooses the plan once when it opens the stream, and clones the stamps, here with the indexes that the plan reads, into `PreparedStamps` inside [`SqlBatchStream`](../src/sql/executor.rs), which re-runs `self.stamps.validate(&self.db)` before **every** `Pipeline` batch in `SqlBatchStream::next_batch`. This per-batch check is required because `drop_index`, `alter_table_add_column` and `drop_view` are not blocked by a read snapshot and can occur while a stream is open.

@@ -254,9 +254,27 @@ impl Database {
         Ok(())
     }
 
-    /// See [`Database::unique_from`], the field.
-    pub(crate) fn unique_from(&self) -> u64 {
-        self.unique_from.load(AtomicOrdering::Acquire)
+    /// The latest commit from which on one of these indexes is unique, if it was built since the
+    /// database was opened. A plan that relies on them must not run in an older snapshot.
+    pub(crate) fn unique_from<'a>(&self, indexes: impl IntoIterator<Item = &'a IndexId>) -> u64 {
+        let catalog = self.catalog.read().unwrap();
+        (indexes.into_iter())
+            .filter_map(|id| catalog.indexes_by_id.get(id))
+            .map(|index| index.unique_from())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The same for all indexes that the tables have now.
+    pub(crate) fn tables_unique_from(&self, tables: impl IntoIterator<Item = TableId>) -> u64 {
+        let catalog = self.catalog.read().unwrap();
+        (tables.into_iter())
+            .filter_map(|table| catalog.table_indexes.get(&table))
+            .flatten()
+            .filter_map(|id| catalog.indexes_by_id.get(id))
+            .map(|index| index.unique_from())
+            .max()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -551,7 +569,6 @@ impl<'a> IndexBuild<'a> {
         if self.index.def.unique {
             let now = db.txn_mgr.latest_commit_ts();
             self.index.set_unique_from(now);
-            db.unique_from.store(now, AtomicOrdering::Release);
         }
         self.published = true;
         let index_id = self.index.index_id();

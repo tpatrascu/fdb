@@ -609,8 +609,6 @@ pub(crate) fn plan_statement(
         }
     }
     let plan = plan_stmt_inner(db, stmt, optimize_enabled, &mut stamps)?;
-    // After planning, so that it covers every index that the plan may rely on.
-    let unique_from = db.unique_from().min(db.read_ts.unwrap_or(u64::MAX));
     Ok(PlannedStatement {
         plan: Arc::new(plan),
         function_stamps: stamps.functions,
@@ -638,7 +636,7 @@ pub(crate) fn plan_statement(
         database: None,
         rights: None,
         creators: Vec::new(),
-        unique_from,
+        unique_from: 0,
         kind,
         session_id: None,
         temp_schema_stamps: vec![],

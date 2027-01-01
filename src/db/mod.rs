@@ -509,9 +509,6 @@ pub struct Database {
     functions: FunctionStore,
     attachments: Attachments,
     spine_compactions: Arc<AtomicU64>,
-    /// The latest commit from which on an index is unique that was built since the database was
-    /// opened. A plan that relies on it must not run in an older snapshot.
-    unique_from: AtomicU64,
     last_recovery: Option<RecoveryResult>,
     /// One-shot test hook fired inside `vacuum`'s index maintenance exclusion, between the
     /// liveness decision for an index and the prune that acts on it. Mirrors
@@ -1148,7 +1145,6 @@ impl Database {
             functions: FunctionStore::default(),
             attachments: Attachments::default(),
             spine_compactions: Arc::new(AtomicU64::new(0)),
-            unique_from: AtomicU64::new(0),
             last_recovery: recovery_opt,
             #[cfg(test)]
             test_vacuum_prune_hook: Mutex::new(None),

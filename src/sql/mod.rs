@@ -440,6 +440,10 @@ impl SqlSession {
         if statement.plan.depends_on_indexes() {
             statement.reads = answers.reads();
             statement.view_reads = answers.view_reads(&statement.view_stamps);
+            // An index that is newer than the snapshot was not unique for this plan.
+            let indexes = statement.reads.iter().flat_map(|read| &read.indexes);
+            let read_ts = catalog.read_ts.unwrap_or(u64::MAX);
+            statement.unique_from = self.db.unique_from(indexes).min(read_ts);
         }
         statement.name_stamps = statement
             .plan
