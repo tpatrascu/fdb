@@ -1123,7 +1123,7 @@ impl Database {
             commit_ddl_gate,
             seed_admission: Mutex::new(SeedAdmission::default()),
             seed_changed: Condvar::new(),
-            topk_spare: std::sync::atomic::AtomicUsize::new(1000),
+            topk_spare: std::sync::atomic::AtomicUsize::new(views::topk_spare_for_open()),
             view_seeds: Mutex::default(),
             commit_assign_lock: Mutex::new(()),
             commit_publish_state: Mutex::new(CommitPublishState { next_publish_ts }),

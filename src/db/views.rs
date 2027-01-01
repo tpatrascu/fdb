@@ -2011,7 +2011,21 @@ fn table_has_name(name: &str) -> Error {
     ))
 }
 
+thread_local! {
+    /// The spare rows of `LIMIT` views in the databases that this thread opens.
+    static TOPK_SPARE: std::cell::Cell<usize> = const { std::cell::Cell::new(1000) };
+}
+
+pub(super) fn topk_spare_for_open() -> usize {
+    TOPK_SPARE.get()
+}
+
 impl Database {
+    /// Opening plans the stored views, so for these the number must be known before.
+    #[doc(hidden)]
+    pub fn set_test_topk_spare_for_opens(n: usize) {
+        TOPK_SPARE.set(n);
+    }
     #[doc(hidden)]
     pub fn set_test_topk_spare(&self, n: usize) {
         self.topk_spare.store(n, AtomicOrdering::Relaxed);

@@ -210,12 +210,12 @@ fn limit_views_equal_their_queries_after_every_commit() {
     let dir =
         TestDir(std::env::temp_dir().join(format!("fdb_limit_{}_{seed}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
+    Database::set_test_topk_spare_for_opens(seed as usize % 4);
     let mut db = open(&dir);
     SqlSession::new(Arc::clone(&db))
         .execute("CREATE TABLE t (n BIGINT NOT NULL, s VARCHAR NOT NULL)")
         .unwrap();
     let table = db.table_id("t").unwrap();
-    db.set_test_topk_spare(seed as usize % 4);
     let mut views = tails(&db, true);
     let mut rows: Vec<(RowId, Row)> = Vec::new();
     let mut size = 50;
@@ -230,8 +230,8 @@ fn limit_views_equal_their_queries_after_every_commit() {
             }
             drop(views);
             assert!(Arc::into_inner(db).is_some(), "still shared");
+            Database::set_test_topk_spare_for_opens((seed as usize + reopened as usize) % 4);
             db = open(&dir);
-            db.set_test_topk_spare((seed as usize + reopened as usize) % 4);
             views = tails(&db, false);
             check(&db, &mut views, &rows, &format!("reopened {context}"));
         }
@@ -292,8 +292,8 @@ fn compare_with_queries(db: &Arc<Database>, context: &str) {
 fn nullable_float_keys_and_mixed_directions_survive_refills() {
     let dir = TestDir(std::env::temp_dir().join(format!("fdb_top_float_{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&dir.0);
-    let db = open(&dir);
-    db.set_test_topk_spare(1);
+    Database::set_test_topk_spare_for_opens(1);
+    let mut db = open(&dir);
     let mut session = SqlSession::new(db.clone());
     session
         .execute("CREATE TABLE t(id BIGINT NOT NULL,n DOUBLE)")
@@ -314,14 +314,23 @@ fn nullable_float_keys_and_mixed_directions_survive_refills() {
         .collect::<Vec<_>>();
     txn.commit().unwrap();
     let q = "SELECT id,n FROM t ORDER BY n DESC NULLS FIRST,id ASC LIMIT 5 OFFSET 2";
-    for (name, storage) in [("m", "IN MEMORY"), ("d", "")] {
-        session
-            .execute(&format!(
-                "CREATE MATERIALIZED VIEW {name} REFRESH SYNC {storage} AS {q}"
-            ))
-            .unwrap();
-    }
-    for id in ids {
+    let in_memory = format!("CREATE MATERIALIZED VIEW m REFRESH SYNC IN MEMORY AS {q}");
+    session.execute(&in_memory).unwrap();
+    session
+        .execute(&format!("CREATE MATERIALIZED VIEW d REFRESH SYNC AS {q}"))
+        .unwrap();
+    for (deleted, id) in ids.into_iter().enumerate() {
+        // Once from a checkpoint, and once from older ones and the log.
+        if deleted % 20 == 10 {
+            if deleted == 10 {
+                db.checkpoint().unwrap();
+            }
+            drop(session);
+            assert!(Arc::into_inner(db).is_some(), "still shared");
+            db = open(&dir);
+            session = SqlSession::new(db.clone());
+            session.execute(&in_memory).unwrap();
+        }
         let mut read = |sql: &str| {
             let SqlResult::Query { rows, .. } = session.execute(sql).unwrap() else {
                 panic!()
