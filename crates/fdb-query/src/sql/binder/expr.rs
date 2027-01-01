@@ -253,38 +253,46 @@ fn bind_hir_expr_node(
         }
         AstExpr::Like {
             negated,
+            any,
             expr,
             pattern,
-            ..
-        } => Ok(HirExpr::Like {
-            expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
-            pattern: Box::new(bind_hir_expr_inner(
-                ctx,
-                pattern,
-                scope,
-                outer_scopes,
-                flags,
-            )?),
-            negated: *negated,
-            case_insensitive: false,
-        }),
+            escape_char,
+        } => {
+            check_like_options(*any, escape_char.as_deref())?;
+            Ok(HirExpr::Like {
+                expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
+                pattern: Box::new(bind_hir_expr_inner(
+                    ctx,
+                    pattern,
+                    scope,
+                    outer_scopes,
+                    flags,
+                )?),
+                negated: *negated,
+                case_insensitive: false,
+            })
+        }
         AstExpr::ILike {
             negated,
+            any,
             expr,
             pattern,
-            ..
-        } => Ok(HirExpr::Like {
-            expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
-            pattern: Box::new(bind_hir_expr_inner(
-                ctx,
-                pattern,
-                scope,
-                outer_scopes,
-                flags,
-            )?),
-            negated: *negated,
-            case_insensitive: true,
-        }),
+            escape_char,
+        } => {
+            check_like_options(*any, escape_char.as_deref())?;
+            Ok(HirExpr::Like {
+                expr: Box::new(bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?),
+                pattern: Box::new(bind_hir_expr_inner(
+                    ctx,
+                    pattern,
+                    scope,
+                    outer_scopes,
+                    flags,
+                )?),
+                negated: *negated,
+                case_insensitive: true,
+            })
+        }
         AstExpr::Case {
             operand,
             conditions,
@@ -391,10 +399,20 @@ fn bind_hir_expr_node(
                 args,
             })
         }
-        AstExpr::Trim { expr, .. } => Ok(HirExpr::ScalarFunc {
+        AstExpr::Trim {
+            trim_where: None | Some(ast::TrimWhereField::Both),
+            trim_what: None,
+            expr,
+            trim_characters: None,
+        } => Ok(HirExpr::ScalarFunc {
             func: ScalarFunc::Trim,
             args: vec![bind_hir_expr_inner(ctx, expr, scope, outer_scopes, flags)?],
         }),
+        AstExpr::Trim { .. } => Err(Error::SqlPlan(
+            "TRIM only removes whitespace on both sides. LEADING, TRAILING and other characters \
+             are not supported"
+                .into(),
+        )),
         AstExpr::Floor { expr: inner, field } => {
             validate_ceil_floor_field(field, "FLOOR", expr)?;
             Ok(HirExpr::ScalarFunc {
@@ -510,6 +528,23 @@ fn bind_parameter(name: &str, declared: Option<DeclaredParams<'_>>) -> Result<Hi
         }
     };
     Ok(HirExpr::Param { index, data_type })
+}
+
+/// A backslash is the only escape character of a pattern, with or without `ESCAPE`.
+fn check_like_options(any: bool, escape_char: Option<&AstExpr>) -> Result<()> {
+    if any {
+        return Err(Error::SqlPlan("LIKE ANY is not supported".into()));
+    }
+    let is_backslash = |e: &AstExpr| {
+        matches!(e, AstExpr::Value(v) if matches!(&v.value,
+            ast::Value::SingleQuotedString(s) | ast::Value::EscapedStringLiteral(s) if s == "\\"))
+    };
+    if escape_char.is_some_and(|e| !is_backslash(e)) {
+        return Err(Error::SqlPlan(
+            "LIKE ... ESCAPE only supports the backslash, which is also the default".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>> {

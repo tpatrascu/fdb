@@ -805,6 +805,7 @@ fn bind_recursive_group(
                 "recursive CTE '{cte_name}' cannot have a nested WITH clause on the recursive union itself"
             )));
         }
+        refuse_ignored_clauses(&cte.query)?;
         if cte.query.order_by.is_some() || cte.query.limit_clause.is_some() {
             return Err(Error::SqlPlan(format!(
                 "ORDER BY / LIMIT / OFFSET on recursive CTE '{cte_name}' is not supported"
@@ -1529,12 +1530,73 @@ fn validate_recursive_step_select(
     Ok(total_self)
 }
 
+/// Refuse what the parser reads and nobody looks at. Without it, the result would be another one.
+fn refuse_ignored_clauses(query: &ast::Query) -> Result<()> {
+    let clause = if query.fetch.is_some() {
+        "FETCH FIRST (use LIMIT)"
+    } else if !query.locks.is_empty() {
+        "FOR UPDATE and FOR SHARE"
+    } else if query.for_clause.is_some() {
+        "FOR XML, FOR JSON and FOR BROWSE"
+    } else if query.settings.is_some() {
+        "SETTINGS"
+    } else if query.format_clause.is_some() {
+        "FORMAT"
+    } else if !query.pipe_operators.is_empty() {
+        "|>"
+    } else {
+        return Ok(());
+    };
+    Err(Error::SqlPlan(format!("not supported: {clause}")))
+}
+
+/// [`refuse_ignored_clauses`] for a single `SELECT`.
+fn refuse_ignored_select_clauses(select: &ast::Select) -> Result<()> {
+    let clause = if select.qualify.is_some() {
+        "QUALIFY (filter the window function in an outer query)"
+    } else if select.top.is_some() {
+        "TOP (use LIMIT)"
+    } else if !select.connect_by.is_empty() {
+        "CONNECT BY (use WITH RECURSIVE)"
+    } else if !select.lateral_views.is_empty() {
+        "LATERAL VIEW"
+    } else if select.prewhere.is_some() {
+        "PREWHERE"
+    } else if !(select.cluster_by.is_empty()
+        && select.distribute_by.is_empty()
+        && select.sort_by.is_empty())
+    {
+        "CLUSTER BY, DISTRIBUTE BY and SORT BY"
+    } else if select.exclude.is_some() {
+        "EXCLUDE"
+    } else if select.value_table_mode.is_some() {
+        "SELECT AS STRUCT and SELECT AS VALUE"
+    } else if select.select_modifiers.is_some() {
+        "a modifier after SELECT"
+    } else {
+        return Ok(());
+    };
+    Err(Error::SqlPlan(format!("not supported: {clause}")))
+}
+
+/// Whether a key of `ORDER BY` is ascending.
+pub(super) fn is_ascending(key: &ast::OrderByExpr) -> Result<bool> {
+    match &key.options.sort {
+        None | Some(ast::OrderBySort::Asc) => Ok(true),
+        Some(ast::OrderBySort::Desc) => Ok(false),
+        Some(ast::OrderBySort::Using(operator)) => Err(Error::SqlPlan(format!(
+            "ORDER BY ... USING {operator} is not supported (use ASC or DESC)"
+        ))),
+    }
+}
+
 fn bind_query_body_and_tail(
     ctx: &mut BinderCtx<'_>,
     query: &ast::Query,
     ctes: Vec<BoundCte>,
     outer_scopes: &[&Scope<'_>],
 ) -> Result<BoundQuery> {
+    refuse_ignored_clauses(query)?;
     let order_by_asts: &[_] = match query.order_by.as_ref().map(|o| &o.kind) {
         Some(ast::OrderByKind::Expressions(exprs)) => exprs,
         Some(ast::OrderByKind::All(_)) => {
@@ -1639,7 +1701,7 @@ fn bind_output_only_order_by(
     let out_scope = Scope::from_single(&synthetic_rel);
     let mut order_by = Vec::with_capacity(order_by_asts.len());
     for oe in order_by_asts {
-        let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
+        let asc = is_ascending(oe)?;
         let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
         let output_pos = match try_order_by_ordinal(&oe.expr, output_columns.len())? {
             Some(pos) => Some(pos),
@@ -1858,6 +1920,7 @@ fn bind_select_inner(
             "SELECT ... INTO is only allowed in a top-level SELECT".into(),
         ));
     }
+    refuse_ignored_select_clauses(select)?;
     let mut distinct_on_asts: &[AstExpr] = &[];
     let distinct = match &select.distinct {
         None => false,
@@ -2130,7 +2193,7 @@ fn bind_select_inner(
     let mut order_by = Vec::with_capacity(order_by_asts.len());
     let mut order_slots = Vec::with_capacity(order_by_asts.len());
     for oe in order_by_asts {
-        let asc = !matches!(oe.options.sort, Some(ast::OrderBySort::Desc));
+        let asc = is_ascending(oe)?;
         let nulls_first = oe.options.nulls_first.unwrap_or(!asc);
         let (index, expr) = bind_key(ctx, &oe.expr)?;
         order_slots.push((index, asc, nulls_first));
@@ -2265,7 +2328,9 @@ pub fn bind_from_clauses(
                 (JoinKind::Left, true, Some(c), None)
             }
             ast::JoinOperator::FullOuter(c) => (JoinKind::Full, false, Some(c), None),
-            ast::JoinOperator::CrossJoin(_) => (JoinKind::Cross, false, None, None),
+            ast::JoinOperator::CrossJoin(ast::JoinConstraint::None) => {
+                (JoinKind::Cross, false, None, None)
+            }
             ast::JoinOperator::AsOf {
                 match_condition,
                 constraint,
@@ -2304,7 +2369,17 @@ pub fn bind_from_clauses(
         };
         let mut merge = None;
         let on = match constraint {
-            None | Some(ast::JoinConstraint::None) => None,
+            // The keys are optional for `ASOF JOIN`. The comparison is in its `MATCH_CONDITION`.
+            None | Some(ast::JoinConstraint::None)
+                if matches!(kind, JoinKind::Cross | JoinKind::Asof) =>
+            {
+                None
+            }
+            None | Some(ast::JoinConstraint::None) => {
+                return Err(Error::SqlPlan(
+                    "a JOIN needs ON, USING (...) or NATURAL. Use CROSS JOIN for all pairs".into(),
+                ));
+            }
             Some(ast::JoinConstraint::On(e)) => {
                 let join_scope = Scope::of_join(&out, &right);
                 Some(bind_hir_expr(

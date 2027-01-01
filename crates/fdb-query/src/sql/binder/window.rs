@@ -415,7 +415,7 @@ pub(super) fn bind_window_call<'db>(
     }
     let mut order_by = Vec::with_capacity(spec.order_by.len());
     for o in &spec.order_by {
-        let asc = !matches!(o.options.sort, Some(ast::OrderBySort::Desc));
+        let asc = is_ascending(o)?;
         order_by.push(HirOrderBy {
             expr: bind(ctx, &o.expr)?,
             asc,

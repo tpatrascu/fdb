@@ -3699,3 +3699,61 @@ fn a_statement_with_a_schema_does_not_touch_the_table_of_that_name() {
         ],
     );
 }
+
+#[test]
+fn a_clause_that_is_not_supported_is_an_error() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute_batch(
+        "CREATE TABLE t (id INT, s VARCHAR);
+         INSERT INTO t VALUES (1, 'a%b'), (2, 'acb'), (3, ' x ')",
+    )
+    .unwrap();
+    check_refused(
+        &mut s,
+        "support",
+        &[
+            "SELECT id FROM t ORDER BY id FETCH FIRST 1 ROWS ONLY",
+            "SELECT id FROM (SELECT id FROM t FETCH FIRST 1 ROWS ONLY) q",
+            "WITH RECURSIVE r AS (SELECT 1 AS n UNION SELECT n + 1 FROM r WHERE n < 3 \
+             FETCH FIRST 1 ROWS ONLY) SELECT n FROM r",
+            "SELECT id FROM t FOR UPDATE",
+            "SELECT id FROM t FOR SHARE",
+            "SELECT id FROM t WHERE s LIKE 'a!%b' ESCAPE '!'",
+            "SELECT id FROM t WHERE s NOT ILIKE 'a!%b' ESCAPE '!'",
+            "SELECT TRIM(LEADING FROM s) FROM t",
+            "SELECT TRIM(TRAILING 'b' FROM s) FROM t",
+            "SELECT TRIM('a' FROM s) FROM t",
+            "SELECT id FROM t ORDER BY id USING >",
+            "SELECT array_agg(id ORDER BY id USING >) FROM t",
+            "SELECT row_number() OVER (ORDER BY id USING >) FROM t",
+            "SELECT mode() WITHIN GROUP (ORDER BY id USING >) FROM t",
+            "SELECT id FROM t QUALIFY row_number() OVER (ORDER BY id) = 1",
+            "SELECT TOP 1 id FROM t",
+            "SELECT id FROM t CONNECT BY id = 1",
+            "SELECT id FROM t LATERAL VIEW explode(s) x",
+        ],
+    );
+    check_refused(
+        &mut s,
+        "a JOIN needs ON",
+        &[
+            "SELECT count(*) FROM t JOIN t b",
+            "SELECT count(*) FROM t LEFT JOIN t b",
+            "SELECT count(*) FROM t FULL JOIN t b",
+        ],
+    );
+    check_all(
+        &mut s,
+        &[
+            ("SELECT count(*) FROM t CROSS JOIN t b", "9"),
+            (r"SELECT id FROM t WHERE s LIKE 'a\%b' ESCAPE '\'", "1"),
+            (r"SELECT id FROM t WHERE s LIKE 'a\%b'", "1"),
+            (
+                "SELECT TRIM(BOTH FROM s), TRIM(s) FROM t WHERE id = 3",
+                "x|x",
+            ),
+            ("SELECT id FROM t ORDER BY id ASC LIMIT 1", "1"),
+        ],
+    );
+}

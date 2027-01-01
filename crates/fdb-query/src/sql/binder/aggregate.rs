@@ -1231,7 +1231,7 @@ fn try_bind_aggregate(
             ));
         }
         let expr = bind_hir_expr(ctx, &ob.expr, scope, outer_scopes, ExprFlags::FILTER)?;
-        let asc = !matches!(ob.options.sort, Some(ast::OrderBySort::Desc));
+        let asc = is_ascending(ob)?;
         let nulls_first = ob.options.nulls_first.unwrap_or(!asc);
         order_by.push(HirOrderBy {
             expr,
@@ -1533,7 +1533,7 @@ fn bind_mode(
             "INTERVAL values are not supported in MODE".into(),
         ));
     }
-    let asc = !matches!(order.options.sort, Some(ast::OrderBySort::Desc));
+    let asc = is_ascending(order)?;
     Ok(HirAggregate {
         kind: AggKind::Mode,
         output_type: expr.inferred_type().unwrap_or(DataType::VarChar),

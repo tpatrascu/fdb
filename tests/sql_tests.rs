@@ -1537,7 +1537,6 @@ fn a_view_without_a_simple_mapping_rejects_writes_even_when_nothing_matches() {
             "SELECT id, x FROM t LIMIT 5",
             "SELECT id, x FROM t LIMIT ALL",
             "SELECT id, x FROM t OFFSET 0",
-            "SELECT id, x FROM t FETCH FIRST 1 ROWS ONLY",
             "SELECT id, x FROM t ORDER BY id",
             "SELECT DISTINCT id, x FROM t",
             "SELECT id, x FROM t GROUP BY id, x",
