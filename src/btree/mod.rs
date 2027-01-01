@@ -600,6 +600,14 @@ pub fn split_table_morsels(
     }
 }
 
+/// Rows on the leaf that holds `at`, without those that were deleted or replaced.
+pub(crate) fn live_rows_of_leaf(bp: &BufferPool, table: &TableHandle, at: RowId) -> Result<usize> {
+    let _smo = table.smo_lock.read().unwrap();
+    let (leaf, _) = descend_to_leaf(bp, table, at)?;
+    let guard = bp.fetch_read(leaf)?;
+    Ok(PaxLeafRef::new(&guard)?.estimated_live_rows())
+}
+
 /// Count the values on the PAX leaf that holds `at`, for optimizer statistics (ENG-6), unless `leaves`
 /// has it already. Slots whose version was deleted or superseded are skipped. The rows are not checked
 /// against any snapshot, so they may include uncommitted inserts: statistics are estimates, never

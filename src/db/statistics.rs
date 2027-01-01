@@ -8,7 +8,7 @@
 //! pages.
 
 use super::*;
-use crate::btree::sample_leaf;
+use crate::btree::{live_rows_of_leaf, sample_leaf};
 use crate::sql::opt::stats::{STATS_SAMPLE_LEAVES, SampleSummary, TableSample};
 use crate::sql::prepared::{TableNow, TableRead};
 use crate::sql::temp_store::SessionTempStore;
@@ -245,11 +245,13 @@ impl TableStatistics {
         self.early
             .store(basis.again.is_some(), AtomicOrdering::Relaxed);
         let rows = pages.rows()?.max(FEW_ROWS);
-        let mut next = changes + rows.div_ceil(4).max(FEW_ROWS);
+        // Rows that were deleted still count in the estimate until `VACUUM`, and nobody changes them.
+        let live = pages.live_rows()?.clamp(FEW_ROWS, rows);
+        let mut next = changes + live.div_ceil(4).max(FEW_ROWS);
         // Half of the rows, like for a table that shrinks. An `UPDATE` of all rows has to count, but
         // their number is an estimate. If rows were deleted before, it can be half as large again as
         // the real one.
-        let many = basis.changes + basis.rows.div_ceil(2);
+        let many = basis.changes + basis.rows.min(live).div_ceil(2);
         // The thread always comes a little late, so the next quarter could end after the writes do.
         if changes < many {
             next = next.min(many);
@@ -540,12 +542,32 @@ impl<'a> TablePages<'a> {
         read(bp)
     }
 
-    fn rows(&self) -> Result<u64> {
+    pub(crate) fn rows(&self) -> Result<u64> {
         let table = self.table()?;
         let all = RowId(0)..RowId(u64::MAX);
         let plan = self.read(&table, |bp| split_table_morsels(bp, &table, all, 1))?;
         // Just after a leaf was split, the estimate is half as large again as the table.
         Ok((plan.est_row_count as u64).min(table.written_rows()))
+    }
+
+    /// Like [`Self::rows`], from the rows that are left on a few leaves. Otherwise, rows that were deleted
+    /// and not removed by `VACUUM` still count.
+    pub(crate) fn live_rows(&self) -> Result<u64> {
+        let table = self.table()?;
+        let all = RowId(0)..RowId(u64::MAX);
+        let plan = self.read(&table, |bp| {
+            split_table_morsels(bp, &table, all, STATS_SAMPLE_LEAVES)
+        })?;
+        if plan.est_leaf_count <= 1 {
+            return Ok((plan.est_row_count as u64).min(table.written_rows()));
+        }
+        let mut found = 0;
+        for morsel in &plan.morsels {
+            found += self.read(&table, |bp| live_rows_of_leaf(bp, &table, morsel.start))?;
+        }
+        let leaves = plan.morsels.len().max(1);
+        let rows = (found * plan.est_leaf_count).div_ceil(leaves) as u64;
+        Ok(rows.min(table.written_rows()))
     }
 
     /// Count the values on a few leaves spread over the table. The first column of an index gets its

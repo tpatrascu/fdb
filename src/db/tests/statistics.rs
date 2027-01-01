@@ -592,6 +592,35 @@ fn a_change_of_all_rows_counts_however_late_the_checks_are() {
     }
 }
 
+/// Nobody has run `VACUUM`, so the pages are as many as before.
+#[test]
+fn a_change_of_all_rows_counts_after_most_were_deleted() {
+    for (left, deleted) in [
+        (16_000, "id > 16000"),
+        (10_000, "id > 10000"),
+        (6_000, "id > 6000"),
+        (2_000, "id > 2000"),
+        (2_000, "id % 10 <> 0"),
+        (100, "id % 200 <> 0"),
+    ] {
+        let mut fx = Fixture::new(&format!("deleted_{left}"), 20_000);
+        fx.edition();
+        fx.sql(&format!("DELETE FROM t WHERE {deleted}"));
+        fx.now += EDITION_DELAY;
+        let edition = fx.edition();
+        let (average, live) = (fx.pages().rows().unwrap(), fx.pages().live_rows().unwrap());
+        assert!(average > 15_000, "{average}");
+        assert!(
+            (left * 2 / 3..left * 3 / 2).contains(&live),
+            "{live} {left}"
+        );
+        fx.sql("UPDATE t SET n = n + 1");
+        fx.now += EDITION_DELAY;
+        assert_eq!(fx.edition(), edition + 1, "{left} left, {deleted}");
+        fx.close();
+    }
+}
+
 #[test]
 fn a_second_index_on_a_column_does_not_change_its_distinct_values() {
     let fx = Fixture::new("two_indexes", 0);
