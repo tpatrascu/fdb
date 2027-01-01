@@ -1973,6 +1973,70 @@ impl Reads<'_> {
         }
     }
 
+    /// Joins of several kinds, which can change their order (PL-11).
+    fn outer_joins(&mut self, filter: &str) -> String {
+        let mut from = format!("(SELECT * FROM r{filter}) AS r");
+        let mut columns = vec!["r.id".to_string()];
+        let mut conditions = Vec::new();
+        for number in 0..2 + self.rng.below(3) {
+            let (table, on) = match self.rng.below(3) {
+                0 => (
+                    "r",
+                    [
+                        "o.id = r.x",
+                        "o.x = r.id",
+                        "o.id = r.id + 1",
+                        "o.id = r.x AND o.a < r.a",
+                    ],
+                ),
+                _ => (
+                    "l",
+                    [
+                        "o.number = r.a",
+                        "o.list = r.a",
+                        "o.number = r.b",
+                        "o.number = r.b AND o.name > 'o'",
+                    ],
+                ),
+            };
+            let on = self.rng.pick(&on);
+            let name = format!("j{number}");
+            // Sometimes the condition also needs an earlier table.
+            let on = match number > 0 && table == "l" && columns.len() > 1 && self.one_in(4) {
+                true => format!("{on} AND o.number >= {}", columns[columns.len() - 1]),
+                false => on.to_string(),
+            };
+            let on = on.replace("o.", &format!("{name}."));
+            match self.rng.below(5) {
+                0 => conditions.push(format!(
+                    "EXISTS (SELECT 1 FROM {table} AS {name} WHERE {on})"
+                )),
+                1 => conditions.push(format!(
+                    "NOT EXISTS (SELECT 1 FROM {table} AS {name} WHERE {on})"
+                )),
+                kind => {
+                    let kind = if kind == 2 { "JOIN" } else { "LEFT JOIN" };
+                    from += &format!(" {kind} {table} AS {name} ON {on}");
+                    let key = if table == "l" { "number" } else { "id" };
+                    columns.push(format!("{name}.{key}"));
+                    if self.one_in(5) {
+                        let test = self.rng.pick(&["IS NULL", "< 3", "IS NOT NULL"]);
+                        conditions.push(format!("{name}.{key} {test}"));
+                    }
+                }
+            }
+        }
+        let conditions = match conditions.is_empty() {
+            true => String::new(),
+            false => format!(" WHERE {}", conditions.join(" AND ")),
+        };
+        let columns = match self.one_in(4) {
+            true => "COUNT(*), SUM(r.id)".into(),
+            false => columns.join(", "),
+        };
+        format!("SELECT {columns} FROM {from}{conditions}")
+    }
+
     /// The first rows of each group, in the forms that SQL has for it.
     fn first_of_groups(&mut self, filter: &str) -> String {
         let group = match self.one_in(4) {
@@ -2024,9 +2088,10 @@ impl Reads<'_> {
 
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(20);
+        let kind = self.rng.below(22);
         let filter = self.filter();
         match kind {
+            20.. => (self.outer_joins(&filter), false),
             18.. => (self.first_of_groups(&filter), false),
             17 => (self.or_join(&filter), false),
             16 => (self.cte_with_readers(&filter), false),
@@ -2192,6 +2257,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                         PlanRule::OrJoinCost
                     }
                     0 | 1 if sql.starts_with("WITH") => PlanRule::CopyCte,
+                    0..=2 if sql.contains(" AS j1 ") => PlanRule::OuterJoinOrder,
                     0 | 1 if sql.contains(" AS r") => PlanRule::UnusedJoins,
                     0 | 1 if sql.contains("GROUP BY l.") || sql.contains("GROUP BY r.") => {
                         PlanRule::GroupByKey

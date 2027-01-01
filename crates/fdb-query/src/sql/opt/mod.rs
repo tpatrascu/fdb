@@ -262,7 +262,12 @@ impl Optimizer<'_> {
         }
 
         // Phase 3: Cost-based join ordering & build-side orientation
-        if self.cfg.enable_join_reorder && self.with_meta(join_order::reorder_joins)? {
+        let with_outer_joins = self.uses(PlanRule::OuterJoinOrder);
+        if self.cfg.enable_join_reorder
+            && self.with_meta(|graph, meta, provider| {
+                join_order::reorder_joins(graph, meta, provider, with_outer_joins)
+            })?
+        {
             // One quick post-reorder pass to prune/fuse any newly exposed simplifications.
             for rewrite in [Rewrite::PushDown, Rewrite::Prune, Rewrite::Eliminate] {
                 self.rewrite(rewrite)?;

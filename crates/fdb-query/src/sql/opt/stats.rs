@@ -358,10 +358,12 @@ pub enum PlanRule {
     OrJoinCost,
     /// A window only keeps the first rows of each partition if nobody needs the others (PL-14).
     FirstOfPartition,
+    /// `LEFT JOIN`, `EXISTS` and `NOT EXISTS` take part in the order of joins (PL-11).
+    OuterJoinOrder,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -380,6 +382,7 @@ impl PlanRule {
         Self::OrJoins,
         Self::OrJoinCost,
         Self::FirstOfPartition,
+        Self::OuterJoinOrder,
     ];
 }
 
@@ -843,11 +846,7 @@ pub(crate) fn compute_meta_with(
                     JoinKind::Full => inner_est.max(l_rows).max(r_rows),
                     JoinKind::Asof => l_rows,
                     JoinKind::Semi | JoinKind::Anti => {
-                        if l_rows == 0.0 {
-                            0.0
-                        } else {
-                            (l_rows * 0.5).max(1.0)
-                        }
+                        estimate_condition_rows(kind, l_rows, r_rows, residual, &key_stats)
                     }
                     JoinKind::Single | JoinKind::Mark { .. } => l_rows,
                 };
@@ -1572,6 +1571,34 @@ pub fn estimate_join_rows(
     };
     let res_sel = estimate_filter_selectivity(residual, base, &[]);
     (base * res_sel).max(1.0)
+}
+
+/// Estimated rows of the left side that pass a `Semi` or an `Anti` join. Without a sampled table it is
+/// half of them, also in the circuits of views.
+pub(super) fn estimate_condition_rows(
+    kind: &JoinKind,
+    l_rows: f64,
+    r_rows: f64,
+    residual: &[MirExpr],
+    key_stats: &KeyStats,
+) -> f64 {
+    if l_rows == 0.0 {
+        return 0.0;
+    }
+    let share = match key_stats.know_a_table() && residual.is_empty() {
+        true => {
+            // The keys that are left on the right side, of all that the left one can have.
+            let found = key_stats.distinct(1, r_rows).min(r_rows.max(1.0));
+            let found = (found / key_stats.distinct(0, l_rows)).min(1.0);
+            found * 0.5_f64.powi(key_stats.unknown)
+        }
+        false => 0.5,
+    };
+    match kind {
+        // Keys without a match are easily overlooked.
+        JoinKind::Anti => (l_rows * (1.0 - share).max(0.05)).max(1.0),
+        _ => (l_rows * share).max(1.0),
+    }
 }
 
 /// Whether at most one row can match, because all columns of a unique key have one value.

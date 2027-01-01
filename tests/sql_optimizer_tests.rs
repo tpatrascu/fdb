@@ -6386,3 +6386,101 @@ fn a_window_keeps_only_the_rows_that_a_filter_on_their_number_needs() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// PL-11.
+#[test]
+fn joins_of_other_kinds_take_part_in_the_order() {
+    let dir = temp_dir("outer_join_order");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE o (id BIGINT PRIMARY KEY, customer BIGINT, product BIGINT, note BIGINT);
+         CREATE TABLE c (id BIGINT PRIMARY KEY, name VARCHAR);
+         CREATE TABLE p (id BIGINT PRIMARY KEY, kind BIGINT);
+         CREATE TABLE n (id BIGINT PRIMARY KEY, body VARCHAR);
+         INSERT INTO o SELECT g, g % 700, g % 500, g * 2 FROM generate_series(1, 20000) AS g;
+         INSERT INTO c SELECT g, 'customer ' || g FROM generate_series(0, 690) AS g;
+         INSERT INTO p SELECT g, g % 250 FROM generate_series(0, 499) AS g;
+         INSERT INTO n SELECT g, 'note ' || g FROM generate_series(1, 30000) AS g",
+    )
+    .unwrap();
+    // Only some products are wanted, so their join comes before the others.
+    for (changes, sql) in [
+        (
+            true,
+            "SELECT o.id, n.body FROM o LEFT JOIN n ON n.id = o.note JOIN p ON p.id = o.product
+             WHERE p.kind = 7",
+        ),
+        (
+            true,
+            "SELECT o.id, n.body, c.name FROM o LEFT JOIN n ON n.id = o.note
+             LEFT JOIN c ON c.id = o.customer JOIN p ON p.id = o.product WHERE p.kind = 7",
+        ),
+        (
+            true,
+            "SELECT o.id FROM (SELECT * FROM o WHERE EXISTS (SELECT 1 FROM n WHERE n.id = o.note)) AS o
+             JOIN p ON p.id = o.product WHERE p.kind = 7",
+        ),
+        (
+            true,
+            "SELECT o.id FROM (SELECT * FROM o WHERE NOT EXISTS (SELECT 1 FROM n WHERE n.id = o.note)) AS o
+             JOIN p ON p.id = o.product WHERE p.kind = 7",
+        ),
+        // A condition without a column of its own side, and one that needs two tables which nothing else
+        // connects.
+        (
+            true,
+            "SELECT o.id, p.id FROM (SELECT * FROM o WHERE EXISTS (SELECT 1 FROM n WHERE o.note < 90)) AS o
+             JOIN p ON p.id = o.product WHERE p.kind = 7",
+        ),
+        (
+            false,
+            "SELECT p.id, c.id FROM p, c WHERE p.kind = 7 AND c.id < 40
+             AND EXISTS (SELECT 1 FROM o WHERE o.product = p.id AND o.customer = c.id)",
+        ),
+        (
+            false,
+            "SELECT p.id, c.id, o.id FROM (SELECT * FROM p WHERE kind = 7) AS p
+             CROSS JOIN (SELECT * FROM c WHERE id < 40) AS c
+             LEFT JOIN o ON o.product = p.id AND o.customer = c.id",
+        ),
+        // `DISTINCT` must not see the columns that only the joins need.
+        (
+            true,
+            "SELECT DISTINCT * FROM (SELECT o.customer, p.kind FROM
+             (SELECT customer, product FROM o WHERE EXISTS (SELECT 1 FROM n WHERE n.id = o.note)) AS o
+             JOIN p ON p.id = o.product WHERE p.kind = 7) AS t",
+        ),
+        // A filter on the rows of the left join stays between the joins.
+        (
+            false,
+            "SELECT DISTINCT o.customer FROM o LEFT JOIN n ON n.id = o.note JOIN p ON p.id = o.product
+             WHERE p.kind = 7 AND (n.body IS NULL OR n.body > 'note 3')",
+        ),
+        // The later join uses a column that the left join returns.
+        (
+            false,
+            "SELECT o.id, p.kind FROM o LEFT JOIN n ON n.id = o.note JOIN p ON p.id = n.id - o.id",
+        ),
+        // Another order could divide by a value that the join with `p` removes, or the other way around.
+        (
+            false,
+            "SELECT o.id, n.body FROM o LEFT JOIN n ON n.id = 10 / (o.product + 1)
+             JOIN p ON p.id = o.product WHERE p.kind = 7",
+        ),
+        (
+            false,
+            "SELECT o.id, n.body FROM o FULL JOIN n ON n.id = o.note JOIN p ON p.id = o.product
+             WHERE p.kind = 7",
+        ),
+    ] {
+        assert_opt_equiv(&mut s, sql, false);
+        let now = explain_logical(&mut s, sql);
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::OuterJoinOrder));
+        let before = explain_logical(&mut s, sql);
+        db.switch_off_for_tests(None);
+        assert_eq!(now != before, changes, "{sql}\n{now}\n{before}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

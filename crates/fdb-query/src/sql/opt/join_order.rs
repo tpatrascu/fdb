@@ -1,5 +1,8 @@
 //! Phase 3b: Cost-based join ordering (DPccp for <= 10 relations, greedy fallback for > 10)
 //! and HashJoin build-side orientation (smaller estimated input on right).
+//!
+//! In queries, `LEFT JOIN`, `EXISTS` and `NOT EXISTS` take part (PL-11, [`outer`]). Their right side is a
+//! leaf that can only be joined as the right side, after all tables that the condition names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,6 +16,9 @@ use crate::sql::opt::stats::{
     KeyStats, SELF_REF_EST_ROWS, TableStatsProvider, estimate_join_rows, group_anchor_rows,
 };
 
+mod outer;
+use outer::{RightSide, condition_rows};
+
 const DPCCP_MAX_RELATIONS: usize = 10;
 
 /// Reorder connected `Inner`/`Cross` join trees using DPccp (<= 10 leaves) or greedy
@@ -22,6 +28,7 @@ pub fn reorder_joins(
     graph: &mut PlanGraph,
     meta: &PlanMeta,
     provider: &dyn TableStatsProvider,
+    with_outer_joins: bool,
 ) -> Result<bool> {
     let positional = super::PositionalInputs::record(graph, &meta.output_schema);
     let topo = graph.topological_order()?;
@@ -43,23 +50,33 @@ pub fn reorder_joins(
         else {
             continue;
         };
-        if !matches!(kind, JoinKind::Inner | JoinKind::Cross) || range_pred.is_some() {
-            continue;
-        }
-
-        // Collect the maximal inner/cross join hypergraph rooted at `id`.
-        let mut leaves: Vec<NodeId> = Vec::new();
-        let mut join_edges: Vec<JoinPred> = Vec::new();
-        let mut internal_joins: Vec<NodeId> = Vec::new();
-        collect_inner_hypergraph(
-            graph,
-            meta,
-            id,
-            true,
-            &mut leaves,
-            &mut join_edges,
-            &mut internal_joins,
-        );
+        // A step of a recursion looks at its joins in each round.
+        let found = (with_outer_joins && !variant.contains(&id))
+            .then(|| outer::collect(graph, meta, id))
+            .flatten();
+        let (leaves, join_edges, internal_joins, right_sides) = match found {
+            Some(tree) => (tree.leaves, tree.preds, tree.joins, tree.right_sides),
+            None if !matches!(kind, JoinKind::Inner | JoinKind::Cross) || range_pred.is_some() => {
+                continue;
+            }
+            None => {
+                // Collect the maximal inner/cross join hypergraph rooted at `id`.
+                let mut leaves: Vec<NodeId> = Vec::new();
+                let mut join_edges: Vec<JoinPred> = Vec::new();
+                let mut internal_joins: Vec<NodeId> = Vec::new();
+                collect_inner_hypergraph(
+                    graph,
+                    meta,
+                    id,
+                    true,
+                    &mut leaves,
+                    &mut join_edges,
+                    &mut internal_joins,
+                );
+                let edges = join_edges.into_iter().map(|edge| (edge, None)).collect();
+                (leaves, edges, internal_joins, Vec::new())
+            }
+        };
         for &jn in &internal_joins {
             visited_in_hypergraph.insert(jn);
         }
@@ -93,7 +110,7 @@ pub fn reorder_joins(
 
         let preds: Vec<IndexedPred> = join_edges
             .into_iter()
-            .map(|jp| {
+            .map(|(jp, of)| {
                 let mut mask = 0u64;
                 let mut refs = BTreeSet::new();
                 match &jp {
@@ -112,7 +129,7 @@ pub fn reorder_joins(
                         mask |= 1u64 << li;
                     }
                 }
-                IndexedPred { pred: jp, mask }
+                IndexedPred { pred: jp, mask, of }
             })
             .collect();
 
@@ -120,8 +137,10 @@ pub fn reorder_joins(
         let lookups = (varying.contains(&true))
             .then(|| StepLookups::new(graph, id, &leaves, meta, &steps, provider))
             .flatten();
+        let right_sides = outer::with_needed_leaves(right_sides, &preds);
         let hypergraph = Hypergraph {
             lookups,
+            right_sides: &right_sides,
             leaf_cols: &leaf_cols,
             leaf_ukeys: &leaf_ukeys,
             preds: &preds,
@@ -135,8 +154,10 @@ pub fn reorder_joins(
             &leaves,
             &leaf_cols,
             &preds,
+            &right_sides,
             &mut BTreeSet::new(),
         );
+        let new_root = outer::with_columns_of(graph, meta, id, new_root, &leaf_cols, &right_sides);
 
         if new_root != id {
             if graph.root == id {
@@ -188,6 +209,8 @@ pub(super) enum JoinPred {
 pub(super) struct IndexedPred {
     pub(super) pred: JoinPred,
     pub(super) mask: u64,
+    /// The leaf whose [`RightSide`] it is a condition of. Otherwise it belongs to an inner join.
+    pub(super) of: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +283,8 @@ pub(super) struct DpEntry {
 pub(super) struct Hypergraph<'a> {
     /// In a recursive step, if tables with statistics take part.
     pub(super) lookups: Option<StepLookups>,
+    /// By leaf, unless all joins are inner ones.
+    pub(super) right_sides: &'a [Option<RightSide>],
     pub(super) leaf_cols: &'a [BTreeSet<ColId>],
     pub(super) leaf_ukeys: &'a [Vec<Vec<ColId>>],
     pub(super) preds: &'a [IndexedPred],
@@ -366,8 +391,12 @@ pub(super) fn solve_dpccp(
     let preds = g.preds;
     // Build adjacency bitmasks for connected components (using predicates connecting 2+ leaves).
     let mut adj = vec![0u32; n];
-    for p in preds {
-        let m = p.mask as u32;
+    // A right side waits for all tables that it needs. They may have no other connection, and its condition
+    // may not even name a column of its own. With these connections, there always is an order.
+    let of_right_sides = (g.right_sides.iter().enumerate())
+        .filter_map(|(leaf, side)| Some(side.as_ref()?.needs | 1 << leaf));
+    for m in preds.iter().map(|p| p.mask).chain(of_right_sides) {
+        let m = m as u32;
         if m.count_ones() >= 2 {
             for (i, slot) in adj.iter_mut().enumerate().take(n) {
                 if (m & (1u32 << i)) != 0 {
@@ -425,7 +454,9 @@ pub(super) fn solve_dpccp(
                 let (Some(e1), Some(e2)) = (&dp[s1 as usize], &dp[s2 as usize]) else {
                     continue;
                 };
-                let cand = combine_dp_entries(s1 as u64, e1, s2 as u64, e2, g);
+                let Some(cand) = combine_dp_entries(s1 as u64, e1, s2 as u64, e2, g) else {
+                    continue;
+                };
                 let union_mask = (s1 | s2) as usize;
                 let replace = dp[union_mask]
                     .as_ref()
@@ -446,7 +477,9 @@ pub(super) fn solve_dpccp(
         comp_entries.sort_by(|a, b| a.1.est_rows.total_cmp(&b.1.est_rows));
         let (m1, e1) = comp_entries.remove(0);
         let (m2, e2) = comp_entries.remove(0);
-        let merged = combine_dp_entries(m1, &e1, m2, &e2, g);
+        // A right side is never alone, because it is connected with what it needs.
+        let merged = combine_dp_entries(m1, &e1, m2, &e2, g)
+            .expect("parts without a connection can be joined");
         comp_entries.push((m1 | m2, merged));
     }
 
@@ -542,8 +575,10 @@ pub(super) fn solve_greedy(
         let mut best_pair: Option<(usize, usize, DpEntry)> = None;
         for i in 0..active.len() {
             for j in (i + 1)..active.len() {
-                let cand =
-                    combine_dp_entries(active[i].0, &active[i].1, active[j].0, &active[j].1, g);
+                let ((m1, e1), (m2, e2)) = (&active[i], &active[j]);
+                let Some(cand) = combine_dp_entries(*m1, e1, *m2, e2, g) else {
+                    continue;
+                };
                 let better = best_pair
                     .as_ref()
                     .is_none_or(|(_, _, prev)| cand.cost < prev.cost);
@@ -561,7 +596,24 @@ pub(super) fn solve_greedy(
     active.pop().unwrap().1
 }
 
-fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergraph<'_>) -> DpEntry {
+/// `None` if one of them is the right side of a join that cannot come here.
+fn combine_dp_entries(
+    m1: u64,
+    e1: &DpEntry,
+    m2: u64,
+    e2: &DpEntry,
+    g: &Hypergraph<'_>,
+) -> Option<DpEntry> {
+    let right_side = match (g.right_side(m1), g.right_side(m2)) {
+        (None, None) => None,
+        (None, Some(side)) => Some(side),
+        // The sides change places.
+        (Some(_), None) => return combine_dp_entries(m2, e2, m1, e1, g),
+        (Some(_), Some(_)) => return None,
+    };
+    if right_side.is_some_and(|side| side.needs & !m1 != 0) {
+        return None;
+    }
     let (leaf_cols, leaf_ukeys, preds) = (g.leaf_cols, g.leaf_ukeys, g.preds);
     let union = m1 | m2;
     let mut eq_count = 0usize;
@@ -617,6 +669,32 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
         r_unique,
         &key_stats,
     );
+    if let Some(side) = right_side {
+        let est_rows = match side.kind {
+            JoinKind::Left => est_rows.max(e1.est_rows),
+            ref kind => condition_rows(kind, e1.est_rows, e2.est_rows, &residuals, &key_stats),
+        };
+        let pairs = match eq_count {
+            0 => 10.0 * e1.est_rows * e2.est_rows,
+            _ => 0.0,
+        };
+        // Of orders that cost the same, a left join comes last. Then a `LIMIT` can go below it.
+        let waiting = (g.leaf_cols.len() as u32 - union.count_ones()) as f64;
+        let early = match side.kind {
+            JoinKind::Left => 1e-3 * waiting * e1.est_rows,
+            _ => 0.0,
+        };
+        let build = e2.cost + 2.0 * e2.est_rows;
+        return Some(DpEntry {
+            is_variant: false,
+            tree: JoinPlanTree::Join {
+                left: Box::new(e1.tree.clone()),
+                right: Box::new(e2.tree.clone()),
+            },
+            est_rows,
+            cost: e1.cost + e1.est_rows + est_rows + pairs + build + early,
+        });
+    }
 
     // Amortize invariant subtrees and builds over the estimated feedback
     // horizon. Keeping the frontier on the left also avoids rescanning a
@@ -650,7 +728,7 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
     }
     let total_cost = left_e.cost + left_e.est_rows + est_rows + cross_penalty + right_cost;
 
-    DpEntry {
+    Some(DpEntry {
         is_variant: e1.is_variant || e2.is_variant,
         tree: JoinPlanTree::Join {
             left: Box::new(left_e.tree.clone()),
@@ -658,7 +736,7 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
         },
         est_rows,
         cost: total_cost,
-    }
+    })
 }
 
 fn is_key_between(key: &JoinEqKey, m1: u64, m2: u64, leaf_cols: &[BTreeSet<ColId>]) -> bool {
@@ -711,6 +789,7 @@ pub(super) fn materialize_join_tree(
     leaves: &[NodeId],
     leaf_cols: &[BTreeSet<ColId>],
     preds: &[IndexedPred],
+    right_sides: &[Option<RightSide>],
     consumed_preds: &mut BTreeSet<usize>,
 ) -> NodeId {
     let mut work = vec![(tree, false)];
@@ -721,9 +800,16 @@ pub(super) fn materialize_join_tree(
             JoinPlanTree::Join { left, right } if !exit => {
                 work.extend([(tree, true), (right, false), (left, false)])
             }
-            JoinPlanTree::Join { .. } => {
+            JoinPlanTree::Join { right, .. } => {
                 let (r_node, r_cols) = built.pop().unwrap();
                 let (l_node, l_cols) = built.pop().unwrap();
+                if let JoinPlanTree::Leaf(leaf) = **right
+                    && let Some(Some(side)) = right_sides.get(leaf)
+                {
+                    let conditions = preds.iter().filter(|pred| pred.of == Some(leaf));
+                    built.push(side.join(graph, (l_node, l_cols), (r_node, r_cols), conditions));
+                    continue;
+                }
                 let mut both_cols = l_cols.clone();
                 both_cols.extend(&r_cols);
 
@@ -731,7 +817,7 @@ pub(super) fn materialize_join_tree(
                 let mut residual = Vec::new();
 
                 for (idx, p) in preds.iter().enumerate() {
-                    if consumed_preds.contains(&idx) {
+                    if consumed_preds.contains(&idx) || p.of.is_some() {
                         continue;
                     }
                     let mut refs = BTreeSet::new();
@@ -845,7 +931,7 @@ mod tests {
     }
 
     fn reorder_joins(g: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<bool> {
-        super::reorder_joins(g, &compute_meta(g, provider)?, provider)
+        super::reorder_joins(g, &compute_meta(g, provider)?, provider, true)
     }
 
     #[test]
@@ -1101,9 +1187,9 @@ mod tests {
 
     #[test]
     fn reorder_joins_respects_left_join_and_shared_cte_barriers() {
-        // 1. LeftJoin barrier: (big LEFT JOIN med) INNER JOIN small
-        //    The LeftJoin must keep `big` on its left and `med` on its right (never flattened or flipped).
-        {
+        // 1. (big LEFT JOIN med) INNER JOIN small. In views, the left join is a barrier. In queries, the
+        //    small table comes first. `med` stays on the right side of the left join.
+        for with_outer_joins in [false, true] {
             let mut g = PlanGraph::new();
             let mut provider = StaticStatsProvider::default();
             let (big, bk) = add_table(&mut g, &mut provider, 1, "big", 10_000.0);
@@ -1141,7 +1227,8 @@ mod tests {
             g.root = top;
             g.output_cols = vec![bk, mk, sk];
 
-            let _ = reorder_joins(&mut g, &provider).unwrap();
+            let meta = compute_meta(&g, &provider).unwrap();
+            super::reorder_joins(&mut g, &meta, &provider, with_outer_joins).unwrap();
             validate(&g, false).unwrap();
 
             let lj_node = g
@@ -1160,10 +1247,16 @@ mod tests {
             let RelNode::Join { left, right, .. } = lj_node else {
                 unreachable!()
             };
-            assert!(matches!(
-                g.node(*left),
-                RelNode::Scan { table_name, .. } if table_name == "big"
-            ));
+            let is = |id: &NodeId, name: &str| matches!(g.node(*id), RelNode::Scan { table_name, .. } if table_name == name);
+            match g.node(*left) {
+                RelNode::Join {
+                    left, right, kind, ..
+                } if with_outer_joins => {
+                    assert_eq!(*kind, JoinKind::Inner);
+                    assert!(is(left, "big") && is(right, "small"));
+                }
+                _ => assert!(!with_outer_joins && is(left, "big")),
+            }
             assert!(matches!(
                 g.node(*right),
                 RelNode::Scan { table_name, .. } if table_name == "med"

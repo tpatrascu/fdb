@@ -522,11 +522,16 @@ fn rewrite_core(
                 .iter()
                 .filter_map(|c| leaf_of.get(c))
                 .fold(0u64, |m, &li| m | (1u64 << li));
-            IndexedPred { pred, mask }
+            IndexedPred {
+                pred,
+                mask,
+                of: None,
+            }
         })
         .collect();
     let hypergraph = Hypergraph {
         lookups: None,
+        right_sides: &[],
         leaf_cols: &new_cols,
         leaf_ukeys: &new_ukeys,
         preds: &indexed,
@@ -540,6 +545,7 @@ fn rewrite_core(
         &new_leaves,
         &new_cols,
         &indexed,
+        &[],
         &mut BTreeSet::new(),
     );
     Some(root)
@@ -651,12 +657,14 @@ fn binary_intermediate_bound(
                     null_safe: false,
                 }),
                 mask: (1u64 << li) | (1u64 << lj),
+                of: None,
             });
         }
     }
     let ukeys = vec![Vec::new(); core.len()];
     let g = Hypergraph {
         lookups: None,
+        right_sides: &[],
         leaf_cols: &cols,
         leaf_ukeys: &ukeys,
         preds: &preds,
