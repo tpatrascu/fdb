@@ -1466,10 +1466,28 @@ impl KeyStats {
         tables.iter().map(|(_, distinct, _)| distinct).product()
     }
 
+    /// The distinct values of the column of one side that has the most.
+    fn distinct_of_one(&self, side: usize, rows: f64) -> f64 {
+        let columns = self.pairs.iter().map(|pair| {
+            let column = pair[side].1;
+            let limit = column.table_rows.unwrap_or(rows).max(1.0);
+            column.ndv.clamp(1.0, limit)
+        });
+        columns.fold(1.0, f64::max)
+    }
+
     /// Rows of the join of `l` and `r` rows: `l · r / max(D_l, D_r)` with [`Self::distinct`]
-    /// (ST-11).
-    fn matches(&self, l: f64, r: f64) -> f64 {
-        let distinct = self.distinct(0, l).max(self.distinct(1, r));
+    /// (ST-11). `unique` says which sides have a unique key over the keys.
+    ///
+    /// The product over the columns of a side is too large if they depend on each other. For a unique key,
+    /// its rows limit it. The other side can have no more combinations that match, so there only single
+    /// columns count, whose number is known.
+    fn matches(&self, l: f64, r: f64, unique: [bool; 2]) -> f64 {
+        let distinct = match unique {
+            [true, false] => self.distinct(0, l).max(self.distinct_of_one(1, r)),
+            [false, true] => self.distinct(1, r).max(self.distinct_of_one(0, l)),
+            _ => self.distinct(0, l).max(self.distinct(1, r)),
+        };
         let uniform = l * r / distinct;
         // The most frequent values of a table joined with itself match each other.
         let same = |[l, r]: &[(ColId, ColumnEstimate); 2]| {
@@ -1511,7 +1529,7 @@ pub fn estimate_join_rows(
     let base = if eq_key_count == 0 {
         l_rows * r_rows
     } else if key_stats.know_a_table() {
-        let mut rows = key_stats.matches(l_rows, r_rows);
+        let mut rows = key_stats.matches(l_rows, r_rows, [left_key_unique, right_key_unique]);
         if left_key_unique {
             rows = rows.min(r_rows);
         }
@@ -1983,6 +2001,25 @@ mod tests {
         // A side does not have more distinct keys than its table has rows.
         let id = (col(3, 1, 1000.0, 1000.0), col(4, 1, 10_000.0, 50_000.0));
         assert_eq!(rows(&key_stats(&[space, id]), 2), 1000.0);
+        // With the key `(space, id)`, each task has its list, although 10 spaces and 10,000 lists
+        // look like 100,000 combinations.
+        let keys = key_stats(&[space, id]);
+        let id_only = key_stats(&[id]);
+        for (keys, count) in [(&keys, 2), (&id_only, 1)] {
+            let tasks = estimate_join_rows(1000.0, 50_000.0, count, &[], true, false, keys);
+            assert_eq!(tasks, 5000.0, "only 1000 of the 10,000 lists exist");
+        }
+        let id = (col(3, 1, 1000.0, 1000.0), col(4, 1, 1000.0, 50_000.0));
+        let keys = key_stats(&[space, id]);
+        let tasks = estimate_join_rows(1000.0, 50_000.0, 2, &[], true, false, &keys);
+        assert_eq!(tasks, 50_000.0);
+        // The columns of two tables on the other side do not multiply either.
+        let of_two = key_stats(&[
+            (col(5, 0, 1000.0, 1000.0), col(3, 0, 1000.0, 1000.0)),
+            (col(6, 0, 1000.0, 100_000.0), col(3, 1, 1000.0, 1000.0)),
+        ]);
+        let joined = estimate_join_rows(100_000.0, 1000.0, 2, &[], false, true, &of_two);
+        assert_eq!(joined, 100_000.0);
         // Nothing is known about a calculation, so it halves the rows.
         let mut keys = key_stats(&[space, list]);
         keys.add(

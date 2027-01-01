@@ -202,7 +202,7 @@ A statement only reads the number. The thread checks a table when it is woken: i
 
 `l · r / max(Dl, Dr)`, where `D` = the product of the distinct values of all key columns of that side, but at most the rows of its table without filters.
 
-If one side has a unique key, the result has at most the rows of the other one.
+If one side has a unique key, the result has at most the rows of the other one. That other side then counts only its column with the most distinct values. The product would be too large if the columns depend on each other: 10 spaces with 1,000 lists are 1,000 pairs, and not 10,000.
 
 - **Filters on the side with the key count now.** Today `customers JOIN orders` has as many rows as `orders`, even if the filter leaves 1 of 20,000 customers. The next joins are then planned for far too many rows.
 - **All columns of the key count.** Today only the first pair does, and each further one halves the result. In FRT, all joins have the form `l.space = t.space AND l.id = t.list`.
