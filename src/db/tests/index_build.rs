@@ -406,6 +406,52 @@ fn a_crash_loses_no_page_that_was_freed_before_the_build() {
     fx.close();
 }
 
+/// The log says that the build has taken a page before it has the first image of it. If the power
+/// fails in between, the page still has the contents of an index of another table.
+#[test]
+fn a_log_that_ends_anywhere_in_a_build_opens_although_the_pages_were_those_of_another_table() {
+    let fx = Fixture::with("index_cut_log", config(true));
+    let (db, t, other) = (&fx.db, fx.table("t"), fx.table("other"));
+    let mut rows = Rows::new();
+    fx.insert(t, &mut rows, 900, 60);
+    fx.insert(other, &mut Rows::new(), 900, 60);
+    db.checkpoint().unwrap();
+    // Nothing was synced since but the log.
+    let base = fx.dir.with_extension("base");
+    let _ = std::fs::remove_dir_all(&base);
+    crash_copy(&fx.dir, &base);
+    let kept = std::fs::metadata(base.join("wal.log")).unwrap().len();
+
+    db.drop_index("other_k").unwrap();
+    let pages = db.disk.alloc_state().0;
+    build(db, "new", t, &[1, 0], false, &mut |_| {}).unwrap();
+    assert!(db.disk.alloc_state().0 < pages + 20, "pages are not reused");
+    db.wal.flush_sync().unwrap();
+
+    let mut ends = Vec::new();
+    let mut frames = db.wal.frame_iter().unwrap();
+    while let Some(frame) = frames.next_frame().unwrap() {
+        if frame.byte_offset >= kept {
+            ends.push(frame.byte_offset);
+        }
+    }
+    let log = std::fs::read(fx.dir.join("wal.log")).unwrap();
+    assert!(ends.len() > 15, "{}", ends.len());
+    let copy = fx.dir.with_extension("cut");
+    for end in ends {
+        let _ = std::fs::remove_dir_all(&copy);
+        crash_copy(&base, &copy);
+        std::fs::write(copy.join("wal.log"), &log[..end as usize]).unwrap();
+        let crashed = Database::open(&copy, config(false))
+            .unwrap_or_else(|err| panic!("the log ends at {end}: {err}"));
+        assert_eq!(read(&crashed, t), rows);
+        assert_eq!(check_pages(&crashed).1, 0, "lost pages with a log of {end}");
+    }
+    std::fs::remove_dir_all(&copy).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+    fx.close();
+}
+
 /// Crash during a build that fails, and during one that uses its pages again, with checkpoints and
 /// commits in between.
 #[test]

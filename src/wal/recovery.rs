@@ -681,7 +681,7 @@ pub fn recover(
                 index_builds
                     .entry(*index_id)
                     .or_insert_with(|| IndexBuildTrace::new(*table_id))
-                    .touch(*root_page_id, frame.lsn);
+                    .reserve(*root_page_id, frame.lsn);
                 // The build allocated this page even if its image never reached the log, and
                 // the allocator drops a free-list head at or above `next_page_id`, so the
                 // high-water mark has to cover every page a reclaimed build can contribute.
@@ -1080,11 +1080,10 @@ pub fn recover(
         if surviving_indexes.contains(&index_id) {
             continue;
         }
-        let table_id = trace.table_id;
-        for (page_id, lsn) in trace.pages {
-            let retired = retired_pages.entry(page_id).or_insert((table_id, lsn));
-            if retired.1 < lsn {
-                *retired = (table_id, lsn);
+        for (page_id, last) in trace.pages {
+            let retired = retired_pages.entry(page_id).or_insert(last);
+            if retired.1 < last.1 {
+                *retired = last;
             }
         }
     }
@@ -1154,12 +1153,12 @@ pub fn recover(
 }
 
 /// Pages attributed to one secondary index identity by the records in this log, with the last
-/// LSN that wrote each page. Built for every index the log mentions so that recovery can both
-/// keep `next_index_id` past identities whose catalog entry is gone and reclaim the pages of a
-/// build that never became durable.
+/// LSN that names each page, and the table in its header if that record wrote it. Built for every
+/// index the log mentions so that recovery can both keep `next_index_id` past identities whose
+/// catalog entry is gone and reclaim the pages of a build that never became durable.
 struct IndexBuildTrace {
     table_id: TableId,
-    pages: HashMap<PageId, Lsn>,
+    pages: HashMap<PageId, (TableId, Lsn)>,
 }
 
 impl IndexBuildTrace {
@@ -1170,9 +1169,22 @@ impl IndexBuildTrace {
         }
     }
 
+    /// A record with the contents of the page.
     fn touch(&mut self, page_id: PageId, lsn: Lsn) {
-        let entry = self.pages.entry(page_id).or_insert(lsn);
-        *entry = (*entry).max(lsn);
+        self.add(page_id, (self.table_id, lsn));
+    }
+
+    /// The build has taken a free page. Until its first image, the page has the contents of the
+    /// former owner, which can be any table. So the log may end here without any damage.
+    fn reserve(&mut self, page_id: PageId, lsn: Lsn) {
+        self.add(page_id, (TableId(0), lsn));
+    }
+
+    fn add(&mut self, page_id: PageId, last: (TableId, Lsn)) {
+        let entry = self.pages.entry(page_id).or_insert(last);
+        if entry.1 < last.1 {
+            *entry = last;
+        }
     }
 }
 
@@ -1206,7 +1218,8 @@ fn recover_free_list(
                 } else if header.lsn > drop_lsn {
                     continue;
                 } else if header.table_id == table_id || table_id == TableId(0) {
-                    // Nobody owned the page any more when 0 was logged.
+                    // Nobody owned the page any more when 0 was logged, or an index build had
+                    // just taken it.
                     drop_lsn
                 } else {
                     return Err(Error::CorruptPage {
