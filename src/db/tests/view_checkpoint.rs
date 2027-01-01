@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::dbsp::checkpoint::{CheckpointStep, ViewManifest, at_checkpoint_step};
+use crate::exec::stop;
+use crate::{SqlResult, SqlSession};
 use std::sync::mpsc::channel;
 
 const SUMS: &str = "SELECT k, SUM(v) AS s FROM a GROUP BY k";
@@ -804,6 +806,115 @@ fn failed_commit_discards_prepared_limit_refill() {
     txn.commit().unwrap();
     assert_eq!(total(&db, "p"), 2);
     a4_cleanup(dir, db);
+}
+
+/// Whatever happens while a view reads its next rows after a commit, its rows stay right, and the commit
+/// succeeds.
+#[test]
+fn an_early_limit_read_can_be_overtaken_or_fail() {
+    type Act = fn(&Arc<Database>, TableId);
+    let acts: [(&str, Act, u64); 6] = [
+        // Another commit needs more rows than are left, and reads the table itself.
+        (
+            "refill",
+            |db, a| {
+                let mut txn = db.begin_txn();
+                for id in 3..=8 {
+                    assert!(txn.delete(a, RowId(id)).unwrap());
+                }
+                txn.commit().unwrap();
+            },
+            1,
+        ),
+        // More changes than are kept for the read.
+        (
+            "many",
+            |db, a| {
+                for from in [0, 20_000] {
+                    let mut txn = db.begin_txn();
+                    for v in from..from + 20_000 {
+                        txn.insert(a, vec![Value::Int64(0), Value::Int64(-v)])
+                            .unwrap();
+                    }
+                    txn.commit().unwrap();
+                }
+            },
+            0,
+        ),
+        ("drop view", |db, _| assert!(db.drop_view("p").unwrap()), 0),
+        (
+            "drop index",
+            |db, _| {
+                SqlSession::new(Arc::clone(db))
+                    .execute("DROP INDEX by_v")
+                    .unwrap();
+            },
+            0,
+        ),
+        ("panic", |_, _| panic!("injected"), 0),
+        (
+            "cancel",
+            |_, _| stop::statement().expect("has a token").cancel(),
+            0,
+        ),
+    ];
+    for (name, act, refills) in acts {
+        let (dir, db, a) = setup("early_limit_acts");
+        for i in 4..=40 {
+            insert(&db, a, i);
+        }
+        let mut session = SqlSession::new(Arc::clone(&db));
+        session.execute("CREATE INDEX by_v ON a (v)").unwrap();
+        db.set_test_topk_spare(3);
+        db.create_materialized_view(
+            "p",
+            "SELECT k,v FROM a ORDER BY v LIMIT 2",
+            ViewRefreshMode::Sync,
+        )
+        .unwrap();
+        let other = Arc::clone(&db);
+        *db.test_view_seed_hook.lock().unwrap() = Some(Box::new(move || act(&other, a)));
+        session.set_cancel_token(Some(crate::CancelToken::new()));
+        session.execute("DELETE FROM a WHERE v <= 2").unwrap();
+        session.set_cancel_token(None);
+        assert!(
+            db.test_view_seed_hook.lock().unwrap().is_none(),
+            "{name}: nothing was read after the commit"
+        );
+        assert_eq!(db.stats().view_seeds.commit_refills, refills, "{name}");
+        let check = |db: &Arc<Database>| {
+            let mut session = SqlSession::new(Arc::clone(db));
+            let SqlResult::Query { rows, .. } = session
+                .execute("SELECT k, v FROM a ORDER BY v LIMIT 2")
+                .unwrap()
+            else {
+                panic!("no rows")
+            };
+            let values: Vec<i64> = (rows.iter())
+                .map(|row| match row[1] {
+                    Value::Int64(v) => v,
+                    ref other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(total(db, "p"), values.iter().sum::<i64>(), "{name}");
+            values[0]
+        };
+        let has_view = db.get_view("p").is_some();
+        assert_eq!(has_view, name != "drop view");
+        // Each deletes the first row, so that the view needs its next ones.
+        for _ in 0..if has_view { 12 } else { 0 } {
+            let first = check(&db);
+            session
+                .execute(&format!("DELETE FROM a WHERE v = {first}"))
+                .unwrap();
+        }
+        drop(session);
+        let db = reopen(&dir, db);
+        if has_view {
+            check(&db);
+        }
+        a4_cleanup(dir, db);
+    }
 }
 
 #[test]
