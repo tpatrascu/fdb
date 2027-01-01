@@ -262,6 +262,33 @@ pub(crate) fn has_lost_index(
     (reads.iter()).any(|read| read.now(db, temp) == TableNow::IndexMissing)
 }
 
+/// Moments at which a test can let something else happen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// The statement is about to be planned again.
+    Planning,
+}
+
+#[cfg(test)]
+type Action = (Moment, Box<dyn FnOnce()>);
+
+#[cfg(test)]
+thread_local! {
+    static NEXT: std::cell::RefCell<Option<Action>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs what a test wants to happen at this moment in this thread, once.
+#[inline]
+fn reached(_moment: Moment) {
+    #[cfg(test)]
+    {
+        let action = NEXT.with_borrow_mut(|next| next.take_if(|(moment, _)| *moment == _moment));
+        if let Some((_, action)) = action {
+            action();
+        }
+    }
+}
+
 impl SqlSession {
     /// The plan to execute. If an index was created or dropped, or if a table has a new edition, the
     /// statement is planned again, and everybody who shares it gets the new plan.
@@ -329,8 +356,10 @@ impl SqlSession {
                 }
                 Err(err) => return Err(err),
             };
-            self.db.plan_renewed(only_data);
-            if !is_old {
+            // Look again: an index that came while planning is not unique in this plan, so the others
+            // should not get it.
+            if !is_old && !self.is_older_than_an_index(&new.reads) {
+                self.db.plan_renewed(only_data);
                 let plan = stmt.current.plan.write();
                 *plan.unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new);
             }
@@ -428,6 +457,7 @@ impl SqlSession {
         old: &PlannedStatement,
         params: Option<&[Value]>,
     ) -> Result<PlannedStatement> {
+        reached(Moment::Planning);
         let reason = match self.prepare_inner(&stmt.sql, stmt.optimize, params, &Cell::new(false)) {
             Ok(new) if new.depends_on_same(old) => return Ok(new),
             Ok(_) => "something that it depends on was changed",
@@ -527,6 +557,54 @@ mod tests {
         old.execute_prepared(&temp, &[Value::Int64(1)]).unwrap();
         assert!(!Arc::ptr_eq(&first, &temp.plan()));
         drop((s, old, stmt, temp, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn at(moment: Moment, action: impl FnOnce() + 'static) {
+        NEXT.set(Some((moment, Box::new(action))));
+    }
+
+    fn has_happened() -> bool {
+        NEXT.with_borrow(Option::is_none)
+    }
+
+    /// The plan of a transaction that is older than a unique index would be worse for all others.
+    #[test]
+    fn a_plan_of_an_older_transaction_is_not_shared() {
+        let (dir, db) = open("old_plan");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE t (id BIGINT NOT NULL);
+             INSERT INTO t SELECT i FROM generate_series(1, 100) AS g(i)",
+        )
+        .unwrap();
+        let stmt = s.prepare("SELECT DISTINCT id FROM t").unwrap();
+        let mut old = SqlSession::new(Arc::clone(&db));
+        old.execute("BEGIN").unwrap();
+        s.execute("INSERT INTO t SELECT i FROM generate_series(101, 1000) AS g(i)")
+            .unwrap();
+        db.refresh_statistics(db.table_id("t").unwrap()).unwrap();
+        let plan = stmt.plan();
+        let other = Arc::clone(&db);
+        at(Moment::Planning, move || {
+            let mut other = SqlSession::new(other);
+            other.execute("CREATE UNIQUE INDEX t_id ON t (id)").unwrap();
+        });
+        let renewed = || {
+            let stats = db.stats().statistics;
+            stats.plans_renewed_for_data + stats.plans_renewed_for_indexes
+        };
+        let before = renewed();
+        old.execute_prepared(&stmt, &[]).unwrap();
+        assert!(has_happened());
+        assert!(Arc::ptr_eq(&plan, &stmt.plan()));
+        assert_eq!(renewed(), before);
+        // The next one gets the plan that relies on the index.
+        s.execute_prepared(&stmt, &[]).unwrap();
+        let text = stmt.plan().explain();
+        assert!(!text.contains("Distinct"), "{text}");
+        assert_eq!(renewed(), before + 1);
+        drop((s, old, stmt, plan, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

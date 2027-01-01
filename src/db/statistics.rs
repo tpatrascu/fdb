@@ -602,7 +602,8 @@ impl CatalogState {
     }
 }
 
-/// Work of the statistics service since the database was opened. Temporary tables do not count.
+/// Work of the statistics service since the database was opened. Temporary tables only count for the
+/// plans.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StatisticsStats {
     /// Samples that a statement had to take, because its table had none.
@@ -618,7 +619,8 @@ pub struct StatisticsStats {
     /// Checks that failed. The table keeps its sample and edition.
     pub failures: u64,
     pub last_error: Option<String>,
-    /// How often a prepared statement got a new plan because of an index that came or went.
+    /// How often a prepared statement got a new plan because of an index that came or went. Plans that
+    /// only one execution uses do not count.
     pub plans_renewed_for_indexes: u64,
     /// The same because a table had a new edition.
     pub plans_renewed_for_data: u64,
