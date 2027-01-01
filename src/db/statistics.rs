@@ -16,7 +16,7 @@ use crate::sql::temp_store::SessionTempStore;
 
 /// Memory for the rows of all samples of a database. Above that, a new one has only its numbers for
 /// each column.
-const MAX_SAMPLED_BYTES: usize = 16 << 20;
+pub(super) const MAX_SAMPLED_BYTES: usize = 16 << 20;
 
 /// Any plan is fast for a table with fewer rows, so it counts as one with this many.
 pub(crate) const FEW_ROWS: u64 = 64;
@@ -403,7 +403,7 @@ pub(crate) struct KeptSample {
     summary: SampleSummary,
     /// The changes of the table before it was taken.
     changes: u64,
-    _memory: SampledMemory,
+    memory: SampledMemory,
 }
 
 impl std::ops::Deref for KeptSample {
@@ -444,7 +444,7 @@ impl KeptSample {
         Self {
             summary,
             changes,
-            _memory: SampledMemory {
+            memory: SampledMemory {
                 counter: Arc::clone(counter),
                 bytes,
             },
@@ -657,9 +657,12 @@ impl<'a> TablePages<'a> {
             Place::Database { counters, .. } => &counters.sampled_rows,
             Place::Session(store) => &store.sampled_rows,
         };
+        // The new sample takes the place of the old one, which goes away right after.
+        let old = lock(&table.statistics.sample).clone();
+        let limit = MAX_SAMPLED_BYTES + old.map_or(0, |old| old.memory.bytes);
         Ok(Sampled {
             table,
-            sample: Arc::new(KeptSample::new(sample, changes, memory, MAX_SAMPLED_BYTES)),
+            sample: Arc::new(KeptSample::new(sample, changes, memory, limit)),
             leaves: leaves.len(),
         })
     }

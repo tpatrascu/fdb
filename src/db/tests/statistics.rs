@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::SqlSession;
-use crate::db::statistics::{Checked, EDITION_DELAY, KeptSample, TablePages, TableStatistics};
+use crate::db::statistics::{
+    Checked, EDITION_DELAY, KeptSample, MAX_SAMPLED_BYTES, TablePages, TableStatistics,
+};
 use std::sync::atomic::AtomicBool;
 
 struct Fixture {
@@ -666,6 +668,24 @@ fn an_index_with_long_entries_does_not_replace_a_better_estimate() {
     }
     assert_eq!(found[0], found[1]);
     assert!((400.0..=600.0).contains(&found[0]), "{found:?}");
+}
+
+/// A new sample of a table only needs the room that the old one has.
+#[test]
+fn a_new_edition_keeps_its_rows_if_there_is_no_room_for_two() {
+    let fx = Fixture::new("replaced", 5000);
+    let counter = fx.db.sampled_rows();
+    let bytes = || (fx.statistics().sample(&fx.pages()).unwrap()).values_bytes();
+    let before = bytes();
+    assert!(before > 0);
+    // Other tables have all the rest.
+    let others = MAX_SAMPLED_BYTES - before;
+    counter.fetch_add(others, AtomicOrdering::Relaxed);
+    (fx.statistics().check(&fx.pages(), fx.now, true)).unwrap();
+    assert!(bytes() > before / 2, "{}", bytes());
+    assert!(counter.load(AtomicOrdering::Relaxed) <= MAX_SAMPLED_BYTES + before);
+    counter.fetch_sub(others, AtomicOrdering::Relaxed);
+    fx.close();
 }
 
 #[test]
