@@ -69,7 +69,11 @@ fn bind_column_def(c: ast::ColumnDef) -> Result<(ColumnDef, Vec<InlineColumnCons
                     is_primary: false,
                 });
             }
-            _ => {}
+            other => {
+                return Err(Error::SqlPlan(format!(
+                    "column '{name}': {other} is not supported"
+                )));
+            }
         }
     }
     let mut def = ColumnDef::new(name, data_type, nullable);
@@ -284,6 +288,32 @@ pub(super) fn bind_select_into(
     bind_ctas(db, target, query, None, keys)
 }
 
+/// Refuse each clause of `CREATE TABLE` that is not one of those which are read here.
+fn refuse_ignored_table_clauses(ct: &ast::CreateTable) -> Result<()> {
+    let mut rest = ct.clone();
+    rest.columns.clear();
+    rest.constraints.clear();
+    rest.query = None;
+    rest.with_data = None;
+    rest.on_commit = None;
+    rest.if_not_exists = false;
+    rest.temporary = false;
+    // Both mean nothing for a temporary table, as in PostgreSQL.
+    rest.global = None;
+    let plain = ast::helpers::stmt_create_table::CreateTableBuilder::new(ct.name.clone()).build();
+    if rest == plain {
+        return Ok(());
+    }
+    Err(Error::SqlPlan(format!(
+        "CREATE TABLE has a clause that is not supported: {}",
+        // Without line breaks.
+        rest.to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    )))
+}
+
 pub(super) fn bind_create_table(
     db: &SessionCatalog<'_>,
     ct: ast::CreateTable,
@@ -307,6 +337,7 @@ pub(super) fn bind_create_table(
         ));
     }
     let name = normalize_object_name(&ct.name)?;
+    refuse_ignored_table_clauses(&ct)?;
 
     if let Some(query_ast) = ct.query {
         if !ct.columns.is_empty() || !ct.constraints.is_empty() {

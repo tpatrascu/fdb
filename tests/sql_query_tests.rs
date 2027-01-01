@@ -3757,3 +3757,30 @@ fn a_clause_that_is_not_supported_is_an_error() {
         ],
     );
 }
+
+#[test]
+fn an_option_without_effect_is_refused_for_a_table_and_its_columns() {
+    let dir = TestDir::new();
+    let mut s = dir.session();
+    s.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+    check_refused(
+        &mut s,
+        "not supported",
+        &[
+            "CREATE TABLE u (a INT CHECK (a > 0))",
+            "CREATE TABLE u (a INT REFERENCES t (id))",
+            "CREATE TABLE u (a INT GENERATED ALWAYS AS (1) STORED)",
+            "CREATE TABLE u (a INT GENERATED ALWAYS AS IDENTITY)",
+            "CREATE TABLE u (a VARCHAR COLLATE \"C\")",
+            "ALTER TABLE t ADD COLUMN a INT CHECK (a > 0)",
+            "CREATE TABLE u (a INT) INHERITS (t)",
+            "CREATE TABLE u (a INT) PARTITION BY RANGE (a)",
+            "CREATE TABLE u (a INT) WITH (fillfactor = 70)",
+            "CREATE TABLE u (a INT) TABLESPACE x",
+            "CREATE TABLE u (LIKE t)",
+            "CREATE UNLOGGED TABLE u (a INT)",
+        ],
+    );
+    s.execute("CREATE TABLE u (a INT NOT NULL DEFAULT 1 UNIQUE, b INT NULL)")
+        .unwrap();
+}
