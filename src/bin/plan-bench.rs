@@ -3,8 +3,8 @@
 //! one side in an index. Prints how many times longer the chosen plan takes than the fastest one.
 //! A better plan with another order of the joins may exist.
 //!
-//! A second table has queries that read one table through an index, or only the first rows. Each one
-//! also runs as somebody would write it by hand, to get the best plan that fdb can execute.
+//! A second table has queries that read one table through an index, only the first rows, or only a few
+//! groups. Each one also runs as somebody would write it by hand, to get the best plan that fdb can execute.
 //!
 //! ```text
 //! cargo run --release --bin plan-bench -- [--orders 100000] [--only TEXT] [--reads] [--explain]
@@ -202,6 +202,49 @@ fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
          "SELECT * FROM (SELECT id, created FROM orders UNION ALL SELECT id, created + 1 FROM orders) AS o ORDER BY created DESC LIMIT 20",
          "SELECT * FROM (SELECT id, created FROM orders WHERE created > {newest} UNION ALL
           SELECT id, created + 1 FROM orders WHERE created > {newest}) AS o ORDER BY created DESC LIMIT 20", vec![]),
+        // The first rows of each group.
+        ("the newest order of each customer",
+         "SELECT customer, id, created FROM (SELECT customer, id, created, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY created DESC) AS r
+          FROM orders) AS o WHERE r = 1",
+         "SELECT o.customer, o.id, o.created FROM (SELECT customer, MAX(created) AS newest FROM orders GROUP BY customer) AS n
+          JOIN orders o ON o.customer = n.customer AND o.created = n.newest", vec![]),
+        ("the newest order of each status",
+         "SELECT status, id, created FROM (SELECT status, id, created, ROW_NUMBER() OVER (PARTITION BY status ORDER BY created DESC) AS r
+          FROM orders) AS o WHERE r = 1",
+         "SELECT o.status, o.id, o.created FROM (SELECT status, MAX(created) AS newest FROM orders GROUP BY status) AS n
+          JOIN orders o ON o.status = n.status AND o.created = n.newest", vec![]),
+        ("all customers with their newest order",
+         "SELECT c.name, o.id FROM customers c, LATERAL (SELECT id FROM orders WHERE customer = c.id ORDER BY created DESC LIMIT 1) AS o",
+         "SELECT c.name, o.id FROM (SELECT customer, MAX(created) AS newest FROM orders GROUP BY customer) AS n
+          JOIN orders o ON o.customer = n.customer AND o.created = n.newest JOIN customers c ON c.id = o.customer", vec![]),
+        // Left joins and conditions between inner joins.
+        ("orders of a product, written with a left join first",
+         "SELECT o.id, c.name, i.quantity FROM orders o LEFT JOIN customers c ON c.id = o.customer JOIN items i ON i.order_id = o.id WHERE i.product = 77",
+         "SELECT o.id, c.name, i.quantity FROM items i JOIN orders o ON o.id = i.order_id LEFT JOIN customers c ON c.id = o.customer WHERE i.product = 77", vec![]),
+        ("customers and orders that contain a product",
+         "SELECT c.name, o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id AND i.product = 77)",
+         "SELECT c.name, o.id FROM (SELECT DISTINCT order_id FROM items WHERE product = 77) AS i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer", vec![]),
+        ("names of customers with a failed order",
+         "SELECT name FROM customers WHERE id IN (SELECT customer FROM orders WHERE status = 'failed')",
+         "SELECT c.name FROM (SELECT DISTINCT customer FROM orders WHERE status = 'failed') AS o JOIN customers c ON c.id = o.customer", vec![]),
+        ("orders of a rare country, with EXISTS",
+         "SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer AND c.country = 'is')",
+         "SELECT o.id FROM customers c JOIN orders o ON o.customer = c.id WHERE c.country = 'is'", vec![]),
+        // Groups of which a join needs only a few.
+        ("customers of a rare country with their number of orders",
+         "SELECT c.name, o.n FROM customers c JOIN (SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer) AS o ON o.customer = c.id WHERE c.country = 'is'",
+         "SELECT c.name, COUNT(*) FROM customers c JOIN orders o ON o.customer = c.id WHERE c.country = 'is' GROUP BY c.id, c.name", vec![]),
+        ("the same, also without orders",
+         "SELECT c.name, COALESCE(o.n, 0) FROM customers c LEFT JOIN (SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer) AS o ON o.customer = c.id WHERE c.country = 'is'",
+         "SELECT c.name, COUNT(o.id) FROM customers c LEFT JOIN orders o ON o.customer = c.id WHERE c.country = 'is' GROUP BY c.id, c.name", vec![]),
+        ("the newest order of each customer of a rare country",
+         "SELECT c.name, o.id FROM customers c JOIN (SELECT customer, id, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY created DESC) AS r
+          FROM orders) AS o ON o.customer = c.id WHERE c.country = 'is' AND o.r = 1",
+         "SELECT c.name, o.id FROM (SELECT c.id, c.name, MAX(o.created) AS newest FROM customers c JOIN orders o ON o.customer = c.id WHERE c.country = 'is'
+          GROUP BY c.id, c.name) AS c JOIN orders o ON o.customer = c.id AND o.created = c.newest", vec![]),
+        ("all customers with their number of orders",
+         "SELECT c.name, o.n FROM customers c JOIN (SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer) AS o ON o.customer = c.id",
+         "SELECT c.name, o.n FROM (SELECT customer, COUNT(*) AS n FROM orders GROUP BY customer) AS o JOIN customers c ON c.id = o.customer", vec![]),
     ]
 }
 
