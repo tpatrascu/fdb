@@ -711,6 +711,10 @@ fn limit_checkpoint_reseeds_exhausted_prefix_and_child() {
         .unwrap();
         db.create_materialized_view("c", "SELECT k,v FROM p", ViewRefreshMode::Sync)
             .unwrap();
+        // Reads the table itself, so it does not need the rows of the other view.
+        db.create_materialized_view("a_async", "SELECT k,v FROM p", ViewRefreshMode::Async)
+            .unwrap();
+        db.checkpoint_view("a_async").unwrap();
         let mut txn = db.begin_txn();
         for id in ids {
             assert!(txn.delete(a, id).unwrap());
@@ -722,6 +726,11 @@ fn limit_checkpoint_reseeds_exhausted_prefix_and_child() {
         assert!(db.checkpoint_view("p").is_err());
         let db = reopen(&dir, db);
         assert_eq!(db.stats().view_seeds.replay_refills, 1, "{step:?}");
+        let recovery = db.stats().view_recovery;
+        assert_eq!(recovery.reseeded_upstream, 1, "{step:?} {recovery:?}");
+        let head = db.latest_commit_ts();
+        db.wait_for_view_commit_ts("a_async", head, None).unwrap();
+        assert_eq!(total(&db, "a_async"), 3);
         assert_eq!(total(&db, "p"), 3);
         assert_eq!(total(&db, "c"), 3);
         insert(&db, a, -10);

@@ -1119,11 +1119,11 @@ impl Database {
             for v in views.iter_mut().filter(|v| v.reseed.is_none()) {
                 if too_few.contains(&v.view.view_id()) {
                     v.reseed = Some(Reseed::TooFewRows);
-                } else if v
-                    .view
-                    .source_view_ids()
-                    .iter()
-                    .any(|id| too_few.contains(id))
+                } else if v.is_sync()
+                    && v.view
+                        .source_view_ids()
+                        .iter()
+                        .any(|id| too_few.contains(id))
                 {
                     too_few.insert(v.view.view_id());
                     v.reseed = Some(Reseed::Upstream);
