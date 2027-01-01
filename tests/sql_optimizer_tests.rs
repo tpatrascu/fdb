@@ -6662,3 +6662,41 @@ fn rows_are_not_looked_up_if_that_is_hardly_cheaper() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The table that comes first has no condition with the next one, and a later join needs both.
+#[test]
+fn a_cross_join_can_come_before_outer_semi_and_anti_joins() {
+    let dir = temp_dir("cross_join_before_outer_joins");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    for (table, rows) in [("a", 3), ("b", 4), ("c", 5), ("d", 6)] {
+        s.execute_batch(&format!(
+            "CREATE TABLE {table} (id BIGINT PRIMARY KEY, k BIGINT, v BIGINT);
+             INSERT INTO {table} SELECT g, g % 3, g % 2 FROM generate_series(0, {}) AS g",
+            rows - 1
+        ))
+        .unwrap();
+    }
+    for (count, rest) in [
+        (28, "LEFT JOIN d ON c.k = d.k AND a.v > 0"),
+        (21, "LEFT JOIN d ON c.k = d.k AND a.k = d.v"),
+        (
+            21,
+            "WHERE EXISTS (SELECT 1 FROM d WHERE d.k = c.k AND d.v = a.v)",
+        ),
+        (
+            20,
+            "WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.v < a.v AND a.k = c.id)",
+        ),
+        (
+            19,
+            "WHERE NOT EXISTS (SELECT 1 FROM d WHERE d.k = c.k AND d.v > a.v AND d.id > 3)",
+        ),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM a CROSS JOIN b LEFT JOIN c ON b.k = c.k {rest}");
+        let rows = assert_opt_equiv(&mut s, &sql, false);
+        assert_eq!(rows, [[Value::Int64(count)]], "{sql}");
+    }
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

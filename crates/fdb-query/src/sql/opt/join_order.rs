@@ -544,7 +544,8 @@ fn enumerate_cmp(n: usize, s1: u32, comp: u32, adj: &[u32], out: &mut Vec<u32>) 
         }
         out.push(bit);
         let b_i = (bit - 1) | bit;
-        let excl = x | b_i;
+        // Tables that are no neighbors of `s1` stay allowed: they may be reached through this one.
+        let excl = x | (b_i & n_set);
         enumerate_csg_rec(bit, excl, adj, out);
     }
 }
