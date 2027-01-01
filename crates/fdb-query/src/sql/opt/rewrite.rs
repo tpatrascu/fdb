@@ -2302,6 +2302,21 @@ pub(super) fn is_infallible_value(expr: &MirExpr, cols: &[ColInfo]) -> bool {
                 && expr.inferred_type(cols) == Some(DataType::VarChar)
                 && pattern.inferred_type(cols) == Some(DataType::VarChar)
         }
+        // Results of one type need no cast.
+        MirExpr::Case {
+            operand: None,
+            when_then,
+            else_expr,
+        } => {
+            let ty = expr.inferred_type(cols);
+            let is_result = |e: &MirExpr| {
+                is_infallible_value(e, cols)
+                    && (matches!(e, MirExpr::Literal(Value::Null)) || e.inferred_type(cols) == ty)
+            };
+            ty.is_some()
+                && (when_then.iter()).all(|(c, e)| is_infallible_pred(c, cols) && is_result(e))
+                && else_expr.as_deref().is_none_or(is_result)
+        }
         _ => false,
     }
 }

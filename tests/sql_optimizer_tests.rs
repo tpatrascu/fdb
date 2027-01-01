@@ -6136,7 +6136,46 @@ fn a_join_with_or_becomes_several_joins() {
              FROM r JOIN edges e ON e.src = r.v OR e.dst = r.v WHERE r.d < 4) AS n
          WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v = n.v)
          GROUP BY n.v) SELECT * FROM r";
+    // The step has another join, which does not read the recursion.
+    let with_other = |other: &str| {
+        format!(
+            "WITH RECURSIVE r(v, d) AS (SELECT CAST(9 AS BIGINT), 0 UNION
+             SELECT n.v, n.d FROM (
+                 SELECT CASE WHEN e.src = r.v THEN e.dst ELSE e.src END AS v, r.d + 1 AS d
+                 FROM r JOIN edges e ON e.src = r.v OR e.dst = r.v WHERE r.d < 4) AS n {other})
+             SELECT * FROM r"
+        )
+    };
     for (splits, sql) in [
+        (true, with_other("JOIN a ON a.id = n.v")),
+        (
+            true,
+            with_other("LEFT JOIN a ON a.id = n.v AND a.x < 9 WHERE a.id IS NULL"),
+        ),
+        (
+            true,
+            with_other("WHERE EXISTS (SELECT 1 FROM a WHERE a.id = n.v)"),
+        ),
+        (
+            true,
+            with_other("WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.id = n.v AND a.x < 300)"),
+        ),
+        (
+            true,
+            with_other("JOIN (SELECT x, COUNT(*) AS n FROM a GROUP BY x) AS f ON f.x = n.v"),
+        ),
+        (
+            false,
+            with_other("JOIN (SELECT id, random() AS n FROM a) AS f ON f.id = n.v AND f.n >= 0"),
+        ),
+        (
+            true,
+            "WITH RECURSIVE r(v, d) AS (SELECT CAST(9 AS BIGINT), 0 UNION
+             SELECT n.id, r.d + 1 FROM r JOIN edges e ON e.src = r.v OR e.dst = r.v
+             JOIN a n ON n.id = CASE WHEN e.src = r.v THEN e.dst ELSE e.src END WHERE r.d < 3)
+             SELECT COUNT(*) FROM r"
+                .into(),
+        ),
         (true, count("a JOIN b ON a.x = b.x OR a.x = b.y")),
         (true, count("a JOIN b ON a.y = b.x OR a.y = b.y")),
         (
@@ -6201,6 +6240,11 @@ fn a_join_with_or_becomes_several_joins() {
         let without = explain_logical(&mut s, &sql);
         db.switch_off_for_tests(None);
         assert_eq!(plan != without, splits, "{sql}\n{plan}");
+        // The new rows first meet the edges, and not all rows of the other table.
+        assert!(
+            !sql.contains("JOIN a n ON") || !plan.contains("kind=Cross"),
+            "{plan}"
+        );
     }
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();

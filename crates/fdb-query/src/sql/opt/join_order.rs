@@ -573,6 +573,10 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
     for p in preds {
         if p.mask != 0 && (p.mask & union) == p.mask && (p.mask & m1) != 0 && (p.mask & m2) != 0 {
             match &p.pred {
+                // It can only be a key if none of its sides needs rows of both inputs.
+                JoinPred::Eq(k) if !is_key_between(k, m1, m2, leaf_cols) => {
+                    residuals.push(as_condition(k));
+                }
                 JoinPred::Eq(k) => {
                     eq_count += 1;
                     match &k.left {
@@ -654,6 +658,27 @@ fn combine_dp_entries(m1: u64, e1: &DpEntry, m2: u64, e2: &DpEntry, g: &Hypergra
         },
         est_rows,
         cost: total_cost,
+    }
+}
+
+fn is_key_between(key: &JoinEqKey, m1: u64, m2: u64, leaf_cols: &[BTreeSet<ColId>]) -> bool {
+    let is_in = |expr: &MirExpr, mask: u64| {
+        let mut used = BTreeSet::new();
+        expr.collect_cols(&mut used);
+        used.iter().all(|&col| mask_has_col(mask, col, leaf_cols))
+    };
+    is_in(&key.left, m1) && is_in(&key.right, m2) || is_in(&key.left, m2) && is_in(&key.right, m1)
+}
+
+fn as_condition(key: &JoinEqKey) -> MirExpr {
+    MirExpr::Binary {
+        left: Box::new(key.left.clone()),
+        op: if key.null_safe {
+            crate::sql::expr::BinaryOp::IsNotDistinctFrom
+        } else {
+            crate::sql::expr::BinaryOp::Eq
+        },
+        right: Box::new(key.right.clone()),
     }
 }
 
@@ -744,15 +769,7 @@ pub(super) fn materialize_join_tree(
                             } else {
                                 // Predicate spans multiple leaves on one side after reordering:
                                 // keep as residual equality.
-                                residual.push(MirExpr::Binary {
-                                    left: Box::new(k.left.clone()),
-                                    op: if k.null_safe {
-                                        crate::sql::expr::BinaryOp::IsNotDistinctFrom
-                                    } else {
-                                        crate::sql::expr::BinaryOp::Eq
-                                    },
-                                    right: Box::new(k.right.clone()),
-                                });
+                                residual.push(as_condition(k));
                             }
                         }
                         JoinPred::Residual(e) => {

@@ -289,22 +289,54 @@ fn place_of(graph: &PlanGraph, join: NodeId) -> Result<Option<Place>> {
     Ok(Some(place))
 }
 
-/// How many nodes are above `join` in a step, if each of them returns the same rows for the joins one
-/// by one as for all of them together.
-fn path(graph: &PlanGraph, step: NodeId, join: NodeId, distinct: bool) -> Option<usize> {
+/// The way from a step down to `join`, as the position of each input, if each node on it returns the
+/// same rows for the joins one by one as for all of them together.
+fn path(graph: &PlanGraph, step: NodeId, join: NodeId, distinct: bool) -> Option<Vec<usize>> {
     let mut at = step;
-    let mut length = 0;
+    let mut way = Vec::new();
     while at != join {
-        at = match graph.node(at) {
-            RelNode::Project { input, .. }
-            | RelNode::Filter { input, .. }
-            | RelNode::Boundary { input } => *input,
-            RelNode::Distinct { input } if distinct => *input,
+        let input = match graph.node(at) {
+            RelNode::Project { .. } | RelNode::Filter { .. } | RelNode::Boundary { .. } => 0,
+            RelNode::Distinct { .. } if distinct => 0,
+            RelNode::Join {
+                left, right, kind, ..
+            } => {
+                let is_below = |side: NodeId| side == join || any_id_below(graph, side, join);
+                let (input, other) = match (is_below(*left), is_below(*right)) {
+                    (true, false) => (0, *right),
+                    (false, true) => (1, *left),
+                    _ => return None,
+                };
+                let is_linear = match kind {
+                    JoinKind::Inner | JoinKind::Cross => true,
+                    JoinKind::Left | JoinKind::Semi | JoinKind::Anti => input == 0,
+                    _ => false,
+                };
+                if !is_linear || reads_recursion(graph, other) || is_volatile(graph, other) {
+                    return None;
+                }
+                input
+            }
             _ => return None,
         };
-        length += 1;
+        way.push(input);
+        at = graph.node(at).children()[input];
     }
-    Some(length)
+    Some(way)
+}
+
+fn any_id_below(graph: &PlanGraph, id: NodeId, wanted: NodeId) -> bool {
+    let mut open = graph.node(id).children();
+    let mut seen = BTreeSet::new();
+    while let Some(id) = open.pop() {
+        if id == wanted {
+            return true;
+        }
+        if seen.insert(id) {
+            open.extend(graph.node(id).children());
+        }
+    }
+    false
 }
 
 fn is_worth_it(
@@ -479,11 +511,17 @@ fn split_step(
         return Ok(());
     };
     let root = members[0].steps[step];
-    let Some(length) = path(graph, root, join, true) else {
+    let Some(way) = path(graph, root, join, true) else {
         return Ok(());
     };
     let mut shared = shared_below(graph, root);
-    let sides = graph.node(join).children();
+    let mut sides = graph.node(join).children();
+    let mut at = root;
+    for &input in &way {
+        let inputs = graph.node(at).children();
+        at = inputs[input];
+        sides.extend(inputs.into_iter().filter(|&other| other != at));
+    }
     shared.extend(
         sides
             .into_iter()
@@ -494,8 +532,8 @@ fn split_step(
     for _ in 1..count {
         let (copy, _) = duplicate_subplan(graph, root, &schemas[root.0 as usize], &shared);
         let mut at = copy;
-        for _ in 0..length {
-            at = graph.node(at).children()[0];
+        for &input in &way {
+            at = graph.node(at).children()[input];
         }
         joins.push(at);
         steps.push(copy);
