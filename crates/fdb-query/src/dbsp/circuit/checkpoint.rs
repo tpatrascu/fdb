@@ -172,6 +172,9 @@ impl DbspCircuit {
                 "saved state has a slot that the circuit does not".into(),
             ));
         }
+        let paths: HashMap<SlotId, _> = (runs.iter())
+            .map(|(&id, run)| (id, run.path().to_path_buf()))
+            .collect();
         let output = self.output_slot();
         for (op, node) in (0u32..).zip(&mut self.ops) {
             if let Some(state) = node.state_mut() {
@@ -189,14 +192,19 @@ impl DbspCircuit {
         }
         for (i, node) in self.ops.iter_mut().enumerate() {
             if let CircuitOp::TopK { op, .. } = node {
-                op.restore_boundary(
-                    partial.contains(&SlotId {
-                        op: i as u32,
-                        role: SlotRole::TopK,
-                        agg: None,
-                    }),
-                    &self.factory,
-                )?;
+                let id = SlotId {
+                    op: i as u32,
+                    role: SlotRole::TopK,
+                    agg: None,
+                };
+                op.restore_boundary(partial.contains(&id), &self.factory)
+                    .map_err(|error| match (error, paths.get(&id)) {
+                        // The file can be read, but its rows cannot be right.
+                        (Error::InvalidSchema(reason), Some(path)) => {
+                            crate::exec::spill::spill_corrupt(path, reason)
+                        }
+                        (error, _) => error,
+                    })?;
             }
         }
         self.finish_bootstrap();
