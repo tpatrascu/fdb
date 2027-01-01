@@ -43,6 +43,45 @@ fn float_text_preserves_width_and_nan_sign() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// The binder looks for an expression among the aggregates, the groups and the selected columns.
+#[test]
+fn expressions_with_other_zeros_differ_and_with_the_same_nan_are_equal() {
+    let (path, mut s) = session("literals");
+    s.execute_batch("CREATE TABLE t (f DOUBLE); INSERT INTO t VALUES (NULL)")
+        .unwrap();
+    let text = |s: &mut SqlSession, sql: &str| -> Vec<Vec<String>> {
+        let text = |value: &Value| match value {
+            Value::Float64(v) => format!("{v:?} {}", v.is_sign_negative()),
+            other => panic!("{other:?}"),
+        };
+        let rows = query(s, sql);
+        rows.iter().map(|r| r.iter().map(text).collect()).collect()
+    };
+    let (zero, minus_zero) = ("COALESCE(f, DOUBLE '0.0')", "COALESCE(f, DOUBLE '-0.0')");
+    let both = [["0.0 false", "-0.0 true"]];
+    for sql in [
+        format!("SELECT MIN({zero}), MIN({minus_zero}) FROM t"),
+        format!("SELECT {zero}, {minus_zero} FROM t GROUP BY {zero}, {minus_zero}"),
+        format!("SELECT MIN({zero}) OVER (), MIN({minus_zero}) OVER () FROM t"),
+    ] {
+        assert_eq!(text(&mut s, &sql), both, "{sql}");
+    }
+    let wrong = format!("SELECT {minus_zero} FROM t GROUP BY {zero}");
+    let error = s.execute(&wrong).unwrap_err().to_string();
+    assert!(error.contains("GROUP BY"), "{error}");
+
+    let nan = "COALESCE(f, DOUBLE 'NaN')";
+    for sql in [
+        format!("SELECT {nan} FROM t GROUP BY {nan}"),
+        format!("SELECT DISTINCT {nan} FROM t ORDER BY {nan}"),
+        format!("SELECT (SELECT {nan}) FROM t GROUP BY {nan}"),
+    ] {
+        assert_eq!(text(&mut s, &sql), [["NaN false"]], "{sql}");
+    }
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
 #[test]
 fn mixed_numeric_predicates_match_scalar_comparisons() {
     let (path, mut s) = session("predicates");

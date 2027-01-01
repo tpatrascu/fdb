@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::sql::ir::MirExpr;
+use crate::types::OrdValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CteId(pub u32);
@@ -355,7 +356,7 @@ pub struct HirWindowExpr {
 
 /// High-level IR expression bound against lexical query scopes (supports correlated outer refs,
 /// scalar/EXISTS/IN subqueries, and window functions before lowering to `PlanGraph`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum HirExpr {
     ColumnRef {
         /// `0` = current query scope; `>= 1` = enclosing outer query scope depth.
@@ -431,6 +432,159 @@ pub enum HirExpr {
         negated: bool,
     },
     Window(Box<HirWindowExpr>),
+}
+
+/// Literals are compared like the comparisons of SQL do it, as for [`MirExpr`]: `0.0` is another one
+/// than `-0.0`, and NaN is equal to itself. Otherwise two aggregates of the two zeros would be one,
+/// and an expression with NaN would not be found in `GROUP BY`.
+impl PartialEq for HirExpr {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::ColumnRef {
+                    depth,
+                    index,
+                    name,
+                    data_type,
+                },
+                Self::ColumnRef {
+                    depth: d,
+                    index: i,
+                    name: n,
+                    data_type: t,
+                },
+            ) => depth == d && index == i && name == n && data_type == t,
+            (
+                Self::Param { index, data_type },
+                Self::Param {
+                    index: i,
+                    data_type: t,
+                },
+            ) => index == i && data_type == t,
+            (Self::Literal(a), Self::Literal(b)) => is_same_literal(a, b),
+            (Self::Duration(a), Self::Duration(b)) => a == b,
+            (Self::Unary { op, expr }, Self::Unary { op: o, expr: e }) => op == o && expr == e,
+            (
+                Self::Binary { left, op, right },
+                Self::Binary {
+                    left: l,
+                    op: o,
+                    right: r,
+                },
+            ) => op == o && left == l && right == r,
+            (Self::IsNull(a), Self::IsNull(b)) | (Self::IsNotNull(a), Self::IsNotNull(b)) => a == b,
+            (
+                Self::Between {
+                    expr,
+                    low,
+                    high,
+                    negated,
+                },
+                Self::Between {
+                    expr: e,
+                    low: l,
+                    high: h,
+                    negated: n,
+                },
+            ) => negated == n && expr == e && low == l && high == h,
+            (
+                Self::InList {
+                    expr,
+                    list,
+                    negated,
+                },
+                Self::InList {
+                    expr: e,
+                    list: l,
+                    negated: n,
+                },
+            ) => negated == n && expr == e && list == l,
+            (
+                Self::Like {
+                    expr,
+                    pattern,
+                    negated,
+                    case_insensitive,
+                },
+                Self::Like {
+                    expr: e,
+                    pattern: p,
+                    negated: n,
+                    case_insensitive: c,
+                },
+            ) => negated == n && case_insensitive == c && expr == e && pattern == p,
+            (
+                Self::Case {
+                    operand,
+                    when_then,
+                    else_expr,
+                },
+                Self::Case {
+                    operand: o,
+                    when_then: w,
+                    else_expr: e,
+                },
+            ) => operand == o && when_then == w && else_expr == e,
+            (Self::Cast { expr, target }, Self::Cast { expr: e, target: t }) => {
+                target == t && expr == e
+            }
+            (Self::ScalarFunc { func, args }, Self::ScalarFunc { func: f, args: a }) => {
+                func == f && args == a
+            }
+            (Self::Udf { func, args }, Self::Udf { func: f, args: a }) => func == f && args == a,
+            (Self::ScalarSubquery(a), Self::ScalarSubquery(b)) => a == b,
+            (
+                Self::Exists { subquery, negated },
+                Self::Exists {
+                    subquery: s,
+                    negated: n,
+                },
+            ) => negated == n && subquery == s,
+            (
+                Self::InSubquery {
+                    exprs,
+                    op,
+                    subquery,
+                    negated,
+                },
+                Self::InSubquery {
+                    exprs: e,
+                    op: o,
+                    subquery: s,
+                    negated: n,
+                },
+            ) => negated == n && op == o && exprs == e && subquery == s,
+            (Self::Window(a), Self::Window(b)) => a == b,
+            // Without a wildcard, so that a new variant has to be added here.
+            (
+                Self::ColumnRef { .. }
+                | Self::Param { .. }
+                | Self::Literal(_)
+                | Self::Duration(_)
+                | Self::Unary { .. }
+                | Self::Binary { .. }
+                | Self::IsNull(_)
+                | Self::IsNotNull(_)
+                | Self::Between { .. }
+                | Self::InList { .. }
+                | Self::Like { .. }
+                | Self::Case { .. }
+                | Self::Cast { .. }
+                | Self::ScalarFunc { .. }
+                | Self::Udf { .. }
+                | Self::ScalarSubquery(_)
+                | Self::Exists { .. }
+                | Self::InSubquery { .. }
+                | Self::Window(_),
+                _,
+            ) => false,
+        }
+    }
+}
+
+/// Whether SQL cannot tell the two apart.
+pub(super) fn is_same_literal(a: &Value, b: &Value) -> bool {
+    OrdValue::cmp_value(a, b) == std::cmp::Ordering::Equal
 }
 
 /// Iteratively collect all contiguous operands of a `BinaryOp::And` or `BinaryOp::Or` tree
