@@ -406,9 +406,14 @@ fn measure(
     params: &[Value],
 ) -> Result<Vec<Duration>> {
     let mut times = vec![Vec::new(); plans.len()];
+    let mut expected = None;
     for plan in plans {
-        // Fills the buffer pool.
-        s.execute_prepared(plan, params)?;
+        // Fills the buffer pool. A plan that loses rows must not count as a fast one.
+        let SqlResult::Query { rows, .. } = s.execute_prepared(plan, params)? else {
+            panic!("a query has no rows")
+        };
+        let expected = *expected.get_or_insert(rows.len());
+        assert_eq!(rows.len(), expected, "{}", plan.plan().explain());
     }
     let start = Instant::now();
     for round in 0.. {
