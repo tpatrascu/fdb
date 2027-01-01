@@ -10,18 +10,24 @@ use crate::sql::ir::{
     PlanStats, RelNode, TableColRef,
 };
 use crate::sql::opt::access_path::mir_expr_compatible_with_index_col;
+use crate::sql::opt::physical::Needed;
 use crate::sql::opt::physical::cost::{self, Input, JoinCost};
 use crate::sql::opt::stats::{ForcedJoin, IndexProbe, TableStats, TableStatsProvider};
 use crate::types::{IndexDef, IndexId};
 
-/// `None` if `id` is no join, or if its predicate over a time range decides the method. `share` is
-/// the part of the result that is needed.
+/// Whether a join only decides which rows of its left side pass.
+pub(super) fn is_condition(kind: &JoinKind) -> bool {
+    matches!(kind, JoinKind::Semi | JoinKind::Anti)
+}
+
+/// `None` if `id` is no join, or if its predicate over a time range decides the method. `needed` says
+/// how much of the result is needed.
 pub(super) fn choose(
     graph: &PlanGraph,
     id: NodeId,
     ref_counts: &[u32],
     stats: &[PlanStats],
-    share: f64,
+    mut needed: Needed,
     provider: &dyn TableStatsProvider,
 ) -> Option<JoinChoice> {
     let RelNode::Join {
@@ -55,7 +61,8 @@ pub(super) fn choose(
             JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
         ) && allowed(*right),
     };
-    let choice = by_cost(graph, &sides, stats, share, provider);
+    needed.is_guess |= is_condition(kind);
+    let choice = by_cost(graph, &sides, stats, needed, provider);
     Some(choice.unwrap_or_else(|| JoinChoice {
         method: by_rule(graph, &sides, provider),
         cost: None,
@@ -75,7 +82,7 @@ fn by_cost(
     graph: &PlanGraph,
     sides: &Sides<'_>,
     stats: &[PlanStats],
-    share: f64,
+    needed: Needed,
     provider: &dyn TableStatsProvider,
 ) -> Option<JoinChoice> {
     let input = |side: NodeId| {
@@ -113,13 +120,22 @@ fn by_cost(
         JoinSide::Left,
         sides.eq_keys,
     )?;
+    // If the needed share is a guess, all rows are as likely. The mean then finds the method that loses less
+    // in the worse case, relative to the other one.
+    let of_outer = |outer_rows: f64, cost: &dyn Fn(f64) -> f64| {
+        let part = cost(cost::outer_share(needed.share, outer_rows));
+        match needed.is_guess {
+            true => (part * cost(1.0)).sqrt(),
+            false => part,
+        }
+    };
     let index_join = |outer: Input, probe: f64| {
-        cost::index_join(outer, probe, cost::outer_share(share, outer.rows))
+        of_outer(outer.rows, &|share| cost::index_join(outer, probe, share))
     };
     let cost = JoinCost {
         left_rows: left.rows,
         right_rows: right.rows,
-        hash: cost::hash_join(left, right, cost::outer_share(share, left.rows)),
+        hash: of_outer(left.rows, &|share| cost::hash_join(left, right, share)),
         look_up_left: left_index.as_ref().map(|index| index_join(right, index.0)),
         look_up_right: right_index.as_ref().map(|index| index_join(left, index.0)),
     };

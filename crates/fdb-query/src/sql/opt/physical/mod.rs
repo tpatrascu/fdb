@@ -20,6 +20,21 @@ use crate::sql::ir::{JoinMethod, JoinSide, MirExpr, NodeId, PlanGraph, PlanStats
 use crate::sql::opt::stats::{TableStatsProvider, compute_meta};
 use crate::types::Value;
 
+/// How much of the rows of a node is needed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Needed {
+    pub share: f64,
+    /// Whether that depends on how many rows pass a condition. Then it can also be all of them.
+    pub is_guess: bool,
+}
+
+impl Needed {
+    const ALL: Self = Self {
+        share: 1.0,
+        is_guess: false,
+    };
+}
+
 pub fn choose_join_methods(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<()> {
     let is_join = |node: &RelNode| matches!(node, RelNode::Join { .. });
     if !graph.nodes.iter().any(is_join) {
@@ -29,23 +44,23 @@ pub fn choose_join_methods(graph: &mut PlanGraph, provider: &dyn TableStatsProvi
     let ref_counts = graph.compute_ref_counts();
     let order = graph.topological_order()?;
     let changing = depend_on_a_round(graph, &order);
-    // From the root down: the part of the rows of each node that is needed.
-    let mut shares = vec![0.0_f64; graph.nodes.len()];
-    shares[graph.root.0 as usize] = 1.0;
+    // From the root down.
+    let mut needed = vec![Needed::ALL; graph.nodes.len()];
     for id in order.into_iter().rev() {
-        let share = shares[id.0 as usize];
+        let of_node = needed[id.0 as usize];
         // Joins with the rows of a round choose again in each round.
         if is_join(graph.node(id)) && !changing[id.0 as usize] {
             let chosen =
-                join::choose(graph, id, &ref_counts, &stats, share, provider).map(Box::new);
+                join::choose(graph, id, &ref_counts, &stats, of_node, provider).map(Box::new);
             if let RelNode::Join { method, .. } = graph.node_mut(id) {
                 *method = chosen;
             }
         }
         for child in graph.node(id).children() {
-            let needed = child_share(graph.node(id), child, share, &stats);
-            let known = &mut shares[child.0 as usize];
-            *known = known.max(needed);
+            // A shared node is computed completely before its first reader.
+            if ref_counts[child.0 as usize] == 1 {
+                needed[child.0 as usize] = needed_of_child(graph.node(id), child, of_node, &stats);
+            }
         }
     }
     Ok(())
@@ -75,8 +90,8 @@ fn depend_on_a_round(graph: &PlanGraph, order: &[NodeId]) -> Vec<bool> {
     open.iter().map(|ctes| !ctes.is_empty()).collect()
 }
 
-/// The part of the rows of `child` that `node` reads, if `share` of the rows of `node` is needed.
-fn child_share(node: &RelNode, child: NodeId, share: f64, stats: &[PlanStats]) -> f64 {
+/// The rows of `child` that `node` reads, if `of_node` of its own rows are needed.
+fn needed_of_child(node: &RelNode, child: NodeId, of_node: Needed, stats: &[PlanStats]) -> Needed {
     let rows = stats[child.0 as usize].est_rows;
     match node {
         RelNode::TopK {
@@ -88,19 +103,26 @@ fn child_share(node: &RelNode, child: NodeId, share: f64, stats: &[PlanStats]) -
             let skipped = match offset {
                 None => 0,
                 Some(MirExpr::Literal(Value::Int64(offset))) => *offset,
-                Some(_) => return 1.0,
+                Some(_) => return Needed::ALL,
             };
-            ((*limit as f64 + skipped as f64) / rows.max(1.0)).clamp(0.0, 1.0)
+            Needed {
+                share: ((*limit as f64 + skipped as f64) / rows.max(1.0)).clamp(0.0, 1.0),
+                is_guess: false,
+            }
         }
-        RelNode::Filter { .. }
-        | RelNode::Project { .. }
+        RelNode::Filter { .. } => Needed {
+            is_guess: true,
+            ..of_node
+        },
+        RelNode::Project { .. }
         | RelNode::Boundary { .. }
         | RelNode::Negate { .. }
-        | RelNode::UnionAll { .. } => share,
+        | RelNode::UnionAll { .. } => of_node,
         // The other side is read completely for a hash table, or not at all for lookups.
         RelNode::Join {
             left,
             right,
+            kind,
             method: Some(choice),
             ..
         } if left != right => {
@@ -112,11 +134,14 @@ fn child_share(node: &RelNode, child: NodeId, share: f64, stats: &[PlanStats]) -
                 _ => *left,
             };
             if child == outer {
-                cost::outer_share(share, rows)
+                Needed {
+                    share: cost::outer_share(of_node.share, rows),
+                    is_guess: of_node.is_guess || join::is_condition(kind),
+                }
             } else {
-                1.0
+                Needed::ALL
             }
         }
-        _ => 1.0,
+        _ => Needed::ALL,
     }
 }

@@ -4549,6 +4549,27 @@ fn the_method_of_a_join_follows_its_cost() {
     let sorted = |by: &str| cost(&format!("{all} ORDER BY {by} LIMIT 10"));
     assert!(sorted("o.total") * 4.0 < cost(all));
     assert_eq!(sorted("c.name, o.total"), cost(all));
+    // A subquery that is stored is computed completely.
+    let stored = format!("WITH j AS MATERIALIZED ({all}) SELECT * FROM j");
+    assert_eq!(cost(&format!("{stored} LIMIT 10")), cost(&stored));
+    // Maybe no row passes the condition, and then all orders are looked up for the first ten.
+    let conditions = [
+        format!("{all} WHERE c.id IS NULL"),
+        "SELECT * FROM orders o
+         WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.customer)"
+            .into(),
+    ];
+    for condition in &conditions {
+        let first = cost(&format!("{condition} LIMIT 10"));
+        assert!(
+            first > 1.5 * cost(&format!("{all} LIMIT 10")),
+            "{condition}"
+        );
+        assert!(first < cost(condition), "{condition}");
+    }
+    for condition in &conditions {
+        assert_opt_equiv(&mut s, &format!("{condition} LIMIT 10"), false);
+    }
     drop(s);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
