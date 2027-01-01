@@ -5945,6 +5945,11 @@ fn filters_enter_a_recursion_if_that_changes_nothing() {
         (all, keyed("SELECT id, id - 1 FROM nodes WHERE id < 3", "1", "e.dst", exists, "d <= 2")),
         (all, keyed(one, "1", "e.dst", shallow, "d <= 2")),
         (all, keyed(one, "1", "e.maybe", &format!("{maybe} AND r.d < 25"), "d <= 2")),
+        // Without `GROUP BY`, a step returns a row also if the filter leaves nothing to read.
+        (all, "WITH RECURSIVE r(k, d, v) USING KEY (k) AS (SELECT CAST(1 AS BIGINT), 0, CAST(100 AS BIGINT) UNION
+             SELECT s.k, s.d, s.v FROM (SELECT MAX(r.k) % 5 + 1 AS k, MIN(r.d) + 1 AS d, 100 / COUNT(*) AS v FROM r) AS s
+             WHERE NOT EXISTS (SELECT 1 FROM recurring.r q WHERE q.k IS NOT DISTINCT FROM s.k))
+             SELECT * FROM r WHERE d <= 2".into()),
         // A lower limit says nothing about what follows.
         (all, "SELECT * FROM subtrees WHERE d >= 2".into()),
         // The other reader needs all rows.

@@ -2121,6 +2121,13 @@ fn reads_alike(
         })?;
         all.push(("deleted", deleted));
     }
+    // These rules promise not to evaluate more than without them.
+    if let [(_, Err(error)), _, (_, Ok(_)), ..] = all.as_slice()
+        && matches!(rule, PlanRule::EnterRecursion | PlanRule::StopRecursion)
+        && !matches!(error, Error::Cancelled)
+    {
+        return Err(format!("only fails with the rule: {error}"));
+    }
     for (name, rows) in &all {
         if let Err(Error::SqlPlan(error)) = rows {
             return Err(format!("{name} {error}"));
@@ -2189,7 +2196,16 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
         _ => rng.pick(&["dag", "dag", "tree"]),
     };
     let with_root = rng.below(3) > 0;
-    let start = rng.pick(&["0", "0", "0", "2", "n.id % 3", "0 + 0", "n.depth"]);
+    let start = rng.pick(&[
+        "0",
+        "0",
+        "0",
+        "2",
+        "n.id % 3",
+        "0 + 0",
+        "n.depth",
+        "NULLIF(n.id, 3)",
+    ]);
     let more = rng.pick(&["1", "1", "1", "2", "0", "e.w", "-1"]);
     let cap = rng.pick(&["", "", " AND r.d < 5", " AND r.d < 5"]);
     // Only limits in the step end a cycle of rows that all differ.
@@ -2294,7 +2310,32 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
         }
     };
     let mut steps = step(rng, more);
-    if !keyed && rng.below(4) == 0 {
+    // The depth can have the smaller type.
+    let is_int = rng.below(6) == 0;
+    let anchor = match is_int {
+        true => anchor.replacen(
+            &format!("n.id, {start}"),
+            &format!("n.id, CAST({start} AS INT)"),
+            1,
+        ),
+        false => anchor,
+    };
+    if is_int {
+        let root = if with_root { "s.root, " } else { "" };
+        steps = format!(
+            "SELECT {root}s.v, CAST(s.d AS INT) FROM ({steps}) AS s({root_name}v, d)",
+            root_name = if with_root { "root, " } else { "" }
+        );
+    }
+    if keyed && !with_root && !is_int && rng.below(4) == 0 {
+        // One row for each round, also if there is nothing to read.
+        steps = format!(
+            "SELECT s.v, s.d FROM (SELECT (MAX(r.v) + 3) % 14 AS v, MIN(r.d) + {} AS d, 100 / COUNT(*) AS n FROM r) AS s \
+             WHERE NOT EXISTS (SELECT 1 FROM recurring.r k WHERE k.v IS NOT DISTINCT FROM s.v) AND s.n > 0",
+            if more == "e.w" { "1" } else { more }
+        );
+    }
+    if !keyed && !is_int && rng.below(4) == 0 {
         let other = rng.pick(&[more, "1", "3"]);
         steps = format!("{steps} {union} {}", step(rng, other));
     }

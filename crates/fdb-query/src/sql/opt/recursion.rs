@@ -498,7 +498,13 @@ fn follow(
                 if !group_by.contains(&col) {
                     let (_, aggregate) = aggs.iter().find(|(c, _)| *c == col)?;
                     let is_extreme = matches!(aggregate.kind, AggKind::Min | AggKind::Max);
-                    if !through_extremes || !is_extreme || aggregate.filter.is_some() {
+                    // Without groups, there is a row also if the filter leaves nothing to read. The step
+                    // would calculate with it, and that can fail.
+                    if !through_extremes
+                        || !is_extreme
+                        || aggregate.filter.is_some()
+                        || group_by.is_empty()
+                    {
                         return None;
                     }
                     col = add(aggregate.args.first()?, &mut added)?;
