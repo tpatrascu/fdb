@@ -160,3 +160,23 @@ A view over 20,000 orders with a `LEFT JOIN` to the sum of 60,000 items, which n
 - **The view still depends on the tables of the removed join.** They cannot be dropped, also after a restart.
 - **`valid_queries_give_the_same_rows_with_every_plan_and_as_views` now has joins that find at most one row,** next to similar ones that can find several. 40,000 random queries passed, 6,984 of them also as views that were compared after changes. With a rule that removes every left join, it finds wrong views within 4,000 queries.
 - **More views are possible.** A subquery in `SELECT` that nobody reads was an error in a view, and now goes away before that is checked.
+
+## Phase 13: all of it together
+
+The final version with the latest fixes from `main`, against the one before phase 1. Medians of three runs in turns:
+
+| | Before | Now |
+| --- | --- | --- |
+| Prepare a read by key | 79 µs | 68 µs |
+| Prepare a query with two conditions | 258 µs | 80 µs |
+| Prepare a join of 2 tables | 387 µs | 176 µs |
+| **Prepare a join of 5 tables**, goal 800 µs | 1,242 µs | **430 µs** |
+| Run a prepared read by key | 7.6 µs | 7.5 µs |
+| Read by key as text | 112 µs | 7.5 µs |
+| Join for one key as text | 428 µs | 17.5 µs |
+
+- **The 56 queries of `plan-bench` take as long as before,** 1 % more on average, which is within the spread of the runs. None of them covers the new rules. Preparing them takes half as long, and at most 0.56 ms.
+- **One is slower in all three runs:** any 20 done orders with their customers, 4.0 instead of 3.7 ms. Its plan is the same, and the cause is not known.
+- **Joins take 1.16 times as long as the best plan on average,** as before. No query takes more than twice as long as its version by hand, unless it is below 0.1 ms.
+- **All 2,207 tests pass,** and `concurrency_tests` also in release mode.
+

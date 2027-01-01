@@ -68,5 +68,5 @@ The numbers come from trials and prototypes, and not from the finished steps.
 
 ## Not planned yet
 
-- **Steps 4 to 8 of the [planner spec](../specs/planner.md#5-implementation-and-tests),** except for PL-18: fewer joins, depth limits in recursions, faster planning, and materialized views. They need 4, and some also need 2. Steps 2 and 3 have [their own plan](planner_access_paths_plan.md), which came after the nine steps above.
-- **Why a lookup in a view's join takes about 80 µs.** The spec wants to know that before PL-24. It depends on nothing here.
+- **Step 7 of the [planner spec](../specs/planner.md#5-implementation-and-tests):** rules for rarer queries. Steps 2 and 3 have [their own plan](planner_access_paths_plan.md), and so do [steps 4, 5, 6 and 8](planner_next_plan.md). Both came after the nine steps above.
+- **PL-24, the order of joins in views.** It mattered because a lookup took about 80 µs. [Now it takes about 7](planner_next_results.md#phase-11-lookups-in-views), so the worst order costs a few milliseconds per change.
