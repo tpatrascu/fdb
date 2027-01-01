@@ -427,9 +427,13 @@ impl SqlSession {
         }
         let new = match self.plan_again(stmt, &usual, Some(params)) {
             Ok(new) => Some(Arc::new(new)),
-            Err(Error::Cancelled) => return Err(Error::Cancelled),
-            // Whatever is wrong, executing the usual plan shows it. Do not try again.
-            Err(_) => None,
+            // The usual plan still works. Do not try again.
+            Err(Error::StatementInvalidated(_)) => {
+                self.validate_now(&usual)?;
+                None
+            }
+            // Also if a right was revoked. A write with the usual plan would not notice it.
+            Err(err) => return Err(err),
         };
         let mut variants = (usual.variants.0.write()).unwrap_or_else(PoisonError::into_inner);
         variants.retain(|(known, _)| *known != steps);
@@ -671,6 +675,54 @@ mod tests {
         assert_eq!(rows(old.execute_prepared(&stmt, &params).unwrap()), 5000);
         assert_eq!(rows(s.execute_prepared(&stmt, &params).unwrap()), 4999);
         drop((s, old, stmt, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_right_that_is_revoked_while_planning_for_values_stops_the_write() {
+        let (dir, db) = open("revoked");
+        let mut host = SqlSession::new(Arc::clone(&db));
+        host.execute_batch(FREQUENT).unwrap();
+        host.execute_batch(
+            "CREATE USER app; GRANT SELECT, UPDATE ON a TO app; GRANT SELECT, UPDATE ON b TO app",
+        )
+        .unwrap();
+        for table in ["a", "b"] {
+            db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
+        }
+        let text = "UPDATE b SET n = n + 1 FROM a WHERE a.id = b.id AND a.k = $1";
+        let count = |host: &mut SqlSession| {
+            let result = host.execute("SELECT COUNT(*) FROM b WHERE n > 0").unwrap();
+            let crate::sql::SqlResult::Query { rows, .. } = result else {
+                panic!("{result:?}");
+            };
+            rows[0][0].clone()
+        };
+        for revoked in [false, true] {
+            host.execute("UPDATE b SET n = 0").unwrap();
+            let mut app = SqlSession::new(Arc::clone(&db));
+            app.set_user(Some("app")).unwrap();
+            let stmt = app.prepare(text).unwrap();
+            app.execute_prepared(&stmt, &[Value::Int64(6000)]).unwrap();
+            assert_eq!(count(&mut host), Value::Int64(1));
+            let other = Arc::clone(&db);
+            at(Moment::Planning, move || {
+                if revoked {
+                    let mut other = SqlSession::new(other);
+                    other.execute("REVOKE UPDATE ON b FROM app").unwrap();
+                }
+            });
+            let result = app.execute_prepared(&stmt, &[Value::Int64(1)]);
+            assert!(has_happened());
+            if revoked {
+                assert!(matches!(result, Err(Error::RightsChanged(_))), "{result:?}");
+                assert_eq!(count(&mut host), Value::Int64(1));
+            } else {
+                result.unwrap();
+                assert_eq!(count(&mut host), Value::Int64(5001));
+            }
+        }
+        drop((host, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
