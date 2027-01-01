@@ -106,3 +106,7 @@ The goal was at most twice the time by hand, and all meet it, the first one only
 - **No query takes more than twice the time by hand any more,** except that one is right at the limit. Before, 9 of 29 did.
 - **The other 58 queries take as long as before,** within the noise of up to 20 %.
 - **Preparing them takes as long as before.** A statement that uses the new rules takes up to 0.15 ms longer.
+
+## Phase 7: native functions
+
+See [what changed afterwards](native_udfs_results.md#the-goals-of-m5-one-by-one). A commit after a pause now takes about 69 µs longer with a native function instead of 83. The goal of 50 is not met, and neither are those for one row and for the processor.

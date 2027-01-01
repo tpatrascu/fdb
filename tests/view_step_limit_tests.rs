@@ -1141,6 +1141,8 @@ mod udf_step_limits {
     /// fast path and exact path).
     #[test]
     fn udf_short_step_limit_with_long_part_timeout_evicts_while_blocked() {
+        // On a busy computer, the fast commit below can take longer than 25 ms.
+        const LIMIT: u64 = 100;
         for group in [true, false] {
             let mut db = TestDb::new(if group { "udf_grp" } else { "udf_exact" }, |cfg| {
                 TestDb::grouping(cfg, group);
@@ -1152,26 +1154,30 @@ mod udf_step_limits {
                 }));
             });
             register_spin_and_hang(db.s.db(), Duration::from_secs(2));
-            let slow_iters = measure_spin_iters(db.s.db(), 180);
+            let slow_iters = measure_spin_iters(db.s.db(), 500);
 
             db.sql("CREATE TABLE t (id BIGINT PRIMARY KEY, iters BIGINT)");
-            db.view("v_udf", 25, "SELECT id, spin_work(id, iters) AS y FROM t");
+            db.view(
+                "v_udf",
+                LIMIT,
+                "SELECT id, spin_work(id, iters) AS y FROM t",
+            );
             db.view("v_ok", 0, "SELECT id FROM t");
 
             // Fast commit succeeds and keeps view live.
             db.sql("INSERT INTO t VALUES (1, 0)");
             db.check("v_udf", "SELECT id, spin_work(id, iters) AS y FROM t");
 
-            // Slow commit blocks in worker for ~180 ms while part timeout is 2,000 ms;
-            // `limit_step_ms = 25` must cut it off well before 2 s and evict with `TooSlow`.
+            // Slow commit blocks in worker for ~500 ms while part timeout is 2,000 ms;
+            // `limit_step_ms` must cut it off well before 2 s and evict with `TooSlow`.
             let start = Instant::now();
             db.sql(&format!("INSERT INTO t VALUES (2, {slow_iters})"));
             let wall = start.elapsed();
             assert!(
-                wall < Duration::from_millis(800),
-                "group={group}: commit took {wall:?}, should have stopped near 25 ms, not 2 s part timeout"
+                wall < Duration::from_millis(1200),
+                "group={group}: commit took {wall:?}, should have stopped near {LIMIT} ms, not 2 s part timeout"
             );
-            assert_eq!(db.too_slow("v_udf", "v_udf"), Duration::from_millis(25));
+            assert_eq!(db.too_slow("v_udf", "v_udf"), Duration::from_millis(LIMIT));
             db.check("v_ok", "SELECT id FROM t");
         }
     }

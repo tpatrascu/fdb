@@ -143,11 +143,45 @@ enum ThreadState {
     Running(PoolThreads),
 }
 
+/// A moment to measure how long a worker is idle. The clock is up to a few milliseconds behind, but it
+/// costs a fifth of an [`Instant`], which every call would read twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RoughTime(Duration);
+
+impl RoughTime {
+    #[cfg(target_os = "linux")]
+    fn now() -> Self {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: the kernel fills the live, aligned timespec, and then the result is 0.
+        let time = unsafe {
+            let failed = libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, time.as_mut_ptr());
+            assert_eq!(failed, 0, "this clock exists since Linux 2.6.32");
+            time.assume_init()
+        };
+        Self(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn now() -> Self {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        Self(START.get_or_init(Instant::now).elapsed())
+    }
+
+    fn elapsed(self) -> Duration {
+        Self::now().0.saturating_sub(self.0)
+    }
+}
+
+/// A worker and its memory. In a box, because it changes its place twice in every call.
+struct PooledWorker {
+    worker: Worker,
+    _reservation: MemoryReservation,
+}
+
 struct IdleWorker {
     key: WorkerKey,
-    worker: Worker,
-    reservation: MemoryReservation,
-    idle_since: Instant,
+    pooled: Box<PooledWorker>,
+    idle_since: RoughTime,
 }
 
 #[derive(Default)]
@@ -300,7 +334,13 @@ pub struct UdfRuntime {
     reaper_cv: Arc<Condvar>,
     has_invalidations: AtomicBool,
     has_throttles: AtomicBool,
+    /// The [`RoughTime`] of the end of the last call, in nanoseconds.
+    last_call: AtomicU64,
 }
+
+/// After a call, workers poll for a few microseconds and then sleep. Commits that follow each other
+/// within this time have to wake them only once.
+const REST: Duration = Duration::from_millis(1);
 
 #[allow(clippy::large_enum_variant)]
 enum SlotOutcome {
@@ -350,8 +390,7 @@ impl Drop for ValidatorPermit<'_> {
 struct WorkerLease<'a> {
     runtime: &'a UdfRuntime,
     key: WorkerKey,
-    worker: Option<Worker>,
-    reservation: Option<MemoryReservation>,
+    pooled: Option<Box<PooledWorker>>,
     reusable: bool,
     /// Whether it was in use a moment ago, so nobody looked if it is still alive.
     unchecked: bool,
@@ -359,27 +398,27 @@ struct WorkerLease<'a> {
 
 impl Drop for WorkerLease<'_> {
     fn drop(&mut self) {
-        let worker = self.worker.take();
-        let reservation = self.reservation.take();
+        let pooled = self.pooled.take();
         // `reusable` is only true after a successful reply (worker just responded) or after
         // an explicit `Worker::is_alive()` check on a clean row error.
         let alive = self.reusable;
-        let mut to_drop: Option<(Worker, MemoryReservation)> = None;
+        let mut to_drop: Option<Box<PooledWorker>> = None;
+        let now = RoughTime::now();
+        (self.runtime.last_call).store(now.0.as_nanos() as u64, Ordering::Relaxed);
         {
             let mut inner = self.runtime.inner.lock().unwrap();
             inner.active_leases -= 1;
             let mut pushed_idle = false;
-            if let (Some(w), Some(res)) = (worker, reservation) {
+            if let Some(pooled) = pooled {
                 if alive && !inner.draining && !inner.is_key_obsolete(&self.key) {
                     inner.idle.push_back(IdleWorker {
                         key: self.key,
-                        worker: w,
-                        reservation: res,
-                        idle_since: Instant::now(),
+                        pooled,
+                        idle_since: now,
                     });
                     pushed_idle = true;
                 } else {
-                    to_drop = Some((w, res));
+                    to_drop = Some(pooled);
                 }
             }
             if !inner.waiters.is_empty() || inner.draining {
@@ -407,6 +446,7 @@ impl UdfRuntime {
             reaper_cv: Arc::new(Condvar::new()),
             has_invalidations: AtomicBool::new(false),
             has_throttles: AtomicBool::new(false),
+            last_call: AtomicU64::new(0),
         }
     }
 
@@ -691,6 +731,12 @@ impl UdfRuntime {
         }
     }
 
+    /// Whether no function was called for a while, so that the workers sleep deeply.
+    pub(crate) fn is_resting(&self) -> bool {
+        let last = Duration::from_nanos(self.last_call.load(Ordering::Relaxed));
+        RoughTime(last).elapsed() >= REST
+    }
+
     /// Best-effort pre-wake of an already-idle matching worker (NU-5, N5.6).
     /// Never blocks, never reserves across operators, and does nothing if disabled, `poll == 0`,
     /// or cold.
@@ -713,10 +759,10 @@ impl UdfRuntime {
         };
         let IdleWorker {
             key,
-            mut worker,
-            reservation,
+            mut pooled,
             idle_since,
         } = idle_worker;
+        let worker = &mut pooled.worker;
         let alive = (idle_since.elapsed() < Duration::from_millis(10) || worker.is_alive())
             && worker.pre_wake().is_ok();
         let mut to_drop = None;
@@ -731,8 +777,7 @@ impl UdfRuntime {
                     at,
                     IdleWorker {
                         key,
-                        worker,
-                        reservation,
+                        pooled,
                         idle_since,
                     },
                 );
@@ -741,7 +786,7 @@ impl UdfRuntime {
                 if !alive {
                     self.record_crash_locked(&mut inner, key);
                 }
-                to_drop = Some((worker, reservation));
+                to_drop = Some(pooled);
             }
             if !inner.waiters.is_empty() || inner.draining {
                 self.cv.notify_all();
@@ -900,7 +945,7 @@ impl UdfRuntime {
                 let (result, call_deadline) = {
                     let wait = super::enter_udf_wait();
                     let call_deadline = merge_deadlines(options.deadline, wait.deadline());
-                    let worker = lease.worker.as_mut().unwrap();
+                    let worker = &mut lease.pooled.as_mut().unwrap().worker;
                     let res = worker.call_until(
                         dense_rows,
                         inputs,
@@ -940,7 +985,8 @@ impl UdfRuntime {
                     }
                     Err(err) => {
                         let keep_alive = matches!(err, WorkerError::Failed(_))
-                            && lease.worker.as_mut().is_some_and(Worker::is_alive);
+                            && (lease.pooled.as_mut())
+                                .is_some_and(|pooled| pooled.worker.is_alive());
                         lease.reusable = keep_alive;
                         if matches!(err, WorkerError::Crash) {
                             let mut inner = self.inner.lock().unwrap();
@@ -1072,12 +1118,11 @@ impl UdfRuntime {
                     // Skip the `waitpid(WNOHANG)` syscall on hot back-to-back calls; still
                     // verify liveness outside `PoolInner` after a real idle interval.
                     let unchecked = idle.idle_since.elapsed() < Duration::from_millis(10);
-                    if unchecked || idle.worker.is_alive() {
+                    if unchecked || idle.pooled.worker.is_alive() {
                         return Ok(WorkerLease {
                             runtime: self,
                             key,
-                            worker: Some(idle.worker),
-                            reservation: Some(idle.reservation),
+                            pooled: Some(idle.pooled),
                             reusable: false,
                             unchecked,
                         });
@@ -1307,8 +1352,10 @@ impl UdfRuntime {
                 Ok(Some(WorkerLease {
                     runtime: self,
                     key,
-                    worker: Some(worker),
-                    reservation: Some(reservation),
+                    pooled: Some(Box::new(PooledWorker {
+                        worker,
+                        _reservation: reservation,
+                    })),
                     reusable: false,
                     unchecked: false,
                 }))
@@ -1631,10 +1678,8 @@ fn reaper_loop(
                 continue;
             };
             guard.reaper_sleeping_empty = false;
-            let deadline = oldest_since + guard.idle_timeout;
-            let now = Instant::now();
-            if now < deadline {
-                let wait = deadline - now;
+            let wait = guard.idle_timeout.saturating_sub(oldest_since.elapsed());
+            if !wait.is_zero() {
                 activity.timers_scheduled.fetch_add(1, Ordering::Relaxed);
                 let _ = reaper_cv
                     .wait_timeout(guard, wait)
@@ -1644,7 +1689,7 @@ fn reaper_loop(
             let mut reaped = Vec::new();
             let timeout = guard.idle_timeout;
             while let Some(front) = guard.idle.front() {
-                if now.saturating_duration_since(front.idle_since) >= timeout {
+                if front.idle_since.elapsed() >= timeout {
                     reaped.push(guard.idle.pop_front().unwrap());
                 } else {
                     break;

@@ -864,8 +864,6 @@ fn workers_end_although_commits_go_on() {
         let dir = TestDir::new(&format!("workers_end_{name}"));
         let db = open_db(dir.path(), |cfg| cfg.udf.workers = 1);
         register_standard_udfs(&db);
-        db.udf_runtime()
-            .set_idle_timeout_for_test(Duration::from_millis(200));
         let mut s = SqlSession::new(Arc::clone(&db));
         s.execute("CREATE TABLE orders (id BIGINT, list BIGINT, net BIGINT)")
             .unwrap();
@@ -874,6 +872,9 @@ fn workers_end_although_commits_go_on() {
         s.execute("INSERT INTO orders VALUES (1, 1, 1000)").unwrap();
         let calls = db.stats().udf.calls;
         assert_eq!(db.udf_runtime().idle_worker_count(), 1);
+        // Only now, because on a busy computer this thread can wait longer than that.
+        db.udf_runtime()
+            .set_idle_timeout_for_test(Duration::from_millis(200));
         let deadline = Instant::now() + Duration::from_secs(5);
         while db.udf_runtime().idle_worker_count() > 0 {
             assert!(Instant::now() < deadline, "{name}: the worker never ends");

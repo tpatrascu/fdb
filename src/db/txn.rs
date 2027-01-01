@@ -301,6 +301,15 @@ pub(super) struct TxnState {
     view_step_limits: Option<StepLimitOverride>,
 }
 
+/// Wake the idle workers of synchronous views of these tables. They need about as long for that as a
+/// whole commit of one row, so the writer does not wait for them but goes on (NU-5, N8a.2).
+fn pre_wake_functions(db: &Database, tables: impl IntoIterator<Item = TableId>) {
+    let runtime = db.udf_runtime();
+    if runtime.is_enabled() && !runtime.config().poll.is_zero() {
+        db.views.pre_wake_sync_views(tables);
+    }
+}
+
 impl TxnState {
     pub(super) fn new(snapshot: Snapshot, recording_policy: Arc<RecordingPolicy>) -> Self {
         Self {
@@ -453,6 +462,12 @@ impl TxnState {
         if self.written_tables.insert(table.table_id) {
             db.txn_mgr
                 .mark_table_written(self.snapshot.own_txn_id, table.table_id);
+            if db.temp.is_none()
+                && self.recording_policy.buffers(table.table_id)
+                && db.db.udf_runtime().is_resting()
+            {
+                pre_wake_functions(db.db, [table.table_id]);
+            }
         }
         match db.temp {
             Some(_) => table.statistics.row_changes(),
@@ -1187,14 +1202,9 @@ impl TxnState {
             return Err(Error::CdcConsumerRaced { txn: txn_id });
         }
 
-        // Pre-wake idle UDF workers for synchronous views touching mutated tables BEFORE delta
-        // consolidation and WAL chunk encoding so wakeup overlaps commit prep (NU-5, N8a.2).
-        if db.udf_runtime().is_enabled()
-            && !db.udf_runtime().config().poll.is_zero()
-            && !self.pending_deltas.is_empty()
-        {
-            db.views
-                .pre_wake_sync_views(self.pending_deltas.keys().copied());
+        // The first write may have done so already, but in a long transaction the workers sleep again.
+        if !self.pending_deltas.is_empty() {
+            pre_wake_functions(db, self.pending_deltas.keys().copied());
         }
 
         let PreparedCommitDeltas {

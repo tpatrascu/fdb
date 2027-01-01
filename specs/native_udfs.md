@@ -118,7 +118,8 @@ polling. So waiting never costs much more than twice the best possible choice, w
 - **If the host knows that nothing follows, it says so** in the header of the part, for the last batch of a
   statement or of a view in a commit. The worker then sleeps at once.
 - **Waking early.** Waking takes 8 to 30 µs. A statement wakes the workers it needs before it reads the first
-  row, and a commit before it computes its views, so this time mostly overlaps with other work.
+  row, and a transaction with its first write, or at the latest before it computes its views. So this time mostly
+  overlaps with other work.
 - `poll = 0` never polls. This saves some more CPU time if calls are rare, and costs 8 to 10 µs per batch.
 - After a minute without a call, the worker is ended. A new start took 3.4 ms.
 

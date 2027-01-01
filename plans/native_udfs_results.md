@@ -846,6 +846,21 @@ No regression on non-UDF queries or commits was observed.
 | Without calls, no CPU time and no wakeups | 0 | not measured again | **Yes** |
 | Queries and commits without functions do not become slower | no difference found | not measured again | **Yes** |
 
+**What changed afterwards, on 2027-01-01.** Before and after in turns on an AMD Ryzen 7 1700X, in a virtual machine with 16 processors:
+
+| | Before | After | Goal |
+| --- | --- | --- | --- |
+| A commit of one row after a pause of 2 ms, longer by (medians of five runs) | 79 to 88 µs, median 83 | 50 to 76 µs, median 69 | 50 µs, **not met** |
+| The same, commits one after the other | 13 to 28 µs, median 18 | 12 to 26 µs, median 20 | 50 µs, met |
+| One row inside `fdb` | 0.65 to 0.93 µs | 0.51 to 0.79 µs | 0.3 µs, **not met** |
+| One call per millisecond | 6.4 to 8.4 % of a core | 6.1 to 7.7 % | 5 %, **not met** |
+
+- **The first write of a transaction wakes the workers,** if no function was called for 1 ms. Before, this happened at the commit. Waking them takes longer than a whole commit of one row, so some waiting remains. Without the 1 ms, commits that follow each other took about 6 µs longer, because the workers were awake too early and slept again.
+- **The pool reads a cheaper clock** to know how long a worker is idle, twice in each call: 5 instead of 26 ns. It also moves a pointer instead of the whole worker.
+- **Checks:** 2,275 tests, 39 concurrency tests in release mode, and Clippy, together with [phase 9](planner_rare_results.md).
+- **The time of one row cannot be judged on this computer.** The channel alone took 0.5 to 1.9 µs in the same runs, because the processors of the virtual machine change their places. It is also not the computer of [appendix A](../specs/native_udfs.md#appendix-a-measurements), for which the goals were set.
+- **Two tests failed on a busy computer** without a mistake in the code, and now leave more time: `workers_end_although_commits_go_on` and `udf_short_step_limit_with_long_part_timeout_evicts_while_blocked`.
+
 Also open: NU-5 limits polling to 10 µs by a calibrated number of `PAUSE` instructions, so the time can be longer if the system pauses the thread. ARM64 and other systems than Linux are only compiled.
 
 The numbers named p99 in the tables above for calls one after the other are the slowest of 21 rounds, and not the 99th percentile of single calls. The benchmark names them "slowest round" now.
