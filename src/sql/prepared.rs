@@ -360,7 +360,7 @@ impl SqlSession {
                 (planned.reads.iter().zip(&now)).all(|(r, now)| r.has_same_indexes(*now));
             // The plan of an older transaction is right for everybody, but may be a slow one.
             let is_old = self.is_older_than_an_index(&planned.reads);
-            if only_data && is_old {
+            if is_old && !now.contains(&TableNow::IndexMissing) {
                 // Others will plan again. This one would do it for each execution.
                 return Ok(planned);
             }
@@ -556,6 +556,43 @@ mod tests {
         }
         assert!(by_v.plan().explain().contains("t_v"));
         drop((s, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Its own plan would be thrown away each time, because it does not suit the others.
+    #[test]
+    fn an_older_transaction_does_not_plan_again_for_a_new_index() {
+        let (dir, db) = open("old_new_index");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE t (id BIGINT NOT NULL, v BIGINT); CREATE INDEX t_id ON t (id);
+             INSERT INTO t SELECT i, i FROM generate_series(1, 1000) AS g(i)",
+        )
+        .unwrap();
+        let stmt = s.prepare("SELECT v FROM t WHERE id = $1").unwrap();
+        let by_v = s.prepare("SELECT id FROM t WHERE v = $1").unwrap();
+        let mut old = SqlSession::new(Arc::clone(&db));
+        old.execute("BEGIN").unwrap();
+        s.execute_batch(
+            "INSERT INTO t VALUES (1001, 1001); CREATE UNIQUE INDEX t_key ON t (id);
+             CREATE INDEX t_v ON t (v)",
+        )
+        .unwrap();
+        for stmt in [&stmt, &by_v] {
+            let plan = stmt.planned();
+            for _ in 0..3 {
+                let used = old.plan_for(stmt, &[Value::Int64(1)], None).unwrap();
+                assert!(Arc::ptr_eq(&used, &plan));
+            }
+        }
+        // Without its index, the old plan is of no use.
+        s.execute("DROP INDEX t_id").unwrap();
+        let used = old.plan_for(&stmt, &[Value::Int64(1)], None).unwrap();
+        assert!(!used.plan.explain().contains("t_id"));
+        old.execute("COMMIT").unwrap();
+        old.execute_prepared(&by_v, &[Value::Int64(1)]).unwrap();
+        assert!(by_v.plan().explain().contains("t_v"));
+        drop((s, old, stmt, by_v, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
