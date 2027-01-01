@@ -808,6 +808,75 @@ fn failed_commit_discards_prepared_limit_refill() {
     a4_cleanup(dir, db);
 }
 
+/// The next commit reads the table for its view while the one before has changed the view but is not
+/// visible yet. It must still read the table as of that commit.
+#[test]
+fn a_refill_sees_the_commit_that_is_just_being_published() {
+    let (dir, db, a) = setup("limit_published");
+    db.set_test_topk_spare(0);
+    let view = db
+        .create_materialized_view(
+            "p",
+            "SELECT k,v FROM a ORDER BY v LIMIT 1",
+            ViewRefreshMode::Sync,
+        )
+        .unwrap();
+    let (paused, is_paused) = channel();
+    let (release, is_released) = channel::<()>();
+    view.set_test_publication_hook(Box::new(move || {
+        paused.send(()).unwrap();
+        is_released.recv_timeout(Duration::from_secs(10)).unwrap();
+    }));
+    let delete = |id: u64| {
+        let db = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let mut txn = db.begin_txn();
+            assert!(txn.delete(a, RowId(id)).unwrap());
+            txn.commit().unwrap();
+        })
+    };
+    let first = delete(1);
+    is_paused.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second = delete(2);
+    std::thread::sleep(Duration::from_millis(200));
+    release.send(()).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+    assert_eq!(db.stats().view_seeds.commit_refills, 2);
+    assert_eq!(total(&db, "p"), 3);
+    drop(view);
+    a4_cleanup(dir, db);
+}
+
+/// A checkpoint that says that rows were left out, but has fewer than the view needs, is damaged.
+#[test]
+fn a_damaged_limit_checkpoint_names_its_view() {
+    let (dir, db, _) = setup("limit_short");
+    db.set_test_topk_spare(0);
+    db.create_materialized_view(
+        "p",
+        "SELECT k,v FROM a ORDER BY v LIMIT 5",
+        ViewRefreshMode::Sync,
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+    let id = db.get_view("p").unwrap().view_id();
+    assert!(Arc::into_inner(db).is_some());
+    let path = dir.join(format!("views/v_{}/manifest.current", id.0));
+    let mut saved = ViewManifest::decode(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(saved.partial.is_empty());
+    saved.partial = (saved.slots.iter().map(|&(slot, _)| slot))
+        .filter(|slot| slot.role == crate::dbsp::ops::SlotRole::TopK)
+        .collect();
+    assert_eq!(saved.partial.len(), 1);
+    std::fs::write(&path, saved.encode()).unwrap();
+    match Database::open(&dir, config()).map(|_| ()) {
+        Err(Error::ViewCheckpointCorrupt { view, .. }) => assert_eq!(view, "p"),
+        other => panic!("{other:?}"),
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Whatever happens while a view reads its next rows after a commit, its rows stay right, and the commit
 /// succeeds.
 #[test]

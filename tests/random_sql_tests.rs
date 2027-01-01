@@ -2362,11 +2362,13 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
         anchor = format!("SELECT * FROM ({anchor} UNION ALL SELECT {zero}20, {other}) AS a");
     }
     // Follow the edges in both directions.
-    let is_undirected = union == "UNION" && rng.below(3) == 0;
+    let is_undirected = rng.below(3) == 0;
     let step = |rng: &mut Rng, more: &str| {
         let both = match rng.below(2) {
-            // The `OR` is in a subquery, or directly in the step.
-            0 => format!(
+            // The `OR` is in a subquery, or directly in the step. The first one also goes back, so it
+            // never ends with `UNION ALL`. With the second one, the nodes only grow in `dag` and
+            // `tree`. There, a pair that is found twice shows.
+            0 if union == "UNION" => format!(
                 "(SELECT o.id AS src, CASE WHEN f.src = o.id THEN f.dst ELSE f.src END AS dst, f.w AS w \
                  FROM nodes o JOIN {edges} f ON f.src = o.id OR f.dst = o.id) e ON e.src = r.v"
             ),
@@ -2509,8 +2511,9 @@ fn recursion(rng: &mut Rng, params: &mut Vec<Value>) -> String {
             "SELECT n.id, r.v, r.d FROM nodes n JOIN r ON r.root = n.id WHERE {filters} AND n.id = 4"
         ),
         3 => format!(
-            "SELECT COUNT(*) FROM (SELECT 1 FROM r WHERE {filters} LIMIT {}) AS f",
-            rng.below(3)
+            "SELECT COUNT(*) FROM (SELECT 1 FROM r WHERE {filters} LIMIT {}{}) AS f",
+            rng.below(3),
+            rng.pick(&["", " OFFSET 1", " OFFSET 4"])
         ),
         4 => format!("SELECT EXISTS (SELECT 1 FROM r WHERE {filters}), 1"),
         5 => format!(

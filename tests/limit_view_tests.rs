@@ -467,6 +467,99 @@ fn a_refill_counts_each_change_of_its_commit_once() {
     assert!(view.db.stats().view_seeds.commit_refills > 10);
 }
 
+/// Refills read the table while others change it and `VACUUM` removes the deleted rows.
+#[test]
+fn refills_are_right_next_to_writers_and_vacuum() {
+    let mut view = Stored::new(
+        "vacuum",
+        64 << 20,
+        "SELECT i, i / 3, 'task ' || i FROM generate_series(0, 5999) AS g(i)",
+        "SELECT id, votes, title FROM tasks ORDER BY votes, id LIMIT 20",
+    );
+    view.db.set_test_topk_spare(0);
+    view.session
+        .execute("DROP MATERIALIZED VIEW top")
+        .and_then(|_| {
+            (view.session).execute(&format!(
+                "CREATE MATERIALIZED VIEW top REFRESH SYNC AS {}",
+                view.query
+            ))
+        })
+        .unwrap();
+    let table = view.db.table_id("tasks").unwrap();
+    let is_done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writers: Vec<_> = (0..4)
+            .map(|writer| {
+                let db = Arc::clone(&view.db);
+                scope.spawn(move || {
+                    let mut session = SqlSession::new(db);
+                    for round in 0..40 {
+                        let below = round * 15;
+                        for sql in [
+                            format!(
+                                "DELETE FROM tasks WHERE id % 4 = {writer} AND votes < {below}"
+                            ),
+                            format!(
+                                "INSERT INTO tasks VALUES ({}, {}, 'new')",
+                                100_000 + round * 4 + writer,
+                                below + 20
+                            ),
+                        ] {
+                            session.execute(&sql).unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let vacuum = scope.spawn(|| {
+            while !is_done.load(std::sync::atomic::Ordering::Relaxed) {
+                view.db.vacuum(table).unwrap();
+            }
+        });
+        let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+        is_done.store(true, std::sync::atomic::Ordering::Relaxed);
+        vacuum.join().unwrap();
+        assert!(results.iter().all(Result::is_ok));
+    });
+    assert!(view.db.stats().view_seeds.commit_refills > 10);
+    view.check("at the end");
+}
+
+/// Only a view that can read its next rows from one table keeps the first ones alone.
+#[test]
+fn views_that_cannot_read_more_rows_keep_all_of_them() {
+    let mut view = Stored::new(
+        "unbounded",
+        64 << 20,
+        "SELECT i, i % 7, 'task ' || i FROM generate_series(0, 99) AS g(i)",
+        "SELECT id, votes, title FROM tasks ORDER BY votes, id LIMIT 20",
+    );
+    for (mode, query, is_bounded) in [
+        ("SYNC", view.query, true),
+        ("ASYNC", view.query, false),
+        (
+            "SYNC",
+            "SELECT votes, COUNT(*) AS n FROM tasks GROUP BY votes ORDER BY votes LIMIT 3",
+            false,
+        ),
+        (
+            "SYNC",
+            "SELECT a.id FROM tasks a JOIN tasks b ON b.id = a.votes ORDER BY a.id LIMIT 3",
+            false,
+        ),
+    ] {
+        let sql = format!("CREATE MATERIALIZED VIEW x REFRESH {mode} AS {query}");
+        let circuit = view.rows(&format!("EXPLAIN DBSP {sql}")).join(" ");
+        assert!(circuit.contains("TopK("), "{sql}: {circuit}");
+        assert_eq!(
+            circuit.contains("keeps the first rows"),
+            is_bounded,
+            "{sql}: {circuit}"
+        );
+    }
+}
+
 /// Many rows share each sort value, so the first rows always end within such a group.
 #[test]
 fn equal_sort_values_at_the_end_do_not_read_the_table_twice() {

@@ -108,6 +108,26 @@ fn users_read_the_columns_and_rows_of_the_example() {
     }
 }
 
+/// The planner groups by the key alone, and takes the other columns from any row of the group. The
+/// condition of a user still decides which rows there are.
+#[test]
+fn groups_by_a_key_only_have_the_rows_of_the_user() {
+    let db = TestDb::new("read_groups_by_key");
+    db.sql(EXAMPLE);
+    db.sql("INSERT INTO tasks VALUES (1, 4, 'Hidden', 5, FALSE, TRUE)");
+    let sql = "SELECT t.space, t.id, t.title, t.done, COUNT(*) AS n FROM tasks t
+               LEFT JOIN tasks o ON o.space = t.space GROUP BY t.space, t.id, t.title, t.done ORDER BY t.id";
+    assert_eq!(read(&db, "reports", sql), ["1|1|Paint|false|1"]);
+    assert_eq!(read(&db, "tasks_app", sql).len(), 4);
+    let mut reports = session(&db, Some("reports"));
+    let prepared = reports.prepare(sql).unwrap();
+    db.sql("UPDATE tasks SET archived = NOT archived");
+    assert_eq!(
+        lines(reports.execute_prepared(&prepared, &[])),
+        ["1|2|Sweep|true|2", "1|4|Hidden|false|2"]
+    );
+}
+
 #[test]
 fn a_relation_with_another_right_is_denied_and_one_without_is_missing() {
     let db = TestDb::new("read_denied");
