@@ -31,7 +31,7 @@ use crate::exec::spill::{
     BloomKeyExtractor, ColumnarSpine, JOIN_NULL_SENTINEL, MemoryManager, MemoryReservation,
     OwnedEncodedKeys, PreparedSpineUpdate, ReservationKind, RetiredSpineResources, SortKeyDir,
     SpineKeySpec, SpineRunStager, SpineScanIter, SpineSnapshot, SpineStats, SpineWeightProbe,
-    record_batch_memory_bytes,
+    added_batch_memory_bytes, record_batch_memory_bytes,
 };
 use crate::exec::vec_expr::{ColumnarValue, VecExpr};
 use crate::index::key::{
@@ -772,7 +772,9 @@ impl JoinTile<'_> {
         }
         let batches = self.found.iter().map(|(found, _)| &found.batch);
         let all = concat_batches(&self.found[0].0.batch.schema(), batches)?;
-        match charge.resize(record_batch_memory_bytes(&all)) {
+        // Long texts are still those of the lookups.
+        let found = self.found.iter().map(|(found, _)| &found.batch);
+        match charge.resize(added_batch_memory_bytes(&all, found)) {
             Ok(_) => Ok(Some((all, charge))),
             Err(Error::MemoryLimitExceeded { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -1643,6 +1645,15 @@ pub(super) fn emit_feedback_matches(
             end += 1;
         }
         let rows = batch.batch.slice(start, end - start);
+        // Each lookup only gives up its own blocks when it ends.
+        if is_short(&factory.memory) {
+            for (side, counts) in std::iter::once(&mut new).chain(&mut old) {
+                side.end();
+                counts
+                    .iter_mut()
+                    .for_each(SpineWeightProbe::evict_all_disk_blocks);
+            }
+        }
         let mut matches =
             |(side, counts): &mut (Lookups<'_>, Option<SpineWeightProbe>)| -> Result<Vec<bool>> {
                 if !keys.is_empty() && prefix == [JOIN_NULL_SENTINEL] {
@@ -1867,6 +1878,23 @@ fn emit_transitions(
         }
         if right_touched {
             next_rp = right_prefixes.next_prefix()?;
+        }
+        // Each lookup only gives up its own blocks when it ends. Those of the others would stay until
+        // their next one.
+        if is_short(&factory.memory) {
+            for lookups in [
+                &mut staged_left,
+                &mut old_left,
+                &mut new_left,
+                &mut old_right,
+                &mut new_right,
+            ] {
+                lookups.end();
+            }
+            old_left_probe.evict_all_disk_blocks();
+            for counts in old_rc_probe.iter_mut().chain(&mut new_rc_probe) {
+                counts.evict_all_disk_blocks();
+            }
         }
 
         // NULL-sentinel left rows NEVER match any right row (`matched == false` always).

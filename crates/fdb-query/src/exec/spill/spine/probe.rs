@@ -21,7 +21,8 @@ pub(super) enum WeightProbeRun {
 }
 
 impl SpineWeightProbe {
-    fn evict_all_disk_blocks(&mut self) {
+    /// Give up the blocks that are kept for the next keys.
+    pub(crate) fn evict_all_disk_blocks(&mut self) {
         for run in &mut self.runs {
             if let WeightProbeRun::OnDisk {
                 cached_block_idx,

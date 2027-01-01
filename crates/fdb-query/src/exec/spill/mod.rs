@@ -34,7 +34,9 @@ pub use memory::{
     MemoryManager, MemoryPressure, MemoryReservation, OwnedEncodedKeys, QueryMemoryAccount,
     ReservationKind, ViewPoolStats, exec_batch_memory_bytes, record_batch_memory_bytes,
 };
-pub(crate) use memory::{logical_exec_batch_bytes, logical_record_batch_bytes};
+pub(crate) use memory::{
+    added_batch_memory_bytes, logical_exec_batch_bytes, logical_record_batch_bytes,
+};
 pub use merge::{
     MergeCursor, MergeMode, MergeRunSource, PredecessorHit, ReverseMergeCursor, reduce_sorted_runs,
 };

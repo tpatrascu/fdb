@@ -1694,6 +1694,18 @@ pub fn record_batch_memory_bytes(batch: &RecordBatch) -> usize {
     record_batch_memory_bytes_dedup(batch, &mut seen_bases)
 }
 
+/// The memory that `batch` needs besides `others`, with which it may share buffers.
+pub(crate) fn added_batch_memory_bytes<'a>(
+    batch: &RecordBatch,
+    others: impl Iterator<Item = &'a RecordBatch>,
+) -> usize {
+    let mut seen_bases = Vec::new();
+    for other in others {
+        record_batch_memory_bytes_dedup(other, &mut seen_bases);
+    }
+    record_batch_memory_bytes_dedup(batch, &mut seen_bases)
+}
+
 fn record_batch_memory_bytes_dedup(batch: &RecordBatch, seen_bases: &mut Vec<usize>) -> usize {
     let mut total = 0usize;
     for col in batch.columns() {
@@ -2436,6 +2448,25 @@ mod tests {
         let weighted = ExecBatch::with_weights(rb, Int64Array::from(vec![1i64; 100])).unwrap();
         let mem_w = exec_batch_memory_bytes(&weighted);
         assert!(mem_w >= mem_u + 800);
+    }
+
+    /// Long texts are not copied when batches are put together, so they count once.
+    #[test]
+    fn a_batch_of_shared_texts_adds_little_memory() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "s",
+            arrow_schema::DataType::Utf8View,
+            false,
+        )]));
+        let texts =
+            arrow_array::StringViewArray::from_iter_values((0..100).map(|_| "x".repeat(10_000)));
+        let all = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(texts)]).unwrap();
+        let parts = [all.slice(0, 2), all.slice(50, 2)];
+        let both = arrow_select::concat::concat_batches(&schema, &parts).unwrap();
+        assert!(record_batch_memory_bytes(&both) > 1_000_000);
+        let added = added_batch_memory_bytes(&both, parts.iter());
+        assert!(added < 10_000, "{added}");
+        assert!(added_batch_memory_bytes(&both, std::iter::empty()) > 1_000_000);
     }
 
     #[test]
