@@ -142,7 +142,7 @@ impl TableSample {
 pub struct SampleSummary {
     rows: u64,
     columns: Vec<ColumnSummary>,
-    values: Option<SampleRows>,
+    pub(super) values: Option<SampleRows>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

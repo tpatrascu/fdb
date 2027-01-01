@@ -2225,24 +2225,41 @@ fn joins_look_up_many_changed_keys_in_few_blocks() {
     type Row = (i64, i64);
     let schema = |id: &str| {
         Arc::new(Schema::new(vec![
-            Field::new("k", ArrowDataType::Int64, false),
-            Field::new(id, ArrowDataType::Int64, false),
+            Field::new("k", ArrowDataType::Int64, true),
+            Field::new(id, ArrowDataType::Int64, true),
         ]))
+    };
+    // These keys are stored as `NULL`, so that rows with the same value occur several times.
+    let is_null = |key: i64| key % 50 == 7;
+    let key_value = |key: i64| match is_null(key) {
+        true => Value::Null,
+        false => Value::Int64(key),
     };
     let column = |index: usize, name: &str| VecExpr::Column {
         index,
         name: name.into(),
         data_type: DataType::Int64,
     };
-    let is_match = |l: Row, r: Row, has_residual: bool| l.0 == r.0 && (!has_residual || l.1 < r.1);
+    let is_match = |l: Row, r: Row, has_residual: bool| {
+        l.0 == r.0 && !is_null(l.0) && (!has_residual || l.1 < r.1)
+    };
     let (left, right) = (schema("l"), schema("r"));
-    for (limit, max_blocks) in [(64 << 20, 250), (128 << 10, usize::MAX)] {
+    // With 2 MiB, blocks are kept at first and given up later.
+    for (limit, max_blocks) in [
+        (64 << 20, 250),
+        (2 << 20, usize::MAX),
+        (128 << 10, usize::MAX),
+    ] {
         for (kind, has_residual) in [
             (JoinKind::Inner, false),
             (JoinKind::Inner, true),
             (JoinKind::Left, false),
             (JoinKind::Left, true),
+            (JoinKind::Full, false),
+            (JoinKind::Full, true),
+            (JoinKind::Semi, false),
             (JoinKind::Semi, true),
+            (JoinKind::Anti, false),
             (JoinKind::Anti, true),
         ] {
             let (_dir, factory) = make_factory(limit, 32 * 1024);
@@ -2272,6 +2289,11 @@ fn joins_look_up_many_changed_keys_in_few_blocks() {
                     SpineBilinearJoinOp::new(kind, l, r, keys, residual, None, &factory).unwrap(),
                 ),
                 JoinKind::Left => Op::Left(SpineOuterJoinOp::new(l, r, keys, residual, &factory)),
+                JoinKind::Full => Op::Left(
+                    SpineOuterJoinOp::new(l, r, keys, residual, &factory)
+                        .preserve_right(&factory)
+                        .unwrap(),
+                ),
                 _ => Op::Semi(SpineSemiJoinOp::new(kind, l, r, keys, residual, &factory).unwrap()),
             };
             let mut rows: [std::collections::BTreeSet<Row>; 2] = Default::default();
@@ -2307,7 +2329,7 @@ fn joins_look_up_many_changed_keys_in_few_blocks() {
                     let values: Vec<_> = net
                         .into_iter()
                         .filter(|(_, weight)| *weight != 0)
-                        .map(|((k, v), weight)| (vec![Value::Int64(k), Value::Int64(v)], weight))
+                        .map(|((k, v), weight)| (vec![key_value(k), Value::Int64(v)], weight))
                         .collect();
                     batch_to_snap(&factory, &make_batch([&left, &right][side], &values))
                 });
@@ -2332,12 +2354,21 @@ fn joins_look_up_many_changed_keys_in_few_blocks() {
                 }
                 output.retain(|_, weight| *weight != 0);
                 let mut expected = BTreeMap::new();
+                for &r in rows[1].iter().filter(|_| kind == JoinKind::Full) {
+                    let mut same_key = rows[0].range((r.0, i64::MIN)..=(r.0, i64::MAX));
+                    if !same_key.any(|&l| is_match(l, r, has_residual)) {
+                        let row = [Value::Null, Value::Null, key_value(r.0), Value::Int64(r.1)];
+                        *expected
+                            .entry(row.map(crate::types::OrdValue).to_vec())
+                            .or_insert(0) += 1;
+                    }
+                }
                 for &l in &rows[0] {
                     let found: Vec<Row> = (rows[1].range((l.0, i64::MIN)..=(l.0, i64::MAX)))
                         .copied()
                         .filter(|&r| is_match(l, r, has_residual))
                         .collect();
-                    let l = [Value::Int64(l.0), Value::Int64(l.1)];
+                    let l = [key_value(l.0), Value::Int64(l.1)];
                     let mut add = |more: &[Value]| {
                         let row = l.iter().chain(more).cloned();
                         *expected
@@ -2348,10 +2379,12 @@ fn joins_look_up_many_changed_keys_in_few_blocks() {
                         JoinKind::Semi if !found.is_empty() => add(&[]),
                         JoinKind::Anti if found.is_empty() => add(&[]),
                         JoinKind::Semi | JoinKind::Anti => {}
-                        JoinKind::Left if found.is_empty() => add(&[Value::Null, Value::Null]),
+                        JoinKind::Left | JoinKind::Full if found.is_empty() => {
+                            add(&[Value::Null, Value::Null])
+                        }
                         _ => {
                             for r in found {
-                                add(&[Value::Int64(r.0), Value::Int64(r.1)]);
+                                add(&[key_value(r.0), Value::Int64(r.1)]);
                             }
                         }
                     }
@@ -2365,8 +2398,10 @@ fn joins_look_up_many_changed_keys_in_few_blocks() {
                         Op::Semi(op) => op.flush_to_disk(false).unwrap(),
                     }
                 } else {
+                    // It also looks up the rows of the other side.
+                    let sides = if kind == JoinKind::Full { 2 } else { 1 };
                     assert!(
-                        blocks as usize <= max_blocks,
+                        blocks as usize <= max_blocks.saturating_mul(sides),
                         "{what}: read {blocks} blocks"
                     );
                 }

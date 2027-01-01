@@ -395,6 +395,65 @@ mod tests {
         data_type: Some(DataType::Int64),
     };
 
+    /// What fails, calls a native function or needs a value that was left out has no answer.
+    #[test]
+    fn filters_that_cannot_be_tried_have_no_answer() {
+        use crate::exec::udf::{FunctionId, ResolvedUdf, Signature, UdfCall, recording::Recorder};
+        let recorder = Arc::new(Recorder::default());
+        let native = MirExpr::Udf {
+            func: UdfCall(Arc::new(ResolvedUdf {
+                id: FunctionId(1),
+                name: "native".into(),
+                signature: Signature::new(&[DataType::Int64], DataType::Int64).unwrap(),
+                immutable: true,
+                implementation: recorder.clone(),
+            })),
+            args: vec![number(1)],
+        };
+        let quotient = MirExpr::Binary {
+            left: Box::new(number(10)),
+            op: BinaryOp::Div,
+            right: Box::new(MirExpr::Col(ColId(0))),
+        };
+        let compare_with = |left: MirExpr| MirExpr::Binary {
+            left: Box::new(left),
+            op: BinaryOp::Gt,
+            right: Box::new(number(3)),
+        };
+        let cols: Vec<_> = (0..4)
+            .map(|i| (TableColRef::User(i), ColId(i as u32)))
+            .collect();
+        let col_infos = TYPES.map(|data_type| ColInfo {
+            name: "c".into(),
+            data_type,
+            nullable: true,
+        });
+        // The text of one row is so long that it is on pages of its own. Only their number is read.
+        let mut on_pages = sample(400);
+        on_pages.add_row();
+        on_pages.add_value(2, &Value::UInt64(17));
+        for (sample, filter, is_tried) in [
+            (sample(400), compare(0, BinaryOp::Gt, number(3)), true),
+            (sample(400), compare_with(native), false),
+            (sample(400), compare_with(quotient), false),
+            (sample(400), compare(2, BinaryOp::Eq, text("name 1")), true),
+            (on_pages, compare(2, BinaryOp::Eq, text("name 1")), false),
+        ] {
+            let scan = ScanFilters {
+                filters: std::slice::from_ref(&filter),
+                cols: &cols,
+                col_infos: &col_infos,
+            };
+            let rows = sample.summary(&TYPES).values.unwrap();
+            assert_eq!(
+                rows.try_filter(&filter, &scan).is_some(),
+                is_tried,
+                "{filter:?}"
+            );
+        }
+        assert!(recorder.calls.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn filters_are_tried_on_the_sampled_rows() {
         let column = |c| Box::new(MirExpr::Col(ColId(c)));
