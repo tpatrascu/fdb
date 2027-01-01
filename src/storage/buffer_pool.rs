@@ -1278,21 +1278,34 @@ impl BufferPool {
             pages: pages.clone(),
         });
         let Ok(lsn) = logged else { return };
-        let is_synced = self.sync_wal_up_to(lsn).is_ok();
+        // The caller reports why the rest has failed.
+        let _ = self.retire_pages(&pages, lsn);
+    }
+
+    /// Give back pages that nothing refers to anymore, as the log says with the record `lsn`. They are
+    /// free even if this fails or cannot write, because nobody would give them back later.
+    pub(crate) fn retire_pages(&self, pages: &[PageId], lsn: Lsn) -> Result<()> {
+        let _shield = stop::shield();
+        let synced = self.sync_wal_up_to(lsn);
         let mut state = self.state.lock().unwrap();
         while pages.iter().any(|&page| Self::in_transit(&state, page)) {
             state = self.io_cv.wait(state).unwrap();
         }
-        for &page in &pages {
+        for &page in pages {
+            self.ensure_unpinned(&state, page)?;
+        }
+        for &page in pages {
             let free = || {
-                if !is_synced || self.disk.free_page(page, lsn).is_err() {
+                // Until the log is on disk, what is there may still refer to the page. Whoever uses
+                // it again logs that first.
+                if synced.is_err() || self.disk.free_page(page, lsn).is_err() {
                     self.disk.keep_unwritten(page);
                 }
                 Ok(())
             };
-            let freed = self.reclaim_page_locked(&mut state, page, free);
-            debug_assert!(freed.is_ok());
+            self.reclaim_page_locked(&mut state, page, free)?;
         }
+        synced
     }
 
     /// Read an entire overflow page chain starting at `first_page`.

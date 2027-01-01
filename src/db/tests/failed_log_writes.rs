@@ -411,6 +411,71 @@ fn fail_data_writes(disk: Weak<DiskManager>, skip: usize, once: bool, failed: Ar
     }));
 }
 
+/// A vacuum unlinks pages before it gives them back. It can fail in between.
+#[test]
+fn a_vacuum_that_fails_loses_no_page() {
+    let mut config = config(true);
+    config.group_commit.auto_flush_bytes = 4096;
+    let run = |name: &str, in_log: bool, once: bool| {
+        let mut failures = 0;
+        for skip in 0..100 {
+            let fx = Fixture::with(name, config.clone());
+            let db = &fx.db;
+            let table = fx.table("t");
+            db.create_index("t_v", table, vec![0], false).unwrap();
+            let mut rows = Rows::new();
+            write(db, table, &mut rows, 0, 400, 300);
+            write(db, table, &mut rows, 400, 10, 30_000);
+            let mut txn = db.begin_txn();
+            for (i, id) in read(db, table).into_keys().enumerate() {
+                if i % 50 != 0 {
+                    txn.delete(table, RowId(id)).unwrap();
+                    rows.remove(&id);
+                }
+            }
+            txn.commit().unwrap();
+            db.checkpoint().unwrap();
+
+            let failed = Arc::new(AtomicBool::new(false));
+            if in_log {
+                set_hook(Arc::downgrade(&db.wal), skip, Arc::clone(&failed));
+            } else {
+                fail_data_writes(Arc::downgrade(&db.disk), skip, once, Arc::clone(&failed));
+            }
+            let result = db.vacuum(table);
+            *db.wal.test_write_hook.lock().unwrap() = None;
+            *db.disk.test_write_hook.lock().unwrap() = None;
+            let has_failed = failed.load(SeqCst);
+            failures += usize::from(has_failed);
+            let context = format!("{name} {skip}: {:?}", result.err());
+            let unwritten = db.disk.unwritten_pages().len();
+            assert_eq!(check_pages(db).1, unwritten, "{context}");
+
+            let copy = fx.dir.with_extension("copy");
+            let _ = std::fs::remove_dir_all(&copy);
+            crash_copy(&fx.dir, &copy);
+            let opened = Database::open(&copy, config.clone()).unwrap();
+            assert_eq!(check_pages(&opened).1, 0, "{context}: after a crash");
+            assert!(read(&opened, table) == rows, "{context}");
+            drop(opened);
+            std::fs::remove_dir_all(&copy).unwrap();
+            db.checkpoint().unwrap();
+            assert_eq!(check_pages(db).1, 0, "{context}: after a checkpoint");
+            assert!(read(db, table) == rows, "{context}");
+            fx.close();
+            if !has_failed {
+                break;
+            }
+        }
+        assert!(failures > 3, "{name}: {failures}");
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| run("vacuum_log", true, true));
+        scope.spawn(|| run("vacuum_data", false, true));
+        scope.spawn(|| run("vacuum_full", false, false));
+    });
+}
+
 /// The pages that were written before the error are given back, also by recovery.
 #[test]
 fn a_long_value_that_fails_loses_no_page() {

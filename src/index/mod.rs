@@ -1491,12 +1491,11 @@ pub(crate) fn free_empty_index_leaves(
         unlink_empty_leaves(bp, index, from, leaves, &mut freed, &mut lsn)
     };
     // Every reader descends from the root while it holds `smo_lock`, so nobody can reach these
-    // pages anymore. If this fails, they are lost like those of a table, see `vacuum_leaves`.
+    // pages anymore.
     let _shield = stop::shield();
     if !freed.is_empty() {
         freed.sort_unstable();
-        bp.sync_wal_up_to(lsn)?;
-        bp.free_pages(&freed, lsn)?;
+        bp.retire_pages(&freed, lsn)?;
     }
     result?;
     Ok(freed.len())

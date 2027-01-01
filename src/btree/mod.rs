@@ -979,7 +979,7 @@ fn publish_leaf_image(
     table.bump_smo_epoch();
     if !retired.is_empty() {
         // Syncs the log first. A compaction that retires nothing stays out of that.
-        bp.free_pages(&retired, lsn)?;
+        bp.retire_pages(&retired, lsn)?;
     }
     Ok(lsn)
 }
@@ -1800,13 +1800,11 @@ pub(crate) fn vacuum_leaves(
     };
     // Nobody can reach these pages anymore: every reader finds a leaf from the root, or from a
     // neighbour that it knows only as long as `smo_epoch` stays the same. So others need not wait
-    // for the log and the disk. If this fails, the next recovery frees them, unless a
-    // checkpoint comes first. Then they stay unused.
+    // for the log and the disk.
     let _shield = stop::shield();
     if !unlinked.pages.is_empty() {
         unlinked.pages.sort_unstable();
-        bp.sync_wal_up_to(unlinked.lsn)?;
-        bp.free_pages(&unlinked.pages, unlinked.lsn)?;
+        bp.retire_pages(&unlinked.pages, unlinked.lsn)?;
         stats.pages_freed += unlinked.pages.len();
         progress.leaves -= unlinked.leaves;
     }
