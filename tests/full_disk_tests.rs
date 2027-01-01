@@ -243,6 +243,11 @@ fn run(seed: u64) -> usize {
         .unwrap();
     let error = String::from_utf8_lossy(&verified.stderr);
     assert!(verified.status.success(), "seed {seed}: {error}: {log:#?}");
+    let report = String::from_utf8_lossy(&verified.stdout);
+    assert!(
+        report.contains("Every page is either used or free"),
+        "seed {seed}: {report}: {log:#?}"
+    );
     let _ = std::fs::remove_dir_all(&copy);
     let _ = std::fs::remove_dir_all(&dir);
     failed

@@ -207,6 +207,11 @@ impl BufferPool {
         Self::with_storage(capacity_pages.max(16), disk, Some(wal), None)
     }
 
+    /// Only for reading.
+    pub(crate) fn without_log(capacity_pages: usize, disk: Arc<DiskManager>) -> Self {
+        Self::with_storage(capacity_pages, disk, None, None)
+    }
+
     pub(crate) fn new_ephemeral(
         capacity_pages: usize,
         disk: Arc<DiskManager>,

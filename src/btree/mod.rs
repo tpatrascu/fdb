@@ -2222,6 +2222,18 @@ fn collect_table_pages_locked(bp: &BufferPool, table: &TableHandle) -> Result<Ve
     collect_table_pages_from_root(bp, table.table_id, table.root_page(), &varlen_columns)
 }
 
+/// The same for a table in a file that no database has open.
+#[doc(hidden)]
+pub fn table_pages_on_disk(
+    disk: &Arc<crate::storage::disk::DiskManager>,
+    table_id: TableId,
+    root_page_id: PageId,
+    varlen_columns: &[u16],
+) -> Result<Vec<PageId>> {
+    let bp = BufferPool::without_log(64, Arc::clone(disk));
+    collect_table_pages_from_root(&bp, table_id, root_page_id, varlen_columns)
+}
+
 /// Collect every B+ tree internal, PAX leaf, and overflow chain page reachable from `root_page_id`
 /// for `table_id`, using `varlen_columns` to inspect overflow pointers on leaves.
 pub(crate) fn collect_table_pages_from_root(

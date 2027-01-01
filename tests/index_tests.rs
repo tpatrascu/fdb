@@ -89,8 +89,26 @@ fn pax_inspect_accepts_an_index_that_is_partly_freed() {
         page.with_mut(|bytes| meta.write_to(bytes));
         disk.write_page(PageId::META, &mut page).unwrap();
     };
+    let verify = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
+            .arg(&copy)
+            .arg("verify")
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    // The list of free pages does not have it yet.
+    let (is_valid, report) = verify();
+    assert!(
+        is_valid && report.contains("1 page(s) are neither used nor free"),
+        "{report}"
+    );
     write_meta(&meta);
-    run_pax_inspect_verify(&copy);
+    let (is_valid, report) = verify();
+    assert!(
+        is_valid && report.contains("Every page is either used or free"),
+        "{report}"
+    );
 
     // The leaf of a table in place of another one.
     let leaf = catalog.tables.iter().find(|t| t.schema.name == "t");
@@ -109,12 +127,7 @@ fn pax_inspect_accepts_an_index_that_is_partly_freed() {
     disk.free_page(inner, meta.lsn).unwrap();
     (_, meta.free_list_head, meta.free_pages) = disk.alloc_state();
     write_meta(&meta);
-    let out = Command::new(env!("CARGO_BIN_EXE_pax-inspect"))
-        .arg(&copy)
-        .arg("verify")
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
+    assert!(!verify().0);
     std::fs::remove_dir_all(&copy).unwrap();
 }
 

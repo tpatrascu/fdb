@@ -13,7 +13,9 @@ use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 use std::process;
+use std::sync::Arc;
 
+use fdb::btree::table_pages_on_disk;
 use fdb::cdc::manifest::{CdcManifest, MANIFEST_CURRENT_FILE};
 use fdb::cdc::segment::{SegmentReader, parse_segment_filename, segment_filename};
 use fdb::index::key::decode_entry_row_id;
@@ -765,6 +767,7 @@ fn cmd_wal(db_dir: &Path) -> fdb::Result<()> {
 
 fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
     let (disk, meta, catalog) = open_disk_and_meta(db_dir)?;
+    let disk = Arc::new(disk);
     let num_pages = disk.num_pages_on_disk()?;
     println!("Verifying {} pages in {}...", num_pages, db_dir.display());
 
@@ -934,6 +937,7 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
     // 3. Verify free list chain has no cycles.
     let mut cur = meta.free_list_head;
     let mut free_count = 0usize;
+    let mut free_pages = Vec::new();
     let mut reused = "";
     while !cur.is_none() {
         if free_count >= num_pages as usize {
@@ -958,6 +962,7 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
             });
         }
         free_count += 1;
+        free_pages.push(cur);
         cur = read_free_page_next(&buf);
     }
     println!("  [OK] Free list verified ({free_count} free pages{reused}).");
@@ -1049,7 +1054,59 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
         );
     }
 
-    // 6. Validate catalog CDC config and verify the logical CDC log in `cdc/`.
+    // 6. Count the pages that nothing uses and that are not free either. They do no harm, but nobody
+    // can use them again. With newer frames in the log, the catalog and the free list may be older than
+    // some pages.
+    if unreplayed_frames == 0 {
+        let mut owned = HashSet::from([PageId::META, PageId::CATALOG]);
+        let mut own = |pages: Vec<PageId>| -> fdb::Result<()> {
+            for page_id in pages {
+                if !owned.insert(page_id) {
+                    return Err(fdb::Error::CorruptPage {
+                        page_id,
+                        reason: "this page is used twice, or used and free".into(),
+                    });
+                }
+            }
+            Ok(())
+        };
+        own(free_pages)?;
+        own(index_page_owners.keys().copied().collect())?;
+        for entry in &catalog.tables {
+            let schema = &entry.schema;
+            let columns = schema.columns.iter().enumerate();
+            let varlen: Vec<u16> = columns
+                .filter(|(_, column)| column.data_type.is_varlen())
+                .map(|(i, _)| i as u16)
+                .collect();
+            let root = entry.root_page_id;
+            own(table_pages_on_disk(&disk, schema.table_id, root, &varlen)?)?;
+        }
+        for pending in &catalog.pending_drops {
+            if let fdb::page::meta::PendingDropKind::Table {
+                table_id,
+                varlen_columns,
+                ..
+            } = &pending.kind
+            {
+                let root = pending.root_page_id;
+                own(table_pages_on_disk(&disk, *table_id, root, varlen_columns)?)?;
+            }
+        }
+        let mut lost = (0..meta.next_page_id)
+            .map(PageId)
+            .filter(|id| !owned.contains(id));
+        match lost.next() {
+            Some(first) => println!(
+                "  [WARN] {} page(s) are neither used nor free (first: page {}).",
+                1 + lost.count(),
+                first.0
+            ),
+            None => println!("  [OK] Every page is either used or free."),
+        }
+    }
+
+    // 7. Validate catalog CDC config and verify the logical CDC log in `cdc/`.
     catalog.cdc_config.validate()?;
     verify_cdc_log(db_dir, meta.committed_head)?;
 
@@ -1057,7 +1114,7 @@ fn cmd_verify(db_dir: &Path) -> fdb::Result<()> {
     Ok(())
 }
 
-/// Step 6 of [`cmd_verify`]: verify `<db_dir>/cdc/`, the logical CDC log.
+/// Step 7 of [`cmd_verify`]: verify `<db_dir>/cdc/`, the logical CDC log.
 ///
 /// Strictly read-only, which is why it decodes `manifest.current` here instead of going through
 /// `CdcLog::open` or `cdc::manifest::load_manifest`: both of those *recover* -- they adopt a
