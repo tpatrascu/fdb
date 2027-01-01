@@ -559,6 +559,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The change comes after the statement was checked and before it is planned again.
+    #[test]
+    fn a_change_just_before_planning_again_is_an_error() {
+        let (dir, db) = open("just_before");
+        let mut host = SqlSession::new(Arc::clone(&db));
+        host.execute_batch(
+            "CREATE TABLE t (id BIGINT, v BIGINT); INSERT INTO t VALUES (1, 1);
+             CREATE VIEW w AS SELECT id, v FROM t;
+             CREATE USER app; GRANT SELECT ON t TO app; GRANT SELECT, UPDATE ON w TO app",
+        )
+        .unwrap();
+        let by_user: fn(&Error) -> bool = |e| matches!(e, Error::RightsChanged(_));
+        let by_others: fn(&Error) -> bool = |e| matches!(e, Error::StatementInvalidated(_));
+        for (at_number, (sql, change, is_right)) in [
+            (
+                "SELECT * FROM t WHERE v = 1",
+                "ALTER TABLE t ADD COLUMN more BIGINT",
+                by_others,
+            ),
+            (
+                "SELECT * FROM w WHERE v = 1",
+                "DROP VIEW w; CREATE VIEW w AS SELECT id, v + 1 AS v FROM t",
+                by_others,
+            ),
+            (
+                "SELECT id FROM t WHERE v = 1",
+                "REVOKE SELECT ON t FROM app",
+                by_user,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut app = SqlSession::new(Arc::clone(&db));
+            app.set_user(Some("app")).unwrap();
+            let stmt = app.prepare(sql).unwrap();
+            let plan = stmt.plan();
+            host.execute(&format!("CREATE INDEX t_{at_number} ON t (v, id)"))
+                .unwrap();
+            let other = Arc::clone(&db);
+            at(Moment::Planning, move || {
+                SqlSession::new(other).execute_batch(change).unwrap();
+            });
+            let result = app.execute_prepared(&stmt, &[]);
+            assert!(has_happened(), "{sql}");
+            assert!(
+                matches!(&result, Err(e) if is_right(e)),
+                "{sql}: {result:?}"
+            );
+            assert!(Arc::ptr_eq(&plan, &stmt.plan()), "{sql}");
+        }
+        drop((host, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Its own plan would be thrown away each time, because it does not suit the others.
     #[test]
     fn an_older_transaction_does_not_plan_again_for_a_new_index() {
