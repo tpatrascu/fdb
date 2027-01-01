@@ -265,6 +265,8 @@ pub(crate) fn has_lost_index(
 /// Moments at which a test can let something else happen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Moment {
+    /// The session may use the plans for other values.
+    PlansForValues,
     /// The statement is about to be planned again.
     Planning,
 }
@@ -397,12 +399,15 @@ impl SqlSession {
         if steps.iter().all(|&steps| steps == 0) || self.is_older_than_an_index(&usual.reads) {
             return Ok(usual);
         }
+        reached(Moment::PlansForValues);
         let known = |usual: &PlannedStatement| {
             let variants = usual.variants.0.read();
             let variants = variants.unwrap_or_else(PoisonError::into_inner);
             let known = variants.iter().find(|(known, _)| *known == steps);
             match known {
                 Some((_, None)) => Some(None),
+                // The index can have come after the look at the tables above.
+                Some((_, Some(plan))) if self.is_in_snapshot_before(plan.unique_from) => Some(None),
                 Some((_, Some(plan))) if self.is_current(plan) => Some(Some(Arc::clone(plan))),
                 None if variants.len() >= MAX_VARIANTS => Some(None),
                 // An index that the plan reads can be gone, although the usual one does not need it.
@@ -477,6 +482,8 @@ impl SqlSession {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
     use crate::db::DbConfig;
     use crate::sql::CancelToken;
@@ -568,6 +575,12 @@ mod tests {
         NEXT.with_borrow(Option::is_none)
     }
 
+    /// A table in which key 1 has nearly all rows, and one to join it with.
+    const FREQUENT: &str = "CREATE TABLE a (id BIGINT, k BIGINT); CREATE INDEX a_k ON a (k);
+         CREATE TABLE b (id BIGINT NOT NULL, n BIGINT); CREATE INDEX b_id ON b (id);
+         INSERT INTO a SELECT i, CASE WHEN i <= 5000 THEN 1 ELSE i END FROM generate_series(1, 9000) AS g(i);
+         INSERT INTO b SELECT i, 0 FROM generate_series(1, 9000) AS g(i);";
+
     /// The plan of a transaction that is older than a unique index would be worse for all others.
     #[test]
     fn a_plan_of_an_older_transaction_is_not_shared() {
@@ -605,6 +618,59 @@ mod tests {
         assert!(!text.contains("Distinct"), "{text}");
         assert_eq!(renewed(), before + 1);
         drop((s, old, stmt, plan, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_older_transaction_does_not_use_a_plan_for_values_with_a_newer_index() {
+        let (dir, db) = open("old_values");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(FREQUENT).unwrap();
+        s.execute("INSERT INTO b VALUES (7, 0)").unwrap();
+        for table in ["a", "b"] {
+            db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
+        }
+        let text = "SELECT DISTINCT b.id FROM b JOIN (SELECT DISTINCT id FROM a WHERE k = $1) x ON x.id = b.id";
+        let stmt = s.prepare(text).unwrap();
+        let mut old = SqlSession::new(Arc::clone(&db));
+        old.execute("BEGIN").unwrap();
+        s.execute("DELETE FROM b WHERE n = 0 AND id = 7").unwrap();
+        let params = [Value::Int64(1)];
+        let (other, shared) = (Arc::clone(&db), stmt.clone());
+        at(Moment::PlansForValues, move || {
+            let mut other = SqlSession::new(other);
+            other
+                .execute("CREATE UNIQUE INDEX b_new ON b (id)")
+                .unwrap();
+            // While somebody plans for the new index, this session keeps the usual plan, and then
+            // plans for the value.
+            let planning = shared.current.planning.lock().unwrap();
+            let (has_usual, usual) = mpsc::channel();
+            let (may_go_on, go_on) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let shared = &shared;
+                scope.spawn(move || {
+                    at(Moment::PlansForValues, move || {
+                        has_usual.send(()).unwrap();
+                        go_on.recv().unwrap();
+                    });
+                    other.execute_prepared(shared, &[Value::Int64(1)]).unwrap();
+                });
+                usual.recv().unwrap();
+                drop(planning);
+                may_go_on.send(()).unwrap();
+            });
+            assert_eq!(shared.plans_for_other_values().len(), 1);
+        });
+        let rows = |result: crate::sql::SqlResult| match result {
+            crate::sql::SqlResult::Query { rows, .. } => rows.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rows(old.execute_prepared(&stmt, &params).unwrap()), 5000);
+        assert!(has_happened());
+        assert_eq!(rows(old.execute_prepared(&stmt, &params).unwrap()), 5000);
+        assert_eq!(rows(s.execute_prepared(&stmt, &params).unwrap()), 4999);
+        drop((s, old, stmt, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
