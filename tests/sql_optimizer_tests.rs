@@ -5709,6 +5709,43 @@ fn a_key_in_group_by_decides_the_other_columns_of_its_table() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `docs/SQL.md` promises the order among conditions on the same table.
+#[test]
+fn a_condition_that_can_fail_does_not_pass_the_one_before_it() {
+    let dir = temp_dir("guards");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, a BIGINT, x BIGINT);
+         INSERT INTO t VALUES (1, 1, 5), (2, 2, 0), (3, 1, 2)",
+    )
+    .unwrap();
+    let odd = "(SELECT id, x FROM (SELECT id, x, a % 2 AS odd FROM t) AS i WHERE odd = 1)";
+    let mut queries = vec![
+        ("SELECT a, COUNT(*) FROM t GROUP BY a HAVING COUNT(*) = 2 AND 10 / (a - 2) < 0".into(), 1),
+        ("SELECT * FROM (SELECT x, COUNT(*) OVER (PARTITION BY x) AS n, SUM(a) OVER (PARTITION BY x) AS s FROM t) AS w WHERE s = 1 AND 10 / x > 1".into(), 2),
+        ("SELECT * FROM (SELECT id, x, a % 2 AS odd FROM t) AS i WHERE odd = 1 AND 10 / x > 1 AND id > 1".into(), 1),
+    ];
+    for keep in ["", "MATERIALIZED", "NOT MATERIALIZED"] {
+        for read in [
+            "SELECT p.id, q.id FROM w p JOIN w q ON q.id = p.id WHERE 10 / p.x > 1",
+            "SELECT id FROM w WHERE 10 / x > 1",
+        ] {
+            queries.push((format!("WITH w AS {keep} {odd} {read}"), 2));
+        }
+    }
+    for (sql, rows) in queries {
+        assert_eq!(assert_opt_equiv(&mut s, &sql, false).len(), rows, "{sql}");
+    }
+    // The key still gets to the index, whatever else is calculated.
+    let sql =
+        "EXPLAIN SELECT * FROM (SELECT id, x, a % 2 AS odd FROM t) AS i WHERE odd = 1 AND id = $1";
+    let plan = query_rows(s.execute_params(sql, &[Value::Int64(3)]).unwrap());
+    assert!(format!("{plan:?}").contains("Index"), "{plan:?}");
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn each_reader_of_a_simple_cte_gets_its_own_copy() {
     let dir = temp_dir("copy_cte");

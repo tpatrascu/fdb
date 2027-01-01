@@ -940,7 +940,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     let safe_to_sub = refs
                         .iter()
                         .all(|c| sub_map.get(c).is_some_and(is_cheap_substitutable));
-                    if safe_to_sub {
+                    if safe_to_sub && may_pass(&p, &kept, &graph.cols) {
                         pushable.push(p.substitute(&sub_map));
                     } else {
                         kept.push(p);
@@ -1201,6 +1201,7 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     if !group_by.is_empty()
                         && !refs.is_empty()
                         && refs.iter().all(|c| grp_set.contains(c))
+                        && may_pass(&p, &kept, &graph.cols)
                     {
                         pushable.push(p);
                     } else {
@@ -1238,7 +1239,10 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
                     for p in predicates {
                         let mut refs = BTreeSet::new();
                         p.collect_cols(&mut refs);
-                        if !refs.is_empty() && refs.iter().all(|c| part_cols.contains(c)) {
+                        if !refs.is_empty()
+                            && refs.iter().all(|c| part_cols.contains(c))
+                            && may_pass(&p, &kept, &graph.cols)
+                        {
                             pushable.push(p);
                         } else {
                             kept.push(p);
@@ -1293,6 +1297,27 @@ pub fn pushdown_predicates(graph: &mut PlanGraph) -> Result<bool> {
         graph.compact()?;
     }
     Ok(changed)
+}
+
+/// Whether a condition may move down while the earlier ones in `kept` stay. One of them may protect it
+/// from rows that it fails for. Comparisons of a column with a parameter move too, because an index
+/// that applies them comes before all conditions anyway.
+fn may_pass(condition: &MirExpr, kept: &[MirExpr], cols: &[ColInfo]) -> bool {
+    let compares_param = || {
+        let MirExpr::Binary { left, op, right } = condition else {
+            return false;
+        };
+        let is_comparison = matches!(
+            op,
+            BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        );
+        is_comparison
+            && matches!(
+                (left.as_ref(), right.as_ref()),
+                (MirExpr::Col(_), MirExpr::Param { .. }) | (MirExpr::Param { .. }, MirExpr::Col(_))
+            )
+    };
+    kept.is_empty() || compares_param() || is_infallible_pred(condition, cols)
 }
 
 fn is_cheap_substitutable(expr: &MirExpr) -> bool {
