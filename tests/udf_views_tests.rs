@@ -789,6 +789,52 @@ impl WorkerLauncher for FaultyLauncher {
 /// N8a: Verify exact single-retry counts on Crash & Timeout, zero retry on Row/InvalidOutput/Launch,
 /// retry-succeeds on attempt 2, optimistic fallback retry/eviction preservation, and all 4 normal
 /// operation failure outcomes (SYNC, IN MEMORY, ASYNC, rollback safety).
+/// A commit wakes the workers of views that it may concern. That is no use of them, so they still end.
+#[test]
+fn workers_end_although_commits_go_on() {
+    for (name, query) in [
+        // Found by the value of its key, so the commits below do not concern it.
+        (
+            "key",
+            "SELECT id, gross(net, 19) AS total FROM orders WHERE list = 1",
+        ),
+        // Sees each commit, but calls nothing for it.
+        (
+            "any",
+            "SELECT id, gross(net, 19) AS total FROM orders WHERE net > 100",
+        ),
+    ] {
+        let dir = TestDir::new(&format!("workers_end_{name}"));
+        let db = open_db(dir.path(), |cfg| cfg.udf.workers = 1);
+        register_standard_udfs(&db);
+        db.udf_runtime()
+            .set_idle_timeout_for_test(Duration::from_millis(200));
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute("CREATE TABLE orders (id BIGINT, list BIGINT, net BIGINT)")
+            .unwrap();
+        s.execute(&format!("CREATE MATERIALIZED VIEW v AS {query}"))
+            .unwrap();
+        s.execute("INSERT INTO orders VALUES (1, 1, 1000)").unwrap();
+        let calls = db.stats().udf.calls;
+        assert_eq!(db.udf_runtime().idle_worker_count(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while db.udf_runtime().idle_worker_count() > 0 {
+            assert!(Instant::now() < deadline, "{name}: the worker never ends");
+            s.execute("INSERT INTO orders VALUES (2, 2, 1)").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(db.stats().udf.calls, calls, "{name}");
+        // It starts again when it is needed.
+        s.execute("INSERT INTO orders VALUES (3, 1, 2000)").unwrap();
+        let rows = s.execute("SELECT id, total FROM v ORDER BY id").unwrap();
+        let SqlResult::Query { rows, .. } = rows else {
+            panic!("no rows")
+        };
+        let expected = [[1, 1190], [3, 2380]].map(|row| row.map(Value::Int64).to_vec());
+        assert_eq!(rows, expected, "{name}");
+    }
+}
+
 #[test]
 fn m4_n8a_retry_semantics_and_normal_failure_outcomes() {
     let dir = TestDir::new("retry_outcomes");

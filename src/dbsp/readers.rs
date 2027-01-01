@@ -17,6 +17,8 @@ pub(super) struct TableReaders {
     all: Vec<ViewId>,
     /// Those of `all` that have to see every change.
     always: Vec<ViewId>,
+    /// Those of `always` that call a native function.
+    functions: Vec<ViewId>,
     columns: Vec<KeyedColumn>,
 }
 
@@ -112,12 +114,25 @@ impl TableReaders {
         &self.all
     }
 
+    /// The views that see every change and call a native function for it.
+    pub(super) fn with_functions(&self) -> &[ViewId] {
+        &self.functions
+    }
+
     /// Add a view with the keys of each of its scans of the table, see
     /// [`DbspCircuit::scan_keys`](crate::dbsp::circuit::DbspCircuit::scan_keys).
-    pub(super) fn add(&mut self, view: ViewId, scans: Option<&[Vec<ScanKey>]>) {
+    pub(super) fn add(
+        &mut self,
+        view: ViewId,
+        scans: Option<&[Vec<ScanKey>]>,
+        has_functions: bool,
+    ) {
         self.all.push(view);
         let Some(scans) = scans else {
             self.always.push(view);
+            if has_functions {
+                self.functions.push(view);
+            }
             return;
         };
         for keys in scans {
@@ -150,6 +165,7 @@ impl TableReaders {
     pub(super) fn remove(&mut self, view: ViewId) {
         self.all.retain(|v| *v != view);
         self.always.retain(|v| *v != view);
+        self.functions.retain(|v| *v != view);
         for column in &mut self.columns {
             column.remove(view);
         }
@@ -211,8 +227,8 @@ mod tests {
     #[test]
     fn a_column_that_a_change_does_not_have_as_expected_reaches_all_views() {
         let mut readers = TableReaders::default();
-        readers.add(ViewId(1), Some(&[vec![list(3)]]));
-        readers.add(ViewId(2), Some(&[vec![list(4)]]));
+        readers.add(ViewId(1), Some(&[vec![list(3)]]), false);
+        readers.add(ViewId(2), Some(&[vec![list(4)]]), false);
         let id = ints(&[0]);
         assert_eq!(reached(&readers, vec![id.clone(), ints(&[4])]), [2]);
         assert_eq!(reached(&readers, vec![id.clone()]), [1, 2]);
@@ -229,7 +245,11 @@ mod tests {
         let mut readers = TableReaders::default();
         for view in 0..100 {
             let of_app = key(0, 7);
-            readers.add(ViewId(view), Some(&[vec![of_app, list(view.into())]]));
+            readers.add(
+                ViewId(view),
+                Some(&[vec![of_app, list(view.into())]]),
+                false,
+            );
         }
         let of = |list| reached(&readers, vec![ints(&[7]), ints(&[list])]);
         // Only the first one could not know.

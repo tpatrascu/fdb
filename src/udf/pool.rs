@@ -723,12 +723,17 @@ impl UdfRuntime {
             inner.active_leases -= 1;
             let mut pushed_idle = false;
             if alive && !inner.draining && !inner.is_key_obsolete(&key) {
-                inner.idle.push_back(IdleWorker {
-                    key,
-                    worker,
-                    reservation,
-                    idle_since: Instant::now(),
-                });
+                // It was not used, so its time goes on. The oldest one stays at the front.
+                let at = (inner.idle).partition_point(|other| other.idle_since <= idle_since);
+                inner.idle.insert(
+                    at,
+                    IdleWorker {
+                        key,
+                        worker,
+                        reservation,
+                        idle_since,
+                    },
+                );
                 pushed_idle = true;
             } else {
                 if !alive {
