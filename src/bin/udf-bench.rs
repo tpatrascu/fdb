@@ -205,7 +205,7 @@ mod linux_bench {
         Ok(())
     }
 
-    /// Snapshot of Linux `/proc/<pid>/schedstat` + `/proc/<pid>/status` context switches.
+    /// The schedstat and context switches of all threads that a process has now, from `/proc`.
     #[derive(Debug, Default, Clone, Copy)]
     struct ProcMetrics {
         cpu_ns: u64,
@@ -215,12 +215,27 @@ mod linux_bench {
     }
 
     fn read_proc_metrics(pid: u32) -> Option<ProcMetrics> {
-        let sched = std::fs::read_to_string(format!("/proc/{pid}/schedstat")).ok()?;
+        let mut sum = ProcMetrics::default();
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+            // A thread can end meanwhile.
+            let Some(one) = read_task_metrics(&task.ok()?.path()) else {
+                continue;
+            };
+            sum.cpu_ns += one.cpu_ns;
+            sum.timeslices += one.timeslices;
+            sum.voluntary_ctxt += one.voluntary_ctxt;
+            sum.nonvoluntary_ctxt += one.nonvoluntary_ctxt;
+        }
+        Some(sum)
+    }
+
+    fn read_task_metrics(task: &Path) -> Option<ProcMetrics> {
+        let sched = std::fs::read_to_string(task.join("schedstat")).ok()?;
         let mut fields = sched.split_whitespace();
         let cpu_ns: u64 = fields.next()?.parse().ok()?;
         let _wait_ns: u64 = fields.next()?.parse().ok()?;
         let timeslices: u64 = fields.next()?.parse().ok()?;
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let status = std::fs::read_to_string(task.join("status")).ok()?;
         let mut voluntary_ctxt = 0u64;
         let mut nonvoluntary_ctxt = 0u64;
         for line in status.lines() {
@@ -360,9 +375,9 @@ mod linux_bench {
                 }
                 one_row.push((t0.elapsed().as_secs_f64() * 1e6) / inner as f64);
             }
-            let (med, p95, p99) = summarize_us(&mut one_row);
+            let (med, _, slowest) = summarize_us(&mut one_row);
             println!(
-                "  1-row steady ({label}, 21x10000):  median={med:7.3} us  p95={p95:7.3} us  p99={p99:7.3} us"
+                "  1-row steady ({label}, 21x10000):  median={med:7.3} us  slowest round={slowest:7.3} us"
             );
 
             // Wake from sleep (2 ms pause)
@@ -410,9 +425,9 @@ mod linux_bench {
                 let ns_per_row = (t0.elapsed().as_secs_f64() * 1e9) / (b_inner as f64 * 4096.0);
                 b4k.push(ns_per_row);
             }
-            let (med, p95, p99) = summarize_us(&mut b4k);
+            let (med, _, slowest) = summarize_us(&mut b4k);
             println!(
-                "  4096-row     ({label}, 21x200):    median={med:7.2} ns/row  p95={p95:6.2}  p99={p99:6.2}"
+                "  4096-row     ({label}, 21x200):    median={med:7.2} ns/row  slowest round={slowest:6.2}"
             );
         }
         println!();
@@ -517,9 +532,9 @@ mod linux_bench {
                     }
                     samples.push((t0.elapsed().as_secs_f64() * 1e6) / inner as f64);
                 }
-                let (med, p95, p99) = summarize_us(&mut samples);
+                let (med, _, slowest) = summarize_us(&mut samples);
                 println!(
-                    "  runtime 1-row ({label}, last_use={last_use:<5}): median={med:7.3} us  p95={p95:7.3} us  p99={p99:7.3} us  (cold={cold_us:.1} us)"
+                    "  runtime 1-row ({label}, last_use={last_use:<5}): median={med:7.3} us  slowest round={slowest:7.3} us  (cold={cold_us:.1} us)"
                 );
             }
 
@@ -563,9 +578,9 @@ mod linux_bench {
                 }
                 sql_samples.push((t0.elapsed().as_secs_f64() * 1e6) / 200.0);
             }
-            let (med, p95, p99) = summarize_us(&mut sql_samples);
+            let (med, _, slowest) = summarize_us(&mut sql_samples);
             println!(
-                "  SQL prepared  ({label}, 21x200):        median={med:7.2} us  p95={p95:7.2} us  p99={p99:7.2} us"
+                "  SQL prepared  ({label}, 21x200):        median={med:7.2} us  slowest round={slowest:7.2} us"
             );
         }
         println!();
@@ -629,11 +644,11 @@ mod linux_bench {
                     }
                     us_batch.push((t0.elapsed().as_secs_f64() * 1e6) / inner as f64);
                 }
-                let (med, p95, p99) = summarize_us(&mut us_batch);
+                let (med, _, slowest) = summarize_us(&mut us_batch);
                 let ns_per_sel = (med * 1000.0) / count as f64;
                 let ns_per_total = (med * 1000.0) / 4096.0;
                 println!(
-                    "  runtime {cname} ({label}): median={med:6.2} us/batch (p95={p95:6.2} p99={p99:6.2})  {ns_per_total:5.2} ns/4096row  {ns_per_sel:5.2} ns/active"
+                    "  runtime {cname} ({label}): median={med:6.2} us/batch (slowest round={slowest:6.2})  {ns_per_total:5.2} ns/4096row  {ns_per_sel:5.2} ns/active"
                 );
             }
 
@@ -677,9 +692,9 @@ mod linux_bench {
                     }
                     samples.push((t0.elapsed().as_secs_f64() * 1e6) / 50.0);
                 }
-                let (med, p95, p99) = summarize_us(&mut samples);
+                let (med, _, slowest) = summarize_us(&mut samples);
                 println!(
-                    "  {qlabel} ({label}):        median={med:6.1} us  p95={p95:6.1} us  p99={p99:6.1} us"
+                    "  {qlabel} ({label}):        median={med:6.1} us  slowest round={slowest:6.1} us"
                 );
             }
         }
@@ -687,119 +702,93 @@ mod linux_bench {
         Ok(())
     }
 
+    /// The times of single commits that insert one row, in microseconds. Each includes `begin_txn` and
+    /// `insert`. Before each, the thread sleeps for `pause`, so that the workers sleep as well.
+    fn commit_times(db: &Database, count: usize, pause: Duration) -> Result<Vec<f64>> {
+        let table = db.table_id("orders")?;
+        let mut times = Vec::with_capacity(count);
+        for id in 0..count as i64 {
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
+            let start = Instant::now();
+            let mut txn = db.begin_txn();
+            txn.insert(
+                table,
+                vec![Value::Int64(id), Value::Int64(1000), Value::Int64(19)],
+            )?;
+            txn.commit()?;
+            times.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        Ok(times)
+    }
+
+    /// Commits that update a view with a native function, and the same view with built-in operators. Both
+    /// take turns, because the time of a commit changes more from minute to minute than by the function.
     fn bench_commit(dir: &Path, worker_bin: &Path, rust_so: &[u8]) -> Result<()> {
+        const ROUNDS: usize = 9;
         println!("=== 4. 1-row commit with 1 `price` materialized view vs matched baseline ===");
-
-        // Matched baseline: same table + same REFRESH SYNC view using built-in arithmetic (no UDF)
-        let base_med = {
-            let db = open_db(
-                &dir.join("base"),
-                false,
-                2,
-                Duration::from_micros(10),
-                worker_bin,
-            )?;
+        let open = |name: &str, poll: Option<Duration>, total: &str| -> Result<Arc<Database>> {
+            let polled = poll.unwrap_or(Duration::from_micros(10));
+            let db = open_db(&dir.join(name), poll.is_some(), 2, polled, worker_bin)?;
+            if poll.is_some() {
+                register_gross(&db, rust_so)?;
+            }
             let mut s = SqlSession::new(Arc::clone(&db));
-            s.execute("CREATE TABLE orders (id BIGINT PRIMARY KEY, net BIGINT, pct BIGINT)")?;
-            s.execute(
-                "CREATE MATERIALIZED VIEW mv_orders AS \
-                 SELECT id, net + net * pct / 100 AS total FROM orders",
-            )?;
-            let tid = db.table_id("orders")?;
-            let mut next_id = 1i64;
-            for _ in 0..100 {
-                let mut txn = db.begin_txn();
-                txn.insert(
-                    tid,
-                    vec![Value::Int64(next_id), Value::Int64(1000), Value::Int64(19)],
-                )?;
-                txn.commit()?;
-                next_id += 1;
-            }
-            let mut samples = Vec::with_capacity(21);
-            for _ in 0..21 {
-                let t0 = Instant::now();
-                for _ in 0..100 {
-                    let mut txn = db.begin_txn();
-                    txn.insert(
-                        tid,
-                        vec![Value::Int64(next_id), Value::Int64(1000), Value::Int64(19)],
-                    )?;
-                    txn.commit()?;
-                    next_id += 1;
-                }
-                samples.push((t0.elapsed().as_secs_f64() * 1e6) / 100.0);
-            }
-            let (med, p95, p99) = summarize_us(&mut samples);
-            println!(
-                "  matched baseline (builtin view):          median={med:6.2} us  p95={p95:6.2} us  p99={p99:6.2} us"
-            );
-            med
+            s.execute("CREATE TABLE orders (id BIGINT, net BIGINT, pct BIGINT)")?;
+            s.execute(&format!(
+                "CREATE MATERIALIZED VIEW mv_orders AS SELECT id, {total} AS total FROM orders"
+            ))?;
+            commit_times(&db, 300, Duration::ZERO)?;
+            Ok(db)
         };
-
-        for (label, poll) in [
-            ("poll=10us", Duration::from_micros(10)),
-            ("poll=0   ", Duration::ZERO),
+        let variants = [
+            (
+                "built-in        ",
+                open("base", None, "net + net * pct / 100")?,
+            ),
+            (
+                "gross, poll=10us",
+                open("poll10", Some(Duration::from_micros(10)), "gross(net, pct)")?,
+            ),
+            (
+                "gross, poll=0   ",
+                open("poll0", Some(Duration::ZERO), "gross(net, pct)")?,
+            ),
+        ];
+        for (kind, count, pause) in [
+            ("one after the other", 1000, Duration::ZERO),
+            ("after 2 ms pause   ", 100, Duration::from_millis(2)),
         ] {
-            let db = open_db(&dir.join(label.trim()), true, 2, poll, worker_bin)?;
-            register_gross(&db, rust_so)?;
-            let mut s = SqlSession::new(Arc::clone(&db));
-            s.execute("CREATE TABLE orders (id BIGINT PRIMARY KEY, net BIGINT, pct BIGINT)")?;
-            s.execute(
-                "CREATE MATERIALIZED VIEW mv_orders AS \
-                 SELECT id, gross(net, pct) AS total FROM orders",
-            )?;
-            let tid = db.table_id("orders")?;
-            let mut next_id = 1i64;
-            for _ in 0..100 {
-                let mut txn = db.begin_txn();
-                txn.insert(
-                    tid,
-                    vec![Value::Int64(next_id), Value::Int64(1000), Value::Int64(19)],
-                )?;
-                txn.commit()?;
-                next_id += 1;
-            }
-            // Steady-state consecutive 1-row commits (automatically signals last_use=true on single view)
-            let mut samples = Vec::with_capacity(21);
-            for _ in 0..21 {
-                let t0 = Instant::now();
-                for _ in 0..100 {
-                    let mut txn = db.begin_txn();
-                    txn.insert(
-                        tid,
-                        vec![Value::Int64(next_id), Value::Int64(1000), Value::Int64(19)],
-                    )?;
-                    txn.commit()?;
-                    next_id += 1;
+            let mut all = [const { Vec::new() }; 3];
+            let mut medians = [const { Vec::new() }; 3];
+            for round in 0..ROUNDS {
+                for turn in 0..variants.len() {
+                    let at = (round + turn) % variants.len();
+                    let mut times = commit_times(&variants[at].1, count, pause)?;
+                    medians[at].push(summarize_us(&mut times).0);
+                    all[at].extend(times);
                 }
-                samples.push((t0.elapsed().as_secs_f64() * 1e6) / 100.0);
             }
-            let (med, p95, p99) = summarize_us(&mut samples);
-            println!(
-                "  UDF view steady ({label}, last_use=true): median={med:6.2} us  p95={p95:6.2} us  p99={p99:6.2} us  (delta={:+.2} us)",
-                med - base_med
-            );
-
-            // First call of a commit (after 2 ms pause so worker is sleeping, exercising pre_wake)
-            let mut first_samples = Vec::with_capacity(60);
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(2));
-                let mut txn = db.begin_txn();
-                txn.insert(
-                    tid,
-                    vec![Value::Int64(next_id), Value::Int64(1000), Value::Int64(19)],
-                )?;
-                let t0 = Instant::now();
-                txn.commit()?;
-                first_samples.push(t0.elapsed().as_secs_f64() * 1e6);
-                next_id += 1;
+            for (at, (name, _)) in variants.iter().enumerate() {
+                let (med, p95, p99) = summarize_us(&mut all[at]);
+                print!("  {kind}  {name}: median={med:6.2} us  p95={p95:6.2} us  p99={p99:6.2} us");
+                if at == 0 {
+                    println!();
+                    continue;
+                }
+                // Each round has its own baseline.
+                let mut added: Vec<f64> = (medians[at].iter().zip(&medians[0]))
+                    .map(|(with, without)| with - without)
+                    .collect();
+                added.sort_by(f64::total_cmp);
+                println!(
+                    "  added={:+.2} us ({:+.2} to {:+.2} in {ROUNDS} rounds)",
+                    percentile(&added, 0.5),
+                    added[0],
+                    added[ROUNDS - 1]
+                );
             }
-            let (med, p95, p99) = summarize_us(&mut first_samples);
-            println!(
-                "  UDF view wake   ({label}, 60x2ms):        median={med:6.2} us  p95={p95:6.2} us  p99={p99:6.2} us  (delta={:+.2} us)",
-                med - base_med
-            );
         }
         println!();
         Ok(())
@@ -998,8 +987,8 @@ mod linux_bench {
             register_gross(&db, rust_so)?;
             let (callable, _fid, resolved) = make_callable(&db, "gross", rust_so);
             let callable = Arc::new(callable);
-            let barrier = Arc::new(Barrier::new(4));
-            let t_all = Instant::now();
+            // Each thread makes some calls first, so that the workers run when the time starts.
+            let barrier = Arc::new(Barrier::new(5));
             let mut handles = Vec::new();
             for _ in 0..4 {
                 let c = Arc::clone(&callable);
@@ -1009,9 +998,7 @@ mod linux_bench {
                 let b = Arc::clone(&barrier);
                 handles.push(std::thread::spawn(move || {
                     let args = [ColumnarValue::Array(x), ColumnarValue::Array(y)];
-                    b.wait();
-                    let mut lat = Vec::with_capacity(200);
-                    for _ in 0..200 {
+                    let call = || {
                         let t0 = Instant::now();
                         let _ = c
                             .call_with_options(
@@ -1024,11 +1011,17 @@ mod linux_bench {
                                 CallOptions::default(),
                             )
                             .unwrap();
-                        lat.push(t0.elapsed().as_secs_f64() * 1e6);
+                        t0.elapsed().as_secs_f64() * 1e6
+                    };
+                    for _ in 0..50 {
+                        call();
                     }
-                    lat
+                    b.wait();
+                    (0..200).map(|_| call()).collect::<Vec<f64>>()
                 }));
             }
+            barrier.wait();
+            let t_all = Instant::now();
             let mut all_lat = Vec::with_capacity(800);
             for h in handles {
                 all_lat.extend(h.join().unwrap());
