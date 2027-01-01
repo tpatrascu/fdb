@@ -49,9 +49,9 @@ use crate::sql::expr::{
 };
 use crate::sql::ir::{ColId, ColInfo, MirExpr, collect_mir_chain};
 use crate::sql::types::{
-    ColumnReader, SqlNumber, bitwise_result_type, coerce_value, float_to_integer, format_value,
-    infer_binary_type, infer_unary_type, is_bitwise_integer, lossless_common_type,
-    parse_timestamp_micros, promote_numeric_type, unify_branch_types, value_data_type,
+    ColumnReader, SqlNumber, bitwise_result_type, coerce_value, float_to_f32, float_to_integer,
+    format_value, infer_binary_type, infer_unary_type, is_bitwise_integer, lossless_common_type,
+    parse_float, parse_timestamp_micros, promote_numeric_type, unify_branch_types, value_data_type,
 };
 use crate::types::{DataType, Value};
 

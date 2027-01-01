@@ -52,8 +52,8 @@ Type mapping is implemented in `sql_data_type_to_fdb` ([`crates/fdb-query/src/sq
 | `Int32` | `INT`, `INTEGER`, `INT4`, `INT32`, `SMALLINT`, `INT2`, `INT16`, `TINYINT` | `Int32` | 4 bytes | Checked overflow in arithmetic; length modifiers like `INT(11)` are ignored |
 | `Int64` | `BIGINT`, `INT8`, `INT64` | `Int64` | 8 bytes | Default type for integer literals fitting in `i64` |
 | `UInt64` | `UINT64`, `UBIGINT`, `U64`, `BIGINT UNSIGNED`, `INT8 UNSIGNED` | `UInt64` | 8 bytes | Matches `_row_id` type |
-| `Float32` | `FLOAT`, `REAL`, `FLOAT4`, `FLOAT32` | `Float32` | 4 bytes | IEEE-754 `total_cmp` ordering everywhere (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)) |
-| `Float64` | `DOUBLE`, `DOUBLE PRECISION`, `FLOAT8`, `FLOAT64` | `Float64` | 8 bytes | Default type for decimal/scientific literals |
+| `Float32` | `REAL`, `FLOAT4`, `FLOAT32`, `FLOAT(1)` to `FLOAT(24)` | `Float32` | 4 bytes | IEEE-754 `total_cmp` ordering everywhere (see [§4.2](#42-exact-numeric-comparisons--ieee-754-total-ordering)) |
+| `Float64` | `FLOAT`, `DOUBLE`, `DOUBLE PRECISION`, `FLOAT8`, `FLOAT64`, `FLOAT(25)` to `FLOAT(53)` | `Float64` | 8 bytes | Default type for decimal/scientific literals |
 | `Timestamp` | `TIMESTAMP`, `DATETIME` | `Timestamp(Microsecond, None)` | 8 bytes (`i64` µs) | Microseconds since Unix epoch (`1970-01-01 00:00:00 UTC`); precision/timezone modifiers are ignored |
 | `VarChar` | `VARCHAR`, `TEXT`, `STRING`, `CHAR`, `CHARACTER`, `CHARACTER VARYING`, `CHAR VARYING`, `NVARCHAR` | `Utf8View` | 16 bytes (`ByteView`) | Unbounded UTF-8; length modifiers like `VARCHAR(64)` are parsed and ignored |
 | `VarBytes` | `VARBINARY`, `BINARY`, `BYTEA`, `BLOB`, `BYTES`, `VARBYTES` | `BinaryView` | 16 bytes (`ByteView`) | Arbitrary byte slices; supports hex literals `X'deadbeef'` |
@@ -166,15 +166,16 @@ SELECT
 | **`INT32`** | error | identity | widen | checked `>= 0` | `as f32` | exact `f64` | raw µs (`i64`) | decimal string | error |
 | **`INT64`** | error | checked range | identity | checked `>= 0` | `as f32` | `as f64` | raw µs (`i64`) | decimal string | error |
 | **`UINT64`** | error | checked range | checked range | identity | `as f32` | `as f64` | checked `i64` µs | decimal string | error |
-| **`FLOAT32`** | error | trunc + bounds | trunc + bounds | trunc + bounds | identity | exact `f64` | error | display (`-NaN` kept) | error |
-| **`FLOAT64`** | error | trunc + bounds | trunc + bounds | trunc + bounds | `as f32` | identity | error | display (`-NaN` kept) | error |
+| **`FLOAT32`** | error | round + bounds | round + bounds | round + bounds | identity | exact `f64` | error | display (`-NaN` kept) | error |
+| **`FLOAT64`** | error | round + bounds | round + bounds | round + bounds | checked `f32` | identity | error | display (`-NaN` kept) | error |
 | **`TIMESTAMP`** | error | error | raw µs (`i64`) | error | error | error | identity | ISO-8601 UTC | error |
 | **`VARCHAR`** | parse bool | parse `i32` | parse `i64` | parse `u64` | parse `f32` | parse `f64` | parse ISO-8601 or `i64` | identity | UTF-8 bytes |
 | **`VARBYTES`** | error | error | error | error | error | error | error | UTF-8 decode (checked) | identity |
 
 Specific conversion rules:
 
-- **Float to integer (`float_to_integer`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):** Truncates toward zero (`2147483647.9 → 2147483647`, `-1.9 → -1`). Rejects `NaN`, `±Infinity`, and out-of-range values with `Error::SqlExec`. For `UINT64`, any negative float (even `-0.5`) is rejected (`0.0 <= value < 2^64`).
+- **Float to integer (`float_to_integer`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):** Rounds to the nearest integer, and to the even one of two that are equally near (`-1.9 → -2`, `2.5 → 2`, `5.5 → 6`), like PostgreSQL. Rejects `NaN`, `±Infinity`, and out-of-range values with `Error::SqlExec`. For `UINT64`, any negative float (even `-0.5`) is rejected (`0.0 <= value < 2^64`).
+- **Too large for a float:** A finite number that would become infinite is an error, in `CAST(1e300 AS REAL)`, in `CAST('1e999' AS DOUBLE)` and as a literal (`1e999`). Write `CAST('Infinity' AS DOUBLE)` if you mean infinity.
 - **String to `BOOL`:** Trims whitespace and matches ASCII case-insensitively: `'true'`, `'t'`, `'1'`, `'yes'` → `true`; `'false'`, `'f'`, `'0'`, `'no'` → `false`; anything else fails with `Error::SqlExec`.
 - **String to `TIMESTAMP` (`parse_timestamp_micros`, [`crates/fdb-query/src/sql/types.rs`](../crates/fdb-query/src/sql/types.rs)):**
   - Trims whitespace. If the whole string parses as a signed 64-bit integer, interprets it as raw microseconds since Unix epoch.
@@ -188,8 +189,8 @@ Specific conversion rules:
 
 ```sql
 SELECT
-    CAST(2147483647.9 AS INT32) AS trunc_i32,
-    CAST(-1.9 AS INT64) AS trunc_i64,
+    CAST(2147483646.9 AS INT32) AS round_i32,
+    CAST(-1.9 AS INT64) AS round_i64,
     CAST('2026-05-01T12:30:00Z' AS TIMESTAMP) AS ts,
     CAST(TIMESTAMP '1970-01-01 00:00:01' AS INT64) AS ts_us,
     CAST(X'6869' AS VARCHAR) AS bytes_to_str,

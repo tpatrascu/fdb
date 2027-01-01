@@ -154,7 +154,9 @@ pub(crate) fn cast_array(arr: &dyn Array, target: DataType) -> Result<ArrayRef> 
         }
         (DataType::Float64, DataType::Float32) => {
             let a = arr.as_any().downcast_ref::<Float64Array>().unwrap();
-            let vals: Vec<f32> = a.values().iter().map(|&x| x as f32).collect();
+            // The slot of a NULL may have any value.
+            let vals = (a.iter().map(|x| x.map_or(Ok(0.0), float_to_f32)))
+                .collect::<Result<Vec<f32>>>()?;
             Ok(Arc::new(Float32Array::new(ScalarBuffer::from(vals), nulls)))
         }
         (
@@ -302,9 +304,9 @@ pub(crate) fn cast_array(arr: &dyn Array, target: DataType) -> Result<ArrayRef> 
                 } else {
                     let s = a.value(i);
                     vals.push(
-                        s.trim()
-                            .parse::<f32>()
-                            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to FLOAT32")))?,
+                        parse_float(s).ok_or_else(|| {
+                            Error::SqlExec(format!("cannot cast '{s}' to FLOAT32"))
+                        })?,
                     );
                 }
             }
@@ -319,9 +321,9 @@ pub(crate) fn cast_array(arr: &dyn Array, target: DataType) -> Result<ArrayRef> 
                 } else {
                     let s = a.value(i);
                     vals.push(
-                        s.trim()
-                            .parse::<f64>()
-                            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to FLOAT64")))?,
+                        parse_float(s).ok_or_else(|| {
+                            Error::SqlExec(format!("cannot cast '{s}' to FLOAT64"))
+                        })?,
                     );
                 }
             }

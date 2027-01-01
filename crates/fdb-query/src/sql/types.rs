@@ -224,10 +224,15 @@ pub fn sql_data_type_to_fdb(dt: &ast::DataType) -> Result<DataType> {
         | ast::DataType::Int8Unsigned(_)
         | ast::DataType::UBigInt
         | ast::DataType::UInt64 => Ok(DataType::UInt64),
-        ast::DataType::Float(_)
-        | ast::DataType::Real
-        | ast::DataType::Float4
-        | ast::DataType::Float32 => Ok(DataType::Float32),
+        // As in PostgreSQL: the precision is in bits.
+        ast::DataType::Float(ast::ExactNumberInfo::None) => Ok(DataType::Float64),
+        ast::DataType::Float(ast::ExactNumberInfo::Precision(bits @ 1..=53)) => Ok(match bits {
+            ..=24 => DataType::Float32,
+            _ => DataType::Float64,
+        }),
+        ast::DataType::Real | ast::DataType::Float4 | ast::DataType::Float32 => {
+            Ok(DataType::Float32)
+        }
         ast::DataType::Double(_)
         | ast::DataType::DoublePrecision
         | ast::DataType::Float8
@@ -273,8 +278,8 @@ pub fn sql_data_type_to_fdb(dt: &ast::DataType) -> Result<DataType> {
                 "int" | "int4" | "int32" | "integer" | "smallint" => Ok(DataType::Int32),
                 "bigint" | "int8" | "int64" => Ok(DataType::Int64),
                 "uint64" | "ubigint" | "u64" => Ok(DataType::UInt64),
-                "float" | "float4" | "float32" | "real" => Ok(DataType::Float32),
-                "double" | "float8" | "float64" => Ok(DataType::Float64),
+                "float4" | "float32" | "real" => Ok(DataType::Float32),
+                "float" | "double" | "float8" | "float64" => Ok(DataType::Float64),
                 "timestamp" => Ok(DataType::Timestamp),
                 "varchar" | "text" | "string" => Ok(DataType::VarChar),
                 "varbytes" | "bytea" | "blob" | "bytes" => Ok(DataType::VarBytes),
@@ -594,7 +599,7 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
         (Value::Float32(x), ty @ (DataType::Int32 | DataType::Int64 | DataType::UInt64)) => {
             float_to_integer(f64::from(x), ty)
         }
-        (Value::Float64(x), DataType::Float32) => Ok(Value::Float32(x as f32)),
+        (Value::Float64(x), DataType::Float32) => float_to_f32(x).map(Value::Float32),
         (Value::Float64(x), ty @ (DataType::Int32 | DataType::Int64 | DataType::UInt64)) => {
             float_to_integer(x, ty)
         }
@@ -623,16 +628,12 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
             .parse::<u64>()
             .map(Value::UInt64)
             .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to UINT64"))),
-        (Value::VarChar(s), DataType::Float32) => s
-            .trim()
-            .parse::<f32>()
+        (Value::VarChar(s), DataType::Float32) => parse_float(&s)
             .map(Value::Float32)
-            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to FLOAT32"))),
-        (Value::VarChar(s), DataType::Float64) => s
-            .trim()
-            .parse::<f64>()
+            .ok_or_else(|| Error::SqlExec(format!("cannot cast '{s}' to FLOAT32"))),
+        (Value::VarChar(s), DataType::Float64) => parse_float(&s)
             .map(Value::Float64)
-            .map_err(|_| Error::SqlExec(format!("cannot cast '{s}' to FLOAT64"))),
+            .ok_or_else(|| Error::SqlExec(format!("cannot cast '{s}' to FLOAT64"))),
         (Value::VarChar(s), DataType::Timestamp) => {
             parse_timestamp_micros(&s).map(Value::Timestamp)
         }
@@ -689,17 +690,39 @@ pub fn coerce_value(val: Value, target: DataType) -> Result<Value> {
     }
 }
 
+/// The value with the precision of `FLOAT32`. A number must not become infinite.
+pub(crate) fn float_to_f32(value: f64) -> Result<f32> {
+    let narrow = value as f32;
+    if narrow.is_infinite() && value.is_finite() {
+        return Err(Error::SqlExec(format!(
+            "float {value} out of range for {}",
+            DataType::Float32.name()
+        )));
+    }
+    Ok(narrow)
+}
+
+/// Parse a number, `NaN` or `Infinity`. `None` also for a number that is too large for `T`: Rust
+/// reads it as infinite.
+pub(crate) fn parse_float<T: std::str::FromStr + Into<f64> + Copy>(text: &str) -> Option<T> {
+    let text = text.trim();
+    let value = text.parse::<T>().ok()?;
+    let says_infinite = || text.contains(['i', 'I']);
+    (!value.into().is_infinite() || says_infinite()).then_some(value)
+}
+
+/// Convert to the nearest integer, and to the even one if two are as near, like PostgreSQL.
 pub(crate) fn float_to_integer(value: f64, target: DataType) -> Result<Value> {
-    let truncated = value.trunc();
+    let rounded = value.round_ties_even();
     match target {
-        DataType::Int32 if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&truncated) => {
-            Ok(Value::Int32(truncated as i32))
+        DataType::Int32 if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) => {
+            Ok(Value::Int32(rounded as i32))
         }
-        DataType::Int64 if (i64::MIN as f64..-(i64::MIN as f64)).contains(&truncated) => {
-            Ok(Value::Int64(truncated as i64))
+        DataType::Int64 if (i64::MIN as f64..-(i64::MIN as f64)).contains(&rounded) => {
+            Ok(Value::Int64(rounded as i64))
         }
-        DataType::UInt64 if (0.0..U64_FLOAT_END).contains(&value) => {
-            Ok(Value::UInt64(truncated as u64))
+        DataType::UInt64 if value >= 0.0 && rounded < U64_FLOAT_END => {
+            Ok(Value::UInt64(rounded as u64))
         }
         _ => Err(Error::SqlExec(format!(
             "float {value} out of range for {}",

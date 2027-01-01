@@ -341,13 +341,13 @@ fn float_to_integer_conversion_checks_bounds_for_both_precisions() {
     assert_eq!(
         query(
             &mut s,
-            "SELECT CAST(-9223372036854775808.0 AS INT64), CAST(2147483647.9 AS INT32), CAST(-1.9 AS INT64), CAST(CAST(5.5 AS REAL) AS UINT64)"
+            "SELECT CAST(-9223372036854775808.0 AS INT64), CAST(2147483647.4 AS INT32), CAST(-1.9 AS INT64), CAST(CAST(5.5 AS REAL) AS UINT64)"
         ),
         vec![vec![
             Value::Int64(i64::MIN),
             Value::Int32(i32::MAX),
-            Value::Int64(-1),
-            Value::UInt64(5)
+            Value::Int64(-2),
+            Value::UInt64(6)
         ]]
     );
     drop(s);
@@ -835,6 +835,61 @@ fn interval_literals_and_checked_timestamp_arithmetic_gate() {
     );
 
     drop(reader);
+    drop(s);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Rounding, `FLOAT` and the limits of `REAL` are the same as in PostgreSQL.
+#[test]
+fn a_number_is_rounded_or_refused_if_its_column_cannot_hold_it() {
+    let (path, mut s) = session("fitting");
+    s.execute_batch(
+        "CREATE TABLE t (i INT, b BIGINT, f FLOAT, r REAL, f24 FLOAT(24), f25 FLOAT(25));
+         INSERT INTO t VALUES (2.7, -2.7, 16777217, 0.5, 0.5, 16777217)",
+    )
+    .unwrap();
+    let row = [
+        Value::Int32(3),
+        Value::Int64(-3),
+        Value::Float64(16_777_217.0),
+        Value::Float32(0.5),
+        Value::Float32(0.5),
+        Value::Float64(16_777_217.0),
+    ];
+    assert_eq!(query(&mut s, "SELECT * FROM t"), [row]);
+
+    // The whole column at once, and each value alone, give the same.
+    s.execute_batch(
+        "CREATE TABLE h (id INT, x DOUBLE);
+         INSERT INTO h VALUES (1, 0.5), (2, 1.5), (3, 2.5), (4, -0.5), (5, -1.5), (6, 2.4)",
+    )
+    .unwrap();
+    let rounded = [0, 2, 2, 0, -2, 2].map(|x| vec![Value::Int64(x)]);
+    let sql = "SELECT CAST(x AS BIGINT) FROM h ORDER BY id";
+    assert_eq!(query(&mut s, sql), rounded);
+    for (text, expected) in ["0.5", "1.5", "2.5", "-0.5", "-1.5", "2.4"]
+        .iter()
+        .zip(&rounded)
+    {
+        let sql = format!("SELECT CAST({text} AS BIGINT)");
+        assert_eq!(query(&mut s, &sql), std::slice::from_ref(expected), "{sql}");
+    }
+
+    for sql in [
+        "INSERT INTO t (r) VALUES (1e300)",
+        "INSERT INTO t (r) VALUES ('1e300')",
+        "INSERT INTO t (r) SELECT x * 1e300 FROM h",
+        "UPDATE t SET r = -1e300",
+        "SELECT CAST(x * 1e300 AS REAL) FROM h",
+        "SELECT CAST('1e999' AS DOUBLE)",
+        "SELECT 1e999",
+        "CREATE TABLE u (f FLOAT(54))",
+    ] {
+        assert!(s.execute(sql).is_err(), "accepted {sql}");
+    }
+    let sql = "SELECT CAST(CAST('Infinity' AS DOUBLE) AS REAL), CAST('-inf' AS REAL)";
+    let infinite = [f32::INFINITY, f32::NEG_INFINITY].map(Value::Float32);
+    assert_eq!(query(&mut s, sql), [infinite]);
     drop(s);
     std::fs::remove_dir_all(path).unwrap();
 }

@@ -492,7 +492,7 @@ fn bind_literal_value_hir(v: &AstValue) -> Result<HirExpr> {
                 Ok(HirExpr::Literal(Value::Int64(i)))
             } else if let Ok(u) = s.parse::<u64>() {
                 Ok(HirExpr::Literal(Value::UInt64(u)))
-            } else if let Ok(f) = s.parse::<f64>() {
+            } else if let Some(f) = crate::sql::types::parse_float(s) {
                 Ok(HirExpr::Literal(Value::Float64(f)))
             } else {
                 Err(Error::SqlParse(format!("invalid numeric literal '{s}'")))
