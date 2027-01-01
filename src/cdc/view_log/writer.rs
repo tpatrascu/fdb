@@ -499,14 +499,17 @@ impl Epoch {
         Ok(())
     }
 
-    /// The output of some commit at or before `through` is lost for good.
+    /// The output of some commit at or before `through` is lost for good. A slot that has read all of it
+    /// still needs the files.
     pub(crate) fn expire(&self, through: u64) -> Result<()> {
         let mut st = lock(&self.state);
         if self.stopped() {
             return Ok(());
         }
         self.expire_slots(through.saturating_add(1))?;
-        self.retire_locked(&mut st);
+        if self.log.view_pin(self.id()).is_none() {
+            self.retire_locked(&mut st);
+        }
         Ok(())
     }
 

@@ -1379,6 +1379,61 @@ fn constrained_memory_and_descriptors_only_slow_output_down_async() {
 /// Slots acknowledged before and after the checkpoint, one that never finished its bootstrap, a
 /// slot on the base table and one on another view. Two crashes without a checkpoint in between.
 /// Nobody's progress concerns anybody else.
+/// Opening reads the table again for such a view. Its output is complete, so all readers go on, whether
+/// they have acknowledged everything or not.
+#[test]
+fn a_limit_view_that_opening_fills_again_keeps_its_slots() {
+    for acks in [true, false] {
+        let mut w = World::new("limit_refill", ViewRefreshMode::Sync, config());
+        // The newest rows come first in the view.
+        let rows: Vec<_> = (0..3000).map(|i| (1, -i)).collect();
+        w.commit(&rows, 0);
+        let views = [
+            ("top", "SELECT k, v FROM a ORDER BY v LIMIT 2"),
+            ("above", "SELECT k, v FROM top"),
+        ];
+        for (name, query) in views {
+            w.db.create_materialized_view(name, query, ViewRefreshMode::Sync)
+                .unwrap();
+            let (_, snapshot) = w.db.create_view_cdc_slot_with_snapshot(name, name).unwrap();
+            snapshot.scan(|_| Ok(())).unwrap().complete().unwrap();
+            w.db.checkpoint_view(name).unwrap();
+        }
+        w.commit(&[], 2900);
+        let read = |w: &World, name: &str, acks: bool| {
+            let mut reader = w.db.open_cdc_slot(name).unwrap();
+            let changes = drain(&w.db, &mut reader, w.db.latest_commit_ts());
+            if acks {
+                reader.ack(reader.position()).unwrap();
+            }
+            changes
+        };
+        for (name, _) in views {
+            assert_eq!(read(&w, name, acks).len(), 1);
+        }
+        for round in 0..3 {
+            w.crash();
+            if round == 0 {
+                assert!(w.db.stats().view_seeds.replay_refills > 0);
+            }
+            let v = -10_000 - round;
+            w.commit(&[(round, v)], 0);
+            for (name, _) in views {
+                let context = format!("{name} {acks} {round}");
+                let view = w.db.get_view(name).unwrap();
+                let rows = bag_of(&view.snapshot_output().unwrap());
+                assert_eq!(rows.len(), 2, "{context}");
+                assert!(rows.contains_key(&vec![round, v]), "{context}");
+                let changes = read(&w, name, true);
+                let missed = usize::from(!acks && round == 0);
+                assert_eq!(changes.len(), 1 + missed, "{context}");
+                assert_eq!(changes[missed].2[&vec![round, v]], 1, "{context}");
+            }
+        }
+        w.finish();
+    }
+}
+
 #[test]
 fn slots_on_either_side_of_the_checkpoint_resume_independently() {
     for mode in MODES {

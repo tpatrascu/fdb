@@ -1130,7 +1130,10 @@ impl Database {
                 } else {
                     continue;
                 }
-                if let Some(epoch) = v.view.epoch() {
+                // As above, the output may already be at `head`.
+                if let Some(epoch) = v.view.epoch()
+                    && epoch.durable() < head
+                {
                     epoch.expire(head)?;
                     v.view.set_epoch(None);
                 }
