@@ -381,11 +381,11 @@ fn is_worth_it(
         if !changes_right
             && let Some(Some((probe, _))) = look_up(graph, *right, &alternative.keys, provider)
         {
-            best = best.min(cost::index_join(l, probe, 1.0));
+            best = best.min(cost::index_join(l, probe, 1.0, 1.0));
         }
         let keys = flipped(&alternative.keys);
         if !changes_left && let Some(Some((probe, _))) = look_up(graph, *left, &keys, provider) {
-            best = best.min(cost::index_join(r, probe, 1.0));
+            best = best.min(cost::index_join(r, probe, 1.0, 1.0));
         }
         apart += best;
     }

@@ -47,6 +47,7 @@ pub struct IndexNestedLoopJoinOp {
     residual_on: Option<VecExpr>,
     combined_schema: SchemaRef,
     output_schema: SchemaRef,
+    first_rows: Option<usize>,
 }
 
 enum InljTileState {
@@ -157,7 +158,14 @@ impl IndexNestedLoopJoinOp {
             residual_on,
             combined_schema,
             output_schema,
+            first_rows: None,
         }
+    }
+
+    /// Hand over the first rows as soon as there are so many, because a `LIMIT` may need no more.
+    pub fn with_first_rows(mut self, rows: Option<usize>) -> Self {
+        self.first_rows = rows;
+        self
     }
 
     fn validate(&self) -> Result<()> {
@@ -510,12 +518,17 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
         let mut cand_l: Vec<u32> = Vec::with_capacity(chunk_size);
         let mut right_compact_rows: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
 
+        // The left rows that are looked up together, and the matches that are handed over together.
+        // Any part can be the last one that a `LIMIT` needs. If not, the next one is twice as large, so
+        // that there are few small ones.
+        let mut part = (self.first_rows).map_or(chunk_size, |rows| rows.clamp(1, chunk_size));
+        let larger = |part: usize| part.saturating_mul(2).min(chunk_size);
         let mut offset = 0usize;
         while offset < n_left {
             if ctx.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let take_l = (n_left - offset).min(chunk_size);
+            let take_l = (n_left - offset).min(part);
             let take_l_u32 = checked_row_count_u32(take_l, "index nested loop join tile")?;
             let sub_left = batch.slice(offset, take_l);
             offset += take_l;
@@ -595,8 +608,9 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                     right_compact_rows.push(compact);
 
                     // Flush at the row or byte budget (`F-014`).
-                    if right_compact_rows.len() >= chunk_size || cand_bytes >= byte_budget {
+                    if right_compact_rows.len() >= part || cand_bytes >= byte_budget {
                         cand_bytes = 0;
+                        part = larger(part);
                         if !self.flush_chunk(
                             &sub_left,
                             &mut cand_l,
@@ -632,6 +646,7 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
             )? {
                 return Ok(false);
             }
+            part = larger(part);
         }
         Ok(true)
     }

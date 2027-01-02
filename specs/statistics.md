@@ -188,7 +188,7 @@ A statement only reads the number. The thread checks a table when it is woken: i
 
 - **A probe** costs 1.5 for a complete unique key, otherwise 8 + 2.5 for each match. The matches come from `index_matches` with an unknown key. If the pages of the table do not all fit into the buffer pool, each match costs up to 70 more, as in `AccessCost`.
 - **Reading a side** costs what `AccessCost` says for its index or scan. If it is not a table, count 0, because each option that is possible then has to read it.
-- **`LIMIT` without `ORDER BY`:** count only the share of the outer side that is needed, but at least two batches. An index join always works on whole batches, so it does not stop as early as one would think.
+- **`LIMIT` without `ORDER BY`:** count only the share of the outer side that is needed, but at least two batches, because scans and hash joins stop between two batches. An index join begins with as many rows as the `LIMIT` needs, so for lookups count only these, unless a filter or a semi join above makes the share a guess. At first, an index join always worked on whole batches too.
 - **The constants come from this machine and a build without LTO.** Measure them again with the benchmark of [section 6](#6-implementation-and-tests). Only their ratios matter.
 - **The order of the joins stays as it is.** So does everything inside a recursive step, which [decides in each round](../docs/EXECUTION.md). But better estimates can change the order there and make it slower, so [PL-19](planner.md#34-graph-queries) belongs to this. Without statistics for a table, today's rule applies.
 - **`EXPLAIN` shows the rows and costs of the options** at the join, as it already does for an index.

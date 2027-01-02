@@ -1780,6 +1780,11 @@ pub enum LimitOffsetLocal {
 }
 
 impl LimitOffsetOp {
+    /// The rows after which it ends the pipeline. `None` if it only has an offset.
+    pub(crate) fn rows_to_read(&self) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_add(self.offset))
+    }
+
     /// Build a serial `LIMIT` / `OFFSET` operator (rows in source order, one worker).
     pub fn new(limit: Option<usize>, offset: usize) -> Self {
         Self {

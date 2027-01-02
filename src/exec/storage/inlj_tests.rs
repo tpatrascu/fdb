@@ -1041,3 +1041,168 @@ fn index_nested_loop_join_mvcc_visibility_widen_filters_and_residual_end_to_end(
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// With a `LIMIT` above the join, it looks up few rows at first. All kinds return the same rows, and
+/// no more are read than needed.
+#[test]
+fn an_index_join_hands_over_the_first_rows_early_for_a_limit() {
+    use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource, LimitOffsetOp};
+    use crate::{ColumnDef, Database, DbConfig};
+
+    let dir = temp_db_dir("inlj_first_rows");
+    let config = DbConfig {
+        sync_on_commit: false,
+        ..DbConfig::default()
+    };
+    let db = Arc::new(Database::open(&dir, config).unwrap());
+    let columns = ["rk", "val"].map(|name| ColumnDef::new(name, DataType::Int64, false));
+    let tid = db.create_table("r", columns.to_vec()).unwrap();
+    let iid = db.create_index("idx_rk", tid, vec![0], false).unwrap();
+    let mut w = db.begin_txn();
+    // The keys 0 to 99 have 0 to 3 rows each, and key 100 has 5,000.
+    for key in 0..=100 {
+        for val in 0..if key == 100 { 5_000 } else { key % 4 } {
+            let row = vec![Value::Int64(key), Value::Int64(val)];
+            w.insert(tid, row).unwrap();
+        }
+    }
+    w.commit().unwrap();
+
+    let schema = |names: &[(&str, bool)]| {
+        let columns: Vec<_> = (names.iter())
+            .map(|&(name, nullable)| (name, DataType::Int64, nullable))
+            .collect();
+        arrow_schema_from_types(&columns)
+    };
+    let l_schema = schema(&[("lk", false)]);
+    let r_schema = schema(&[("rk", false), ("val", false)]);
+    let combined = schema(&[("lk", false), ("rk", false), ("val", false)]);
+    let nullable = schema(&[("lk", false), ("rk", true), ("val", true)]);
+    let marked = arrow_schema_from_types(&[
+        ("lk", DataType::Int64, false),
+        ("found", DataType::Bool, false),
+    ]);
+    let column = |index: usize, name: &str| BoundExpr::ColumnRef {
+        index,
+        name: name.into(),
+        data_type: DataType::Int64,
+    };
+    let only = |val: i64| {
+        VecExpr::from_bound(&BoundExpr::Binary {
+            left: Box::new(column(1, "val")),
+            op: BinaryOp::Eq,
+            right: Box::new(BoundExpr::Literal(Value::Int64(val))),
+        })
+    };
+    let txn = db.begin_owned_txn();
+    let cfg = ExecutionConfig {
+        worker_threads: 1,
+        ..ExecutionConfig::default()
+    };
+    // The rows of a join, sorted, and how many rows of the index it has read.
+    let run = |keys: &[i64],
+               kind: JoinKind,
+               filter: Option<VecExpr>,
+               first: Option<usize>,
+               limit: Option<usize>| {
+        let rows: Vec<_> = keys.iter().map(|&key| vec![Value::Int64(key)]).collect();
+        let left = ExecBatch::new(rows_to_record_batch(&l_schema, &rows).unwrap());
+        let output = match kind {
+            JoinKind::Inner => &combined,
+            JoinKind::Left | JoinKind::Single => &nullable,
+            JoinKind::Mark { .. } => &marked,
+            _ => &l_schema,
+        };
+        let join = IndexNestedLoopJoinOp::new(
+            kind,
+            tid,
+            iid,
+            vec![DataType::Int64],
+            vec![VecExpr::from_bound(&column(0, "lk"))],
+            vec![0, 1],
+            false,
+            Arc::clone(&r_schema),
+            vec![
+                VecExpr::from_bound(&column(0, "rk")),
+                VecExpr::from_bound(&column(1, "val")),
+            ],
+            vec![DataType::Int64; 2],
+            Arc::clone(&r_schema),
+            filter.into_iter().collect(),
+            None,
+            Arc::clone(&combined),
+            Arc::clone(output),
+        );
+        let mut ops = vec![BoxedOp::new(join.with_first_rows(first))];
+        if limit.is_some() {
+            ops.push(BoxedOp::new(LimitOffsetOp::new(limit, 0)));
+        }
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out = Arc::new(ResultBuffer::new());
+        let source = BoxedSource::new(SpoolSource::from_batches(vec![left]));
+        let sink = BoxedSink::new(ResultSink::new(Arc::clone(&out)));
+        execute_pipelines(&[Pipeline::new("first_rows", source, ops, sink)], &ctx).unwrap();
+        let mut rows = Vec::new();
+        for batch in out.take_batches() {
+            batch.append_rows(&mut rows).unwrap();
+        }
+        let mut rows: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rows.sort();
+        (rows, stats.snapshot().rows_scanned)
+    };
+
+    let keys: Vec<i64> = (0..300).map(|i| i % 102).collect();
+    let mark = JoinKind::Mark { is_in: false };
+    for (kind, filter, expected) in [
+        (JoinKind::Inner, None, None),
+        (JoinKind::Inner, Some(2), Some(76)),
+        (JoinKind::Left, None, None),
+        (JoinKind::Left, Some(2), Some(300)),
+        (JoinKind::Semi, None, None),
+        (JoinKind::Semi, Some(2), Some(76)),
+        (JoinKind::Anti, None, None),
+        (JoinKind::Anti, Some(2), Some(300 - 76)),
+        (JoinKind::Single, Some(2), Some(300)),
+        (mark, None, Some(300)),
+        (mark, Some(2), Some(300)),
+    ] {
+        let filter = || filter.map(only);
+        let (rows, _) = run(&keys, kind, filter(), None, None);
+        if let Some(expected) = expected {
+            assert_eq!(rows.len(), expected, "{kind:?}");
+        }
+        for first in [1, 3, 64, 100_000] {
+            let (early, _) = run(&keys, kind, filter(), Some(first), None);
+            assert!(early == rows, "{kind:?} from {first} rows on");
+        }
+    }
+
+    // 1, 2 and 3 have 1, 2 and 3 rows. All matches of the other 97 keys would be 147 more.
+    let keys: Vec<i64> = (1..100).collect();
+    for (kind, limit, most) in [
+        (JoinKind::Inner, 3, 3),
+        (JoinKind::Left, 3, 3),
+        (JoinKind::Semi, 3, 3),
+        // The keys 4, 8 and 12 have none. The parts have 3, 6 and 12 keys.
+        (JoinKind::Anti, 3, 21),
+    ] {
+        let (rows, scanned) = run(&keys, kind, None, Some(limit), Some(limit));
+        assert_eq!(rows.len(), limit, "{kind:?}");
+        assert!(scanned <= most, "{kind:?}: {scanned}");
+        let (_, all) = run(&keys, kind, None, None, Some(limit));
+        assert!(all > 70, "{kind:?}: {all}");
+    }
+    // One left row can have more matches than needed.
+    let (rows, scanned) = run(&[100], JoinKind::Inner, None, Some(3), Some(3));
+    assert_eq!((rows.len(), scanned), (3, 3));
+    // The parts grow if a filter leaves few rows. Every fourth key has a third row.
+    let (rows, scanned) = run(&keys, JoinKind::Inner, Some(only(2)), Some(3), Some(3));
+    assert_eq!(rows.len(), 3);
+    assert!((18..50).contains(&scanned), "{scanned}");
+
+    txn.finish_readonly().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -30,13 +30,27 @@ pub(super) struct Needed {
     pub share: f64,
     /// Whether that depends on how many rows pass a condition. Then it can also be all of them.
     pub is_guess: bool,
+    /// The rows that a `LIMIT` in the same pipeline needs, unless the share is a guess. See
+    /// [`cost::looked_up_share`].
+    pub first: Option<f64>,
 }
 
 impl Needed {
     const ALL: Self = Self {
         share: 1.0,
         is_guess: false,
+        first: None,
     };
+
+    /// The same if a condition decides which rows count. Maybe none does, and then a join that looks up
+    /// the first rows goes on with all others. So do not count on that it can stop early.
+    fn as_guess(self) -> Self {
+        Self {
+            is_guess: true,
+            first: None,
+            ..self
+        }
+    }
 }
 
 pub fn choose_join_methods(graph: &mut PlanGraph, provider: &dyn TableStatsProvider) -> Result<()> {
@@ -122,19 +136,20 @@ fn needed_of_child(node: &RelNode, child: NodeId, of_node: Needed, stats: &[Plan
                 Some(MirExpr::Literal(Value::Int64(offset))) => *offset,
                 Some(_) => return Needed::ALL,
             };
+            let first = *limit as f64 + skipped as f64;
             Needed {
-                share: ((*limit as f64 + skipped as f64) / rows.max(1.0)).clamp(0.0, 1.0),
+                share: (first / rows.max(1.0)).clamp(0.0, 1.0),
                 is_guess: false,
+                first: Some(first),
             }
         }
-        RelNode::Filter { .. } => Needed {
-            is_guess: true,
+        RelNode::Filter { .. } => of_node.as_guess(),
+        RelNode::Project { .. } | RelNode::Boundary { .. } | RelNode::Negate { .. } => of_node,
+        // Each input has a pipeline of its own.
+        RelNode::UnionAll { .. } => Needed {
+            first: None,
             ..of_node
         },
-        RelNode::Project { .. }
-        | RelNode::Boundary { .. }
-        | RelNode::Negate { .. }
-        | RelNode::UnionAll { .. } => of_node,
         // The other side is read completely for a hash table, or not at all for lookups.
         RelNode::Join {
             left,
@@ -151,9 +166,13 @@ fn needed_of_child(node: &RelNode, child: NodeId, of_node: Needed, stats: &[Plan
                 _ => *left,
             };
             if child == outer {
+                let of_node = match join::is_condition(kind) {
+                    true => of_node.as_guess(),
+                    false => of_node,
+                };
                 Needed {
-                    share: cost::outer_share(of_node.share, rows),
-                    is_guess: of_node.is_guess || join::is_condition(kind),
+                    share: cost::looked_up_share(of_node.share, of_node.first, rows, rows),
+                    ..of_node
                 }
             } else {
                 Needed::ALL

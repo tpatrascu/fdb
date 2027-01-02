@@ -160,6 +160,8 @@ pub struct IndexJoin<'a> {
     pub residual_on: Option<&'a VecExpr>,
     pub combined_schema: &'a SchemaRef,
     pub output_schema: &'a SchemaRef,
+    /// A `LIMIT` above the join needs so many rows, or more if something between them removes some.
+    pub first_rows: Option<usize>,
 }
 
 /// Memory, space for spilling and helper threads that queries share. In `fdb`, those of the database.

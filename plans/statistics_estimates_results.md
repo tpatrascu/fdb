@@ -298,3 +298,26 @@ How many rows two tables of `plan-bench` with 1,000,002 rows are expected to hav
 **Tests:** two in [btree/mod.rs](../src/btree/mod.rs). One has trees that only exist as numbers, with up to two levels of inner pages below the root. The other fills a real table at its end until it has several inner pages, and compares every 150 rows: the whole table, and both halves as long as it has less than three inner pages. They are within 2 %. With each of three parts switched off, at least one of them fails.
 
 **Checks:** all 2,323 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
+
+## Large customers: joins below a `LIMIT`
+
+Two queries of `plan-bench` on a customer with about 1,250 orders took 2.7 and 3.0 times as long as the best plan. This is the first cause, for "20 items of a large customer". The second one comes from parameters.
+
+- **The planner assumed that a lookup join finishes two batches of 4,096 rows,** whatever the `LIMIT` is. So it counted the lookups for all 1,250 orders, and built a hash table instead.
+- **That was wrong if a scan found the orders,** because a scan hands over small parts. **It was right if an index found them:** the join then looked up all of them, also for `LIMIT 1`.
+
+**Now the join begins with as many rows as the `LIMIT` needs, and doubles that** until it has enough (`first_rows` in [inlj.rs](../src/exec/storage/inlj.rs)). The same holds for the matches of a single row. The planner counts only these lookups (`looked_up_share` in [physical/cost.rs](../crates/fdb-query/src/sql/opt/physical/cost.rs)).
+
+`plan-bench` with 100,000 orders, one turn each. These are the only two plans of 79 that changed:
+
+| Query | Before | Now | Best plan, before and now |
+| --- | --- | --- | --- |
+| 20 items of a large customer | 1.48 ms | **0.14 ms** | 0.41 and 0.14 ms |
+| Any 20 done orders with customers | 3.83 ms | **0.21 ms** | 3.83 and 0.21 ms |
+
+- **Over all queries,** the chosen plan takes 1.12 times as long as the best one, before 1.16.
+- **If the needed part is only a guess,** nothing changes: below a filter, and for semi and anti joins. `… LEFT JOIN customers c … WHERE c.id IS NULL LIMIT 10` usually finds nothing, and then all orders are looked up. By the costs of the planner, that is about 30 times as much work as a hash join.
+
+**Tests:** one in [inlj_tests.rs](../src/exec/storage/inlj_tests.rs) compares the rows of each kind of join with and without an early start, and counts how many are read. `a_join_looks_up_only_what_a_limit_needs` in [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs) does the same from SQL, and checks the plans. With each of three parts switched off, one of them fails.
+
+**Checks:** all 2,325 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.

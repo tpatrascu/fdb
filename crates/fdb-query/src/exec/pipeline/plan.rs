@@ -2028,6 +2028,8 @@ impl RuntimeState {
                         residual_on: residual_on.as_ref(),
                         combined_schema,
                         output_schema,
+                        // The next one downstream.
+                        first_rows: limits.last().and_then(LimitOffsetOp::rows_to_read),
                     };
                     ctx.tables()?.index_join(&join, ctx)?
                 }

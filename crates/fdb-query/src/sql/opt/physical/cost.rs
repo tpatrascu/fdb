@@ -31,7 +31,7 @@ pub(super) const SORTED_ROW: f64 = 0.015;
 /// What a lookup may cost at most, as a part of the hash join, if only a sample knows the number of
 /// rows to look up. Each row more than expected costs a lookup, but almost nothing in a hash join.
 pub(super) const SAMPLED_LOOKUP: f64 = 0.8;
-/// A `LIMIT` stops a join between two batches, and the next one is under way already.
+/// A `LIMIT` stops a scan or a hash join between two batches, and the next one is under way already.
 const MIN_OUTER_ROWS: f64 = 2.0 * DEFAULT_TARGET_BATCH_SIZE as f64;
 
 /// Estimated rows of the inputs of a join, and its cost with each method that is possible.
@@ -88,10 +88,10 @@ pub(super) fn group(is_window: bool, rows: f64) -> f64 {
     rows * if is_window { WINDOW_ROW } else { GROUPED_ROW }
 }
 
-/// Looking up each row of `outer` in an index, where one lookup costs `probe`. `share` is the part
-/// of `outer` that is needed.
-pub(super) fn index_join(outer: Input, probe: f64, share: f64) -> f64 {
-    share * (outer.read + outer.rows * probe)
+/// Looking up rows of `outer` in an index, where one lookup costs `probe`. `read` is the part of
+/// `outer` that is read, and `looked_up` the part that is looked up.
+pub(super) fn index_join(outer: Input, probe: f64, read: f64, looked_up: f64) -> f64 {
+    read * outer.read + looked_up * outer.rows * probe
 }
 
 /// One lookup in an index of a table. `matches` is `None` for a complete unique key.
@@ -109,6 +109,16 @@ pub(super) fn outer_share(share: f64, outer_rows: f64) -> f64 {
         return 1.0;
     }
     share.max(MIN_OUTER_ROWS / outer_rows.max(1.0)).min(1.0)
+}
+
+/// The part of the lookups of a join that is needed if `share` of its result is, of `all` rows.
+/// Unlike other joins, it does not finish a batch: it stops after the `first` rows that a `LIMIT`
+/// needs. That is only known if the `LIMIT` is in the same pipeline.
+pub(super) fn looked_up_share(share: f64, first: Option<f64>, outer_rows: f64, all: f64) -> f64 {
+    match first {
+        Some(first) => share.max(first / all.max(1.0)).min(1.0),
+        None => outer_share(share, outer_rows),
+    }
 }
 
 /// The cost of reading a table with the access path that was chosen for it. Everything else counts

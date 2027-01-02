@@ -27,7 +27,7 @@ pub(super) fn choose(
     id: NodeId,
     ref_counts: &[u32],
     stats: &[PlanStats],
-    mut needed: Needed,
+    needed: Needed,
     provider: &dyn TableStatsProvider,
 ) -> Option<JoinChoice> {
     let RelNode::Join {
@@ -61,7 +61,10 @@ pub(super) fn choose(
             JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
         ) && allowed(*right),
     };
-    needed.is_guess |= is_condition(kind);
+    let needed = match is_condition(kind) {
+        true => needed.as_guess(),
+        false => needed,
+    };
     let choice = by_cost(graph, &sides, stats, needed, provider);
     Some(choice.unwrap_or_else(|| JoinChoice {
         method: by_rule(graph, &sides, provider),
@@ -75,6 +78,14 @@ struct Sides<'a> {
     eq_keys: &'a [JoinEqKey],
     look_up_left: bool,
     look_up_right: bool,
+}
+
+/// The cheapest way to look up rows of one side.
+struct Lookup {
+    /// Of one lookup, with `matches` rows.
+    cost: f64,
+    matches: f64,
+    method: JoinMethod,
 }
 
 /// The cheapest method. `None` if a cost is not known, because a table has no statistics.
@@ -108,22 +119,27 @@ fn by_cost(
     )?;
     // If the needed share is a guess, all rows are as likely. The mean then finds the method that loses less
     // in the worse case, relative to the other one.
-    let of_outer = |outer_rows: f64, cost: &dyn Fn(f64) -> f64| {
-        let part = cost(cost::outer_share(needed.share, outer_rows));
-        match needed.is_guess {
-            true => (part * cost(1.0)).sqrt(),
-            false => part,
-        }
+    let mean = |part: f64, all: f64| match needed.is_guess {
+        true => (part * all).sqrt(),
+        false => part,
     };
-    let index_join = |outer: Input, probe: f64| {
-        of_outer(outer.rows, &|share| cost::index_join(outer, probe, share))
+    let hash_join = |share: f64| cost::hash_join(left, right, share);
+    let index_join = |outer: Input, index: &Lookup| {
+        let all = outer.rows * index.matches.max(1.0);
+        let read = cost::outer_share(needed.share, outer.rows);
+        let looked_up = cost::looked_up_share(needed.share, needed.first, outer.rows, all);
+        let cost = |read, looked_up| cost::index_join(outer, index.cost, read, looked_up);
+        mean(cost(read, looked_up), cost(1.0, 1.0))
     };
     let cost = JoinCost {
         left_rows: left.rows,
         right_rows: right.rows,
-        hash: of_outer(left.rows, &|share| cost::hash_join(left, right, share)),
-        look_up_left: left_index.as_ref().map(|index| index_join(right, index.0)),
-        look_up_right: right_index.as_ref().map(|index| index_join(left, index.0)),
+        hash: mean(
+            hash_join(cost::outer_share(needed.share, left.rows)),
+            hash_join(1.0),
+        ),
+        look_up_left: (left_index.as_ref()).map(|index| index_join(right, index)),
+        look_up_right: (right_index.as_ref()).map(|index| index_join(left, index)),
     };
     let compared = |outer: NodeId, rows: f64, cost: Option<f64>| {
         let most = match is_sampled(graph, outer, rows) {
@@ -141,8 +157,8 @@ fn by_cost(
         forced => forced,
     };
     let method = match (wanted, left_index, right_index) {
-        (ForcedJoin::LookUpLeft, Some((_, method)), _) => method,
-        (ForcedJoin::LookUpRight, _, Some((_, method))) => method,
+        (ForcedJoin::LookUpLeft, Some(index), _) => index.method,
+        (ForcedJoin::LookUpRight, _, Some(index)) => index.method,
         _ => JoinMethod::Hash,
     };
     Some(JoinChoice {
@@ -195,7 +211,8 @@ pub(super) fn look_up(
     keys: &[JoinEqKey],
     provider: &dyn TableStatsProvider,
 ) -> Option<Option<(f64, JoinMethod)>> {
-    look_up_from(graph, inner, JoinSide::Left, keys, provider)
+    let found = look_up_from(graph, inner, JoinSide::Left, keys, provider)?;
+    Some(found.map(|index| (index.cost, index.method)))
 }
 
 /// The right sides of `keys` belong to `inner`.
@@ -205,7 +222,7 @@ fn look_up_from(
     outer: JoinSide,
     keys: &[JoinEqKey],
     provider: &dyn TableStatsProvider,
-) -> Option<Option<(f64, JoinMethod)>> {
+) -> Option<Option<Lookup>> {
     let RelNode::Scan {
         table_id,
         index_hint,
@@ -215,7 +232,7 @@ fn look_up_from(
         return Some(None);
     };
     let table = provider.table_stats(*table_id)?;
-    let mut best: Option<(f64, Candidate<'_>)> = None;
+    let mut best: Option<(f64, Option<f64>, Candidate<'_>)> = None;
     for candidate in lookup_candidates(graph, inner, keys, &table.indexes) {
         let matches = match candidate.is_complete {
             true => None,
@@ -225,14 +242,18 @@ fn look_up_from(
             }),
         };
         let probe = cost::probe(matches, &table);
-        let is_better = |(cost, other): &(f64, Candidate<'_>)| {
+        let is_better = |(cost, _, other): &(f64, _, Candidate<'_>)| {
             probe < *cost || (probe == *cost && candidate.score() > other.score())
         };
         if best.as_ref().is_none_or(is_better) {
-            best = Some((probe, candidate));
+            best = Some((probe, matches, candidate));
         }
     }
-    Some(best.map(|(probe, candidate)| (probe, candidate.method(outer))))
+    Some(best.map(|(cost, matches, candidate)| Lookup {
+        cost,
+        matches: matches.unwrap_or(1.0),
+        method: candidate.method(outer),
+    }))
 }
 
 /// Entries of an index for one key, if filters of the scan have the values of all its columns. Then

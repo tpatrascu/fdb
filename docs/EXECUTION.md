@@ -452,6 +452,7 @@ Streaming probe operator (no build stage) that probes a secondary B+ tree index 
 - Deduplicates candidate `RowId`s per outer row with `seen_rids: HashSet<RowId>` and fetches projected visible columns via `txn.get_projected`.
 - **Fast short-circuit**: For `Semi`, `Anti`, and `Mark { is_in: false }` with empty `right_filters` and no `residual_on`, stops the index scan on the very first visible row (`can_short_circuit_first_live_row`).
 - Otherwise buffers matched `(cand_l, compact_rows)` up to `chunk_size`, converts to `RecordBatch`, applies `right_widen_exprs` and `right_filters` vectorially, evaluates `residual_on`, and emits chunks.
+- **Below a `LIMIT`** in the same pipeline (`first_rows`), the first tile and the first chunk only have as many rows as the limit and the offset need. Each further one is twice as large, up to `target_batch_size`. So `LIMIT 20` does not look up thousands of rows first, and a filter that removes most matches causes few small batches.
 - Supports `Inner`, `Cross`, `Left`, `Semi`, `Anti`, `Single`, and `Mark { is_in: false }`; rejects `Full` and `Mark { is_in: true }` with `Error::Unsupported`. Parallel-safe (`supports_parallel() == true`).
 
 ### Cyclic joins with [`MultiwayJoinSource`](../crates/fdb-query/src/exec/pipeline/multiway_join.rs)

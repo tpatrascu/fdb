@@ -210,7 +210,7 @@ impl TableAccess for OwnedTransaction {
     }
 
     fn index_join(&self, join: &IndexJoin<'_>, _ctx: &ExecContext<'_>) -> Result<BoxedOp> {
-        Ok(BoxedOp::new(IndexNestedLoopJoinOp::new(
+        let op = IndexNestedLoopJoinOp::new(
             join.kind,
             join.right_table_id,
             join.right_index_id,
@@ -226,7 +226,8 @@ impl TableAccess for OwnedTransaction {
             join.residual_on.cloned(),
             Arc::clone(join.combined_schema),
             Arc::clone(join.output_schema),
-        )))
+        );
+        Ok(BoxedOp::new(op.with_first_rows(join.first_rows)))
     }
 }
 

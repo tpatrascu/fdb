@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -4657,6 +4658,88 @@ fn recursive_tables_that_use_each_other_can_start_with_a_join() {
                 // From 2 and from 3 up to 21.
                 let starts = if result == "r2" { 2 } else { 0 };
                 assert_eq!(rows.len(), 19 + 18 + starts, "{sql}");
+            }
+        }
+    }
+    drop(s);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A join that looks up rows stops after those that a `LIMIT` needs, and the planner knows it.
+#[test]
+fn a_join_looks_up_only_what_a_limit_needs() {
+    let dir = temp_dir("limited_lookups");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    // Customer 0 has 500 orders, those from 100 on have about 4 each. Each order has 3 items.
+    s.execute_batch(
+        "CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
+         CREATE TABLE orders (id BIGINT PRIMARY KEY, customer BIGINT NOT NULL);
+         CREATE TABLE items (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, product BIGINT NOT NULL);
+         INSERT INTO customers SELECT i, 'c' || i FROM generate_series(0, 4999) AS g(i);
+         INSERT INTO orders SELECT i, CASE WHEN i % 40 = 0 THEN 0 ELSE 100 + i % 4900 END
+             FROM generate_series(0, 19999) AS g(i);
+         INSERT INTO items SELECT i, i % 20000, i % 50 FROM generate_series(0, 59999) AS g(i);
+         CREATE INDEX orders_customer ON orders (customer);
+         CREATE INDEX items_order ON items (order_id)",
+    )
+    .unwrap();
+    let items = "SELECT i.id FROM orders o JOIN items i ON i.order_id = o.id";
+    let of_customer = "SELECT o.id, c.name FROM customers c JOIN orders o ON o.customer = c.id";
+    // For each query, the table that is looked up and how many rows are read at most.
+    for (sql, expected) in [
+        // The index finds the orders.
+        (
+            format!("{items} WHERE o.customer BETWEEN 100 AND 109"),
+            Some(("items", 100)),
+        ),
+        // A scan finds them, in parts.
+        (
+            format!("{items} WHERE o.customer = 0"),
+            Some(("items", 5_000)),
+        ),
+        // A part of the first join is enough too.
+        (
+            "SELECT i.id, c.name FROM customers c JOIN orders o ON o.customer = c.id
+             JOIN items i ON i.order_id = o.id WHERE c.id BETWEEN 100 AND 250"
+                .into(),
+            Some(("items", 800)),
+        ),
+        // One customer has all of them.
+        (format!("{of_customer} WHERE c.id = 0"), None),
+        // Here, nobody knows how many are needed.
+        (
+            format!("{items} WHERE o.customer = 0 AND i.product + o.customer < 10"),
+            None,
+        ),
+        (
+            "SELECT o.id FROM orders o WHERE o.customer BETWEEN 100 AND 250
+             AND EXISTS (SELECT 1 FROM items i WHERE i.order_id = o.id)"
+                .into(),
+            None,
+        ),
+    ] {
+        let every: BTreeSet<String> = (assert_opt_equiv(&mut s, &sql, false).iter())
+            .map(|row| format!("{row:?}"))
+            .collect();
+        assert!(every.len() > 100, "{sql}: {}", every.len());
+        for (rows, sql) in [
+            (20, format!("{sql} LIMIT 20")),
+            (20, format!("{sql} LIMIT 20 OFFSET 5")),
+            (every.len(), format!("{sql} LIMIT 100000")),
+            (every.len() - 7, format!("{sql} LIMIT 100000 OFFSET 7")),
+        ] {
+            let plan = s.prepare(&sql).unwrap();
+            let found = query_rows(s.execute_prepared(&plan, &[]).unwrap());
+            let scanned = s.last_exec_stats().rows_scanned;
+            let plan = plan.plan().explain();
+            let found: BTreeSet<String> = found.iter().map(|row| format!("{row:?}")).collect();
+            assert_eq!(found.len(), rows, "{sql}\n{plan}");
+            assert!(found.is_subset(&every), "{sql}\n{plan}");
+            if let (20, Some((table, most))) = (rows, expected) {
+                assert!(join_methods(&plan).contains(&table), "{sql}\n{plan}");
+                assert!(scanned < most, "{sql}: {scanned}\n{plan}");
             }
         }
     }
