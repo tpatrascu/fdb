@@ -70,7 +70,7 @@ The numbers come from trials and prototypes, and not from the finished steps.
 
 The rest of the [planner spec](../specs/planner.md#5-implementation-and-tests) has plans of its own, and all of them are done: [steps 2 and 3](planner_access_paths_plan.md), [steps 4, 5, 6 and 8](planner_next_plan.md), and [step 7](planner_rare_plan.md).
 
-Steps 6 to 10 of the [statistics spec](../specs/statistics.md#6-implementation-and-tests), five estimates that are still wrong, are [planned](statistics_estimates_plan.md). Of that plan, [phases 1 to 6](statistics_estimates_results.md) are done: the queries in `plan-bench`, the size of a table after opening, the rows of `generate_series` and `unnest`, the newest rows, values that lie together, and the keys of views.
+Steps 6 to 10 of the [statistics spec](../specs/statistics.md#6-implementation-and-tests), five estimates that are still wrong, are [done](statistics_estimates_results.md), as [planned](statistics_estimates_plan.md): the queries in `plan-bench`, the size of a table after opening, the rows of `generate_series` and `unnest`, the newest rows, values that lie together, and the keys of views. The size of a table with several inner pages can still be [wrong by a third](statistics_estimates_results.md#the-size-of-a-large-table-can-still-be-wrong-by-a-third).
 
 ## Not planned yet
 

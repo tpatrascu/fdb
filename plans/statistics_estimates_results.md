@@ -71,7 +71,7 @@ The suspicion of the plan was right. If the parameters match far more or fewer r
 | `orders` | 62,169 | 95,893 | 100,000 |
 | `sessions`, 333,334 orders | 669,630 | 998,368 | 1,000,002 |
 
-So the goal of a factor of 1.25 for 1,000,000 rows is met. This leads to no new edition, because the rows of the last edition are corrected as well. Without that, a table like `customers` would look as if it had doubled.
+So the goal of a factor of 1.25 for 1,000,000 rows is met for this table. [Phase 7](#the-size-of-a-large-table-can-still-be-wrong-by-a-third) found another one for which it is not. This leads to no new edition, because the rows of the last edition are corrected as well. Without that, a table like `customers` would look as if it had doubled.
 
 **`plan-bench` before and after,** one turn each:
 
@@ -194,3 +194,76 @@ The four questions of the plan:
 
 - **A transaction does not read an old state of a view.** Views always show what was published last, and only tables stay as they were. So the test checks that a join over the key returns each old row of the table once, whatever the view has meanwhile.
 - **The random queries have five views instead of two,** so that they also group by a `DOUBLE` and by two columns.
+
+**Checks:** 2,319 tests passed in the full run, with 14 ignored, and so did the 39 of `concurrency_tests` in release mode. Two failed. Both were looked at after the commit:
+
+- **`reads_through_an_index_give_the_rows_of_a_scan` had a mistake in its new queries.** 14 of 26,640 asked the view `v_names` for a column `n` that it does not have. With only that corrected, the same queries return no wrong row. The queries on views also left fewer for the other rules, so that `IndexGroups` was used 20 times, and the test wants more. Now there are 28,080 queries, and it is used 45 times.
+- **`threads_share_a_statement_while_indexes_change` needs time.** It changes indexes for 5 seconds and wants more than 3 rounds, but the computer was overloaded and it made 3. Alone, it passed 12 of 12 times.
+
+## Phase 7: all together
+
+**The chosen plans now take 1.15 times as long as the best ones, and 1.59 times before.** `plan-bench` with 100,000 orders, `f1ce223` (before phase 2) and `01fe6ab` (after phase 6), three turns each in alternating order. Medians in milliseconds:
+
+| Query | Before | Now | Compared with the best plan | For |
+| --- | --- | --- | --- | --- |
+| The newest 0.3 % of the events with their sessions | 2.7 | 3.3 | 1.6, now **1.7** | ST-15 |
+| The newest 3 % | 23.6 | 2.3 | 8.6, now 1.0 | ST-15 |
+| The newest 12 % | 81.7 | 2.8 | 30, now 1.0 | ST-15 |
+| The newest 3 % from `$1` on | 23.2 | 2.3 | 8.1, now 1.0 | ST-15 |
+| 3,000 tasks from `$1` on, joined to themselves | 8.1 | 4.1 | 2.0, now 1.0 | ST-15 |
+| 40,000 numbers with their events | 90.7 | 2.6 | 35, now 1.0 | ST-16 |
+| Sessions with their number of events | 188 | 9.0 | 21, now 1.0 | ST-17 |
+| Customers with a view that nobody needs | 5.3 | 0.24 | 21, now 1.0 | ST-18 |
+| The key of a view, each once | 8.1 | 4.1 | 1.9, now 1.0 | ST-18 |
+| Customers of a rare country, a view and their items | 13.8 | 7.4 | 1.4, now 1.0 | ST-18 |
+
+- **The 38 older queries stay at 1.15 times the best plan.** The gain comes from the 7 others of the first table, which went from 9.0 to 1.1 times.
+- **No query got much slower.** The largest difference is the newest 0.3 %, with 1.19 times as long as before. Its three turns took 2.8, 3.7 and 3.3 ms.
+- **Preparing** takes 0.35 ms in the middle, before and now.
+
+**The data of the [review](../specs/statistics.md#34-estimates-that-are-still-wrong)** with 1,000,000 events, opened again. Two turns, and the larger time of both:
+
+| | Rows, expected before, now, and real | Before | Now | By hand |
+| --- | --- | --- | --- | --- |
+| ST-15: newest 3 % of the log | 275, 9,008 and 9,000 | 84 ms | 4.0 ms | 7.5 ms |
+| ST-15: newest 12 % | 275, 36,028 and 36,000 | 113 ms | 5.4 ms | 12.5 ms |
+| ST-16: `generate_series(1, 40000)` | 100, 40,000 and 40,000 | 77 ms | 2.2 ms | 7.8 ms |
+| ST-17: events grouped by session | 643, 193,350 and 250,001 | 558 ms | 54 ms | 93 ms |
+| ST-18: a view, rare users and their events | 1,402,998, 2,856 and 975 | 28 ms | 27 ms | 26 ms |
+| ST-19: all events | 619,938, **770,319** and 1,000,000 | | | |
+
+- **The versions by hand are slower** than the same hash join without `+ 0` at the key, as [phase 1](#different-from-the-plan) already saw.
+- **ST-18 does not make this query faster.** It only corrects the number of rows, and the old plan was almost as good.
+- **The first statement after opening** takes 0.4 to 2.8 ms longer to prepare, now 5.6 to 11.8 ms. Later ones take as long as before.
+- **Taking a sample** takes 3.7 to 5.5 ms, and 3.4 to 5.0 before. That is the ninth leaf and the counting for ST-15 and ST-17.
+
+### The size of a large table can still be wrong by a third
+
+**The goal for ST-19 is not met for the events of the review:** 770,319 rows are off by a factor of 1.30, and the goal is 1.25.
+
+- **The rows per leaf are right** since phase 2. The number of leaves is not.
+- **The cause:** `split_table_morsels` counts the leaves below the inner page in the middle, and takes that for every inner page. This table has three, with 1,023, 1,023 and 1,861 leaves. So 3,069 are expected instead of 3,907.
+- **Which tables:** those with at least two inner pages above their leaves, which is from about 500,000 such rows on. If rows are only added at the end, the last inner page has up to twice as many leaves as the others. The more inner pages there are, the less it matters.
+- **Open.** Counting the leaves of the last inner page as well would correct it. All scans use this function, so it needs a change and measurements of its own.
+
+### The goals of the spec
+
+| Goal | Result |
+| --- | --- |
+| New queries take at most twice as long as the best plan | Met, at most 1.7 times |
+| No other query takes more than 1.5 times as long as before | Met |
+| The newest 0.3, 3 and 12 % within a factor of 2, the newest 20 rows are looked up | Met, in `the_newest_rows_are_estimated` |
+| Random values, a single value and only `NULL` have no order | Met, in `other_columns_have_no_order` |
+| The columns of the simulation within a tenth | Met, within 2 % |
+| `generate_series` with an empty range, a negative step and the largest numbers | Met, in `rows_of_a_series_are_calculated_up_to_both_ends_of_its_type` |
+| Unused joins over views, random queries on views, a view with another key | Met, in the tests of [phase 6](#phase-6-st-18-the-keys-of-views) |
+| 1,000,000 rows within a factor of 1.25 after opening, and no new edition | **Not for every table,** see above |
+| Preparing takes at most 0.05 ms longer in the middle | Met, no difference |
+| The circuits of all views are the same | Met for what was compared: `EXPLAIN DBSP` of 11 views, among them joins with sorted times, `generate_series` and views with keys |
+
+### What stays slow
+
+- **The newest 0.3 %,** with 1.7 times the best plan. Its number of rows is right, but the costs favour looking up 956 rows.
+- **"Orders of a large customer" and "20 items of a large customer"** take 2.7 and 3.0 times as long as the best plan, as before. None of ST-15 to ST-19 is about them.
+
+**Not measured:** a cold disk, wide rows, and tables that do not fit in memory.

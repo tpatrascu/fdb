@@ -653,7 +653,7 @@ Phase 4b of the optimizer ([`opt/physical/join.rs`](../crates/fdb-query/src/sql/
 
 ### 8.5 Unique keys in optimizer statistics
 
-In [`crates/fdb-query/src/sql/opt/stats.rs`](../crates/fdb-query/src/sql/opt/stats.rs) (`compute_meta`), every `PRIMARY KEY` index and every `UNIQUE` index whose columns are all `NOT NULL` seeds `unique_keys` on `RelNode::Scan` (alongside `_row_id`). These unique keys propagate through `Filter`, `Project`, and joins to improve filter selectivity and join cardinality estimates (`estimate_filter_selectivity`, `estimate_join_rows`).
+In [`crates/fdb-query/src/sql/opt/stats.rs`](../crates/fdb-query/src/sql/opt/stats.rs) (`compute_meta`), every `PRIMARY KEY` index and every `UNIQUE` index whose columns are all `NOT NULL` seeds `unique_keys` on `RelNode::Scan` (alongside `_row_id`). Materialized views have no indexes, and get their keys [from their definition](SQL_INTERNALS.md#the-keys-of-a-view). These unique keys propagate through `Filter`, `Project`, and joins to improve filter selectivity and join cardinality estimates (`estimate_filter_selectivity`, `estimate_join_rows`).
 
 ### 8.6 Real `EXPLAIN` examples
 

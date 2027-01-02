@@ -1,6 +1,6 @@
 # Plan: Five Estimates of the Planner That Are Still Wrong
 
-Implements steps 6 to 10 of [statistics.md](../specs/statistics.md#6-implementation-and-tests): ST-15 to ST-19 of [section 3.4](../specs/statistics.md#34-estimates-that-are-still-wrong), and queries in `plan-bench` that show them. Results are in [statistics_estimates_results.md](statistics_estimates_results.md). Phases 1 to 6 are done.
+Implements steps 6 to 10 of [statistics.md](../specs/statistics.md#6-implementation-and-tests): ST-15 to ST-19 of [section 3.4](../specs/statistics.md#34-estimates-that-are-still-wrong), and queries in `plan-bench` that show them. Results are in [statistics_estimates_results.md](statistics_estimates_results.md). All phases are done. One goal of ST-19 is [not met for every table](statistics_estimates_results.md#the-size-of-a-large-table-can-still-be-wrong-by-a-third).
 
 - **Starting point:** fdb `e230ba5`
 - **Policy:** V1 as in [AGENTS.md](../AGENTS.md). Nothing that is stored changes
