@@ -20,6 +20,7 @@ use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, PlanRule, TableStats, TableStatsProvider,
     estimate_type_bytes, unknown_table_func_rows,
 };
+use crate::sql::opt::view_keys::ViewKeys;
 use crate::sql::planner::PlanCatalog;
 use crate::sql::prepared::{Probe, TableRead, ViewRead};
 use crate::sql::temp_store::SessionCatalog;
@@ -62,6 +63,12 @@ impl TableStatsProvider for Database {
     }
     fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
         SessionCatalog::permanent(self).view_rows(name, registration_id)
+    }
+    fn view_keys(&self, name: &str, registration_id: u64) -> Option<Arc<ViewKeys>> {
+        SessionCatalog::permanent(self).view_keys(name, registration_id)
+    }
+    fn kept_column_stats(&self, id: TableId) -> Option<Arc<Vec<ColumnStats>>> {
+        SessionCatalog::permanent(self).kept_column_stats(id)
     }
     fn table_func_rows(&self, kind: TableFuncKind, args: &[MirExpr]) -> Option<f64> {
         SessionCatalog::permanent(self).table_func_rows(kind, args)
@@ -136,6 +143,8 @@ struct TableAnswers {
     stats: Option<Option<TableStats>>,
     columns: Option<Option<Arc<Vec<ColumnStats>>>>,
     sample: Option<Option<Arc<KeptSample>>>,
+    /// The columns as a sample knows them that was there already, for a table behind a view.
+    kept_columns: Option<Option<Arc<Vec<ColumnStats>>>>,
 }
 
 impl<'a> PlanAnswers<'a> {
@@ -561,6 +570,24 @@ impl TableStatsProvider for SessionCatalog<'_> {
                     rows
                 })
             }
+            None => ask(),
+        }
+    }
+
+    // These never change while the view lives.
+    fn view_keys(&self, name: &str, registration_id: u64) -> Option<Arc<ViewKeys>> {
+        let view = self.db.get_view(name)?;
+        (view.registration_id() == registration_id).then(|| Arc::clone(view.keys()))
+    }
+
+    fn kept_column_stats(&self, table_id: TableId) -> Option<Arc<Vec<ColumnStats>>> {
+        let ask = || {
+            let (statistics, pages) = self.statistics(table_id).ok()?;
+            let sample = statistics.usable_sample(&pages)?;
+            Some(Arc::new(sample.column_stats(pages.rows().ok()? as f64)))
+        };
+        match self.answers {
+            Some(answers) => answers.of_table(table_id, |table| &mut table.kept_columns, ask),
             None => ask(),
         }
     }

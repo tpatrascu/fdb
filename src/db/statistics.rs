@@ -345,16 +345,9 @@ impl TableStatistics {
     /// `None` if a page cannot be read.
     pub(crate) fn sample(&self, pages: &TablePages<'_>) -> Option<Arc<KeptSample>> {
         let kept = || {
-            let columns = pages.table().ok()?.schema.read().unwrap().columns.len();
-            let sample = lock(&self.sample).clone()?;
-            // `ALTER TABLE` may have added a column while the sample was taken. An empty sample says
-            // nothing once there are rows.
-            let changes = self.changes.load(AtomicOrdering::Relaxed);
-            let is_useful = sample.rows() > 0 || changes < sample.changes + FEW_ROWS;
-            (sample.columns() == columns && is_useful).then(|| {
-                self.sample_used.store(true, AtomicOrdering::Relaxed);
-                sample
-            })
+            let sample = self.usable_sample(pages)?;
+            self.sample_used.store(true, AtomicOrdering::Relaxed);
+            Some(sample)
         };
         if let Some(sample) = kept() {
             return Some(sample);
@@ -371,6 +364,17 @@ impl TableStatistics {
             }
             Some(sample)
         })
+    }
+
+    /// The sample of the table, if it has one that still fits. Does not count as use of it.
+    pub(crate) fn usable_sample(&self, pages: &TablePages<'_>) -> Option<Arc<KeptSample>> {
+        let columns = pages.table().ok()?.schema.read().unwrap().columns.len();
+        let sample = lock(&self.sample).clone()?;
+        // `ALTER TABLE` may have added a column while the sample was taken. An empty sample says
+        // nothing once there are rows.
+        let changes = self.changes.load(AtomicOrdering::Relaxed);
+        let is_useful = sample.rows() > 0 || changes < sample.changes + FEW_ROWS;
+        (sample.columns() == columns && is_useful).then_some(sample)
     }
 
     /// The edition was made when the size of the table was only a guess, and now it is known. The next

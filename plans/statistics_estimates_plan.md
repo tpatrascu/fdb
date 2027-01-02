@@ -1,6 +1,6 @@
 # Plan: Five Estimates of the Planner That Are Still Wrong
 
-Implements steps 6 to 10 of [statistics.md](../specs/statistics.md#6-implementation-and-tests): ST-15 to ST-19 of [section 3.4](../specs/statistics.md#34-estimates-that-are-still-wrong), and queries in `plan-bench` that show them. Results are in [statistics_estimates_results.md](statistics_estimates_results.md). Phases 1 to 5 are done.
+Implements steps 6 to 10 of [statistics.md](../specs/statistics.md#6-implementation-and-tests): ST-15 to ST-19 of [section 3.4](../specs/statistics.md#34-estimates-that-are-still-wrong), and queries in `plan-bench` that show them. Results are in [statistics_estimates_results.md](statistics_estimates_results.md). Phases 1 to 6 are done.
 
 - **Starting point:** fdb `e230ba5`
 - **Policy:** V1 as in [AGENTS.md](../AGENTS.md). Nothing that is stored changes
@@ -147,7 +147,7 @@ impl RowOrder {
 | Question | How it is answered |
 | --- | --- |
 | Does the circuit group like a query? | A view grouped by a `DOUBLE` with `0.0`, `-0.0` and `NaN`, and by a column with `NULL`. If it has more rows than the query, such types give no key |
-| Does each state have the key? | Asynchronous views after each step, in-memory views, views after a checkpoint and after opening, and while a transaction reads an older state |
+| Does each state have the key? | Asynchronous views after each step, in-memory views, views after a checkpoint and after opening, and while a transaction reads a table as it was before |
 | Does a prepared statement notice another view? | Drop the view and create it with another key. The statement returns the right rows, or the same error as today |
 | Which definitions have a key? | `GROUP BY` and `DISTINCT` have one. `UNION ALL`, a join that repeats rows, and a projection without the key have none |
 

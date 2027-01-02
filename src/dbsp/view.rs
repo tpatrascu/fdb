@@ -44,6 +44,7 @@ use crate::page::meta::{ViewRefreshMode, ViewStorage, ViewTableBinding};
 use crate::panics::contained;
 use crate::rights::rights_changed;
 use crate::sql::ir::PlanGraph;
+use crate::sql::opt::view_keys::ViewKeys;
 use crate::sql::types::ColumnMeta;
 use crate::storage::usage::Reserve;
 use crate::types::{TableId, TxnId, UserId, Value, ViewId};
@@ -1250,6 +1251,8 @@ pub struct MaterializedView {
     live_functions: Vec<UdfCall>,
     udf_site_count: usize,
     optimized_graph: Arc<PlanGraph>,
+    /// What the planner may take for granted about the rows, in every state of the view.
+    keys: Arc<ViewKeys>,
     commit_mode: CircuitCommitMode,
     linear_eval: Option<Arc<LinearCircuitEval>>,
     /// Whether the view keeps its rows. Without them it only hands its changes to subscribers.
@@ -1377,6 +1380,8 @@ impl MaterializedView {
         };
         let (live_functions, udf_site_count) =
             crate::sql::opt::stats::graph_live_udfs(&optimized_graph);
+        // Without keys, queries on the view are only slower.
+        let keys = Arc::new(ViewKeys::of(&optimized_graph).unwrap_or_default());
         let cdc_hub = Arc::new(ViewCdcHub::new(view_id, name.clone(), Arc::clone(&memory)));
         let control = StepControl::new(Arc::clone(circuit.cancellation()));
 
@@ -1396,6 +1401,7 @@ impl MaterializedView {
             live_functions,
             udf_site_count,
             optimized_graph,
+            keys,
             commit_mode,
             linear_eval,
             contents,
@@ -1555,6 +1561,10 @@ impl MaterializedView {
     #[inline]
     pub fn output_columns(&self) -> &[ColumnMeta] {
         &self.output_columns
+    }
+
+    pub(crate) fn keys(&self) -> &Arc<ViewKeys> {
+        &self.keys
     }
 
     #[inline]

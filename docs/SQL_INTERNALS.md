@@ -441,7 +441,7 @@ Phase 2 iterates up to `max_rewrite_rounds` (default `16`) until no rewrite find
 - **Height >= 2 B+ tree:** walks **only internal B+ tree pages** (zero leaf page I/O) to estimate the overlapping leaf count and calls `TableHandle::estimate_rows`, which multiplies by an EWMA `est_rows_per_leaf` when populated or falls back to `min(leaves * (slot_capacity * 3 / 4), next_row_id - start)`.
 - **The rows per leaf are not stored.** A leaf split, `VACUUM` and a cursor that reads the whole table measure them. After opening the database, the fallback is only a guess, which was half of the real rows in some tables. So the first [sample](#column-statistics-eng-6) sets them too, unless they are known or its leaves have no rows. A plan that needs the sample anyway takes it before it asks for the size (`TableStatsProvider::learn_size`), and the rows of the last edition are corrected, so that nobody takes the difference for growth. Other plans use the guess.
 - `avg_row_bytes` sums fixed per-type estimates (`estimate_type_bytes`: `Bool` = 1, `Int32`/`Float32` = 4, `Int64`/`UInt64`/`Float64`/`Timestamp` = 8, `VarChar`/`VarBytes` = 24), floored at `8`.
-- `RelNode::ViewScan` has the rows of the view, from `TableStatsProvider::view_rows` (ST-10). Each run stores the sum of its weights, so nothing has to be read, and rows that a later run removes do not count. For circuits, and without a database, `est_rows = 100.0`. A missing `TableStats` entry falls back to `1000.0`.
+- `RelNode::ViewScan` has the rows of the view, from `TableStatsProvider::view_rows` (ST-10). Each run stores the sum of its weights, so nothing has to be read, and rows that a later run removes do not count. For circuits, and without a database, `est_rows = 100.0`. Its unique keys come [from its definition](#the-keys-of-a-view). A missing `TableStats` entry falls back to `1000.0`.
 - `RelNode::TableFunc` has the rows that the execution will return, from `TableStatsProvider::table_func_rows` (ST-16), if its arguments have no column, no native function and no `random()`. [`known_rows`](../crates/fdb-query/src/exec/pipeline/table_func.rs) evaluates them with the code of the execution. The values of a `generate_series` then count as all different, but not as a unique key, because rewrites use those. Otherwise, and always for circuits, a `generate_series` has 100 rows and an `unnest` 4 for each row of the input.
 - Unit tests inject deterministic stats via `StaticStatsProvider`.
 
@@ -473,6 +473,18 @@ Rows that are written together often share a value, such as the events of a sess
 - **The GEE estimator alone** is used for a sample of a single leaf, which does not tell whether a value comes back. It is also used with fewer changes than leaves, unless there is a limit from integers. One change more or less would then be hundreds of values.
 
 Eight leaves do not tell whether a value comes back on another one. So random values with more distinct ones than sampled rows are still wrong by about 10 times.
+
+#### The keys of a view
+
+A materialized view keeps its [`ViewKeys`](../crates/fdb-query/src/sql/opt/view_keys.rs), which `TableStatsProvider::view_keys` hands to the planner (ST-18):
+
+- **`unique`** are the columns that no two of its rows have alike, such as those of its `GROUP BY` or `DISTINCT`. They are worked out once, when the view is registered, by `compute_meta` on the plan of its circuit.
+- **Only the definition counts.** An index can be dropped while the view lives, so the key of a table below gives no key, and neither does the key of a view below.
+- **A wrong key would give wrong rows,** because rewrites remove joins and `DISTINCT` with it. Circuits and queries encode the keys of groups with the same function, so `0.0`, `-0.0`, `NaN` and `NULL` are the same groups for both. Every published state of a view has its keys.
+- **The plan still depends on the view** after its join was removed, because `view_stamps` come from the query before the rewrites. So a prepared statement notices a view that was dropped and created with another key.
+- **Distinct values:** a key of one column has as many as the view has rows. `origins` names the columns that come unchanged from a table. These have at most the values of the table, if it has a sample already. The plan does not take one, because it does not read the table.
+
+The circuits of views see no keys.
 
 #### Sampled rows
 

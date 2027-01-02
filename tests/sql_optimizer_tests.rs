@@ -4859,6 +4859,65 @@ fn groups_of_rows_that_lie_together_are_estimated() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ST-18: a view with one row for each user has as many users as rows. So only those of a rare country are
+/// expected in a join over it, and not all events.
+#[test]
+fn a_join_over_the_key_of_a_view_keeps_the_filters_of_others() {
+    let dir = temp_dir("view_keys");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, country VARCHAR NOT NULL);
+         CREATE TABLE events (id BIGINT PRIMARY KEY, user_id BIGINT NOT NULL);
+         CREATE INDEX events_user ON events (user_id);
+         INSERT INTO users SELECT i, CASE WHEN i % 1000 = 0 THEN 'XK' ELSE 'DE' END FROM generate_series(0, 19999) AS g(i);
+         INSERT INTO events SELECT i, i % 20000 FROM generate_series(0, 59999) AS g(i);
+         CREATE MATERIALIZED VIEW per_user AS SELECT user_id, COUNT(*) AS n FROM events GROUP BY user_id;
+         CREATE MATERIALIZED VIEW per_number AS SELECT 2 * user_id AS twice, COUNT(*) AS n FROM events GROUP BY 2 * user_id;
+         CREATE MATERIALIZED VIEW late AS SELECT id, user_id FROM events WHERE id >= 30000;",
+    )
+    .unwrap();
+    for table in ["users", "events"] {
+        db.refresh_statistics(db.table_id(table).unwrap()).unwrap();
+    }
+    let rare = "WHERE u.country = 'XK'";
+    for (sql, rows) in [
+        (
+            format!(
+                "SELECT u.id, v.n, e.id FROM users u JOIN per_user v ON v.user_id = u.id
+                 JOIN events e ON e.user_id = v.user_id {rare}"
+            ),
+            60,
+        ),
+        // Calculated values are in no table, but these are unique too.
+        (
+            format!(
+                "SELECT u.id, v.n FROM users u JOIN per_number v ON v.twice = u.id
+                 JOIN events e ON e.user_id = v.twice {rare}"
+            ),
+            60,
+        ),
+        // Not unique, but the events know how many users there are.
+        (
+            format!("SELECT u.id, v.id FROM users u JOIN late v ON v.user_id = u.id {rare}"),
+            30,
+        ),
+    ] {
+        let plan = explain_logical(&mut s, &sql);
+        let expected = est_of(&plan, "Join");
+        // A sample does not tell exactly how rare the country is.
+        let all = rows as f64 * 1000.0;
+        assert!(expected < all / 50.0, "{expected} of {rows}\n{plan}");
+        db.switch_off_for_tests(Some(fdb::sql::opt::stats::PlanRule::ViewKeys));
+        let before = est_of(&explain_logical(&mut s, &sql), "Join");
+        db.switch_off_for_tests(None);
+        println!("{rows}: {expected}, before {before}");
+        assert_eq!(assert_opt_equiv(&mut s, &sql, false).len(), rows);
+    }
+    drop((s, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// PL-9: the first rows of a left join or of `UNION ALL` need no other rows of its inputs than their
 /// first ones.
 #[test]

@@ -14,6 +14,7 @@ mod row_order;
 pub mod sample;
 pub mod stats;
 mod unused_joins;
+pub mod view_keys;
 pub mod wcoj;
 
 use crate::error::{Error, Result};

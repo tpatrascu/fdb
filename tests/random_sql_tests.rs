@@ -2014,6 +2014,65 @@ impl Reads<'_> {
         }
     }
 
+    /// Joins with materialized views and `DISTINCT` over them, of which some have a unique key (ST-18).
+    fn on_views(&mut self, filter: &str) -> String {
+        let (view, columns, on): (_, _, &[&str]) = self.rng.pick(&[
+            (
+                "v_lists",
+                "list, n",
+                &[
+                    "v.list = r.a",
+                    "v.list IS NOT DISTINCT FROM r.b",
+                    "v.n = r.a",
+                ][..],
+            ),
+            ("v_names", "list, name", &["v.list = r.a", "v.list = r.b"]),
+            (
+                "v_floats",
+                "f, n",
+                &["v.f = r.f", "v.f IS NOT DISTINCT FROM r.f", "v.f = r.a"],
+            ),
+            (
+                "v_pairs",
+                "a, b, n",
+                &[
+                    "v.a = r.a AND v.b = r.b",
+                    "v.a = r.a AND v.b = 1",
+                    "v.a = r.a",
+                ],
+            ),
+            ("v_rows", "a, f", &["v.a = r.a", "v.f = r.f AND v.a = r.a"]),
+        ]);
+        let on = self.rng.pick(on);
+        let from = format!("(SELECT * FROM r{filter}) AS r");
+        match self.rng.below(8) {
+            0..=2 => {
+                let columns = self.rng.pick(&["r.id", "r.s, r.id", "COUNT(*)"]);
+                format!("SELECT {columns} FROM {from} LEFT JOIN {view} AS v ON {on}")
+            }
+            3 => {
+                let some = self.rng.pick(&[columns, columns, "n", "1 AS one"]);
+                let some = if columns.contains(some) || some.contains("one") {
+                    some
+                } else {
+                    columns
+                };
+                format!("SELECT DISTINCT {some} FROM {view}")
+            }
+            4 => format!("SELECT r.id, v.* FROM {from} JOIN {view} AS v ON {on}"),
+            5 => format!(
+                "SELECT r.id FROM {from} WHERE EXISTS (SELECT 1 FROM {view} AS v WHERE {on})"
+            ),
+            6 => format!(
+                "SELECT r.id FROM (SELECT r.*, (SELECT v.{} FROM {view} AS v WHERE {on}) AS m FROM {from}) AS r",
+                columns.split(", ").next().unwrap(),
+            ),
+            _ => format!(
+                "SELECT COUNT(*) FROM (SELECT DISTINCT r.id, v.* FROM {from} JOIN {view} AS v ON {on} JOIN l ON l.number = r.b) AS d"
+            ),
+        }
+    }
+
     /// A subquery in a condition, which can be read first if it has few rows (PL-11).
     fn inside_out(&mut self, filter: &str) -> String {
         let condition = match filter.strip_prefix(" WHERE ") {
@@ -2152,9 +2211,10 @@ impl Reads<'_> {
 
     /// A query, and whether the order of its rows is fixed.
     fn query(&mut self) -> (String, bool) {
-        let kind = self.rng.below(26);
+        let kind = self.rng.below(28);
         let filter = self.filter();
         match kind {
+            26.. => (self.on_views(&filter), false),
             24.. => (self.needed_groups(&filter), false),
             22.. => (self.inside_out(&filter), false),
             20.. => (self.outer_joins(&filter), false),
@@ -2305,6 +2365,13 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
             txn.insert(table, row_of_r(&mut rng, id)).unwrap();
         }
         txn.commit().unwrap();
+        db.sql(
+            "CREATE MATERIALIZED VIEW v_lists AS SELECT list, COUNT(*) AS n FROM l GROUP BY list;
+             CREATE MATERIALIZED VIEW v_names AS SELECT list, name FROM l;
+             CREATE MATERIALIZED VIEW v_floats AS SELECT f, COUNT(*) AS n FROM r GROUP BY f;
+             CREATE MATERIALIZED VIEW v_pairs AS SELECT a, b, COUNT(*) AS n FROM r GROUP BY a, b;
+             CREATE MATERIALIZED VIEW v_rows AS SELECT a, f FROM r WHERE id % 40 = 3",
+        );
         let mut session = SqlSession::new(Arc::clone(&db));
         for turn in 0..3 {
             for _ in 0..60 {
@@ -2319,6 +2386,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                 // Few of these small tables are large enough for an order of an index.
                 let has_groups = sql.contains("DISTINCT") || sql.contains("GROUP BY");
                 let rule = match rng.below(4) {
+                    0..=2 if sql.contains(" v_") => PlanRule::ViewKeys,
                     0..=2 if sql.contains(" o ON (") || sql.contains(" AS o ON (") => {
                         PlanRule::OrJoinCost
                     }

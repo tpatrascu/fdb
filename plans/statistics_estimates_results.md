@@ -165,3 +165,32 @@ So the goal of a factor of 1.25 for 1,000,000 rows is met. This leads to no new 
 - **The rows of a leaf are counted in the order of their `RowId`s.** After `VACUUM`, updated rows go to any free slot of their leaf. Without sorting, 273 days were expected instead of 145 after a few updates, and 167 were real.
 - **The limit from the runs does not hold if no row has a neighbour** on its leaf, which is so for very wide rows.
 - **`a_second_index_on_a_column_does_not_change_its_distinct_values` has another column.** It needs one that the sample alone gets wrong, and the old one is now right, with 494 of 500 values.
+
+## Phase 6: ST-18, the keys of views
+
+**A view knows its unique columns from its definition, and the planner uses them.** `plan-bench` before and after, one turn each:
+
+| Query | Before | Now | Compared with the best plan |
+| --- | --- | --- | --- |
+| Customers with a view that nobody needs | 5.2 ms | 0.26 ms | 19.7, now 1.0 |
+| The key of a view, each once | 8.0 ms | 4.1 ms | 1.9, now 1.0 |
+| Customers of a rare country, a view and their items | 13.9 ms | 7.4 ms | 1.4, now 1.0 |
+
+- **No other query got another plan,** and preparing takes as long as before (0.29 ms in the middle).
+- **The average over the 45 queries of the first table stays at 1.13.** These three are not among them.
+
+The four questions of the plan:
+
+| Question | Answer |
+| --- | --- |
+| Does the circuit group like a query? | Yes, also `0.0`, `-0.0`, `NaN` and `NULL`. Both encode the keys with the same function, so no type is left out |
+| Does each state have the key? | Yes. 11 views with keys of all kinds were checked after each of 30 steps, and by a second thread between them: durable and in memory, `SYNC` and `ASYNC`, after a checkpoint and after opening |
+| Does a prepared statement notice another view? | Yes. It depends on all views of the query as it was written, also if the plan does not read them |
+| Which definitions have a key? | As planned. A view on a view and the primary key of a table give none |
+
+**Tests:** five in [src/db/tests/view_keys.rs](../src/db/tests/view_keys.rs), one in [opt/view_keys.rs](../crates/fdb-query/src/sql/opt/view_keys.rs) and one in [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs). The random queries read five views, three with a key and two without. With each of six parts of the code switched off, at least one test fails.
+
+**Different from the plan:**
+
+- **A transaction does not read an old state of a view.** Views always show what was published last, and only tables stay as they were. So the test checks that a join over the key returns each old row of the table once, whatever the view has meanwhile.
+- **The random queries have five views instead of two,** so that they also group by a `DOUBLE` and by two columns.

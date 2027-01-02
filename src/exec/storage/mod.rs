@@ -32,6 +32,7 @@ use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{
     ColumnStats, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
 };
+use crate::sql::opt::view_keys::ViewKeys;
 use crate::sql::settings::MultiwayJoinMode;
 use crate::types::{DataType, IndexDef, IndexId, RowId, TableId, Value};
 
@@ -79,6 +80,14 @@ impl TableStatsProvider for OwnedTransaction {
 
     fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
         self.catalog().view_rows(name, registration_id)
+    }
+
+    fn view_keys(&self, name: &str, registration_id: u64) -> Option<Arc<ViewKeys>> {
+        self.catalog().view_keys(name, registration_id)
+    }
+
+    fn kept_column_stats(&self, table_id: TableId) -> Option<Arc<Vec<ColumnStats>>> {
+        self.catalog().kept_column_stats(table_id)
     }
 
     fn table_func_rows(&self, kind: TableFuncKind, args: &[MirExpr]) -> Option<f64> {

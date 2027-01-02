@@ -17,6 +17,7 @@ use crate::sql::opt::row_order::{LeafValues, RowOrder};
 use crate::sql::opt::sample::{
     RowReservoir, SampleRows, SampledFilters, SampledTable, ScanFilters, filter_share,
 };
+use crate::sql::opt::view_keys::ViewKeys;
 use crate::types::{DataType, IndexDef, TableId, Value};
 
 /// Lightweight catalog & row-count metadata for a base table (zero leaf I/O for B+ trees of height >= 2).
@@ -444,6 +445,18 @@ pub trait TableStatsProvider {
         None
     }
 
+    /// The unique keys of a materialized view (ST-18). `None` if they are not known, and for the circuits
+    /// of views.
+    fn view_keys(&self, _name: &str, _registration_id: u64) -> Option<Arc<ViewKeys>> {
+        None
+    }
+
+    /// Like [`Self::column_stats`] for all rows, but only if the table has a sample already. For the
+    /// tables behind a view, which the plan does not read.
+    fn kept_column_stats(&self, _table_id: TableId) -> Option<Arc<Vec<ColumnStats>>> {
+        None
+    }
+
     /// Rows of a table function for each row of its input (ST-16). `None` if its arguments need more
     /// than constants and parameters, and for the circuits of views.
     fn table_func_rows(&self, _kind: TableFuncKind, _args: &[MirExpr]) -> Option<f64> {
@@ -536,10 +549,12 @@ pub enum PlanRule {
     NeededGroups,
     /// If this is off, they also do so if that is more expensive (PL-10).
     NeededGroupsCost,
+    /// Materialized views have unique keys (ST-18).
+    ViewKeys,
 }
 
 impl PlanRule {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::SeveralRanges,
         Self::TextStart,
         Self::IsNull,
@@ -562,6 +577,7 @@ impl PlanRule {
         Self::InsideOut,
         Self::NeededGroups,
         Self::NeededGroupsCost,
+        Self::ViewKeys,
     ];
 }
 
@@ -579,6 +595,7 @@ pub struct StaticStatsProvider {
     pub tables: BTreeMap<TableId, TableStats>,
     pub columns: BTreeMap<TableId, Arc<Vec<ColumnStats>>>,
     pub views: BTreeMap<String, f64>,
+    pub view_keys: BTreeMap<String, Arc<ViewKeys>>,
 }
 
 impl TableStatsProvider for StaticStatsProvider {
@@ -592,6 +609,14 @@ impl TableStatsProvider for StaticStatsProvider {
 
     fn view_rows(&self, name: &str, _registration_id: u64) -> Option<f64> {
         self.views.get(name).copied()
+    }
+
+    fn view_keys(&self, name: &str, _registration_id: u64) -> Option<Arc<ViewKeys>> {
+        self.view_keys.get(name).cloned()
+    }
+
+    fn kept_column_stats(&self, table_id: TableId) -> Option<Arc<Vec<ColumnStats>>> {
+        self.columns.get(&table_id).cloned()
     }
 }
 
@@ -816,9 +841,34 @@ pub(crate) fn compute_meta_with(
             RelNode::ViewScan {
                 view_name,
                 registration_id,
-                ..
+                cols,
             } => {
                 let rows = provider.view_rows(view_name, *registration_id);
+                let keys = match provider.is_off(PlanRule::ViewKeys) {
+                    true => None,
+                    false => provider.view_keys(view_name, *registration_id),
+                };
+                if let Some(keys) = keys {
+                    let col = |at: &usize| cols.iter().find(|(own, _)| own == at).map(|&(_, c)| c);
+                    unique_keys[idx] = (keys.unique.iter())
+                        .filter_map(|key| key.iter().map(col).collect())
+                        .collect();
+                    if needs_columns && let Some(rows) = rows {
+                        let rows = rows.max(1.0);
+                        for &(at, cid) in cols {
+                            if let Some(ndv) = view_ndv(provider, &keys, at, rows) {
+                                let estimate = ColumnEstimate {
+                                    ndv,
+                                    max_freq: 0.0,
+                                    origin: keys.origin(at),
+                                    table_rows: Some(rows),
+                                    recursive: false,
+                                };
+                                col_stats.insert(cid, estimate);
+                            }
+                        }
+                    }
+                }
                 stats[idx] = PlanStats {
                     est_rows: rows.map_or(UNKNOWN_VIEW_ROWS, |rows| rows.max(1.0)),
                     est_row_bytes: row_bytes,
@@ -1402,6 +1452,22 @@ fn eq_constrained_cols(predicates: &[MirExpr]) -> BTreeSet<ColId> {
         }
     }
     out
+}
+
+/// Distinct values of an output column of a view with `rows` rows (ST-18), if its definition tells them.
+fn view_ndv(
+    provider: &dyn TableStatsProvider,
+    keys: &ViewKeys,
+    position: usize,
+    rows: f64,
+) -> Option<f64> {
+    if keys.is_key(position) {
+        return Some(rows);
+    }
+    // The view has no other values than the table.
+    let (table, column) = keys.origin(position)?;
+    let ndv = provider.kept_column_stats(table)?.get(column)?.ndv?;
+    Some(ndv.clamp(1.0, rows))
 }
 
 /// Distinct combinations of `cols` among `rows` rows: the product of their NDVs, when every
