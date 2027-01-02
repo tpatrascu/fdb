@@ -2052,11 +2052,9 @@ impl Reads<'_> {
             }
             3 => {
                 let some = self.rng.pick(&[columns, columns, "n", "1 AS one"]);
-                let some = if columns.contains(some) || some.contains("one") {
-                    some
-                } else {
-                    columns
-                };
+                // `v_names` and `v_rows` have no `n`.
+                let has_n = columns.split(", ").any(|column| column == "n");
+                let some = if some == "n" && !has_n { columns } else { some };
                 format!("SELECT DISTINCT {some} FROM {view}")
             }
             4 => format!("SELECT r.id, v.* FROM {from} JOIN {view} AS v ON {on}"),
@@ -2403,7 +2401,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                     0 | 1 if sql.contains("PARTITION BY") || sql.contains("LATERAL") => {
                         PlanRule::FirstOfPartition
                     }
-                    0 | 1 if has_groups => PlanRule::IndexGroups,
+                    0..=2 if has_groups => PlanRule::IndexGroups,
                     0 | 1 if sql.contains(" LIKE ") => PlanRule::TextStart,
                     0 | 1
                         if [") < (", ") <= (", ") > (", ") >= ("]
@@ -2412,6 +2410,7 @@ fn reads(seed: u64, steps: u64, runner: &mut Runner<'_>) -> Valid {
                     {
                         PlanRule::RowComparison
                     }
+                    0 if sql.contains(" IS NULL") => PlanRule::IsNull,
                     0 => rng.pick(&[
                         PlanRule::IndexOrder,
                         PlanRule::IndexGroups,
@@ -2540,7 +2539,7 @@ fn reads_alike(
 
 #[test]
 fn reads_through_an_index_give_the_rows_of_a_scan() {
-    let results = in_threads(26000, reads);
+    let results = in_threads(28000, reads);
     let (seen, cancelled): (Vec<_>, Vec<_>) = results.into_iter().unzip();
     let sum = |f: fn(&Valid) -> u64| seen.iter().map(f).sum::<u64>();
     let (ran, succeeded) = (sum(|s| s.ran), sum(|s| s.succeeded));
