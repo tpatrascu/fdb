@@ -350,3 +350,27 @@ The second cause, for "orders of a large customer": `c.id = $1` also holds for `
 **Tests:** `a_parameter_of_another_type_fails_only_where_the_statement_compares_it` in [prepared_statement_tests.rs](../tests/prepared_statement_tests.rs) runs 12 kinds of values, one of them missing, against columns of three types, also for a user who may not see all rows. Rows and errors have to be those of a query whose key no filter gets through. Three tests in [prepared.rs](../src/sql/prepared.rs) check when the second plan is used again. The random joins in [derived_filter_tests.rs](../tests/derived_filter_tests.rs) now also run with parameters. With each of four parts switched off, at least one test fails.
 
 **Checks:** all 2,330 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
+
+## The newest 0.3 %: cheaper lookups
+
+"The newest 0.3 % of the events with their sessions" took 1.8 times as long as the best plan, although the planner knows the number of rows. It looks up 956 sessions. There are two causes:
+
+- **One thread does all lookups.** The newest rows lie next to each other, so they are in one part of the scan. The costs of the planner fit one thread, but a hash join uses all 16.
+- **Each lookup began at the root of both trees,** and opened both leaves twice, although the next row was mostly in the same leaf.
+
+**Now a lookup join keeps the last leaf of the index and of the table,** if it gets there twice in a row. The next key is looked for in these first. If it is not there, the lookup begins at the root, and opens each page once. A single lookup also reserves less memory. How this works is in [EXECUTION.md](../docs/EXECUTION.md#index-nested-loop-join-indexnestedloopjoinop).
+
+`plan-bench` with 100,000 orders, medians in milliseconds of four turns. No plan changed:
+
+| Query | Before | Now | Hash join |
+| --- | --- | --- | --- |
+| The newest 0.3 % of the events with their sessions | 4.4 | **2.8** | 2.2 |
+| 20 items of a large customer | 0.15 | 0.15 | 1.8 |
+
+- **Over all queries,** the chosen plan takes 1.07 times as long as the best one, before 1.08.
+- **Scattered rows** gain little. 900 newest events whose sessions are spread over the table took 7.3 ms in a trial of this, and 6.9 with it. A hash join took 2.9 ms, but 1.8 times as much processor time in a similar case. Sharing the lookups between threads, or a planner that knows the number of threads, would help there.
+- **The lock of the buffer pool** is not the main cause. Without it, this query took 10 % less time in the trial, and reads by key from 8 and 16 sessions 5 to 7 %. It counts more if the matching rows are spread, so that all threads look up rows: 1.5 instead of 3.0 ms.
+
+**Tests:** `a_join_keeps_to_its_snapshot_if_rows_change_between_its_lookups` in [inlj_tests.rs](../src/exec/storage/inlj_tests.rs) lets other transactions change, delete and add rows while the join holds its leaves, with rollbacks, vacuums and checkpoints. Another test there counts the pages that lookups open. `lookup_joins_see_one_state_while_others_move_the_rows` in [concurrency_tests.rs](../tests/concurrency_tests.rs) does it with threads. With each of seven parts switched off, at least one of them fails.
+
+**Checks:** all 2,334 tests pass, with 14 ignored, and so do the 40 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.

@@ -22,7 +22,7 @@ use crate::index::key::{
 use crate::page::index_page::{IndexInternalMut, IndexInternalRef, IndexLeafMut, IndexLeafRef};
 use crate::page::{Descent, PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::sql::index_keys::IndexOrder;
-use crate::storage::buffer_pool::BufferPool;
+use crate::storage::buffer_pool::{BufferPool, LastLeaf, PageReadGuard};
 use crate::types::{DataType, IndexDef, IndexId, Lsn, PageId, RowId, TableId, TxnId};
 use crate::wal::record::WalRecord;
 
@@ -199,24 +199,33 @@ fn descend_staged(
     staged: &StagedPages,
     target: &[u8],
 ) -> Result<(PageId, Vec<PageId>)> {
-    let mut cur = staged.root;
     let mut path = Vec::new();
+    let (leaf_id, _) = fetch_leaf(bp, staged, target, |page_id| path.push(page_id))?;
+    Ok((leaf_id, path))
+}
+
+/// Like [`descend_staged`], but keeps the latch of the leaf, unless that is staged. Calls `passed` for
+/// each internal page.
+fn fetch_leaf<'a>(
+    bp: &'a BufferPool,
+    staged: &StagedPages,
+    target: &[u8],
+    mut passed: impl FnMut(PageId),
+) -> Result<(PageId, Option<PageReadGuard<'a>>)> {
+    let mut cur = staged.root;
     let mut descent = Descent::default();
     loop {
-        let guard;
+        let mut guard = None;
         let page: &[u8] = match staged.get(cur) {
             Some(page) => page,
-            None => {
-                guard = bp.fetch_read(cur)?;
-                &guard
-            }
+            None => guard.insert(bp.fetch_read(cur)?),
         };
         match PageHeader::read_from(page, Some(cur))?.page_type {
-            PageType::IndexLeaf => return Ok((cur, path)),
+            PageType::IndexLeaf => return Ok((cur, guard)),
             PageType::IndexInternal => {
                 let node = IndexInternalRef::new(page)?;
                 descent.enter(cur, node.level())?;
-                path.push(cur);
+                passed(cur);
                 cur = node.find_child(target);
             }
             other => {
@@ -892,6 +901,18 @@ impl IndexRangeCursor {
         upper: Option<&[u8]>,
         max_entries: usize,
     ) -> Result<Option<Vec<Vec<u8>>>> {
+        self.next_keys_of(bp, index, upper, max_entries, &mut LastLeaf::default())
+    }
+
+    /// [`Self::next_keys`], and tells `last` which leaf it was.
+    fn next_keys_of(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        upper: Option<&[u8]>,
+        max_entries: usize,
+        last: &mut LastLeaf,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
         let Some(position) = self.next.take() else {
             return Ok(None);
         };
@@ -904,8 +925,10 @@ impl IndexRangeCursor {
         }
         let entry_limit = max_entries.clamp(1, ENTRY_BUDGET);
         let _smo = index.smo_lock.read().unwrap();
-        let (leaf_id, _) = descend_to_leaf(bp, index, lower)?;
-        let guard = bp.fetch_read(leaf_id)?;
+        index.ensure_structure_ready()?;
+        let staged = StagedPages::new(index.root_page());
+        let (leaf_id, guard) = fetch_leaf(bp, &staged, lower, |_| {})?;
+        let guard = guard.expect("no page is staged");
         let leaf = IndexLeafRef::new(&guard)?;
         if leaf.index_id() != index.index_id() || leaf.table_id() != index.table_id() {
             return Err(Error::CorruptPage {
@@ -913,12 +936,14 @@ impl IndexRangeCursor {
                 reason: "secondary index leaf belongs to a different index".into(),
             });
         }
+        last.visit(leaf_id, &guard);
         let start = match leaf.search(lower) {
             Ok(slot) if exclusive => slot + 1,
             Ok(slot) | Err(slot) => slot,
         };
         let count = leaf.entry_count();
-        let mut keys = Vec::with_capacity(entry_limit.min(count - start));
+        // Grows as needed. Most ranges are those of a single key, and have one entry.
+        let mut keys = Vec::new();
         for slot in start..count {
             let key = leaf.key_at(slot);
             if upper.is_some_and(|upper| key >= upper) {
@@ -1408,17 +1433,59 @@ pub fn index_scan_range(
     index: &IndexHandle,
     lower: &[u8],
     upper: Option<&[u8]>,
-    mut on_row_id: impl FnMut(RowId) -> Result<bool>,
+    on_row_id: impl FnMut(RowId) -> Result<bool>,
 ) -> Result<()> {
-    let mut cursor = IndexRangeCursor::new(lower);
-    while let Some(keys) = cursor.next_keys(bp, index, upper, usize::MAX)? {
-        for key in keys {
-            if !on_row_id(decode_entry_row_id(&key)?)? {
+    NearbyKeys::default().scan_range(bp, index, lower, upper, on_row_id)
+}
+
+/// Reads one range of an index after the other, and finds neighbours in the same copy of their leaf. See
+/// [`LastLeaf`] for when this may be used.
+#[derive(Default)]
+pub(crate) struct NearbyKeys {
+    last: LastLeaf,
+}
+
+impl NearbyKeys {
+    /// Like [`index_scan_range`], always for the same `index`.
+    pub(crate) fn scan_range(
+        &mut self,
+        bp: &BufferPool,
+        index: &IndexHandle,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        mut on_row_id: impl FnMut(RowId) -> Result<bool>,
+    ) -> Result<()> {
+        if let Some(page) = self.last.kept() {
+            let leaf = IndexLeafRef::new(page)?;
+            let count = leaf.entry_count();
+            // The leaf does not know its lower fence, but that is not above its first key.
+            let has_start = count > 0 && leaf.key_at(0) <= lower;
+            let has_end = match (leaf.high_key(), upper) {
+                (Some(fence), Some(upper)) => upper <= fence,
+                (fence, _) => fence.is_none(),
+            };
+            if has_start && has_end {
+                for slot in leaf.lower_bound(lower)..count {
+                    let key = leaf.key_at(slot);
+                    if upper.is_some_and(|upper| key >= upper)
+                        || !on_row_id(decode_entry_row_id(key)?)?
+                    {
+                        break;
+                    }
+                }
                 return Ok(());
             }
         }
+        let mut cursor = IndexRangeCursor::new(lower);
+        while let Some(keys) = cursor.next_keys_of(bp, index, upper, usize::MAX, &mut self.last)? {
+            for key in keys {
+                if !on_row_id(decode_entry_row_id(&key)?)? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Lookup all `RowId`s matching an exact logical key prefix (`[prefix, prefix_successor(prefix))`).

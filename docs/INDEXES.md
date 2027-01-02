@@ -431,7 +431,7 @@ The SQL engine enforces exact MVCC semantics in two ways:
    - The scan stops before a row whose long values no longer fit into the batch, and `OrderedKeys::give_back` keeps the entries that are not used yet.
    - After truncating recheck-only columns, `IndexScanSource` still evaluates the full `filters` list vectorially on the resulting `ExecBatch`.
 2. **`IndexNestedLoopJoinOp`** ([`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):
-   - Probes via `txn.index_scan_range`, deduplicates candidate `RowId`s per outer row with a local `seen_rids: HashSet<RowId>`, fetches the visible right row via `txn.get_projected`, and evaluates `right_filters` plus `residual_on` (which `lower_index_join` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).
+   - Probes via `IndexLookup::rows`, which deduplicates candidate `RowId`s per outer row and fetches the visible right row, both [from a kept leaf](EXECUTION.md#index-nested-loop-join-indexnestedloopjoinop) if possible. Then it evaluates `right_filters` plus `residual_on` (which `lower_index_join` populates with **all** join equality predicates `eq_keys` specifically for MVCC key recheck).
 
 ### 4.3 Rollback (`abort_internal`)
 
@@ -648,7 +648,7 @@ Phase 4b of the optimizer ([`opt/physical/join.rs`](../crates/fdb-query/src/sql/
 - **Probe prefix:** `lookup_candidates` combines outer join keys (`eq_keys`) and constant equality predicates from the inner scan's `pushed_filters` into a leading equality prefix on each inner index (requiring at least one column from `eq_keys`). The index with the cheapest lookup wins.
 - **Choice:** a lookup is used if it costs less than a hash join and than a lookup in the other direction. The costs are in [Methods of Joins](SQL_INTERNALS.md#56-methods-of-joins-cratesfdb-querysrcsqloptphysical), and `EXPLAIN` prints them. As a rule of thumb, one lookup of a row by its unique key costs as much as reading 100 rows for a hash join. Without statistics for a table, a rule decides, which is also described there.
 - **Execution (`IndexNestedLoopJoinOp` in [`src/exec/storage/inlj.rs`](../src/exec/storage/inlj.rs)):**
-  - Processes outer batches in tiles of `target_batch_size`, or [smaller ones at first](EXECUTION.md#index-nested-loop-join-indexnestedloopjoinop) below a `LIMIT`, coerces each outer row's probe expressions with `coerce_index_eq_value`, probes `txn.index_scan_range` with exact prefix bounds, deduplicates candidate `RowId`s in `seen_rids`, fetches minimal projected right columns with `txn.get_projected`, and applies `right_filters` plus full `residual_on` (rechecking all `eq_keys` against the MVCC-visible right row).
+  - Processes outer batches in tiles of `target_batch_size`, or [smaller ones at first](EXECUTION.md#index-nested-loop-join-indexnestedloopjoinop) below a `LIMIT`, coerces each outer row's probe expressions with `coerce_index_eq_value`, probes `IndexLookup::rows` with exact prefix bounds for the visible rows with minimal projected right columns, and applies `right_filters` plus full `residual_on` (rechecking all `eq_keys` against the MVCC-visible right row).
   - Handles `Inner`, `Left` (NULL-padding unmatched outer rows), `Semi`, and `Anti` (and at the operator level also `Single` and `Mark { is_in: false }`, rejecting `Mark { is_in: true }` and weighted Z-set batches).
 
 ### 8.5 Unique keys in optimizer statistics

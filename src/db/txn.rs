@@ -1,12 +1,13 @@
 use super::*;
-use crate::btree::{PointRead, point_get_within};
+use crate::btree::{NearbyRows, PointRead, point_get_within};
 use crate::cdc::log::RecordingPolicy;
 use crate::dbsp::step::{CommitSteps, StepLimitOverride};
 use crate::exec::pipeline::scan::estimate_values_row_bytes;
 use crate::exec::storage::KeyRange;
-use crate::index::OrderedKeys;
+use crate::index::{NearbyKeys, OrderedKeys};
 use crate::rights::{WritePolicies, WritePolicy};
 use crate::sql::index_keys::IndexOrder;
+use crate::storage::buffer_pool::LastLeaf;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 
@@ -1569,6 +1570,27 @@ impl<D: std::ops::Deref<Target = Database>> TxnOps<D> {
         state.index_scan_range(&storage, index_id, lower, upper, on_row_id)
     }
 
+    /// For many lookups in an index of this table, as a join needs them.
+    pub(crate) fn index_lookup(
+        &self,
+        table_id: TableId,
+        index_id: IndexId,
+    ) -> Result<IndexLookup<'_>> {
+        let (state, db) = self.rows(table_id.is_temp());
+        state.ensure_active()?;
+        let index = db.readable_index(index_id, state)?;
+        let table = db.readable_table(table_id, state)?;
+        Ok(IndexLookup {
+            keys: NearbyKeys::default(),
+            rows: NearbyRows::new(&table),
+            seen: HashSet::new(),
+            state,
+            db,
+            index,
+            table,
+        })
+    }
+
     /// Lookup candidate `RowId`s matching an exact key (or leading prefix) in a secondary index.
     pub fn index_get(&self, index_id: IndexId, key_values: &[Value]) -> Result<Vec<RowId>> {
         let (state, storage) = self.rows(index_id.is_temp());
@@ -1761,6 +1783,63 @@ enum IndexEntries {
         rows: Arc<[RowId]>,
         next: usize,
     },
+}
+
+/// Looks up the rows of one key after the other through an index. Neighbours are read from the same copy
+/// of their leaf, which is faster than to begin at the root again. What others write meanwhile is not in
+/// the copy, but the snapshot of the transaction does not see it either. The transaction itself cannot
+/// write, because it is borrowed.
+pub(crate) struct IndexLookup<'a> {
+    state: &'a TxnState,
+    db: RowStorage<'a>,
+    index: Arc<IndexHandle>,
+    table: Arc<TableHandle>,
+    keys: NearbyKeys,
+    rows: NearbyRows,
+    /// An index can have several entries for a row, from before and after an update.
+    seen: HashSet<RowId>,
+}
+
+impl IndexLookup<'_> {
+    /// The visible rows with entries from `lower` on and below `upper`, each once. An entry can belong to
+    /// an old version, so the caller has to check the values. `on_row` returns `false` to end this.
+    pub(crate) fn rows(
+        &mut self,
+        lower: &[u8],
+        upper: Option<&[u8]>,
+        projection: &[usize],
+        is_cancelled: impl Fn() -> bool,
+        mut on_row: impl FnMut(Row) -> Result<bool>,
+    ) -> Result<()> {
+        let Self {
+            state,
+            db,
+            index,
+            table,
+            keys,
+            rows,
+            seen,
+        } = self;
+        seen.clear();
+        keys.scan_range(db.bp, index, lower, upper, |row_id| {
+            if is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !seen.insert(row_id) {
+                return Ok(true);
+            }
+            let row = rows.get(
+                db.bp,
+                db.txn_mgr,
+                table,
+                row_id,
+                Some(projection),
+                &state.snapshot,
+                db.sweeper,
+            )?;
+            row.map_or(Ok(true), &mut on_row)
+        })
+    }
 }
 
 /// A row of a group in an index, and the encoded values that all rows of the group have.
@@ -2127,6 +2206,7 @@ impl OwnedTransaction {
                 &state.snapshot,
                 db.sweeper,
                 budget.row_limit(),
+                &mut LastLeaf::default(),
             )
         };
         let (index, ordered, key_slots) = match &mut scan.entries {

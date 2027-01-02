@@ -1,6 +1,5 @@
 //! The join that looks up the rows of its right side through an index.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, UInt32Array};
@@ -22,7 +21,7 @@ use crate::exec::pipeline::{ExecContext, VectorizedOp};
 use crate::exec::vec_expr::VecExpr;
 use crate::index::key::encode_scan_bounds;
 use crate::sql::binder::JoinKind;
-use crate::types::{DataType, IndexId, RowId, TableId, Value};
+use crate::types::{DataType, IndexId, Row, TableId, Value};
 
 /// Streaming vectorized operator probing a right-side secondary B+ tree index per outer row.
 ///
@@ -514,7 +513,7 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
 
         let mut probe_cols = Vec::with_capacity(self.probe_exprs.len());
         let mut probe_vals = Vec::with_capacity(self.probe_exprs.len());
-        let mut seen_rids: HashSet<RowId> = HashSet::new();
+        let mut lookup = txn.index_lookup(self.right_table_id, self.right_index_id)?;
         let mut cand_l: Vec<u32> = Vec::with_capacity(chunk_size);
         let mut right_compact_rows: Vec<Vec<Value>> = Vec::with_capacity(chunk_size);
 
@@ -571,24 +570,10 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                     continue;
                 };
                 let complete = probe_vals.len() == self.probe_exprs.len();
-                seen_rids.clear();
                 let mut stopped = false;
 
-                txn.index_scan_range(self.right_index_id, &lower, upper.as_deref(), |rid| {
-                    if ctx.is_cancelled() {
-                        return Err(Error::Cancelled);
-                    }
-                    if !seen_rids.insert(rid) {
-                        return Ok(true);
-                    }
-                    let Some(row) = txn.get_projected(
-                        self.right_table_id,
-                        rid,
-                        Some(self.right_projection.as_slice()),
-                    )?
-                    else {
-                        return Ok(true);
-                    };
+                let is_cancelled = || ctx.is_cancelled();
+                let on_row = |row: Row| {
                     if fast_short_circuit && complete {
                         ctx.stats.add_rows_scanned(1);
                         state.mark_direct_match(l_idx);
@@ -627,7 +612,14 @@ impl VectorizedOp for IndexNestedLoopJoinOp {
                         }
                     }
                     Ok(true)
-                })?;
+                };
+                lookup.rows(
+                    &lower,
+                    upper.as_deref(),
+                    &self.right_projection,
+                    is_cancelled,
+                    on_row,
+                )?;
 
                 if stopped {
                     return Ok(false);

@@ -54,7 +54,7 @@ use crate::page::pax_leaf::{
 use crate::page::varlen::{VarKind, read_overflow_page};
 use crate::page::{Descent, PageBuf, PageHeader, PageType, stamp_page_checksum};
 use crate::sql::opt::stats::TableSample;
-use crate::storage::buffer_pool::{BufferPool, PageWriteGuard};
+use crate::storage::buffer_pool::{BufferPool, LastLeaf, PageReadGuard, PageWriteGuard};
 use crate::storage::usage::Room;
 use crate::types::{
     Lsn, PageId, Row, RowId, SubscriptionId, TableId, TableSchema, TxnId, UserId, Value,
@@ -389,20 +389,31 @@ pub(crate) fn descend_to_leaf(
     table: &TableHandle,
     row_id: RowId,
 ) -> Result<(PageId, Vec<PageId>)> {
+    let mut path = Vec::new();
+    let (leaf_id, _) = fetch_leaf(bp, table, row_id, |page_id| path.push(page_id))?;
+    Ok((leaf_id, path))
+}
+
+/// Like [`descend_to_leaf`], but keeps the latch of the leaf. Calls `passed` for each internal page.
+fn fetch_leaf<'a>(
+    bp: &'a BufferPool,
+    table: &TableHandle,
+    row_id: RowId,
+    mut passed: impl FnMut(PageId),
+) -> Result<(PageId, PageReadGuard<'a>)> {
     table.ensure_structure_ready()?;
     let mut cur = table.root_page();
-    let mut path = Vec::new();
     let mut descent = Descent::default();
     loop {
         let guard = bp.fetch_read(cur)?;
         let hdr = PageHeader::read_from(&guard, Some(cur))?;
         match hdr.page_type {
-            PageType::PaxLeaf => return Ok((cur, path)),
+            PageType::PaxLeaf => return Ok((cur, guard)),
             PageType::BTreeInternal => {
                 let internal = BTreeInternalRef::new(&guard)?;
                 descent.enter(cur, internal.level())?;
                 let next = internal.find_child(row_id);
-                path.push(cur);
+                passed(cur);
                 drop(guard);
                 cur = next;
             }
@@ -703,11 +714,76 @@ pub(crate) fn point_get_with_sweeper(
         snap,
         hint_sweeper,
         None,
+        &mut LastLeaf::default(),
     )?;
-    match read {
-        PointRead::Row(row) => Ok(Some(row)),
-        PointRead::Missing | PointRead::TooLong => Ok(None),
+    Ok(read.row())
+}
+
+/// Reads rows one after the other, and finds neighbours in the same copy of their leaf. See
+/// [`LastLeaf`] for when this may be used.
+pub(crate) struct NearbyRows {
+    schema: TableSchema,
+    last: LastLeaf,
+}
+
+impl NearbyRows {
+    pub(crate) fn new(table: &TableHandle) -> Self {
+        Self {
+            schema: table.schema_snapshot(),
+            last: LastLeaf::default(),
+        }
     }
+
+    /// Like [`point_get_with_sweeper`], always for the same `table` and `snap`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get(
+        &mut self,
+        bp: &BufferPool,
+        txn_mgr: &TxnManager,
+        table: &TableHandle,
+        row_id: RowId,
+        projection: Option<&[usize]>,
+        snap: &Snapshot,
+        hint_sweeper: Option<&HintSweeper>,
+    ) -> Result<Option<Row>> {
+        if let Some(page) = self.last.kept() {
+            let leaf = PaxLeafRef::new(page)?;
+            if leaf.min_key() <= row_id && row_id < leaf.max_key() {
+                let Some(slot) = visible_slot(&leaf, txn_mgr, row_id, snap) else {
+                    return Ok(None);
+                };
+                let values = leaf.read_row(&self.schema, slot, projection, &bp.overflow_store())?;
+                return Ok(Some(Row { row_id, values }));
+            }
+        }
+        let read = point_get_within(
+            bp,
+            txn_mgr,
+            table,
+            row_id,
+            projection,
+            snap,
+            hint_sweeper,
+            None,
+            &mut self.last,
+        )?;
+        Ok(read.row())
+    }
+}
+
+/// The slot with the version of a row that `snap` sees.
+fn visible_slot(
+    leaf: &PaxLeafRef<'_>,
+    txn_mgr: &TxnManager,
+    row_id: RowId,
+    snap: &Snapshot,
+) -> Option<usize> {
+    let mut slots = Vec::new();
+    leaf.find_slots_for_row_id(row_id, &mut slots);
+    slots.into_iter().map(usize::from).find(|&slot| {
+        let (xmin, xmax) = (TxnId(leaf.xmins()[slot]), TxnId(leaf.xmaxs()[slot]));
+        txn_mgr.is_visible(xmin, xmax, snap)
+    })
 }
 
 /// Result of [`point_get_within`].
@@ -719,8 +795,17 @@ pub(crate) enum PointRead {
     TooLong,
 }
 
+impl PointRead {
+    fn row(self) -> Option<Row> {
+        match self {
+            Self::Row(row) => Some(row),
+            Self::Missing | Self::TooLong => None,
+        }
+    }
+}
+
 /// [`point_get_with_sweeper`], but leaves a row alone if its projected values outside the leaf need
-/// more than `max_bytes_elsewhere`. See [`PaxLeafRef::bytes_elsewhere`].
+/// more than `max_bytes_elsewhere`. See [`PaxLeafRef::bytes_elsewhere`]. Tells `last` which leaf it was.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn point_get_within(
     bp: &BufferPool,
@@ -731,45 +816,36 @@ pub(crate) fn point_get_within(
     snap: &Snapshot,
     hint_sweeper: Option<&HintSweeper>,
     max_bytes_elsewhere: Option<usize>,
+    last: &mut LastLeaf,
 ) -> Result<PointRead> {
     let _smo = table.smo_lock.read().unwrap();
     let schema = table.schema_snapshot();
-    let (leaf_id, _) = descend_to_leaf(bp, table, row_id)?;
+    let (leaf_id, guard) = fetch_leaf(bp, table, row_id, |_| {})?;
     let (found_row, enqueue_for_hints) = {
-        let guard = bp.fetch_read(leaf_id)?;
         let leaf = PaxLeafRef::new(&guard)?;
-
-        let mut matches = Vec::new();
-        leaf.find_slots_for_row_id(row_id, &mut matches);
-
-        let ovf_reader = bp.overflow_store();
-        let mut out = PointRead::Missing;
-        let mut unhinted_committed = false;
-        for slot in matches {
-            let s = slot as usize;
-            let xmin = TxnId(leaf.xmins()[s]);
-            let xmax = TxnId(leaf.xmaxs()[s]);
-            if txn_mgr.is_visible(xmin, xmax, snap) {
-                if hint_sweeper.is_some()
+        last.visit(leaf_id, &guard);
+        match visible_slot(&leaf, txn_mgr, row_id, snap) {
+            None => (PointRead::Missing, false),
+            Some(s) => {
+                let unhinted_committed = hint_sweeper.is_some()
                     && leaf.active_delete_count() == 0
-                    && xmin != snap.own_txn_id
-                    && (leaf.max_commit_ts() == 0 || !bitmap_get(leaf.xmin_hint_bitmap(), s))
-                {
-                    unhinted_committed = true;
-                }
-                if let Some(max) = max_bytes_elsewhere
-                    && leaf.bytes_elsewhere(&schema, s, projection)? > max
-                {
-                    out = PointRead::TooLong;
-                    break;
-                }
-                let values = leaf.read_row(&schema, s, projection, &ovf_reader)?;
-                out = PointRead::Row(Row { row_id, values });
-                break;
+                    && TxnId(leaf.xmins()[s]) != snap.own_txn_id
+                    && (leaf.max_commit_ts() == 0 || !bitmap_get(leaf.xmin_hint_bitmap(), s));
+                let too_long = match max_bytes_elsewhere {
+                    Some(max) => leaf.bytes_elsewhere(&schema, s, projection)? > max,
+                    None => false,
+                };
+                let found = if too_long {
+                    PointRead::TooLong
+                } else {
+                    let values = leaf.read_row(&schema, s, projection, &bp.overflow_store())?;
+                    PointRead::Row(Row { row_id, values })
+                };
+                (found, unhinted_committed)
             }
         }
-        (out, unhinted_committed)
     };
+    drop(guard);
     if enqueue_for_hints && let Some(sweeper) = hint_sweeper {
         sweeper.on_point_read_unhinted_leaf(leaf_id);
     }

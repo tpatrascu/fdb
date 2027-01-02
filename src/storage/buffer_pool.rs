@@ -1530,6 +1530,30 @@ impl Drop for PageReadGuard<'_> {
     }
 }
 
+/// The last leaf of a tree that somebody has read who often needs the same one again. It keeps a leaf
+/// from the second visit in a row on, because whoever changes a page that is kept has to copy it.
+///
+/// A kept leaf does not change anymore. So only use it with one snapshot that is older, and as long as
+/// the transaction of that does not write. Then the leaf has every version that the snapshot sees: what
+/// was written later is not visible, and what a split or a vacuum has removed since is still here.
+#[derive(Default)]
+pub(crate) struct LastLeaf {
+    visited: Option<PageId>,
+    page: Option<Buffer>,
+}
+
+impl LastLeaf {
+    pub(crate) fn visit(&mut self, page_id: PageId, page: &PageReadGuard<'_>) {
+        // If the page belongs to something else by now, this only keeps it one visit too early.
+        let again = self.visited.replace(page_id) == Some(page_id);
+        self.page = again.then(|| page.arrow_buffer());
+    }
+
+    pub(crate) fn kept(&self) -> Option<&[u8]> {
+        self.page.as_deref()
+    }
+}
+
 pub struct PageWriteGuard<'a> {
     pool: &'a BufferPool,
     frame_id: usize,
@@ -2143,6 +2167,50 @@ mod tests {
             redo_lsn
         );
 
+        drop(pool);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_leaf_is_kept_from_the_second_visit_in_a_row_on() {
+        let dir = std::env::temp_dir().join(format!("fdb_last_leaf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let pool = BufferPool::new(16, Arc::new(disk), wal);
+        let [one, two] = [b"one", b"two"].map(|bytes| {
+            let page = pool.write_overflow_chain(TableId(1), bytes);
+            page.unwrap()
+        });
+        let mut last = LastLeaf::default();
+        let mut visit = |page_id| {
+            last.visit(page_id, &pool.fetch_read(page_id).unwrap());
+            last.kept().map(<[u8]>::to_vec)
+        };
+        let of = |page_id| Some(pool.fetch_read(page_id).unwrap().to_vec());
+        for (page_id, is_kept) in [
+            (one, false),
+            (two, false),
+            (one, false),
+            (one, true),
+            (one, true),
+            (two, false),
+            (two, true),
+        ] {
+            let expected = of(page_id).filter(|_| is_kept);
+            assert!(visit(page_id) == expected, "{page_id:?}");
+        }
+
+        // It stays as it was, and the writer pays for that with one copy.
+        let before = last.kept().unwrap().to_vec();
+        let copies = pool.stats().cow_clones;
+        for byte in 1..=3 {
+            let mut page = pool.fetch_write(two).unwrap();
+            page.with_mut(|bytes| bytes[4000] = byte);
+        }
+        assert_eq!(pool.stats().cow_clones, copies + 1);
+        assert!(last.kept().unwrap() == before && of(two) != Some(before));
         drop(pool);
         std::fs::remove_dir_all(dir).unwrap();
     }

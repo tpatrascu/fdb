@@ -5325,6 +5325,122 @@ fn threads_read_an_index_in_order_while_others_change_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn lookup_joins_see_one_state_while_others_move_the_rows() {
+    use fdb::sql::opt::stats::ForcedJoin;
+    use fdb::{SqlResult, SqlSession};
+
+    let dir = test_dir("lookup_join_threads");
+    let cfg = DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..Default::default()
+    };
+    let db = Arc::new(Database::open(&dir, cfg).unwrap());
+    let mut host = SqlSession::new(Arc::clone(&db));
+    host.execute_batch(
+        "CREATE TABLE accounts (id BIGINT PRIMARY KEY, amount BIGINT NOT NULL, pad VARCHAR);
+         CREATE TABLE wanted (n BIGINT PRIMARY KEY, near BIGINT NOT NULL, far BIGINT NOT NULL);
+         INSERT INTO accounts SELECT g, 100, 'x' FROM generate_series(1, 5000) AS g;
+         INSERT INTO wanted SELECT g, g, 1 + g * 997 % 5000 FROM generate_series(1, 5000) AS g;",
+    )
+    .unwrap();
+    db.set_join_method_for_tests(ForcedJoin::LookUpRight);
+    let queries = ["near", "far"].map(|column| {
+        let query = host
+            .prepare(&format!(
+                "SELECT COUNT(*), SUM(a.amount), COUNT(DISTINCT a.id)
+                 FROM wanted w JOIN accounts a ON a.id = w.{column}"
+            ))
+            .unwrap();
+        let plan = query.plan().explain();
+        assert!(plan.contains("IndexNestedLoopJoin"), "{plan}");
+        query
+    });
+    let stop = AtomicBool::new(false);
+    let (read, written) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for n in 0..3_i64 {
+            let (db, stop, written) = (&db, &stop, &written);
+            scope.spawn(move || {
+                let mut s = SqlSession::new(Arc::clone(db));
+                let mut round = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    // Accounts of its own, one of three ids. Each round leaves the same sum.
+                    let first = 3 * (round * 17 % 1600) + n + 1;
+                    let (second, other) = (first + 3, 1_000_000 * (n + 1) + round * 50);
+                    let changes = [
+                        format!("UPDATE accounts SET amount = amount - {round} WHERE id = {first}"),
+                        format!("UPDATE accounts SET amount = amount + {round} WHERE id = {second}"),
+                        // The same id, but in the last leaf of the table from now on.
+                        format!("DELETE FROM accounts WHERE id = {}", first + 6),
+                        format!("INSERT INTO accounts VALUES ({}, 100, 'moved')", first + 6),
+                        format!(
+                            "INSERT INTO accounts SELECT {other} + g, 7, 'y' FROM generate_series(1, 50) AS g"
+                        ),
+                    ];
+                    s.execute("BEGIN").unwrap();
+                    // So that the sum stays the same, the moved account needs its old amount.
+                    let amount = format!("SELECT amount FROM accounts WHERE id = {}", first + 6);
+                    let SqlResult::Query { rows, .. } = s.execute(&amount).unwrap() else {
+                        panic!("no rows");
+                    };
+                    let Value::Int64(amount) = rows[0][0] else {
+                        panic!("{rows:?}");
+                    };
+                    for sql in changes {
+                        let sql = sql.replace(", 100, 'moved'", &format!(", {amount}, 'moved'"));
+                        s.execute(&sql).unwrap();
+                    }
+                    let end = if round % 5 == 0 { "ROLLBACK" } else { "COMMIT" };
+                    s.execute(end).unwrap();
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        scope.spawn(|| {
+            let mut s = SqlSession::new(Arc::clone(&db));
+            while !stop.load(Ordering::Relaxed) {
+                s.execute("VACUUM accounts").unwrap();
+                db.checkpoint().unwrap();
+                thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let readers: Vec<_> = (0..4)
+            .map(|n| {
+                let (db, stop, read, queries) = (&db, &stop, &read, &queries);
+                scope.spawn(move || {
+                    let _stop = StopOnDrop(stop);
+                    let mut s = SqlSession::new(Arc::clone(db));
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                    let mut round = n;
+                    while std::time::Instant::now() < end {
+                        round += 1;
+                        let query = &queries[round % queries.len()];
+                        let SqlResult::Query { rows, .. } = s.execute_prepared(query, &[]).unwrap()
+                        else {
+                            panic!("no rows");
+                        };
+                        let expected = [5_000, 500_000, 5_000].map(Value::Int64);
+                        assert_eq!(rows, [expected.to_vec()], "query {}", round % 2);
+                        read.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+    });
+    let (read, written) = (read.into_inner(), written.into_inner());
+    println!("{read} reads, {written} writes");
+    assert!(read > 20 && written > 20, "{read} reads, {written} writes");
+    drop((host, queries));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ST-14: the statistics thread checks and samples tables next to writers, readers, and statements
 /// that replace, change and drop tables. A deadlock would make this test hang.
 #[test]

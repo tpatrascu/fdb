@@ -1,4 +1,5 @@
-use std::sync::atomic::AtomicBool;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use arrow_array::Int64Array;
 use arrow_select::concat;
@@ -9,6 +10,7 @@ use crate::exec::pipeline::spool::{ResultBuffer, ResultSink, SpoolSource};
 use crate::exec::pipeline::{Pipeline, execute_pipelines};
 use crate::exec::{AtomicExecutionStats, ExecutionConfig};
 use crate::sql::expr::{BinaryOp, BoundExpr};
+use crate::types::RowId;
 
 fn temp_db_dir(label: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -1201,6 +1203,367 @@ fn an_index_join_hands_over_the_first_rows_early_for_a_limit() {
     let (rows, scanned) = run(&keys, JoinKind::Inner, Some(only(2)), Some(3), Some(3));
     assert_eq!(rows.len(), 3);
     assert!((18..50).contains(&scanned), "{scanned}");
+
+    txn.finish_readonly().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Changes the rows of the next keys in other transactions, each time it gets a batch of a join.
+struct Meddler {
+    db: Arc<crate::Database>,
+    table: TableId,
+    /// The keys that the join looks up, in this order.
+    keys: Vec<i64>,
+    /// Rows by key that the transaction of the join has not changed itself.
+    rows: HashMap<i64, Vec<RowId>>,
+    steps: Arc<AtomicUsize>,
+}
+
+impl VectorizedOp for Meddler {
+    type LocalState = ();
+
+    fn init_local(&self, _ctx: &ExecContext<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn process(
+        &self,
+        batch: ExecBatch,
+        _local: &mut (),
+        _ctx: &ExecContext<'_>,
+        emit: &mut dyn FnMut(ExecBatch) -> Result<bool>,
+    ) -> Result<bool> {
+        let step = self.steps.fetch_add(1, Ordering::Relaxed);
+        let column = batch.batch.column(0).as_any();
+        let keys = column.downcast_ref::<Int64Array>().unwrap();
+        let last = keys.value(keys.len() - 1);
+        let at = self.keys.iter().rposition(|&key| key == last).unwrap();
+        for (n, key) in self.keys[at + 1..].iter().take(8).enumerate() {
+            let mut other = self.db.begin_txn();
+            for &row_id in self.rows.get(key).into_iter().flatten() {
+                // `false` if an earlier step has deleted it.
+                let _ = match (step + n) % 4 {
+                    0 => other.delete(self.table, row_id)?,
+                    1 => other.update(self.table, row_id, &[(0, Value::Int64(key + 1))])?,
+                    _ => other.update(self.table, row_id, &[(1, Value::Int64(-1))])?,
+                };
+            }
+            // Enough to split the leaves of the index.
+            for _ in 0..if n == 0 { 12 } else { 1 } {
+                other.insert(self.table, lookup_row(*key, -2))?;
+            }
+            if n % 4 == 3 {
+                other.abort()?;
+            } else {
+                other.commit()?;
+            }
+        }
+        match step % 16 {
+            5 => drop(self.db.vacuum(self.table)?),
+            11 => drop(self.db.checkpoint()?),
+            _ => {}
+        }
+        emit(batch)
+    }
+}
+
+fn lookup_row(key: i64, val: i64) -> Vec<Value> {
+    let pad = Value::VarChar("x".repeat(40));
+    vec![Value::Int64(key), Value::Int64(val), pad]
+}
+
+/// A table with an index on `rk`, both with many small leaves below one inner page.
+fn lookup_table(db: &crate::Database) -> (TableId, IndexId) {
+    use crate::ColumnDef;
+    let columns = vec![
+        ColumnDef::new("rk", DataType::Int64, false),
+        ColumnDef::new("val", DataType::Int64, false),
+        ColumnDef::new("pad", DataType::VarChar, false),
+    ];
+    let table = db.create_table("r", columns).unwrap();
+    let index = db.create_index("idx_rk", table, vec![0], false).unwrap();
+    (table, index)
+}
+
+fn small_pages() -> crate::DbConfig {
+    crate::DbConfig {
+        page_size: 8192,
+        sync_on_commit: false,
+        ..crate::DbConfig::default()
+    }
+}
+
+#[test]
+fn a_join_keeps_to_its_snapshot_if_rows_change_between_its_lookups() {
+    use crate::exec::pipeline::{BoxedOp, BoxedSink, BoxedSource};
+
+    const KEYS: i64 = 800;
+    let dir = temp_db_dir("inlj_meddler");
+    let db = Arc::new(crate::Database::open(&dir, small_pages()).unwrap());
+    let (tid, iid) = lookup_table(&db);
+    // What the join has to find, and the rows that were not changed by its own transaction.
+    let mut live: BTreeMap<RowId, (i64, i64)> = BTreeMap::new();
+    let mut w = db.begin_txn();
+    for key in (0..KEYS).filter(|key| key % 7 != 3) {
+        for val in 0..if key % 50 == 0 { 3 } else { 1 } {
+            let row_id = w.insert(tid, lookup_row(key, val)).unwrap();
+            live.insert(row_id, (key, val));
+        }
+    }
+    // These are in several leaves of the index.
+    for val in 0..600 {
+        let row_id = w.insert(tid, lookup_row(5_000, val)).unwrap();
+        live.insert(row_id, (5_000, val));
+    }
+    w.commit().unwrap();
+
+    // Changes before the snapshot leave old versions and entries behind.
+    let rows: Vec<_> = live.keys().copied().collect();
+    let mut w = db.begin_txn();
+    let mut aborted = db.begin_txn();
+    for &row_id in &rows {
+        let (key, val) = live[&row_id];
+        if key % 11 == 5 {
+            assert!(
+                w.update(tid, row_id, &[(0, Value::Int64(key + 2))])
+                    .unwrap()
+            );
+            live.insert(row_id, (key + 2, val));
+        } else if key % 13 == 1 {
+            assert!(w.delete(tid, row_id).unwrap());
+            live.remove(&row_id);
+        } else if key % 17 == 4 {
+            assert!(aborted.delete(tid, row_id).unwrap());
+            aborted.insert(tid, lookup_row(key, -3)).unwrap();
+        }
+    }
+    w.commit().unwrap();
+    aborted.abort().unwrap();
+
+    // The transaction of the join has its own changes, and another one is still open.
+    let mut txn = db.begin_owned_txn();
+    let mut open = db.begin_txn();
+    let mut free = live.clone();
+    for &row_id in &rows {
+        let Some(&(key, val)) = live.get(&row_id) else {
+            continue;
+        };
+        match key % 19 {
+            0 => {
+                assert!(
+                    txn.update(tid, row_id, &[(1, Value::Int64(val + 10))])
+                        .unwrap()
+                );
+                live.insert(row_id, (key, val + 10));
+            }
+            6 => {
+                assert!(
+                    txn.update(tid, row_id, &[(0, Value::Int64(key + 1))])
+                        .unwrap()
+                );
+                live.insert(row_id, (key + 1, val));
+            }
+            9 => {
+                assert!(txn.delete(tid, row_id).unwrap());
+                live.remove(&row_id);
+            }
+            12 => {
+                let new = txn.insert(tid, lookup_row(key, 20)).unwrap();
+                live.insert(new, (key, 20));
+                continue;
+            }
+            14 => {
+                assert!(open.delete(tid, row_id).unwrap());
+                open.insert(tid, lookup_row(key, -4)).unwrap();
+            }
+            _ => continue,
+        }
+        free.remove(&row_id);
+    }
+    let mut expected: HashMap<i64, Vec<i64>> = HashMap::new();
+    for &(key, val) in live.values() {
+        expected.entry(key).or_default().push(val);
+    }
+    let mut by_key: HashMap<i64, Vec<RowId>> = HashMap::new();
+    for (&row_id, &(key, _)) in &free {
+        by_key.entry(key).or_default().push(row_id);
+    }
+
+    let schema = |names: &[(&str, bool)]| {
+        let columns: Vec<_> = (names.iter())
+            .map(|&(name, nullable)| (name, DataType::Int64, nullable))
+            .collect();
+        arrow_schema_from_types(&columns)
+    };
+    let l_schema = schema(&[("lk", false)]);
+    let r_schema = schema(&[("rk", false), ("val", false)]);
+    let combined = schema(&[("lk", false), ("rk", false), ("val", false)]);
+    let nullable = schema(&[("lk", false), ("rk", true), ("val", true)]);
+    let column = |index: usize, name: &str| BoundExpr::ColumnRef {
+        index,
+        name: name.into(),
+        data_type: DataType::Int64,
+    };
+    let same_key = VecExpr::from_bound(&BoundExpr::Binary {
+        left: Box::new(column(0, "lk")),
+        op: BinaryOp::Eq,
+        right: Box::new(column(1, "rk")),
+    });
+    // Small batches, so that other transactions come in often.
+    let cfg = ExecutionConfig {
+        worker_threads: 1,
+        target_batch_size: 16,
+        ..ExecutionConfig::default()
+    };
+    let run = |keys: &[i64], kind: JoinKind, meddler: Option<BoxedOp>| {
+        let rows: Vec<_> = keys.iter().map(|&key| vec![Value::Int64(key)]).collect();
+        let left = ExecBatch::new(rows_to_record_batch(&l_schema, &rows).unwrap());
+        let output = match kind {
+            JoinKind::Inner => &combined,
+            JoinKind::Left => &nullable,
+            _ => &l_schema,
+        };
+        let join = IndexNestedLoopJoinOp::new(
+            kind,
+            tid,
+            iid,
+            vec![DataType::Int64],
+            vec![VecExpr::from_bound(&column(0, "lk"))],
+            vec![0, 1],
+            false,
+            Arc::clone(&r_schema),
+            vec![
+                VecExpr::from_bound(&column(0, "rk")),
+                VecExpr::from_bound(&column(1, "val")),
+            ],
+            vec![DataType::Int64; 2],
+            Arc::clone(&r_schema),
+            Vec::new(),
+            Some(same_key.clone()),
+            Arc::clone(&combined),
+            Arc::clone(output),
+        );
+        let ops = std::iter::once(BoxedOp::new(join)).chain(meddler).collect();
+        let stats = AtomicExecutionStats::default();
+        let cancelled = AtomicBool::new(false);
+        let ctx = ExecContext::new(&db, &txn, &[], &cfg, &stats, &cancelled);
+        let out = Arc::new(ResultBuffer::new());
+        let source = BoxedSource::new(SpoolSource::from_batches(vec![left]));
+        let sink = BoxedSink::new(ResultSink::new(Arc::clone(&out)));
+        execute_pipelines(&[Pipeline::new("meddler", source, ops, sink)], &ctx).unwrap();
+        let mut rows = Vec::new();
+        for batch in out.take_batches() {
+            batch.append_rows(&mut rows).unwrap();
+        }
+        let mut rows: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rows.sort();
+        rows
+    };
+    let model = |keys: &[i64], kind: JoinKind| {
+        let mut rows = Vec::new();
+        for key in keys {
+            let found = expected.get(key).map_or(&[][..], Vec::as_slice);
+            let key = Value::Int64(*key);
+            match kind {
+                JoinKind::Semi if !found.is_empty() => rows.push(vec![key]),
+                JoinKind::Anti if found.is_empty() => rows.push(vec![key]),
+                JoinKind::Left if found.is_empty() => {
+                    rows.push(vec![key, Value::Null, Value::Null]);
+                }
+                JoinKind::Inner | JoinKind::Left => {
+                    let found = found.iter().map(|&val| Value::Int64(val));
+                    rows.extend(found.map(|val| vec![key.clone(), key.clone(), val]));
+                }
+                _ => {}
+            }
+        }
+        let mut rows: Vec<String> = rows.iter().map(|row| format!("{row:?}")).collect();
+        rows.sort();
+        rows
+    };
+
+    let rising: Vec<i64> = (0..KEYS + 10).chain([5_000, 5_001]).collect();
+    let falling: Vec<i64> = rising.iter().rev().copied().collect();
+    let scattered: Vec<i64> = (0..400).map(|i| i * 997 % KEYS).collect();
+    let in_turns: Vec<i64> = (0..400).flat_map(|i| [i, 400 + i]).collect();
+    let repeated: Vec<i64> = (0..600).map(|i| i / 3 * 2).collect();
+    for (n, (keys, kind)) in [
+        (rising, JoinKind::Inner),
+        (falling, JoinKind::Left),
+        (repeated, JoinKind::Semi),
+        (in_turns, JoinKind::Anti),
+        (scattered, JoinKind::Inner),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let expected = model(keys, *kind);
+        assert!(!expected.is_empty());
+        let steps = Arc::new(AtomicUsize::new(n));
+        let meddler = Meddler {
+            db: Arc::clone(&db),
+            table: tid,
+            keys: keys.clone(),
+            rows: by_key.clone(),
+            steps: Arc::clone(&steps),
+        };
+        let found = run(keys, *kind, Some(BoxedOp::new(meddler)));
+        assert!(found == expected, "{kind:?}, order {n}, while rows change");
+        let steps = steps.load(Ordering::Relaxed) - n;
+        assert!(steps > 15, "{kind:?}, order {n}: only {steps} changes");
+        let found = run(keys, *kind, None);
+        assert!(found == expected, "{kind:?}, order {n}, afterwards");
+    }
+
+    open.abort().unwrap();
+    txn.abort().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn neighbouring_keys_are_looked_up_without_opening_their_pages_again() {
+    let dir = temp_db_dir("inlj_pages");
+    let db = Arc::new(crate::Database::open(&dir, small_pages()).unwrap());
+    let (tid, iid) = lookup_table(&db);
+    let mut w = db.begin_txn();
+    for key in 0..2_000 {
+        w.insert(tid, lookup_row(key, 0)).unwrap();
+    }
+    w.commit().unwrap();
+
+    let txn = db.begin_owned_txn();
+    // How many pages it takes to look up these keys.
+    let pages = |keys: &mut dyn Iterator<Item = i64>| {
+        let before = db.stats().buffer_pool;
+        let mut lookup = txn.index_lookup(tid, iid).unwrap();
+        for key in keys {
+            let key = Value::Int64(key);
+            let (lower, upper) =
+                encode_scan_bounds(std::slice::from_ref(&key), None, None).unwrap();
+            let mut found = Vec::new();
+            let on_row = |row: Row| {
+                found.extend(row.values);
+                Ok(true)
+            };
+            lookup
+                .rows(&lower, upper.as_deref(), &[0], || false, on_row)
+                .unwrap();
+            assert_eq!(found, [key]);
+        }
+        let after = db.stats().buffer_pool;
+        after.hits + after.misses - before.hits - before.misses
+    };
+    // An inner page and a leaf of each tree. The threads of the database can read pages too.
+    let single = (0..5).map(|_| pages(&mut std::iter::once(1_000))).min();
+    assert_eq!(single, Some(4));
+    let scattered = pages(&mut (0..2_000).map(|i| i * 997 % 2_000));
+    assert!((7_500..8_500).contains(&scattered), "{scattered}");
+    let rising = pages(&mut (0..2_000));
+    assert!(rising < 800, "{rising}");
+    let falling = pages(&mut (0..2_000).rev());
+    assert!(falling < 800, "{falling}");
 
     txn.finish_readonly().unwrap();
     drop(db);

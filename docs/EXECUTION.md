@@ -448,8 +448,11 @@ Used for cross joins and non-equi joins (for example inequality or `OR` join pre
 
 Streaming probe operator (no build stage) that probes a secondary B+ tree index on the right table for each outer row:
 
-- Evaluates `probe_exprs` per left tile (`target_batch_size` rows), coerces each row's probe values via `coerce_index_eq_value`, encodes index scan bounds, and calls `OwnedTransaction::index_scan_range`.
-- Deduplicates candidate `RowId`s per outer row with `seen_rids: HashSet<RowId>` and fetches projected visible columns via `txn.get_projected`.
+- Evaluates `probe_exprs` per left tile (`target_batch_size` rows), coerces each row's probe values via `coerce_index_eq_value`, encodes index scan bounds, and calls `IndexLookup::rows` ([txn.rs](../src/db/txn.rs)). That returns each visible row once, with the projected columns.
+- **Neighbours are found in the same leaf.** Outer rows often need neighbouring rows, one after the other. So a lookup keeps a snapshot of the last leaf of the index, and one of the last leaf of the table (`LastLeaf` in [buffer_pool.rs](../src/storage/buffer_pool.rs)). If the next key or row belongs there, it does not begin at the root again.
+  - A leaf is only kept from the second visit in a row on. Scattered rows never keep one, so writers need not copy pages because of them.
+  - The results are the same. Each row is still checked against the snapshot of the transaction, which is older than the copy. Scans read from such copies too.
+  - The table and the index are looked up in the catalog once for each outer batch, not for each row.
 - **Fast short-circuit**: For `Semi`, `Anti`, and `Mark { is_in: false }` with empty `right_filters` and no `residual_on`, stops the index scan on the very first visible row (`can_short_circuit_first_live_row`).
 - Otherwise buffers matched `(cand_l, compact_rows)` up to `chunk_size`, converts to `RecordBatch`, applies `right_widen_exprs` and `right_filters` vectorially, evaluates `residual_on`, and emits chunks.
 - **Below a `LIMIT`** in the same pipeline (`first_rows`), the first tile and the first chunk only have as many rows as the limit and the offset need. Each further one is twice as large, up to `target_batch_size`. So `LIMIT 20` does not look up thousands of rows first, and a filter that removes most matches causes few small batches.
