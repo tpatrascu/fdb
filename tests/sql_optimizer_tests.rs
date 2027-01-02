@@ -4707,7 +4707,10 @@ fn a_join_looks_up_only_what_a_limit_needs() {
             Some(("items", 800)),
         ),
         // One customer has all of them.
-        (format!("{of_customer} WHERE c.id = 0"), None),
+        (
+            format!("{of_customer} WHERE c.id = 0"),
+            Some(("orders", 50)),
+        ),
         // Here, nobody knows how many are needed.
         (
             format!("{items} WHERE o.customer = 0 AND i.product + o.customer < 10"),

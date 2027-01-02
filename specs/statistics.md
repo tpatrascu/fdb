@@ -222,6 +222,7 @@ If one side has a unique key, the result has at most the rows of the other one. 
 - **The plan remembers the matches that it assumed for each such key.** Each execution estimates the matches of the real values, with two paths through the index. That takes 1.5 µs, or up to 11 µs for a large range.
 - **If all are within a factor of 8, the usual plan runs.** Fewer than 64 matches count as 64. Otherwise the statement gets a plan for these values, and keeps it for all that match about as many rows, in steps of 8. There are at most 4 such plans in a statement. After that, the usual one is used.
 - **Only the estimates see the values.** The plan itself is as general as every other one, and returns correct rows for all values. Parameters that are in no remembered key or filter stay unknown. Otherwise the first execution would decide for all later ones, although they can have another value there.
+- **Filters with parameters get through joins,** so that an index can count them: `c.id = $1` also gives `o.customer = $1`. The plan assumes that the value can be compared with the column. If one cannot, another plan without this filter runs, because no value may cause an error that it did not cause before.
 - **A new edition removes all of them,** together with the usual plan.
 - **`execute_params` knows the values when it plans.** It uses them at once and needs no second plan.
 

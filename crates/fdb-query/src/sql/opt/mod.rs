@@ -288,7 +288,9 @@ impl Optimizer<'_> {
 
         // Phase 3d: Filters that follow from join keys. Not earlier, because a join that they reduce
         // on both sides returns as many rows as before, and the estimates above would not know that.
-        if self.cfg.derive_join_filters && derive::derive_join_filters(&mut self.graph)? {
+        if self.cfg.derive_join_filters
+            && derive::derive_join_filters(&mut self.graph, self.provider)?
+        {
             self.changed()?;
             if self.rewrite(Rewrite::EnterRecursions)? {
                 self.rewrite(Rewrite::PushDown)?;

@@ -1170,3 +1170,148 @@ fn a_longer_series_or_array_gets_a_plan_of_its_own() {
     drop((usual, statement, s));
     db.close();
 }
+
+const ORDERS_OF_CUSTOMER: &str =
+    "SELECT o.id, o.day FROM customers c JOIN orders o ON o.customer = c.id WHERE c.id = $1";
+
+/// The filter on the customers also holds for the orders, so an index counts them for each value.
+#[test]
+fn a_filter_with_a_parameter_reaches_the_other_side_of_a_join() {
+    let db = orders_of_customers("copied_filter");
+    let mut s = db.session();
+    let logical = format!("EXPLAIN LOGICAL {ORDERS_OF_CUSTOMER}");
+    for params in [
+        &[][..],
+        &[Value::Int64(1)],
+        &[Value::Int32(1)],
+        &[Value::Null],
+    ] {
+        let plan = format!("{:?}", s.execute_params(&logical, params).unwrap());
+        assert!(plan.contains("derived=["), "{params:?}: {plan}");
+    }
+    let params = [Value::VarChar("abc".into())];
+    let plan = format!("{:?}", s.execute_params(&logical, &params).unwrap());
+    assert!(!plan.contains("derived=["), "{plan}");
+
+    let statement = s.prepare(ORDERS_OF_CUSTOMER).unwrap();
+    let usual = statement.plan();
+    let by_index = |plan: &str| plan.contains(", index=orders_customer,");
+    assert!(by_index(&usual.explain()), "{}", usual.explain());
+    for customer in [2, 3, 4000, 5000] {
+        let rows = run(&mut s, &statement, &[customer]);
+        assert!(rows.len() < 10);
+        assert!(s.last_exec_stats().rows_scanned < 30);
+    }
+    assert!(statement.plans_for_other_values().is_empty());
+    assert_eq!(run(&mut s, &statement, &[1]).len(), 20_000);
+    let [other] = &statement.plans_for_other_values()[..] else {
+        panic!("one more plan");
+    };
+    assert!(!by_index(&other.explain()), "{}", other.explain());
+    assert!(Arc::ptr_eq(&usual, &statement.plan()));
+    drop((usual, statement, s));
+    db.close();
+}
+
+/// A copied filter compares a parameter with more rows than the statement does. If that would fail, the
+/// statement needs a plan without it: the error would say something about rows that it does not read.
+#[test]
+fn a_parameter_of_another_type_fails_only_where_the_statement_compares_it() {
+    let db = TestDb::new("other_types");
+    let mut host = db.session();
+    host.execute_batch(
+        "CREATE TABLE c (id BIGINT PRIMARY KEY, at TIMESTAMP, name VARCHAR);
+         CREATE TABLE o (id BIGINT PRIMARY KEY, c BIGINT, at TIMESTAMP, name VARCHAR);
+         CREATE INDEX o_c ON o (c);
+         INSERT INTO o SELECT i, i % 5, CAST('2026-01-01 00:00:00' AS TIMESTAMP), 'n' || (i % 5)
+             FROM generate_series(1, 50) AS g(i);
+         CREATE USER app; GRANT SELECT ON c TO app WHERE id > 100; GRANT SELECT ON o TO app;",
+    )
+    .unwrap();
+    let mut app = db.session();
+    app.set_user(Some("app")).unwrap();
+    let outcome = |result: fdb::Result<SqlResult>| match result {
+        Ok(SqlResult::Query { rows, .. }) => {
+            let mut rows: Vec<_> = rows.iter().map(|row| format!("{row:?}")).collect();
+            rows.sort();
+            format!("{rows:?}")
+        }
+        Ok(other) => panic!("{other:?}"),
+        Err(error) => format!("error: {error}"),
+    };
+    let values = [
+        Some(Value::Int64(2)),
+        Some(Value::VarChar("abc".into())),
+        Some(Value::Int32(2)),
+        Some(Value::Float64(2.0)),
+        Some(Value::Float64(2.5)),
+        Some(Value::UInt64(2)),
+        Some(Value::Null),
+        Some(Value::Bool(true)),
+        Some(Value::VarChar("n2".into())),
+        Some(Value::VarChar("2026-01-01 00:00:00".into())),
+        Some(Value::Timestamp(1_767_225_600_000_000)),
+        None,
+    ];
+    let mut errors = 0;
+    // No customers, then one that matches nothing, then one that matches.
+    for step in [
+        "",
+        "INSERT INTO c VALUES (1, NULL, 'n7')",
+        "INSERT INTO c VALUES (2, CAST('2026-01-01 00:00:00' AS TIMESTAMP), 'n2')",
+    ] {
+        if !step.is_empty() {
+            host.execute(step).unwrap();
+        }
+        for (who, s) in [("host", &mut host), ("app", &mut app)] {
+            for (column, other) in [("id", "c"), ("at", "at"), ("name", "name")] {
+                for op in ["=", ">="] {
+                    let with_key = |key: &str| {
+                        format!(
+                            "SELECT o.id, c.id FROM c JOIN o ON {key} = c.{column}
+                             WHERE c.{column} {op} $1"
+                        )
+                    };
+                    let sql = with_key(&format!("o.{other}"));
+                    // No filter gets through a key that is calculated.
+                    let without = with_key(&format!("COALESCE(o.{other}, o.{other})"));
+                    for (sql, is_copied) in [(&sql, true), (&without, false)] {
+                        // Users cannot run this.
+                        if who == "app" {
+                            continue;
+                        }
+                        let plan = s.execute(&format!("EXPLAIN LOGICAL {sql}")).unwrap();
+                        let plan = format!("{plan:?}");
+                        assert_eq!(plan.contains("derived=["), is_copied, "{plan}");
+                    }
+                    let without = s.prepare(&without).unwrap();
+                    let expected = values
+                        .each_ref()
+                        .map(|value| outcome(s.execute_prepared(&without, value.as_slice())));
+                    errors += expected.iter().filter(|e| e.starts_with("error")).count();
+                    // Each plan is made for one value, and then meets all others.
+                    let mut statements = vec![s.prepare(&sql).unwrap()];
+                    for value in &values[..3] {
+                        statements.push(s.prepare_for_values(&sql, value.as_slice()).unwrap());
+                    }
+                    for turn in 0..2 {
+                        for (value, expected) in values.iter().zip(&expected) {
+                            let params = value.as_slice();
+                            let context = format!("{who}, {step}: {sql} with {value:?}, {turn}");
+                            for (at, statement) in statements.iter().enumerate() {
+                                let found = outcome(s.execute_prepared(statement, params));
+                                assert_eq!(&found, expected, "plan {at}: {context}");
+                            }
+                            let found = outcome(s.execute_params(&sql, params));
+                            assert_eq!(&found, expected, "as text: {context}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Otherwise, this test says little.
+    assert!(errors > 30, "{errors}");
+    drop((host, app));
+    db.close();
+}

@@ -17,6 +17,7 @@ use crate::sql::expr::{BinaryOp, UnaryOp};
 use crate::sql::ir::{ColId, ColInfo, MirExpr, NodeId, PlanGraph, RelNode};
 use crate::sql::opt::recursion;
 use crate::sql::opt::rewrite::{is_infallible_pred, pushdown_predicates};
+use crate::sql::opt::stats::TableStatsProvider;
 use crate::types::Value;
 
 /// Stands for the column in [`Condition::key`].
@@ -37,10 +38,13 @@ type Known = BTreeMap<(ColId, Rc<str>), Rc<Condition>>;
 type Sides = [Vec<MirExpr>; 2];
 
 /// Copy filters from one side of a join to the other, and move them down to the scans.
-pub fn derive_join_filters(graph: &mut PlanGraph) -> Result<bool> {
+pub fn derive_join_filters(
+    graph: &mut PlanGraph,
+    provider: &dyn TableStatsProvider,
+) -> Result<bool> {
     let is_join = |node: &&RelNode| matches!(node, RelNode::Join { .. });
     // Most queries have none, and should not have to pay for the rest.
-    if !graph.nodes.iter().any(|node| is_join(&node)) || derivable(graph)?.is_empty() {
+    if !graph.nodes.iter().any(|node| is_join(&node)) || derivable(graph, provider)?.is_empty() {
         return Ok(false);
     }
     // Filters that are still on their way down would look like new ones below.
@@ -49,7 +53,7 @@ pub fn derive_join_filters(graph: &mut PlanGraph) -> Result<bool> {
     // Each round gets past at least one more join, up or down.
     let rounds = 2 * graph.nodes.iter().filter(is_join).count();
     for _ in 0..rounds {
-        let joins = derivable(graph)?;
+        let joins = derivable(graph, provider)?;
         if joins.is_empty() {
             break;
         }
@@ -77,6 +81,18 @@ pub fn derive_join_filters(graph: &mut PlanGraph) -> Result<bool> {
         .into_iter()
         .filter(|filter| !own.contains(&text(filter)))
         .collect();
+    for filter in &graph.derived_filters {
+        filter.any(|e| {
+            if let MirExpr::Param {
+                index,
+                data_type: Some(data_type),
+            } = e
+            {
+                provider.compares_param(*index, *data_type);
+            }
+            false
+        });
+    }
     Ok(true)
 }
 
@@ -142,7 +158,7 @@ fn conjuncts(graph: &PlanGraph) -> Vec<MirExpr> {
 /// Keys of the same type match only if their values are the same bit by bit, except that an
 /// `IS NOT DISTINCT FROM` lets NULL match NULL. A condition gives the same result for both keys
 /// then, and none here is true for NULL.
-fn derivable(graph: &PlanGraph) -> Result<Vec<(NodeId, Sides)>> {
+fn derivable(graph: &PlanGraph, provider: &dyn TableStatsProvider) -> Result<Vec<(NodeId, Sides)>> {
     let order = graph.topological_order()?;
     let schemas = graph.compute_output_schemas()?;
     let uses = graph.compute_ref_counts();
@@ -199,7 +215,7 @@ fn derivable(graph: &PlanGraph) -> Result<Vec<(NodeId, Sides)>> {
                 found.push((id, sides));
             }
         }
-        known[id.0 as usize] = known_after(graph, &schemas, id, &known);
+        known[id.0 as usize] = known_after(graph, provider, &schemas, id, &known);
     }
     Ok(found)
 }
@@ -212,11 +228,17 @@ fn conditions_on(known: &Known, col: ColId) -> impl Iterator<Item = (&Rc<str>, &
 }
 
 /// What is true for the rows that `id` returns, given that for its inputs.
-fn known_after(graph: &PlanGraph, schemas: &[Vec<ColId>], id: NodeId, known: &[Known]) -> Known {
+fn known_after(
+    graph: &PlanGraph,
+    provider: &dyn TableStatsProvider,
+    schemas: &[Vec<ColId>],
+    id: NodeId,
+    known: &[Known],
+) -> Known {
     let of = |id: &NodeId| known[id.0 as usize].clone();
     let with = |mut known: Known, filters: &[MirExpr]| {
         for filter in filters.iter().cloned().flat_map(MirExpr::split_conjuncts) {
-            if let Some(condition) = Condition::new(filter, &graph.cols) {
+            if let Some(condition) = Condition::new(filter, &graph.cols, provider) {
                 let key = Rc::from(condition.key.as_str());
                 known.insert((condition.col, key), Rc::new(condition));
             }
@@ -380,10 +402,22 @@ fn reaches_source(
 impl Condition {
     /// `None` unless `expr` only compares one column with constants, cannot fail, and is not true
     /// for NULL.
-    fn new(expr: MirExpr, cols: &[ColInfo]) -> Option<Self> {
+    ///
+    /// A parameter gets the type of the column if the plan may rely on that. Copies of the filter then
+    /// say so, and [`derive_join_filters`] reports it.
+    fn new(expr: MirExpr, cols: &[ColInfo], provider: &dyn TableStatsProvider) -> Option<Self> {
         let mut used = BTreeSet::new();
         expr.collect_cols(&mut used);
         let col = used.pop_first()?;
+        let data_type = cols[col.0 as usize].data_type;
+        let can_fail = |e: &MirExpr| {
+            matches!(e, MirExpr::Param { index, data_type: None }
+                if !provider.can_compare_param(*index, data_type))
+        };
+        let expr = match expr.any(can_fail) {
+            true => expr,
+            false => expr.with_param_type(data_type),
+        };
         if !used.is_empty() || !compares(&expr, col) || !is_infallible_pred(&expr, cols) {
             return None;
         }

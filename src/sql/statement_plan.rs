@@ -33,11 +33,12 @@ use crate::sql::ir::{ColId, MirExpr, PlanGraph, RelNode, TableColRef};
 use crate::sql::opt::access_path::{
     extract_row_id_point_lookup as mir_extract_row_id_point_lookup, pick_table_index,
 };
+use crate::sql::opt::rewrite::can_compare;
 use crate::sql::opt::stats::{self, TableStatsProvider};
 use crate::sql::planner::{PlanStamps, optimize_query, plan_query};
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::explain_dbsp_query;
-use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, ViewId};
+use crate::types::{ColumnDef, DataType, IndexId, TableId, TableSchema, Value, ViewId};
 
 /// A plan of a [`PreparedStatement`](super::prepared::PreparedStatement) with everything that it
 /// depends on. Never changes, but can get more plans for some parameters.
@@ -66,6 +67,9 @@ pub(crate) struct PlannedStatement {
     pub probes: Vec<Probe>,
     /// The parameters that a plan for [kept text](super::kept_plans) is good for.
     pub values: Values,
+    /// The plan may only be used if the values of these parameters can be compared with values of
+    /// these types, see [`Self::fits`].
+    pub param_types: Vec<(usize, DataType)>,
     /// The other plans.
     pub variants: Variants,
     /// Snapshot of [`crate::sql::settings::SessionSettings::plan_settings_stamp`] at prepare time.
@@ -154,6 +158,21 @@ impl PlannedStatement {
             && self.rights == other.rights
             && self.plan_settings_stamp == other.plan_settings_stamp
             && self.plan.query_columns() == other.plan.query_columns()
+    }
+
+    /// Whether the plan is right for these parameters. If not, it can compare them where the statement
+    /// does not, and that would fail.
+    pub(crate) fn fits(&self, params: &[Value]) -> bool {
+        self.param_types
+            .iter()
+            .all(|&(index, data_type)| match params.get(index) {
+                Some(value) => can_compare(value, data_type),
+                // Nothing is compared.
+                None => matches!(
+                    *self.plan,
+                    PhysicalPlan::ExplainText(_) | PhysicalPlan::Explain(_)
+                ),
+            })
     }
 
     /// Whether the definition of an ordinary view is part of the statement.
@@ -627,6 +646,9 @@ pub(crate) fn plan_statement(
         values: db
             .answers
             .map(|answers| answers.values())
+            .unwrap_or_default(),
+        param_types: (db.answers)
+            .map(|answers| answers.param_types())
             .unwrap_or_default(),
         variants: Variants::default(),
         plan_settings_stamp: 0,

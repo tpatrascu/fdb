@@ -473,6 +473,15 @@ pub trait TableStatsProvider {
         None
     }
 
+    /// Whether the plan may rely on a parameter without a type that can be compared with values of
+    /// `data_type`, so that this does not fail.
+    fn can_compare_param(&self, _index: usize, _data_type: DataType) -> bool {
+        false
+    }
+
+    /// The plan relies on that now. It must not be used for values that are different.
+    fn compares_param(&self, _index: usize, _data_type: DataType) {}
+
     /// Whether a test has switched off a rule.
     #[doc(hidden)]
     fn is_off(&self, _rule: PlanRule) -> bool {

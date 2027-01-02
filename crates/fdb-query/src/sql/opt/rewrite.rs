@@ -16,6 +16,7 @@ use crate::sql::ir::{
     RangeJoinPred, RelNode, Shape, collect_mir_chain, fold_balanced_mir,
 };
 use crate::sql::opt::stats::is_unique_on;
+use crate::sql::types::value_data_type;
 use crate::types::{DataType, Value};
 
 /// `COUNT(x)` of a column that is never NULL counts rows, so it is `COUNT(*)` (preserving any
@@ -2208,6 +2209,15 @@ pub fn is_infallible_pred(expr: &MirExpr, cols: &[ColInfo]) -> bool {
         _ => expr.inferred_type(cols) == Some(DataType::Bool),
     };
     is_bool && is_infallible_value(expr, cols)
+}
+
+/// Whether comparing `value` with values of `data_type` cannot fail, see [`is_infallible_pred`].
+#[doc(hidden)]
+pub fn can_compare(value: &Value, data_type: DataType) -> bool {
+    value_data_type(value).is_none_or(|of_value| {
+        let comparison = resolve_join_key_pair(Some(data_type), Some(of_value));
+        matches!(comparison, Comparison::Fixed(_))
+    })
 }
 
 /// The parser has no negative literals, only this below a minus.

@@ -28,7 +28,7 @@ use crate::types::{IndexId, TableId, Value};
 /// does one after a table has become much larger or smaller, or has other values.
 ///
 /// A statement with a join can have up to four more plans, for parameters that match far more or fewer
-/// rows than usual.
+/// rows than usual, and one for parameters that cannot be compared with the columns of its tables.
 ///
 /// Clones share their plan, also between threads.
 #[derive(Debug, Clone)]
@@ -71,7 +71,7 @@ impl PreparedStatement {
     #[doc(hidden)]
     pub fn plans_for_other_values(&self) -> Vec<Arc<PhysicalPlan>> {
         let planned = self.planned();
-        let variants = planned.variants.0.read();
+        let variants = planned.variants.for_values.read();
         let variants = variants.unwrap_or_else(PoisonError::into_inner);
         let plans = variants.iter().filter_map(|(_, planned)| planned.as_ref());
         plans.map(|planned| Arc::clone(&planned.plan)).collect()
@@ -343,7 +343,11 @@ impl Probe {
 ///
 /// They are part of that plan, so they are gone once another one replaces it.
 #[derive(Debug, Default)]
-pub(crate) struct Variants(RwLock<Vec<Variant>>);
+pub(crate) struct Variants {
+    for_values: RwLock<Vec<Variant>>,
+    /// For parameters that the usual plan does not [fit](PlannedStatement::fits). Right for all.
+    without_types: RwLock<Option<Arc<PlannedStatement>>>,
+}
 
 type Variant = (Vec<i8>, Option<Arc<PlannedStatement>>);
 
@@ -492,6 +496,9 @@ impl SqlSession {
         caller: Option<Caller<'_>>,
     ) -> Result<Arc<PlannedStatement>> {
         let usual = self.current_plan(stmt, caller)?;
+        if !usual.fits(params) {
+            return self.plan_without_types(stmt, &usual);
+        }
         if usual.probes.is_empty() {
             return Ok(usual);
         }
@@ -507,13 +514,15 @@ impl SqlSession {
         }
         reached(Moment::PlansForValues)?;
         let known = |usual: &PlannedStatement| {
-            let variants = usual.variants.0.read();
+            let variants = usual.variants.for_values.read();
             let variants = variants.unwrap_or_else(PoisonError::into_inner);
             let known = variants.iter().find(|(known, _)| *known == steps);
             match known {
                 Some((_, None)) => Some(None),
                 // The index can have come after the look at the tables above.
                 Some((_, Some(plan))) if self.is_in_snapshot_before(plan.unique_from) => Some(None),
+                // It was made for values of other types.
+                Some((_, Some(plan))) if !plan.fits(params) => Some(None),
                 Some((_, Some(plan))) if self.is_current(plan) => Some(Some(Arc::clone(plan))),
                 None if variants.len() >= MAX_VARIANTS => Some(None),
                 // An index that the plan reads can be gone, although the usual one does not need it.
@@ -543,11 +552,34 @@ impl SqlSession {
             // Also if a right was revoked. A write with the usual plan would not notice it.
             Err(err) => return Err(err),
         };
-        let mut variants = (usual.variants.0.write()).unwrap_or_else(PoisonError::into_inner);
+        let variants = usual.variants.for_values.write();
+        let mut variants = variants.unwrap_or_else(PoisonError::into_inner);
         variants.retain(|(known, _)| *known != steps);
         variants.push((steps, new.clone()));
         drop(variants);
         Ok(new.unwrap_or(usual))
+    }
+
+    /// The plan for parameters that `usual` does not fit. It compares them only where the statement
+    /// does, so it fails only if the statement has to. That is rare, so one plan has to do.
+    fn plan_without_types(
+        &self,
+        stmt: &PreparedStatement,
+        usual: &PlannedStatement,
+    ) -> Result<Arc<PlannedStatement>> {
+        reached(Moment::PlansForValues)?;
+        let kept = &usual.variants.without_types;
+        let known = (kept.read().unwrap_or_else(PoisonError::into_inner)).clone();
+        // An index of the plan can have gone after the look at the tables.
+        if let Some(plan) = known
+            && self.is_current(&plan)
+            && !self.is_in_snapshot_before(plan.unique_from)
+        {
+            return Ok(plan);
+        }
+        let new = Arc::new(self.plan_again(stmt, usual, KnownValues::NoTypes)?);
+        *kept.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&new));
+        Ok(new)
     }
 
     /// Whether the transaction of the session, if there is one, reads the state before a commit.
@@ -600,7 +632,7 @@ mod tests {
     use super::*;
     use crate::db::DbConfig;
     use crate::sql::CancelToken;
-    use crate::types::Value;
+    use crate::types::{DataType, Value};
 
     fn open(name: &str) -> (std::path::PathBuf, Arc<Database>) {
         let name = format!("fdb_replan_{name}_{}", std::process::id());
@@ -802,6 +834,91 @@ mod tests {
          CREATE TABLE b (id BIGINT NOT NULL, n BIGINT); CREATE INDEX b_id ON b (id);
          INSERT INTO a SELECT i, CASE WHEN i <= 5000 THEN 1 ELSE i END FROM generate_series(1, 9000) AS g(i);
          INSERT INTO b SELECT i, 0 FROM generate_series(1, 9000) AS g(i);";
+
+    /// The plan for parameters that do not fit is kept as well, until an index of it is gone.
+    #[test]
+    fn a_plan_for_other_types_is_used_again() {
+        let (dir, db) = open("other_types");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(FREQUENT).unwrap();
+        let stmt = (s.prepare("SELECT a.id FROM b JOIN a ON a.k = b.id WHERE b.id = $1")).unwrap();
+        let usual = stmt.planned();
+        assert_eq!(usual.param_types, [(0, DataType::Int64)]);
+        let text = [Value::VarChar("x".into())];
+        let plan = |s: &SqlSession, params: &[Value]| s.plan_for(&stmt, params, None).unwrap();
+        assert!(Arc::ptr_eq(&usual, &plan(&s, &[Value::Int64(7000)])));
+        let other = plan(&s, &text);
+        assert!(other.param_types.is_empty());
+        for params in [&text[..], &[Value::Bool(true)], &[]] {
+            assert!(Arc::ptr_eq(&other, &plan(&s, params)), "{params:?}");
+        }
+        // It does not take the place of a plan for many rows, nor of the usual one.
+        let frequent = plan(&s, &[Value::Int64(1)]);
+        assert!(!Arc::ptr_eq(&frequent, &usual) && !Arc::ptr_eq(&frequent, &other));
+        assert!(Arc::ptr_eq(&other, &plan(&s, &text)));
+        assert!(Arc::ptr_eq(&usual, &stmt.planned()));
+        let planned_for = |params| (s.prepare_for_values(&stmt.sql, params).unwrap()).planned();
+        assert!(planned_for(&text).param_types.is_empty());
+        assert!(!planned_for(&[Value::Int32(1)]).param_types.is_empty());
+        s.execute("DROP INDEX a_k").unwrap();
+        assert!(!Arc::ptr_eq(&other, &plan(&s, &text)));
+        assert!(s.execute_prepared(&stmt, &text).is_err());
+        let result = s.execute_prepared(&stmt, &[Value::Int64(7000)]).unwrap();
+        let crate::sql::SqlResult::Query { rows, .. } = result else {
+            panic!("rows");
+        };
+        assert_eq!(rows, [[Value::Int64(7000)]]);
+        drop((s, stmt, usual, other, frequent, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The index goes after the usual plan was found to be current.
+    #[test]
+    fn a_plan_for_other_types_notices_that_its_index_is_gone() {
+        let (dir, db) = open("other_types_index");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(FREQUENT).unwrap();
+        let sql = "SELECT a.id FROM b JOIN a ON a.k = b.id WHERE b.id = $1";
+        let stmt = s.prepare(sql).unwrap();
+        let text = [Value::VarChar("x".into())];
+        let kept = s.plan_for(&stmt, &text, None).unwrap();
+        assert!(kept.plan.explain().contains("index=a_k"));
+        let other = Arc::clone(&db);
+        at(Moment::PlansForValues, move || {
+            let mut other = SqlSession::new(other);
+            other.execute("DROP INDEX a_k").unwrap();
+        });
+        let next = s.plan_for(&stmt, &text, None).unwrap();
+        assert!(has_happened());
+        assert!(!next.plan.explain().contains("index=a_k"));
+        let error = s.execute_prepared(&stmt, &text).unwrap_err().to_string();
+        assert!(error.contains("cannot compare"), "{error}");
+        drop((kept, next));
+        drop((s, stmt, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An older transaction does not know that an index is unique. Its plan is only for itself.
+    #[test]
+    fn a_plan_for_other_types_of_an_older_transaction_is_not_shared() {
+        let (dir, db) = open("other_types_old");
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(FREQUENT).unwrap();
+        let sql = "SELECT a.id FROM b JOIN a ON a.k = b.id WHERE b.id = $1";
+        let stmt = s.prepare(sql).unwrap();
+        let text = [Value::VarChar("x".into())];
+        let mut old = SqlSession::new(Arc::clone(&db));
+        old.execute("BEGIN").unwrap();
+        old.execute("SELECT COUNT(*) FROM a").unwrap();
+        s.execute("INSERT INTO b VALUES (10000, 0)").unwrap();
+        s.execute("CREATE UNIQUE INDEX b_unique ON b (id)").unwrap();
+        let kept = s.plan_for(&stmt, &text, None).unwrap();
+        let for_old = old.plan_for(&stmt, &text, None).unwrap();
+        assert!(!Arc::ptr_eq(&kept, &for_old));
+        assert!(Arc::ptr_eq(&kept, &s.plan_for(&stmt, &text, None).unwrap()));
+        drop((s, old, stmt, kept, for_old, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The plan of a transaction that is older than a unique index would be worse for all others.
     #[test]

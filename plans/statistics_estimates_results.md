@@ -301,7 +301,7 @@ How many rows two tables of `plan-bench` with 1,000,002 rows are expected to hav
 
 ## Large customers: joins below a `LIMIT`
 
-Two queries of `plan-bench` on a customer with about 1,250 orders took 2.7 and 3.0 times as long as the best plan. This is the first cause, for "20 items of a large customer". The second one comes from parameters.
+Two queries of `plan-bench` on a customer with about 1,250 orders took 2.7 and 3.0 times as long as the best plan. This is the first cause, for "20 items of a large customer". [The second one](#large-customers-filters-with-parameters) comes from parameters.
 
 - **The planner assumed that a lookup join finishes two batches of 4,096 rows,** whatever the `LIMIT` is. So it counted the lookups for all 1,250 orders, and built a hash table instead.
 - **That was wrong if a scan found the orders,** because a scan hands over small parts. **It was right if an index found them:** the join then looked up all of them, also for `LIMIT 1`.
@@ -321,3 +321,32 @@ Two queries of `plan-bench` on a customer with about 1,250 orders took 2.7 and 3
 **Tests:** one in [inlj_tests.rs](../src/exec/storage/inlj_tests.rs) compares the rows of each kind of join with and without an early start, and counts how many are read. `a_join_looks_up_only_what_a_limit_needs` in [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs) does the same from SQL, and checks the plans. With each of three parts switched off, one of them fails.
 
 **Checks:** all 2,325 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
+
+## Large customers: filters with parameters
+
+The second cause, for "orders of a large customer": `c.id = $1` also holds for `orders.customer`, but the planner did not copy it there. A parameter has no type while planning, and comparing a value of a wrong type fails. So it expected 5 orders, the average, and looked up 1,250 one by one. With the value in the text of the query, the plan was right.
+
+**Now the planner assumes the type of the column,** and the statement remembers that (`PlannedStatement::param_types`). Before each execution, the real values are checked. If one does not fit, a second plan without the copied filters runs, so no value causes an error that it did not cause before. Such an error could tell users about rows that they may not see.
+
+`plan-bench` with 100,000 orders, one turn each. These 7 plans of 79 changed:
+
+| Query | Before | Now | Times the best plan, before and now |
+| --- | --- | --- | --- |
+| Orders of a large customer | 2.85 ms | **1.33 ms** | 2.71 and 1.10 |
+| Orders of a small customer | 0.104 ms | 0.046 ms | 1.55 and 1.16 |
+| A customer and its orders with a status | 0.118 ms | 0.050 ms | 1.27 and 1.13 |
+| A customer, its orders, items and products | 0.323 ms | 0.148 ms | 1.15 and 1.00 |
+| Tasks of a small space with their lists | 3.02 ms | 1.86 ms | 1.03 and 1.06 |
+| Tasks of one list | 0.106 ms | 0.059 ms | 1.14 and 1.21 |
+| 3,000 tasks from `$1` on, joined to themselves | 4.08 ms | 2.96 ms | 1.00 and 1.04 |
+
+- **Over all queries,** the chosen plan takes 1.10 times as long as the best one, before 1.12, and 1.95 times at worst, before 2.71. The worst is now "the newest 0.3 % of the events".
+- **Preparing** these statements takes 0.01 to 0.12 ms longer. Over all queries, the median is 0.31 ms, before 0.29.
+- **Two queries with the same plan looked slower** in this turn. In three more turns with each version, they took the same time.
+- **A `LIMIT` above such a join** needed one more change. All rows then have the same key, and the estimate of the join did not know that: it expected 2 rows of a customer with 500 orders, so it built a hash table for `LIMIT 20`.
+
+**Not copied:** parameters in a list, as in `IN ($1, $2)`, and text for a `TIMESTAMP` column. The latter gets the plan without copies.
+
+**Tests:** `a_parameter_of_another_type_fails_only_where_the_statement_compares_it` in [prepared_statement_tests.rs](../tests/prepared_statement_tests.rs) runs 12 kinds of values, one of them missing, against columns of three types, also for a user who may not see all rows. Rows and errors have to be those of a query whose key no filter gets through. Three tests in [prepared.rs](../src/sql/prepared.rs) check when the second plan is used again. The random joins in [derived_filter_tests.rs](../tests/derived_filter_tests.rs) now also run with parameters. With each of four parts switched off, at least one test fails.
+
+**Checks:** all 2,330 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.

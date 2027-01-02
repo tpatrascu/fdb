@@ -35,6 +35,7 @@ pub(super) fn choose(
         right,
         kind,
         eq_keys,
+        residual,
         range_pred: None,
         ..
     } = graph.node(id)
@@ -55,6 +56,7 @@ pub(super) fn choose(
         left: *left,
         right: *right,
         eq_keys,
+        has_residual: !residual.is_empty(),
         look_up_left: *kind == JoinKind::Inner && allowed(*left),
         look_up_right: matches!(
             kind,
@@ -76,6 +78,7 @@ struct Sides<'a> {
     left: NodeId,
     right: NodeId,
     eq_keys: &'a [JoinEqKey],
+    has_residual: bool,
     look_up_left: bool,
     look_up_right: bool,
 }
@@ -85,6 +88,8 @@ struct Lookup {
     /// Of one lookup, with `matches` rows.
     cost: f64,
     matches: f64,
+    /// Filters allow only one value of the key, and the index has counted its rows.
+    is_one_key: bool,
     method: JoinMethod,
 }
 
@@ -117,6 +122,18 @@ fn by_cost(
         JoinSide::Left,
         sides.eq_keys,
     )?;
+    // All rows have the same key, so each row matches all others. The estimate of the join does not
+    // count filters that were copied from one side to the other, and can be much too low.
+    let indexes = [&left_index, &right_index];
+    let has_one_key = !sides.has_residual
+        && (indexes.iter()).any(|index| index.as_ref().is_some_and(|index| index.is_one_key));
+    let needed = match needed.first {
+        Some(first) if has_one_key => Needed {
+            share: (needed.share).min(first / (left.rows * right.rows).max(1.0)),
+            ..needed
+        },
+        _ => needed,
+    };
     // If the needed share is a guess, all rows are as likely. The mean then finds the method that loses less
     // in the worse case, relative to the other one.
     let mean = |part: f64, all: f64| match needed.is_guess {
@@ -232,26 +249,27 @@ fn look_up_from(
         return Some(None);
     };
     let table = provider.table_stats(*table_id)?;
-    let mut best: Option<(f64, Option<f64>, Candidate<'_>)> = None;
+    let mut best: Option<(f64, Option<f64>, bool, Candidate<'_>)> = None;
     for candidate in lookup_candidates(graph, inner, keys, &table.indexes) {
-        let matches = match candidate.is_complete {
-            true => None,
-            false => Some(match known_key_matches(&candidate, index_hint.as_deref()) {
-                Some(matches) => matches,
-                None => unknown_key_matches(&candidate, &table, provider)?,
-            }),
+        let known = known_key_matches(&candidate, index_hint.as_deref());
+        let matches = match known {
+            _ if candidate.is_complete => None,
+            Some(matches) => Some(matches),
+            None => Some(unknown_key_matches(&candidate, &table, provider)?),
         };
+        let is_one_key = known.is_some() && candidate.key_columns.len() == keys.len();
         let probe = cost::probe(matches, &table);
-        let is_better = |(cost, _, other): &(f64, _, Candidate<'_>)| {
+        let is_better = |(cost, _, _, other): &(f64, _, bool, Candidate<'_>)| {
             probe < *cost || (probe == *cost && candidate.score() > other.score())
         };
         if best.as_ref().is_none_or(is_better) {
-            best = Some((probe, matches, candidate));
+            best = Some((probe, matches, is_one_key, candidate));
         }
     }
-    Some(best.map(|(cost, matches, candidate)| Lookup {
+    Some(best.map(|(cost, matches, is_one_key, candidate)| Lookup {
         cost,
         matches: matches.unwrap_or(1.0),
+        is_one_key,
         method: candidate.method(outer),
     }))
 }

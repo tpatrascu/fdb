@@ -512,7 +512,7 @@ fn random_joins(seed: u64, steps: usize) {
     }
     db.sql("CREATE INDEX r0b ON r0 (b); CREATE INDEX r1f ON r1 (f); CREATE INDEX r2s ON r2 (s, b)");
     let mut session = session(&db);
-    let (mut with_derived, mut views) = (0, 0);
+    let (mut with_derived, mut with_params, mut views) = (0, 0, 0);
     for _ in 0..steps {
         let tables = 2 + rng.below(3);
         let mut from = "r0 t0".to_string();
@@ -548,37 +548,58 @@ fn random_joins(seed: u64, steps: usize) {
                 from += &format!(" AND t{t}.{column} = {}", value(&mut rng, column));
             }
         }
-        let mut filters = Vec::new();
+        // The same filters with parameters instead of their values.
+        let (mut filters, mut param_filters, mut params) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..1 + rng.below(3) {
             let (t, column) = (rng.below(tables), rng.pick(&columns));
             let (a, b) = (value(&mut rng, column), value(&mut rng, column));
             let column = format!("t{t}.{column}");
-            filters.push(match rng.below(7) {
+            let kind = rng.below(7);
+            let filter = |a: &str, b: &str| match kind {
                 0 | 1 => format!("{column} = {a}"),
                 2 => format!("{column} >= {a}"),
                 3 => format!("{column} IN ({a}, {b})"),
                 4 => format!("{column} BETWEEN {a} AND {b}"),
                 5 => format!("({column} < {a} OR {column} = {b})"),
                 _ => format!("{column} IS NOT DISTINCT FROM {a}"),
+            };
+            filters.push(filter(&a, &b));
+            let [a, b] = [a, b].map(|value| {
+                let value = query(&db, &format!("SELECT {value}")).remove(0).remove(0);
+                params.push(value);
+                format!("${}", params.len())
             });
+            param_filters.push(filter(&a, &b));
         }
         if rng.below(3) == 0 {
             let (t, column) = (rng.below(tables), rng.pick(&columns));
             let not = rng.pick(&["", "NOT "]);
-            filters.push(match rng.below(2) {
+            let filter = match rng.below(2) {
                 0 => format!("t{t}.{column} {not}IN (SELECT {column} FROM r3)"),
                 _ => format!("{not}EXISTS (SELECT 1 FROM r3 z WHERE z.{column} = t{t}.{column})"),
-            });
+            };
+            param_filters.push(filter.clone());
+            filters.push(filter);
         }
         let ids: Vec<_> = (0..tables).map(|t| format!("t{t}.id AS c{t}")).collect();
-        let sql = format!(
-            "SELECT {} FROM {from} WHERE {}",
-            ids.join(", "),
-            filters.join(" AND ")
-        );
+        let [sql, param_sql] = [filters, param_filters].map(|filters| {
+            let (ids, filters) = (ids.join(", "), filters.join(" AND "));
+            format!("SELECT {ids} FROM {from} WHERE {filters}")
+        });
         let expected = bag(run(&mut session, &sql, false));
         assert_eq!(bag(run(&mut session, &sql, true)), expected, "{sql}");
         with_derived += usize::from(!derived(&logical(&db, &sql)).is_empty());
+        let statement = session.prepare(&param_sql).unwrap();
+        for result in [
+            session.execute_prepared(&statement, &params),
+            session.execute_params(&param_sql, &params),
+        ] {
+            let SqlResult::Query { rows, .. } = result.unwrap() else {
+                panic!("{param_sql}")
+            };
+            assert_eq!(bag(rows), expected, "{param_sql}: {params:?}");
+        }
+        with_params += usize::from(!derived(&logical(&db, &param_sql)).is_empty());
 
         let view = match db.create_in_memory_view("v", &sql, ViewRefreshMode::Sync, None) {
             Ok(view) => view,
@@ -619,5 +640,6 @@ fn random_joins(seed: u64, steps: usize) {
     }
     // Otherwise this test says little.
     assert!(with_derived * 4 > steps, "{with_derived} of {steps}");
+    assert!(with_params * 5 > steps, "{with_params} of {steps}");
     assert!(views * 2 > steps, "{views} of {steps}");
 }

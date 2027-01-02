@@ -15,6 +15,7 @@ use crate::sql::expr::BoundExpr;
 use crate::sql::index_keys::IndexKeys;
 use crate::sql::ir::{ColId, MirExpr, TableColRef};
 use crate::sql::kept_plans::Values;
+use crate::sql::opt::rewrite::can_compare;
 use crate::sql::opt::sample::ScanFilters;
 use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, PlanRule, TableStats, TableStatsProvider,
@@ -26,7 +27,7 @@ use crate::sql::prepared::{Probe, TableRead, ViewRead};
 use crate::sql::temp_store::SessionCatalog;
 use crate::sql::types::ColumnMeta;
 use crate::sql::views::view_columns;
-use crate::types::{IndexDef, IndexId, RowId, TableId, TableSchema, Value};
+use crate::types::{DataType, IndexDef, IndexId, RowId, TableId, TableSchema, Value};
 
 /// Share of the key range assumed for a range over statement parameters, whose values are not
 /// known when the statement is planned: bounded on one side, and on both.
@@ -88,6 +89,8 @@ pub(crate) struct PlanAnswers<'a> {
     known_probes: RefCell<Vec<Probe>>,
     /// Something else than a number of matches depends on the values of the parameters.
     uses_values: Cell<bool>,
+    /// The plan relies on parameters that can be compared with values of these types.
+    param_types: RefCell<Vec<(usize, DataType)>>,
     tables: RefCell<BTreeMap<TableId, TableAnswers>>,
     /// Matches by index and key. The key is compared as its text.
     matches: RefCell<HashMap<(IndexId, String), Option<f64>>>,
@@ -110,6 +113,8 @@ struct TableFuncAnswer {
 pub(crate) enum KnownValues<'a> {
     #[default]
     None,
+    /// None, and not even that their types fit the columns that they are compared with.
+    NoTypes,
     /// Only the parameters at these positions, which are in [probes](Probe). The plan is used again for
     /// all values that match about as many rows, so it must not depend on the others.
     OfProbes(&'a [Value], &'a BTreeSet<usize>),
@@ -119,14 +124,14 @@ pub(crate) enum KnownValues<'a> {
 impl<'a> KnownValues<'a> {
     fn for_indexes(self) -> Option<&'a [Value]> {
         match self {
-            Self::None => None,
+            Self::None | Self::NoTypes => None,
             Self::OfProbes(params, _) | Self::All(params) => Some(params),
         }
     }
 
     fn get(self, index: usize) -> Option<Value> {
         match self {
-            Self::None => None,
+            Self::None | Self::NoTypes => None,
             Self::OfProbes(_, known) if !known.contains(&index) => None,
             Self::OfProbes(params, _) | Self::All(params) => params.get(index).cloned(),
         }
@@ -157,6 +162,10 @@ impl<'a> PlanAnswers<'a> {
 
     pub(crate) fn probes(&self) -> Vec<Probe> {
         self.probes.take()
+    }
+
+    pub(crate) fn param_types(&self) -> Vec<(usize, DataType)> {
+        self.param_types.take()
     }
 
     /// The parameters that the plan is good for.
@@ -279,7 +288,7 @@ impl SessionCatalog<'_> {
         let with_params = scan.filters.iter().any(MirExpr::has_params);
         let answers = self.answers.filter(|_| with_params);
         let known = answers.map_or(KnownValues::None, |answers| answers.params);
-        if let KnownValues::None = known {
+        if let KnownValues::None | KnownValues::NoTypes = known {
             if let Some(answers) = answers {
                 self.remember_filters(answers, table_id, scan, &table, &sample, next_row_id);
             }
@@ -486,6 +495,27 @@ impl TableStatsProvider for SessionCatalog<'_> {
         };
         answers.uses_values.set(true);
         Some(params)
+    }
+
+    /// The values are compared with the types again [before each execution](PlannedStatement::fits). One
+    /// that is missing counts as unknown here, because `EXPLAIN` can come without values.
+    fn can_compare_param(&self, index: usize, data_type: DataType) -> bool {
+        (self.answers).is_some_and(|answers| match answers.params {
+            KnownValues::None => true,
+            KnownValues::NoTypes => false,
+            KnownValues::OfProbes(params, _) | KnownValues::All(params) => {
+                (params.get(index)).is_none_or(|value| can_compare(value, data_type))
+            }
+        })
+    }
+
+    fn compares_param(&self, index: usize, data_type: DataType) {
+        if let Some(answers) = self.answers {
+            let mut types = answers.param_types.borrow_mut();
+            if !types.contains(&(index, data_type)) {
+                types.push((index, data_type));
+            }
+        }
     }
 
     fn is_off(&self, rule: PlanRule) -> bool {

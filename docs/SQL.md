@@ -1210,6 +1210,8 @@ The statement is also planned again when one of its tables has become a differen
 
 **A statement with a join can have more than one plan.** If the parameters of an execution match more than 8 times as many rows as usual, or fewer than an eighth, according to an index or to the sample of the table, the statement is planned for them, and keeps up to four such plans next to the usual one. For example, a customer with 1,250 orders needs another plan than one with 5. All plans return the same rows. `execute_params` plans for its values from the start.
 
+**Pass parameters with the type of their column** if the query has a join. With `c.id = $1` and `o.customer = c.id`, the planner also looks for `o.customer = $1`, but only if the value can be compared with that column: any number with a `BIGINT`, but no text. For a `TIMESTAMP`, pass a timestamp and not its text. The rows and errors are the same either way, only the plan can be slower.
+
 ### SQL text that comes again
 
 `execute`, `execute_params` and `execute_stream*` keep the plans of the last 64 texts of the session. The same text then runs almost as fast as a prepared statement: a read by key takes 8 µs instead of 100. You do not have to do anything for that, and rows and errors are the same as without. It only works if the text is really the same, so use parameters instead of writing values into it.
