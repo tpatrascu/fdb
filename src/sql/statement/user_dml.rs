@@ -123,6 +123,21 @@ pub(super) fn insert_columns(width: usize, user: Option<&UserWrite>) -> Result<V
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What a test lets happen between the two looks at a table, once.
+    static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn between_reads() {
+    #[cfg(test)]
+    if let Some(action) = BETWEEN_READS.take() {
+        action();
+    }
+}
+
 /// The table that a statement names as its target.
 pub(super) struct TableTarget {
     pub(super) relation: BoundRelation,
@@ -147,16 +162,23 @@ impl TableTarget {
         if let Ok(table_id) = db.table_id(name) {
             db.check_local_write(table_id)?;
         }
-        let mut relation = bind_relation(db, name, alias, 0)?;
-        let BoundSource::Table(table_id) = relation.source else {
-            return Err(Error::SqlPlan(format!("cannot {verb} '{}'", relation.name)));
+        let (mut relation, table_id, schema) = loop {
+            let relation = bind_relation(db, name, alias, 0)?;
+            let BoundSource::Table(table_id) = relation.source else {
+                return Err(Error::SqlPlan(format!("cannot {verb} '{}'", relation.name)));
+            };
+            between_reads();
+            let schema = db.table_schema(table_id)?;
+            // If a column was added in between, the two have different columns. The expressions of
+            // the statement would then read the neighbours of their columns.
+            if relation.schema_version == Some(schema.version) {
+                break (relation, table_id, schema);
+            }
         };
-        let schema = db.table_schema(table_id)?;
         if let Some(user) = &user {
             // The name was looked up more than once.
             if user.access.relation != RelationId::Table(table_id)
                 || user.columns.len() != relation.user_col_count
-                || relation.schema_version != Some(schema.version)
             {
                 return Err(Error::SqlPlan(format!(
                     "relation '{name}' changed during binding"
@@ -292,5 +314,84 @@ impl UserWrite {
                 })
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db::{Database, DbConfig};
+    use crate::sql::{SqlResult, SqlSession};
+    use crate::types::{ColumnDef, DataType, Value};
+
+    use super::*;
+
+    /// A statement must not see the columns from before in one place and the new ones in another.
+    #[test]
+    fn a_column_added_while_a_write_is_bound_does_not_move_the_others() {
+        let dir = std::env::temp_dir().join(format!("fdb_bind_target_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+        let mut s = SqlSession::new(Arc::clone(&db));
+        s.execute_batch(
+            "CREATE TABLE t (id BIGINT PRIMARY KEY, qty BIGINT, other BIGINT);
+             CREATE TABLE source (id BIGINT PRIMARY KEY, qty BIGINT);
+             INSERT INTO t VALUES (1, 10, -1), (2, 20, -2); INSERT INTO source VALUES (1, 70)",
+        )
+        .unwrap();
+        let table = db.table_id("t").unwrap();
+        let numbers = |result: SqlResult| -> Vec<Vec<i64>> {
+            let SqlResult::Query { rows, .. } = result else {
+                panic!("{result:?}");
+            };
+            let number = |value: &Value| match value {
+                Value::Int64(n) => *n,
+                other => panic!("{other:?}"),
+            };
+            rows.iter()
+                .map(|row| row.iter().map(number).collect())
+                .collect()
+        };
+        for (at, (sql, found)) in [
+            (
+                "INSERT INTO t (id, qty, other) VALUES (1, 50, 0)
+                 ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty",
+                [1, 50, -1],
+            ),
+            (
+                "INSERT INTO t (id, qty, other) SELECT id, qty + 10, 0 FROM t WHERE id = 1
+                 ON CONFLICT (id) DO UPDATE SET qty = EXCLUDED.qty + t.qty",
+                [1, 110, -1],
+            ),
+            ("UPDATE t SET qty = other WHERE id = 1", [1, -1, -1]),
+            (
+                "UPDATE t SET qty = s.qty FROM source s WHERE s.id = t.id",
+                [1, 70, -1],
+            ),
+            (
+                "MERGE INTO t USING source s ON s.id = t.id WHEN MATCHED THEN UPDATE SET qty = s.qty + t.other",
+                [1, 69, -1],
+            ),
+            ("DELETE FROM t WHERE id = 1", [1, 69, -1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let other = Arc::clone(&db);
+            BETWEEN_READS.set(Some(Box::new(move || {
+                let column = ColumnDef::new(format!("c{at}"), DataType::Int64, true);
+                other.alter_table_add_column(table, column).unwrap();
+            })));
+            let returned = s.execute(&format!("{sql} RETURNING t.id, t.qty, t.other"));
+            assert!(BETWEEN_READS.take().is_none(), "{sql}");
+            assert_eq!(numbers(returned.expect(sql)), [found], "{sql}");
+            let mut rows = vec![vec![2, 20, -2]];
+            if !sql.starts_with("DELETE") {
+                rows.insert(0, found.to_vec());
+            }
+            let now = s.execute("SELECT id, qty, other FROM t ORDER BY id");
+            assert_eq!(numbers(now.unwrap()), rows, "{sql}");
+        }
+        drop((s, db));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
