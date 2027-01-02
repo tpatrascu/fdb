@@ -4741,6 +4741,79 @@ fn filters_are_estimated_from_sampled_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ST-15: few leaves are sampled, and hardly any of the newest rows are on them. But the values of a
+/// column that rises with the rows say how many are behind a certain one.
+#[test]
+fn the_newest_rows_are_estimated() {
+    const ROWS: i64 = 50_000;
+    let dir = temp_dir("newest_rows");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    for temporary in ["", "TEMP"] {
+        // Ten ticks for each event, up to 100 events out of order. Only the newest 100 are open.
+        let schema = format!(
+            "CREATE {temporary} TABLE events (id BIGINT PRIMARY KEY, at BIGINT NOT NULL,
+                                              user_id BIGINT NOT NULL, open BIGINT NOT NULL);
+             CREATE {temporary} TABLE users (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);
+             INSERT INTO events
+                 SELECT i, i * 10 + i * 7919 % 1000, i * 31 % 2000,
+                        CASE WHEN i > {ROWS} - 100 THEN 1 ELSE 0 END
+                 FROM generate_series(1, {ROWS}) AS g(i);
+             INSERT INTO users SELECT i, 'u' || i FROM generate_series(0, 1999) AS g(i);"
+        );
+        s.execute_batch(&schema).unwrap();
+        let join = "SELECT e.id FROM events e JOIN users u ON u.id = e.user_id WHERE";
+        let mut expect = |filter: &str, params: &[i64], from: f64, to: f64| {
+            let sql = format!("EXPLAIN LOGICAL {join} {filter}");
+            let params: Vec<_> = params.iter().map(|&n| Value::Int64(n)).collect();
+            let lines = query_rows(s.execute_params(&sql, &params).unwrap());
+            let lines = lines.iter().map(|row| match &row[0] {
+                Value::VarChar(line) => line.as_str(),
+                other => panic!("{other:?}"),
+            });
+            let plan = lines.collect::<Vec<_>>().join("\n");
+            let found = est_of(&plan, "table=events");
+            assert!(
+                (from..=to).contains(&found),
+                "{filter} {params:?}: {found}\n{plan}"
+            );
+        };
+        for newest in [20, 150, 1500, 6000] {
+            let from = (ROWS - newest) * 10 + 500;
+            let (low, high) = (newest as f64 * 0.85 - 30.0, newest as f64 * 1.15 + 30.0);
+            expect(&format!("e.at > {from}"), &[], low, high);
+            expect(&format!("{from} <= e.at"), &[], low, high);
+            expect("e.at > $1", &[from], low, high);
+            expect("e.at > $1 - 1000", &[from + 1000], low, high);
+            expect("e.at BETWEEN $1 AND $2", &[from, ROWS * 20], low, high);
+            // The size of the table is an estimate as well.
+            let others = (ROWS - newest) as f64;
+            expect("e.at <= $1", &[from], others * 0.9, others * 1.1);
+        }
+        // Both columns say the same. Independent, they would be a hundredth.
+        let newest = (ROWS - 5000, (ROWS - 5000) * 10);
+        let both = format!("e.id > {} AND e.at > {}", newest.0, newest.1);
+        expect(&both, &[], 4300.0, 5700.0);
+        // Nothing is so new.
+        expect("e.at > $1", &[ROWS * 20], 0.0, 1.0);
+        // The last leaf does not count for other columns, or each fifth event would be open.
+        expect("e.open = 1", &[], 0.0, 60.0);
+        expect("e.at > $1 AND e.open = 0", &[ROWS * 5], 20_000.0, 30_000.0);
+
+        // The newest 20 are looked up, and the newest 6,000 are not.
+        for (newest, looks_up) in [(20, true), (6000, false)] {
+            let sql = format!("{join} e.at > {}", (ROWS - newest) * 10 + 500);
+            let plan = s.prepare(&sql).unwrap().plan().explain();
+            assert_eq!(plan.contains("IndexNestedLoopJoin"), looks_up, "{plan}");
+            assert_opt_equiv(&mut s, &sql, false);
+        }
+        s.execute_batch("DROP TABLE events; DROP TABLE users")
+            .unwrap();
+    }
+    drop((s, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// PL-9: the first rows of a left join or of `UNION ALL` need no other rows of its inputs than their
 /// first ones.
 #[test]

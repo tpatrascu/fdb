@@ -10,6 +10,7 @@ pub mod limit;
 pub mod physical;
 pub(crate) mod recursion;
 pub mod rewrite;
+mod row_order;
 pub mod sample;
 pub mod stats;
 mod unused_joins;

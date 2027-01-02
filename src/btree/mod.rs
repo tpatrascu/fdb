@@ -647,9 +647,10 @@ pub(crate) fn sample_leaf(
     let guard = bp.fetch_read(leaf_id)?;
     let leaf = PaxLeafRef::new(&guard)?;
     let xmaxs = leaf.xmaxs();
-    for slot in 0..leaf.slot_capacity() {
+    sample.begin_leaf();
+    for (slot, &row_id) in leaf.row_ids().iter().enumerate() {
         if leaf.is_occupied(slot) && xmaxs.get(slot).is_some_and(|&x| x == 0) {
-            sample.add_row();
+            sample.add_row_at(row_id);
             // A column can be added between two leaves.
             for column in 0..sample.columns().min(schema.columns.len()) {
                 sample.add_value(column, &*leaf.sample_value(&schema, column, slot)?);

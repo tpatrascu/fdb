@@ -1029,9 +1029,10 @@ fn a_table_has_its_size_after_opening() {
         guesses.push(fx.pages().rows().unwrap() as f64 / rows);
         // Already the statement that takes the sample knows the size.
         let sql = format!("SELECT COUNT(*) FROM {name} a JOIN {name} b ON b.id = a.id");
+        // The ninth leaf that is read does not count. Otherwise, a tenth would be missing.
         for expected in expected_by_join(&fx, &sql) {
             assert!(
-                (0.8..1.25).contains(&(expected / rows)),
+                (0.9..1.1).contains(&(expected / rows)),
                 "{name}: {expected}"
             );
         }

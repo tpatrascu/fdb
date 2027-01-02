@@ -248,6 +248,7 @@ enum ProbeOf {
         /// Gone when the table has a new one. Then the statement is planned again anyway.
         sample: Weak<KeptSample>,
         filters: SampledFilters,
+        table: TableId,
         table_rows: f64,
         params: BTreeSet<usize>,
     },
@@ -271,7 +272,7 @@ impl Probe {
     pub(crate) fn of_filters(
         sample: &Arc<KeptSample>,
         scan: &ScanFilters<'_>,
-        table_rows: f64,
+        (table, table_rows): (TableId, f64),
         matches: f64,
     ) -> Option<Self> {
         let params = RefCell::new(BTreeSet::new());
@@ -284,6 +285,7 @@ impl Probe {
         let of = ProbeOf::Filters {
             filters: sample.compile_filters(scan)?,
             sample: Arc::downgrade(sample),
+            table,
             table_rows,
             params: params.into_inner(),
         };
@@ -320,13 +322,13 @@ impl Probe {
             ProbeOf::Filters {
                 sample,
                 filters,
+                table,
                 table_rows,
                 ..
-            } => {
-                let sample = sample.upgrade();
-                let share = sample.and_then(|sample| sample.share_of(filters, params));
-                share.map(|share| share * table_rows)
-            }
+            } => sample.upgrade().and_then(|sample| {
+                let next_row_id = catalog.next_row_id(*table)?;
+                Some(sample.share_of(filters, params, next_row_id)? * table_rows)
+            }),
             ProbeOf::TableFunc { kind, args } => known_rows(*kind, args, params),
         };
         match matches {

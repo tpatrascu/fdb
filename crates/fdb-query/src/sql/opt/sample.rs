@@ -17,6 +17,7 @@ use crate::sql::expr::BinaryOp;
 use crate::sql::ir::{ColId, ColInfo, MirExpr, TableColRef};
 use crate::sql::opt::access_path::filter_matches;
 use crate::sql::opt::rewrite::is_infallible_pred;
+use crate::sql::opt::row_order::{Comparison, RowOrder};
 use crate::sql::opt::stats::{
     ColumnStats, TableStats, TableStatsProvider, estimate_filter_selectivity,
 };
@@ -201,21 +202,45 @@ impl SampleRows {
 
 /// Filters with parameters, ready to be tried on one sample before each execution of a statement.
 #[derive(Debug)]
-pub struct SampledFilters(Vec<VecExpr>);
+pub struct SampledFilters {
+    /// On columns that follow the order of the rows.
+    ordered: Vec<Comparison>,
+    others: Vec<VecExpr>,
+}
 
 impl SampledFilters {
     /// Those of these filters that can be tried. `None` if there are none.
-    pub(super) fn new(rows: &SampleRows, scan: &ScanFilters<'_>) -> Option<Self> {
-        let filters = scan.filters.iter();
-        let filters: Vec<_> = (filters.filter_map(|filter| rows.compile(filter, scan))).collect();
-        (!filters.is_empty()).then_some(Self(filters))
+    pub(super) fn new(
+        rows: &SampleRows,
+        order: Option<&RowOrder>,
+        scan: &ScanFilters<'_>,
+    ) -> Option<Self> {
+        let (mut ordered, mut others) = (Vec::new(), Vec::new());
+        for filter in scan.filters {
+            match order.and_then(|order| order.comparisons(filter, scan)) {
+                Some(comparisons) => ordered.extend(comparisons),
+                None => others.extend(rows.compile(filter, scan)),
+            }
+        }
+        (!ordered.is_empty() || !others.is_empty()).then_some(Self { ordered, others })
     }
 
-    /// The share of the rows that pass all of them, at least half a row. `None` if they fail, for
-    /// example because a parameter has the wrong type. The execution then returns that error.
-    pub(super) fn share(&self, rows: &SampleRows, params: &[Value]) -> Option<f64> {
+    /// The share of the rows that pass all of them. Those that are tried on rows pass at least half a
+    /// row. `None` if they fail, for example because a parameter has the wrong type. The execution then
+    /// returns that error.
+    pub(super) fn share(
+        &self,
+        (rows, order): (&SampleRows, Option<&RowOrder>),
+        params: &[Value],
+        next_row_id: u64,
+    ) -> Option<f64> {
+        let mut share = 1.0;
+        if !self.ordered.is_empty() {
+            let bounds = self.ordered.iter().map(|filter| filter.bound(params));
+            share = order?.share(&bounds.collect::<Option<Vec<_>>>()?, next_row_id);
+        }
         let mut passing: Option<BooleanBuffer> = None;
-        for filter in &self.0 {
+        for filter in &self.others {
             let mask = filter.eval_bool_mask(&rows.batch, params).ok()?;
             // The masks have no NULL.
             passing = Some(match passing {
@@ -223,8 +248,10 @@ impl SampledFilters {
                 None => mask.values().clone(),
             });
         }
-        let passing = passing?.count_set_bits() as f64;
-        Some(passing.max(0.5) / rows.batch.num_rows() as f64)
+        if let Some(passing) = passing {
+            share *= (passing.count_set_bits() as f64).max(0.5) / rows.batch.num_rows() as f64;
+        }
+        Some(share)
     }
 }
 
@@ -285,11 +312,19 @@ fn fixed_column(filter: &MirExpr) -> Option<ColId> {
     }
 }
 
+/// What a sample says about a table as it is now.
+pub(super) struct SampledTable<'a> {
+    pub(super) rows: Option<&'a SampleRows>,
+    pub(super) order: Option<&'a RowOrder>,
+    /// The next free `RowId`.
+    pub(super) next_row_id: u64,
+    pub(super) columns: &'a [ColumnStats],
+}
+
 /// The share of the rows of a table that pass the filters of a scan (ST-12).
 pub(super) fn filter_share(
     scan: &ScanFilters<'_>,
-    rows: Option<&SampleRows>,
-    columns: &[ColumnStats],
+    sample: &SampledTable<'_>,
     table: &TableStats,
     provider: &dyn TableStatsProvider,
 ) -> f64 {
@@ -306,7 +341,7 @@ pub(super) fn filter_share(
         .collect();
     // One of the distinct values of the column, unless their number is unknown.
     let one_value = |filter: &MirExpr| {
-        let column = columns.get(*table_columns.get(&fixed_column(filter)?)?)?;
+        let column = (sample.columns).get(*table_columns.get(&fixed_column(filter)?)?)?;
         if column.has_unread {
             return None;
         }
@@ -316,13 +351,33 @@ pub(super) fn filter_share(
         estimate_filter_selectivity(std::slice::from_ref(filter), table.est_rows, &[])
     };
 
+    // The place of a literal in the order of the rows. The sample has hardly any of the newest rows.
+    let bounds_of = |order: &RowOrder, filter: &MirExpr| {
+        if filter.has_params() {
+            return None;
+        }
+        let comparisons = order.comparisons(filter, scan)?;
+        let bounds = comparisons.iter().map(|comparison| comparison.bound(&[]));
+        bounds.collect::<Option<Vec<_>>>()
+    };
+
     let mut share = 1.0;
     let mut tried = Vec::new();
+    let mut bounds = Vec::new();
     for filter in scan.filters {
-        match rows.and_then(|rows| rows.try_filter(filter, scan)) {
+        if let Some(found) = (sample.order).and_then(|order| bounds_of(order, filter)) {
+            bounds.extend(found);
+            continue;
+        }
+        match (sample.rows).and_then(|rows| rows.try_filter(filter, scan)) {
             Some(passing) => tried.push((filter, passing)),
             None => share *= one_value(filter).unwrap_or_else(|| fixed(filter)),
         }
+    }
+    if let Some(order) = sample.order
+        && !bounds.is_empty()
+    {
+        share *= order.share(&bounds, sample.next_row_id);
     }
     if let Some((_, first)) = tried.first() {
         let sampled = first.len() as f64;
@@ -417,7 +472,7 @@ mod tests {
             cols: &cols,
             col_infos: &col_infos,
         };
-        summary.filter_share(&scan, &table, &StaticStatsProvider::default())
+        summary.filter_share(&scan, &table, 0, &StaticStatsProvider::default())
     }
 
     fn compare(column: u32, op: BinaryOp, value: MirExpr) -> MirExpr {
@@ -611,6 +666,43 @@ mod tests {
         summary.use_index(2, 4.0, 1e5);
         let found = share_of(&summary, 1e5, &[compare(2, BinaryOp::Eq, PARAM)]);
         assert!((found - 0.25).abs() < 1e-9, "{found}");
+    }
+
+    /// The last leaf only counts for the order of a column. That needs memory, and goes away together
+    /// with the rows.
+    #[test]
+    fn the_last_leaf_only_counts_for_the_order() {
+        let mut sample = TableSample::new(4, 7);
+        for row in 0..900 {
+            if row == 800 {
+                sample.begin_last(900);
+            }
+            if row % 100 == 0 {
+                sample.begin_leaf();
+            }
+            sample.add_row_at(row as u64);
+            sample.add_value(0, &Value::Int64(row));
+            sample.add_value(1, &Value::Int64(i64::from(row >= 800)));
+        }
+        let mut summary = sample.summary(&TYPES);
+        assert_eq!(summary.rows(), 800);
+        let newest = [compare(0, BinaryOp::Ge, number(800))];
+        let open = [compare(1, BinaryOp::Eq, number(1))];
+        let found = share_of(&summary, 900.0, &newest);
+        assert!((found - 1.0 / 9.0).abs() < 0.005, "{found}");
+        let found = share_of(&summary, 900.0, &open);
+        assert!(found < 0.002, "{found}");
+        let rows = summary.values.as_ref().unwrap().memory_bytes();
+        // 16 numbers for each leaf.
+        assert!(
+            summary.values_bytes() >= rows + 9 * 16 * 8,
+            "{} {rows}",
+            summary.values_bytes()
+        );
+        summary.remove_values();
+        assert_eq!(summary.values_bytes(), 0);
+        let fixed = estimate_filter_selectivity(&newest, 900.0, &[]);
+        assert_eq!(share_of(&summary, 900.0, &newest), fixed);
     }
 
     #[test]

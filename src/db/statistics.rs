@@ -576,6 +576,12 @@ impl<'a> TablePages<'a> {
         self.table().is_ok_and(|table| table.knows_leaf_occupancy())
     }
 
+    /// The next free `RowId`. Reads no page.
+    pub(crate) fn next_row_id(&self) -> Result<u64> {
+        let table = self.table()?;
+        Ok(table.next_row_id.load(AtomicOrdering::Relaxed))
+    }
+
     pub(crate) fn rows(&self) -> Result<u64> {
         let table = self.table()?;
         let all = RowId(0)..RowId(u64::MAX);
@@ -645,13 +651,21 @@ impl<'a> TablePages<'a> {
                 sample_leaf(bp, &table, morsel.start, &mut leaves, &mut sample)
             })?;
         }
+        // The newest rows are behind them. Only the order of the columns needs the last leaf.
+        let sampled_leaves = leaves.len();
+        sample.begin_last(table.next_row_id.load(AtomicOrdering::Relaxed));
+        if plan.est_leaf_count > 1 {
+            self.read(&table, |bp| {
+                sample_leaf(bp, &table, RowId(u64::MAX), &mut leaves, &mut sample)
+            })?;
+        }
         let mut sample = sample.summary(&types);
         // Without a row, these leaves say nothing about the others.
         let has_learned_size = plan.est_leaf_count > 1
             && sample.rows() > 0
-            && table.learn_leaf_occupancy(sample.rows(), leaves.len() as u64);
+            && table.learn_leaf_occupancy(sample.rows(), sampled_leaves as u64);
         let rows = match has_learned_size {
-            true => plan.est_leaf_count as f64 * sample.rows() as f64 / leaves.len() as f64,
+            true => plan.est_leaf_count as f64 * sample.rows() as f64 / sampled_leaves as f64,
             false => (plan.est_row_count as f64).max(1.0),
         };
         if (sample.rows() as f64) < rows {
@@ -703,7 +717,7 @@ impl<'a> TablePages<'a> {
         Ok(Sampled {
             table,
             sample: Arc::new(KeptSample::new(sample, changes, memory, limit)),
-            leaves: leaves.len(),
+            leaves: sampled_leaves,
             has_learned_size,
         })
     }

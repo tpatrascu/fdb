@@ -13,8 +13,9 @@ use crate::sql::ir::{
     ColId, ColumnEstimate, DbspCompat, MirExpr, NodeId, PlanGraph, PlanMeta, PlanStats, RecMember,
     RecursiveMode, RelNode, Shape, TableColRef,
 };
+use crate::sql::opt::row_order::{LeafValues, RowOrder};
 use crate::sql::opt::sample::{
-    RowReservoir, SampleRows, SampledFilters, ScanFilters, filter_share,
+    RowReservoir, SampleRows, SampledFilters, SampledTable, ScanFilters, filter_share,
 };
 use crate::types::{DataType, IndexDef, TableId, Value};
 
@@ -74,6 +75,7 @@ pub struct TableSample {
     rows: usize,
     chosen: RowReservoir,
     columns: Vec<ColumnSample>,
+    order: LeafValues,
     key: Vec<u8>,
 }
 
@@ -92,8 +94,21 @@ impl TableSample {
             rows: 0,
             chosen: RowReservoir::new(columns, seed),
             columns: vec![ColumnSample::default(); columns],
+            order: LeafValues::new(columns),
             key: Vec::new(),
         }
+    }
+
+    /// The rows that follow are on another leaf, behind those before.
+    pub fn begin_leaf(&mut self) {
+        self.order.begin_leaf();
+    }
+
+    /// If another leaf follows, it is the last one of the table. It only counts for the order of the
+    /// columns (ST-15). Otherwise, a state that only the newest rows have would look frequent.
+    /// `next_row_id` is the next free `RowId`.
+    pub fn begin_last(&mut self, next_row_id: u64) {
+        self.order.begin_last(next_row_id);
     }
 
     /// The number of columns that are counted.
@@ -107,10 +122,22 @@ impl TableSample {
         self.chosen.begin_row(self.columns.len());
     }
 
+    /// Like [`Self::add_row`], for the row with this `RowId`.
+    pub fn add_row_at(&mut self, row_id: u64) {
+        if !self.order.is_at_last() {
+            self.add_row();
+        }
+        self.order.add_row(row_id);
+    }
+
     /// Count the value of `column` in the current row.
     ///
     /// A number instead of a text, bytes or a list stands for a long value that was not read.
     pub fn add_value(&mut self, column: usize, value: &Value) {
+        self.order.add_value(column, value);
+        if self.order.is_at_last() {
+            return;
+        }
         self.chosen.add_value(column, value);
         self.key.clear();
         if !crate::exec::join_core::encode_join_key_value(value, false, &mut self.key, true) {
@@ -138,10 +165,12 @@ impl TableSample {
             in_index: None,
             has_unread: column.has_number && types.get(at) != Some(&DataType::UInt64),
         };
+        let present = |column: usize| self.columns[column].non_null as f64 / self.rows as f64;
         SampleSummary {
             rows: self.rows as u64,
             columns: self.columns.iter().enumerate().map(summary).collect(),
             values: self.chosen.into_rows(types),
+            order: self.order.finish(types, present),
         }
     }
 }
@@ -154,6 +183,8 @@ pub struct SampleSummary {
     rows: u64,
     columns: Vec<ColumnSummary>,
     pub(super) values: Option<SampleRows>,
+    /// The columns that follow the order of the rows, if there are any.
+    order: Option<RowOrder>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,38 +212,52 @@ impl SampleSummary {
         size_of::<Self>() + columns + self.values_bytes()
     }
 
-    /// Memory of the rows.
+    /// Memory of the rows, and of the values of ordered columns.
     pub fn values_bytes(&self) -> usize {
-        self.values
-            .as_ref()
-            .map_or(0, |values| values.memory_bytes())
+        let values = self.values.as_ref().map_or(0, SampleRows::memory_bytes);
+        values + self.order.as_ref().map_or(0, RowOrder::memory_bytes)
     }
 
     /// Keep only the numbers of the columns.
     pub fn remove_values(&mut self) {
         self.values = None;
+        self.order = None;
     }
 
     /// The share of the rows of `table` that pass the filters of a scan (ST-12). The conditions are
-    /// tried on the rows of the sample. An index of the table can know better.
+    /// tried on the rows of the sample. An index of the table can know better, and so does the order of
+    /// the rows (ST-15). `next_row_id` is the next free `RowId` of the table now.
     pub fn filter_share(
         &self,
         scan: &ScanFilters<'_>,
         table: &TableStats,
+        next_row_id: u64,
         provider: &dyn TableStatsProvider,
     ) -> f64 {
-        let columns = self.column_stats(table.est_rows);
-        filter_share(scan, self.values.as_ref(), &columns, table, provider)
+        let sample = SampledTable {
+            rows: self.values.as_ref(),
+            order: self.order.as_ref(),
+            next_row_id,
+            columns: &self.column_stats(table.est_rows),
+        };
+        filter_share(scan, &sample, table, provider)
     }
 
     /// The filters of a scan that [`Self::share_of`] can try. `None` if there are none.
     pub fn compile_filters(&self, scan: &ScanFilters<'_>) -> Option<SampledFilters> {
-        SampledFilters::new(self.values.as_ref()?, scan)
+        SampledFilters::new(self.values.as_ref()?, self.order.as_ref(), scan)
     }
 
-    /// The share of the rows that pass `filters`, which were compiled for this sample.
-    pub fn share_of(&self, filters: &SampledFilters, params: &[Value]) -> Option<f64> {
-        filters.share(self.values.as_ref()?, params)
+    /// The share of the rows that pass `filters`, which were compiled for this sample. `next_row_id` is
+    /// the next free `RowId` of the table now.
+    pub fn share_of(
+        &self,
+        filters: &SampledFilters,
+        params: &[Value],
+        next_row_id: u64,
+    ) -> Option<f64> {
+        let sample = (self.values.as_ref()?, self.order.as_ref());
+        filters.share(sample, params, next_row_id)
     }
 
     /// The number of columns that the table had.

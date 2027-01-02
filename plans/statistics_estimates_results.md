@@ -112,3 +112,34 @@ So the goal of a factor of 1.25 for 1,000,000 rows is met. This leads to no new 
 **Checks:** 2,301 of 2,302 tests passed in the full run, with 14 ignored, and so did the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
 
 **The one that failed shows an older error.** `an_upsert_writes_the_right_columns_while_one_is_added` fails now and then, also without this phase: 1 of 90 times before it, and 1 of 97 times with it. `TableTarget::new` in [user_dml.rs](../src/sql/statement/user_dml.rs) reads the columns of the table twice. If `ALTER TABLE ... ADD COLUMN` came in between, an upsert of the host stored the value of the column to the left of each `EXCLUDED` column. That was fixed right after this phase: the table is bound again until both reads have the same version, and a test adds a column exactly in between.
+
+## Phase 4: ST-15, the newest rows
+
+**The planner now knows how many rows are behind a value** if a column rises with the rows of the table. `plan-bench` before and after, one turn each:
+
+| Query | Expected before | Expected now | Real | Before | Now | Hash join |
+| --- | --- | --- | --- | --- | --- | --- |
+| The newest 0.3 % of the events with their sessions | 293 | 956 | about 900 | 3.0 ms | 2.7 ms | 1.6 ms |
+| The newest 3 % | 293 | 9,052 | about 9,000 | 20.3 ms | 2.3 ms | 2.4 ms |
+| The newest 12 % | 293 | 36,048 | about 36,000 | 64.6 ms | 3.2 ms | 3.2 ms |
+| The newest 3 %, from `$1` on | 293 | 9,052 | about 9,000 | 20.3 ms | 2.3 ms | 2.2 ms |
+| 3,000 tasks from `$1` on, joined to themselves | 95 | 3,388 | 3,370 | 6.6 ms | 4.0 ms | 4.1 ms |
+
+- **The goal was a factor of 2,** as a literal and as a parameter. The estimates are within 7 %.
+- **No other query got another plan.** The average over the 45 queries of the first table, compared with the best plan, went from 1.43 to 1.21.
+- **Preparing** takes 0.29 ms in the middle, and 0.36 ms before. The difference is chance.
+
+**What stays:**
+
+- **The newest 0.3 % still take 1.7 times as long as the hash join,** although their number is right. The costs say that 956 lookups are cheaper than reading 300,000 sessions. That is a question of the constants, and not of this estimate.
+- **Few rows on the last leaf make the estimate less exact** if the values are out of order. In the simulation with up to 2,000 places and 3 rows on that leaf, the newest 700 rows counted as 103 to 1,472 in 12 tries, and as 746 on average.
+
+**Tests:** four in [row_order.rs](../crates/fdb-query/src/sql/opt/row_order.rs) and [sample.rs](../crates/fdb-query/src/sql/opt/sample.rs), and one each in [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs) and [prepared_statement_tests.rs](../tests/prepared_statement_tests.rs). The test of the size after opening is stricter than before. With each of ten parts switched off, at least one of these fails.
+
+**Different from the plan:**
+
+- [layer_tests.rs](../tests/layer_tests.rs) needs no entry, because it lists the whole folder.
+- At most 64 columns of a table have an order. That limits the memory for tables with very many columns.
+- The value can also be calculated, as in `at > $1 - 1000`. Such a filter had a fixed share before.
+
+**Checks:** all 2,309 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.

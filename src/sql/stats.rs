@@ -239,6 +239,12 @@ impl SessionCatalog<'_> {
         Some(statistics.edition(&pages, Instant::now()))
     }
 
+    /// The next free `RowId` of a table. It says how many rows came after its sample was taken.
+    pub(crate) fn next_row_id(&self, table_id: TableId) -> Option<u64> {
+        let (_, pages) = self.statistics(table_id).ok()?;
+        pages.next_row_id().ok()
+    }
+
     /// The sample that is kept with the table, or a new one.
     fn sample(&self, table_id: TableId) -> Option<Arc<KeptSample>> {
         let ask = || {
@@ -260,14 +266,15 @@ impl SessionCatalog<'_> {
         if sample.rows() == 0 {
             return None;
         }
+        let next_row_id = self.next_row_id(table_id)?;
         let with_params = scan.filters.iter().any(MirExpr::has_params);
         let answers = self.answers.filter(|_| with_params);
         let known = answers.map_or(KnownValues::None, |answers| answers.params);
         if let KnownValues::None = known {
             if let Some(answers) = answers {
-                self.remember_filters(answers, scan, &table, &sample);
+                self.remember_filters(answers, table_id, scan, &table, &sample, next_row_id);
             }
-            return Some(sample.filter_share(scan, &table, self));
+            return Some(sample.filter_share(scan, &table, next_row_id, self));
         }
         if let Some(answers) = answers {
             answers.uses_values.set(true);
@@ -277,7 +284,7 @@ impl SessionCatalog<'_> {
             filters: &filters.collect::<Vec<_>>(),
             ..*scan
         };
-        Some(sample.filter_share(&scan, &table, self))
+        Some(sample.filter_share(&scan, &table, next_row_id, self))
     }
 
     /// Filters with parameters can pass far more or fewer rows than usual. Those on the first column of an
@@ -285,9 +292,11 @@ impl SessionCatalog<'_> {
     fn remember_filters(
         &self,
         answers: &PlanAnswers<'_>,
+        table_id: TableId,
         scan: &ScanFilters<'_>,
         table: &TableStats,
         sample: &Arc<KeptSample>,
+        next_row_id: u64,
     ) {
         let in_index = |col: &ColId| {
             (scan.cols.iter()).any(|(column, id)| match column {
@@ -322,8 +331,9 @@ impl SessionCatalog<'_> {
             filters: &filters,
             ..*scan
         };
-        let matches = sample.filter_share(&scan, table, self) * table.est_rows;
-        let probe = Probe::of_filters(sample, &scan, table.est_rows, matches);
+        let share = sample.filter_share(&scan, table, next_row_id, self);
+        let rows = (table_id, table.est_rows);
+        let probe = Probe::of_filters(sample, &scan, rows, share * table.est_rows);
         answers.probes.borrow_mut().extend(probe);
     }
 

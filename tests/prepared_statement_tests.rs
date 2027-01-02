@@ -1056,6 +1056,61 @@ fn a_filter_without_an_index_gets_a_plan_for_its_value() {
     db.close();
 }
 
+/// ST-15: the next edition only comes after many changes. Until then, the numbers of the newest rows say
+/// that there are some with values that the sample does not have yet.
+#[test]
+fn rows_after_the_sample_count() {
+    let db = TestDb::new("after_the_sample");
+    let mut s = db.session();
+    let add = |s: &mut SqlSession, from: i64, to: i64| {
+        let sql = format!(
+            "INSERT INTO events SELECT g, g * 10, g % 2000 FROM generate_series({from}, {to}) AS g"
+        );
+        s.execute_batch(&sql).unwrap();
+    };
+    s.execute_batch(
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, at BIGINT, user_id BIGINT);
+         CREATE TABLE users (id BIGINT PRIMARY KEY, age BIGINT);
+         INSERT INTO users SELECT g, g % 90 FROM generate_series(0, 1999) AS g",
+    )
+    .unwrap();
+    add(&mut s, 1, 50_000);
+    let events = db.db.table_id("events").unwrap();
+    db.db.refresh_statistics(events).unwrap();
+    let sql = "SELECT e.id FROM events e JOIN users u ON u.id = e.user_id WHERE e.at > $1";
+    let statement = s.prepare(sql).unwrap();
+    let usual = statement.plan();
+    let looks_up = |plan: &str| plan.contains("IndexNestedLoopJoin");
+    assert!(!looks_up(&usual.explain()), "{}", usual.explain());
+    let since = (50_000 + 10) * 10;
+    // No event is so new yet, and few users are looked up.
+    assert_eq!(run(&mut s, &statement, &[since]).len(), 0);
+    let [few] = &statement.plans_for_other_values()[..] else {
+        panic!("a plan for few rows");
+    };
+    assert!(looks_up(&few.explain()), "{}", few.explain());
+
+    let samples = |db: &TestDb| {
+        let stats = db.db.stats().statistics;
+        (stats.samples_by_statements, stats.samples_by_thread)
+    };
+    let before = samples(&db);
+    add(&mut s, 50_001, 55_000);
+    assert_eq!(run(&mut s, &statement, &[since]).len(), 4990);
+    assert!(Arc::ptr_eq(&usual, &statement.plan()));
+    // They are about as many as expected, so a statement without a plan for few rows needs none.
+    let other = s.prepare(sql).unwrap();
+    assert_eq!(run(&mut s, &other, &[since]).len(), 4990);
+    assert!(other.plans_for_other_values().is_empty());
+    // A plan with the value in its text is made now, and knows about them too.
+    let text = sql.replace("$1", &since.to_string());
+    let now = s.prepare(&text).unwrap().plan().explain();
+    assert!(!looks_up(&now), "{now}");
+    assert_eq!(samples(&db), before);
+    drop((usual, statement, other, s));
+    db.close();
+}
+
 /// ST-16: like the keys of an index, the arguments of a table function decide how many rows a join reads.
 #[test]
 fn a_longer_series_or_array_gets_a_plan_of_its_own() {
