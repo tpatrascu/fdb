@@ -1,6 +1,6 @@
 # Specification for the statistics service
 
-**Status:** proposed on 2026-12-30, and extended on the same day from kept plans to queries in general. ST-4 is implemented, and ST-6 for sizes, indexes, samples and matches. The service is implemented (ST-1 to ST-5, ST-7, ST-8 and ST-14), and so are ST-12 and ST-13. Prepared statements follow editions. ST-9 to ST-11 are implemented too. See the results of the [service](../plans/statistics_results.md) and the [joins](../plans/planner_results.md). All numbers come from a prototype, see [appendix A](#appendix-a-trials). Some points of the service were corrected while its [implementation plan](../plans/statistics_plan.md) was written, because the code did not allow the first version. The prototype did not have them. ST-15 to ST-19 were proposed on 2027-01-02, after a [review of the finished planner](#34-estimates-that-are-still-wrong), and are not implemented.
+**Status:** proposed on 2026-12-30, and extended on the same day from kept plans to queries in general. ST-4 is implemented, and ST-6 for sizes, indexes, samples and matches. The service is implemented (ST-1 to ST-5, ST-7, ST-8 and ST-14), and so are ST-12 and ST-13. Prepared statements follow editions. ST-9 to ST-11 are implemented too. See the results of the [service](../plans/statistics_results.md) and the [joins](../plans/planner_results.md). All numbers come from a prototype, see [appendix A](#appendix-a-trials). Some points of the service were corrected while its [implementation plan](../plans/statistics_plan.md) was written, because the code did not allow the first version. The prototype did not have them. ST-15 to ST-19 were proposed on 2027-01-02, after a [review of the finished planner](#34-estimates-that-are-still-wrong), and are not implemented. `plan-bench` [shows them](../plans/statistics_estimates_results.md).
 **Based on:** fdb `11bd956` with [FI-51](frt_improvements_9.md#fi-51-an-estimate-below-one-match-must-not-beat-a-complete-unique-key).
 **Scope:** one component that owns what the planner knows about the data, and the decisions of the planner that will use it. The service decides when its numbers are out of date, and tells a kept plan when its table has become a different one. [FI-52](frt_improvements_9.md#fi-52-compute-the-plan-of-a-prepared-statement-again-when-it-has-to-change) needs that.
 
@@ -391,17 +391,17 @@ The steps are in the order of their benefit. Each one is useful alone. Step 1 is
 | 3 | ST-12 | To 1.35 times the best plan. FI-52 needs it for joins |
 | 4 | ST-7, together with FI-52 | Prepared statements keep up with their tables |
 | 5 | ST-13 | To 1.26 times, for parameters with very different frequencies |
-| 6 | New queries for `plan-bench`, see below | Shows the errors of [3.4](#34-estimates-that-are-still-wrong), which it hides today |
+| 6 | New queries for `plan-bench`, see below | Shows the errors of [3.4](#34-estimates-that-are-still-wrong), which it hid before |
 | 7 | ST-16, then ST-15 | The query of each was about 11 times faster with the better plan |
 | 8 | ST-17, which needs the order of ST-15 | The same, about 6 times |
 | 9 | ST-18 | Little in the review, but views lose joins that nobody needs |
 | 10 | ST-19 | Right sizes after opening. Its effect on plans is not known |
 
-Steps 1 to 5 are done. Steps 6 to 10 are in [a plan of their own](../plans/statistics_estimates_plan.md), which takes ST-19 first after the benchmark, so that the others are measured with the right sizes.
+Steps 1 to 6 are done. Steps 6 to 10 are in [a plan of their own](../plans/statistics_estimates_plan.md), which takes ST-19 first after the benchmark, so that the others are measured with the right sizes.
 
 **A benchmark comes with step 1,** `plan-bench` in `src/bin/`. It runs the queries of the trial with each method of a join, and prints for each query how far the chosen plan is from the best one. This is how the constants of ST-9 are measured, and how a later change shows its effect. A hidden setting for tests forces the method. Like the other benchmarks it gets its directory from `bench_tmp::local_tmp`, and is listed in [bench_tmp_tests.rs](../tests/bench_tmp_tests.rs).
 
-**Step 6 extends it** with the five queries of [3.4](#34-estimates-that-are-still-wrong), and closes and opens the database between loading and measuring. The version by hand must not share the wrong estimate. "3,000 tasks from `$1` on" does so today: both versions take 9.7 ms, and the ratio is 1.00. In the review, `s.id + 0` as the key kept the planner from using the index.
+**Step 6 extended it** with queries for [3.4](#34-estimates-that-are-still-wrong), and it closes and opens the database between loading and measuring. A version by hand must not share the wrong estimate. "3,000 tasks from `$1` on" did so: both versions took 9.7 ms, and the ratio was 1.00. It is now measured with each method instead. [These methods were not always forced](../plans/statistics_estimates_results.md#the-forced-columns-were-not-forced) for queries with parameters, which is corrected as well.
 
 **Done when**
 

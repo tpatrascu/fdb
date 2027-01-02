@@ -11,20 +11,23 @@
 //! ```
 //!
 //! `--only` runs the queries whose name contains the text, `--reads` only those of the second table,
-//! and `--explain` also prints their plans. With 100,000 orders it takes about 100 seconds, and about 300 MiB in a directory of its own under
-//! `$TMPDIR`, which has to be on a local disk.
+//! and `--explain` also prints their plans. With 100,000 orders it takes about 100 seconds, and up
+//! to 700 MiB in a directory of its own under `$TMPDIR`, which has to be on a local disk.
+//!
+//! The database is closed and opened again before the queries, like one that is in use. Until then it
+//! knows things about its tables that it only learns while it writes them.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fdb::sql::opt::stats::ForcedJoin;
-use fdb::{Database, DbConfig, PreparedStatement, Result, SqlResult, SqlSession, Value};
+use fdb::{Database, DbConfig, PreparedStatement, Result, RowId, SqlResult, SqlSession, Value};
 
 mod bench_tmp;
 
 /// Files and memory for each order, with its items and its share of the other tables.
-const DISK_PER_ORDER: u64 = 4 << 10;
+const DISK_PER_ORDER: u64 = 8 << 10;
 const RAM_PER_ORDER: u64 = 4 << 10;
 
 /// The first 20 customers have a quarter of all orders.
@@ -32,12 +35,61 @@ const LARGE_CUSTOMERS: i64 = 20;
 const SPACES: i64 = 20;
 /// Orders are created before this.
 const NEWEST: i64 = 1 << 40;
+/// Between two events. Each one is up to 2,000 rows away from its place in the order of time.
+const EVENT_STEP: i64 = 1000;
+const EVENT_DISORDER: i64 = 2000 * EVENT_STEP;
 const COUNTRIES: [&str; 8] = ["at", "ch", "es", "fr", "it", "nl", "pl", "se"];
 
 const INT: fn(i64) -> Value = Value::Int64;
 
-/// Name, SQL and parameters. Numbers in the names are those for 100,000 orders.
-fn queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
+const TABLES: [&str; 8] = [
+    "customers",
+    "products",
+    "orders",
+    "items",
+    "lists",
+    "tasks",
+    "events",
+    "sessions",
+];
+
+fn rows_of(table: &str, orders: i64) -> i64 {
+    match table {
+        "customers" => orders / 5,
+        "products" => orders / 50,
+        "orders" | "tasks" => orders,
+        "items" | "events" | "sessions" => orders * 3,
+        "lists" => orders / 20 / SPACES * SPACES,
+        _ => panic!("no table {table}"),
+    }
+}
+
+/// A time that about this many of 1,000 events exceed.
+fn time_of_newest_events(of_1000: i64, orders: i64) -> i64 {
+    let events = rows_of("events", orders);
+    (events - events * of_1000 / 1000) * EVENT_STEP + EVENT_DISORDER / 2
+}
+
+/// Replace the names in braces by values that fit the size of the tables.
+fn fill(sql: &str, orders: i64) -> String {
+    // About 60 orders are newer, and about 250 of the tasks of a small space have a larger number.
+    let newest = NEWEST - NEWEST / orders * 60;
+    let tasks = (orders * 2 / 3 / SPACES - 250).max(0);
+    let mut sql = sql.to_string();
+    for (name, value) in [
+        ("{newest}", newest),
+        ("{tasks}", tasks),
+        ("{events 0.3 %}", time_of_newest_events(3, orders)),
+        ("{events 3 %}", time_of_newest_events(30, orders)),
+        ("{events 12 %}", time_of_newest_events(120, orders)),
+    ] {
+        sql = sql.replace(name, &value.to_string());
+    }
+    sql
+}
+
+/// Name, SQL and parameters. Numbers in the names are those for 100,000 orders. See [`fill`].
+fn queries(orders: i64) -> Vec<(&'static str, &'static str, Vec<Value>)> {
     let text = |s: &str| Value::VarChar(s.into());
     vec![
         // Two tables, and a filter on one of them.
@@ -131,11 +183,31 @@ fn queries() -> Vec<(&'static str, &'static str, Vec<Value>)> {
         ("tasks of one list",
          "SELECT t.id, l.name FROM lists l JOIN tasks t ON t.space = l.space AND t.list = l.id WHERE l.space = $1 AND l.id = $2",
          vec![INT(3), INT(5)]),
+        // The estimates have to know where the newest rows of a table are (ST-15). No index has the time
+        // of an event, or begins with the number of a task.
+        ("the newest 0.3 % of the events with their sessions",
+         "SELECT COUNT(s.device), SUM(e.id) FROM events e JOIN sessions s ON s.id = e.session WHERE e.created > {events 0.3 %}", vec![]),
+        ("the newest 3 % of the events with their sessions",
+         "SELECT COUNT(s.device), SUM(e.id) FROM events e JOIN sessions s ON s.id = e.session WHERE e.created > {events 3 %}", vec![]),
+        ("the newest 12 % of the events with their sessions",
+         "SELECT COUNT(s.device), SUM(e.id) FROM events e JOIN sessions s ON s.id = e.session WHERE e.created > {events 12 %}", vec![]),
+        ("the newest 3 % of the events from $1 on with their sessions",
+         "SELECT COUNT(s.device), SUM(e.id) FROM events e JOIN sessions s ON s.id = e.session WHERE e.created > $1",
+         vec![INT(time_of_newest_events(30, orders))]),
+        ("3,000 tasks from $1 on, joined to themselves",
+         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= $1", vec![INT(33300)]),
+        // How many numbers there are (ST-16), and how many sessions (ST-17).
+        ("40,000 numbers with their events",
+         "SELECT COUNT(*), SUM(e.session) FROM generate_series(1, 40000) AS g(n) JOIN events e ON e.id = g.n", vec![]),
+        ("sessions with their number of events",
+         "SELECT COUNT(s.device), SUM(e.n) FROM (SELECT session, COUNT(*) AS n FROM events GROUP BY session) AS e
+          JOIN sessions s ON s.id = e.session", vec![]),
     ]
 }
 
-/// Name, SQL, the same query by hand, and parameters. `{newest}` is a value of `created` that only
-/// about 60 orders exceed.
+/// Name, SQL, the same query by hand, and parameters. See [`fill`].
+///
+/// The version by hand must not depend on the same estimate, or both are slow and look fine.
 fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
     let text = |s: &str| Value::VarChar(s.into());
     vec![
@@ -191,9 +263,6 @@ fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
         ("the newest tasks from $1 on, joined to themselves",
          "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= $1",
          "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= 36600 AND $1 > 0", vec![INT(36600)]),
-        ("3,000 tasks from $1 on, joined to themselves",
-         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= $1",
-         "SELECT a.id, b.title FROM tasks a JOIN tasks b ON b.space = a.space AND b.id = a.id WHERE a.id >= 33300 AND $1 > 0", vec![INT(33300)]),
         // So few that the sample hardly knows how many.
         ("1 % of the tasks of a large space with their lists",
          "SELECT t.id, l.name FROM tasks t JOIN lists l ON l.space = t.space AND l.id = t.list WHERE t.space = 0 AND t.id % 100 = $1",
@@ -213,6 +282,18 @@ fn reads() -> Vec<(&'static str, &'static str, &'static str, Vec<Value>)> {
          "SELECT * FROM (SELECT id, created FROM orders UNION ALL SELECT id, created + 1 FROM orders) AS o ORDER BY created DESC LIMIT 20",
          "SELECT * FROM (SELECT id, created FROM orders WHERE created > {newest} UNION ALL
           SELECT id, created + 1 FROM orders WHERE created > {newest}) AS o ORDER BY created DESC LIMIT 20", vec![]),
+        // `spent` has one row for each customer (ST-18).
+        ("customers with a view that nobody needs",
+         "SELECT COUNT(c.name) FROM customers c LEFT JOIN spent s ON s.customer = c.id",
+         "SELECT COUNT(name) FROM customers", vec![]),
+        ("the key of a view, each once",
+         "SELECT COUNT(*) FROM (SELECT DISTINCT customer FROM spent) AS s",
+         "SELECT COUNT(customer) FROM spent", vec![]),
+        ("customers of a rare country, a view and their items",
+         "SELECT c.name, s.total, i.id FROM customers c JOIN spent s ON s.customer = c.id JOIN orders o ON o.customer = s.customer
+          JOIN items i ON i.order_id = o.id WHERE c.country = 'is'",
+         "WITH few AS MATERIALIZED (SELECT c.id, c.name, s.total FROM customers c JOIN spent s ON s.customer = c.id WHERE c.country = 'is')
+          SELECT f.name, f.total, i.id FROM few f JOIN orders o ON o.customer = f.id JOIN items i ON i.order_id = o.id", vec![]),
         // The first rows of each group.
         ("the newest order of each customer",
          "SELECT customer, id, created FROM (SELECT customer, id, created, ROW_NUMBER() OVER (PARTITION BY customer ORDER BY created DESC) AS r
@@ -331,6 +412,8 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
         "CREATE TABLE items (id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, product BIGINT NOT NULL, quantity BIGINT NOT NULL)",
         "CREATE TABLE lists (space BIGINT NOT NULL, id BIGINT NOT NULL, name VARCHAR NOT NULL, active BIGINT NOT NULL)",
         "CREATE TABLE tasks (space BIGINT NOT NULL, id BIGINT NOT NULL, list BIGINT NOT NULL, title VARCHAR NOT NULL, done BIGINT NOT NULL)",
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, created BIGINT NOT NULL, session BIGINT NOT NULL)",
+        "CREATE TABLE sessions (id BIGINT PRIMARY KEY, device VARCHAR NOT NULL)",
         "CREATE INDEX orders_customer ON orders (customer)",
         "CREATE INDEX orders_created ON orders (created)",
         "CREATE INDEX customers_name ON customers (name)",
@@ -344,8 +427,9 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
     }
     let mut random = Random(1);
     let text = |s: String| Value::VarChar(s);
-    let (customers, products) = (orders / 5, orders / 50);
-    let insert = |table: &str, rows: i64, row: &mut dyn FnMut(i64) -> Vec<Value>| -> Result<()> {
+    let (customers, products) = (rows_of("customers", orders), rows_of("products", orders));
+    let insert = |table: &str, row: &mut dyn FnMut(i64) -> Vec<Value>| -> Result<()> {
+        let rows = rows_of(table, orders);
         let table = db.table_id(table)?;
         for first in (0..rows).step_by(10_000) {
             let mut txn = db.begin_txn();
@@ -356,7 +440,7 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
         }
         Ok(())
     };
-    insert("customers", customers, &mut |id| {
+    insert("customers", &mut |id| {
         let country = match random.below(1000) {
             0..600 => "de",
             600 => "is",
@@ -375,7 +459,7 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             text(tier.into()),
         ]
     })?;
-    insert("products", products, &mut |id| {
+    insert("products", &mut |id| {
         vec![
             INT(id),
             text(format!("product {id}")),
@@ -383,7 +467,7 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             Value::Float64(random.below(100) as f64),
         ]
     })?;
-    insert("orders", orders, &mut |id| {
+    insert("orders", &mut |id| {
         let customer = match random.below(4) {
             0 => random.below(LARGE_CUSTOMERS),
             _ => random.below(customers),
@@ -409,7 +493,7 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             note,
         ]
     })?;
-    insert("items", orders * 3, &mut |id| {
+    insert("items", &mut |id| {
         vec![
             INT(id),
             INT(random.below(orders)),
@@ -417,8 +501,8 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             INT(1 + random.below(9)),
         ]
     })?;
-    let lists = orders / 20 / SPACES;
-    insert("lists", lists * SPACES, &mut |i| {
+    let lists = rows_of("lists", orders) / SPACES;
+    insert("lists", &mut |i| {
         vec![
             INT(i % SPACES),
             INT(i / SPACES),
@@ -428,7 +512,7 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
     })?;
     // A third of the tasks is in the first space.
     let mut ids = [0; SPACES as usize];
-    insert("tasks", orders, &mut |i| {
+    insert("tasks", &mut |i| {
         let space = if i % 3 == 0 { 0 } else { random.below(SPACES) };
         let id = &mut ids[space as usize];
         *id += 1;
@@ -439,6 +523,22 @@ fn load(db: &Arc<Database>, orders: i64) -> Result<()> {
             text(format!("task {i}")),
             INT((random.below(10) != 0) as i64),
         ]
+    })?;
+    insert("events", &mut |id| {
+        vec![
+            INT(id),
+            INT(id * EVENT_STEP + random.below(EVENT_DISORDER)),
+            // Four events each. Three of four sessions have none.
+            INT(id / 4 * 4),
+        ]
+    })?;
+    insert("sessions", &mut |id| {
+        let device = if random.below(3) == 0 {
+            "phone"
+        } else {
+            "laptop"
+        };
+        vec![INT(id), text(device.into())]
     })?;
     s.execute("CREATE VIEW named AS SELECT o.id, o.created, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer")?;
     s.execute("CREATE MATERIALIZED VIEW spent AS SELECT customer, SUM(total) AS total, COUNT(*) AS n FROM orders GROUP BY customer")?;
@@ -453,15 +553,19 @@ const METHODS: [ForcedJoin; 4] = [
 ];
 
 /// The median of several runs of each plan. The plans take turns, so that a pause of the computer
-/// hits all alike. A plan that is far slower than the fastest one runs only once.
+/// hits all alike. A plan that is far slower than the fastest one runs only a few times.
 fn measure(
+    db: &Database,
     s: &mut SqlSession,
-    plans: &[PreparedStatement],
+    plans: &[(ForcedJoin, PreparedStatement)],
     params: &[Value],
 ) -> Result<Vec<Duration>> {
     let mut times = vec![Vec::new(); plans.len()];
     let mut expected = None;
-    for plan in plans {
+    for (method, plan) in plans {
+        // If the parameters match far more or fewer rows than usual, the first execution makes
+        // another plan for them, which needs the same method.
+        db.set_join_method_for_tests(*method);
         // Fills the buffer pool. A plan that loses rows must not count as a fast one.
         let SqlResult::Query { rows, .. } = s.execute_prepared(plan, params)? else {
             panic!("a query has no rows")
@@ -469,10 +573,11 @@ fn measure(
         let expected = *expected.get_or_insert(rows.len());
         assert_eq!(rows.len(), expected, "{}", plan.plan().explain());
     }
+    db.set_join_method_for_tests(ForcedJoin::No);
     let start = Instant::now();
     for round in 0.. {
         let fastest: Option<Duration> = times.iter().flatten().min().copied();
-        for (times, plan) in times.iter_mut().zip(plans) {
+        for (times, (_, plan)) in times.iter_mut().zip(plans) {
             // Once it is clear that a plan is much slower, a few runs are enough.
             if times.len() >= 5 && times.iter().min() > fastest.map(|f| f * 4).as_ref() {
                 continue;
@@ -492,13 +597,43 @@ fn measure(
     Ok(times.into_iter().map(median).collect())
 }
 
-fn run(dir: &Path, options: &Options) -> Result<()> {
+/// The plans that are executed: those for the parameters, if they match far more or fewer rows than
+/// usual.
+fn explain(statement: &PreparedStatement) -> String {
+    let mut plans = statement.plans_for_other_values();
+    if plans.is_empty() {
+        plans.push(statement.plan());
+    }
+    let plans: Vec<_> = plans.iter().map(|plan| plan.explain()).collect();
+    plans.join("\n\n")
+}
+
+fn open(dir: &Path) -> Result<Arc<Database>> {
     let config = DbConfig {
         sync_on_commit: false,
         buffer_pool_pages: 8192,
         ..DbConfig::default()
     };
-    let db = Arc::new(Database::open(dir, config)?);
+    Ok(Arc::new(Database::open(dir, config)?))
+}
+
+/// What the planner takes for the size of each table. Nothing may read them before, because that
+/// can correct it.
+fn print_sizes(db: &Database, orders: i64) -> Result<()> {
+    println!("| Table | Rows, estimated after opening | Real |");
+    println!("| --- | --- | --- |");
+    for table in TABLES {
+        let all = RowId(0)..RowId(u64::MAX);
+        let estimated = db.split_table_morsels(db.table_id(table)?, all, 1)?;
+        let rows = rows_of(table, orders);
+        println!("| {table} | {} | {rows} |", estimated.est_row_count);
+    }
+    println!();
+    Ok(())
+}
+
+fn run(dir: &Path, options: &Options) -> Result<()> {
+    let db = open(dir)?;
     let start = Instant::now();
     load(&db, options.orders)?;
     println!(
@@ -506,21 +641,27 @@ fn run(dir: &Path, options: &Options) -> Result<()> {
         options.orders,
         start.elapsed().as_secs_f64()
     );
+    // While it writes them, the database learns things about its tables that it does not know later.
+    db.checkpoint()?;
+    drop(db);
+    let db = open(dir)?;
+    print_sizes(&db, options.orders)?;
     let mut s = SqlSession::new(Arc::clone(&db));
     let ms = |time: Duration| time.as_secs_f64() * 1e3;
     println!("Milliseconds, medians. `Ratio` is the chosen plan over the fastest one.\n");
     println!("| Query | Chosen | Hash join | Look up left | Look up right | Ratio | Prepare |");
     println!("| --- | --- | --- | --- | --- | --- | --- |");
     let (mut logarithms, mut over, mut worst) = (0.0, 0, 0.0f64);
-    let queries: Vec<_> = (queries().into_iter())
+    let queries: Vec<_> = (queries(options.orders).into_iter())
         .filter(|(name, ..)| !options.reads && name.contains(&options.only))
         .collect();
     let mut explained = String::new();
     for (name, sql, params) in &queries {
+        let sql = &fill(sql, options.orders);
         let mut plans = Vec::new();
         for method in METHODS {
             db.set_join_method_for_tests(method);
-            plans.push(s.prepare(sql)?);
+            plans.push((method, s.prepare(sql)?));
         }
         db.set_join_method_for_tests(ForcedJoin::No);
         let mut prepare = Vec::new();
@@ -530,7 +671,7 @@ fn run(dir: &Path, options: &Options) -> Result<()> {
             prepare.push(start.elapsed());
         }
         prepare.sort();
-        let times = measure(&mut s, &plans, params)?;
+        let times = measure(&db, &mut s, &plans, params)?;
         let ratio = ms(times[0]) / ms(*times.iter().min().unwrap());
         logarithms += ratio.ln();
         over += (ratio > 1.5) as usize;
@@ -545,7 +686,7 @@ fn run(dir: &Path, options: &Options) -> Result<()> {
             ms(prepare[10])
         );
         if options.explain {
-            explained += &format!("\n## {name}\n\n{}\n", plans[0].plan().explain());
+            explained += &format!("\n## {name}\n\n{}\n", explain(&plans[0].1));
         }
     }
     if !queries.is_empty() {
@@ -555,32 +696,31 @@ fn run(dir: &Path, options: &Options) -> Result<()> {
             queries.len()
         );
     }
-    compare_reads(&mut s, options, &mut explained)?;
+    compare_reads(&db, &mut s, options, &mut explained)?;
     println!("{explained}");
     Ok(())
 }
 
 /// Each query of [`reads`] against its version by hand.
-fn compare_reads(s: &mut SqlSession, options: &Options, explained: &mut String) -> Result<()> {
+fn compare_reads(
+    db: &Database,
+    s: &mut SqlSession,
+    options: &Options,
+    explained: &mut String,
+) -> Result<()> {
     println!("\n| Query | As written | By hand | Ratio | Prepare |");
     println!("| --- | --- | --- | --- | --- |");
     let ms = |time: Duration| time.as_secs_f64() * 1e3;
-    // About 60 orders are newer, and about 250 of the tasks of a small space have a larger number.
-    let newest = NEWEST - NEWEST / options.orders * 60;
-    let tasks = (options.orders * 2 / 3 / SPACES - 250).max(0);
     let (mut count, mut over) = (0, 0);
     for (name, sql, by_hand, params) in reads() {
         if !name.contains(&options.only) {
             continue;
         }
-        let fill = |sql: &str| {
-            let sql = sql.replace("{newest}", &newest.to_string());
-            sql.replace("{tasks}", &tasks.to_string())
-        };
-        let (sql, by_hand) = (fill(sql), fill(by_hand));
-        let plans = [s.prepare(&sql)?, s.prepare(&by_hand)?];
+        let (sql, by_hand) = (fill(sql, options.orders), fill(by_hand, options.orders));
+        let plans = [&sql, &by_hand].map(|sql| Ok((ForcedJoin::No, s.prepare(sql)?)));
+        let plans = plans.into_iter().collect::<Result<Vec<_>>>()?;
         let mut rows = Vec::new();
-        for plan in &plans {
+        for (_, plan) in &plans {
             let SqlResult::Query { rows: found, .. } = s.execute_prepared(plan, &params)? else {
                 panic!("{name} returns no rows")
             };
@@ -596,7 +736,7 @@ fn compare_reads(s: &mut SqlSession, options: &Options, explained: &mut String) 
             prepare.push(start.elapsed());
         }
         prepare.sort();
-        let times = measure(s, &plans, &params)?;
+        let times = measure(db, s, &plans, &params)?;
         let ratio = ms(times[0]) / ms(times[1]);
         count += 1;
         // The goal of the planner's specification.
@@ -608,7 +748,7 @@ fn compare_reads(s: &mut SqlSession, options: &Options, explained: &mut String) 
             ms(prepare[10])
         );
         if options.explain {
-            *explained += &format!("\n## {name}\n\n{}\n", plans[0].plan().explain());
+            *explained += &format!("\n## {name}\n\n{}\n", explain(&plans[0].1));
         }
     }
     println!("\nMore than twice the time by hand, and more than 0.1 ms: {over} of {count} queries");
