@@ -248,11 +248,11 @@ In the first three, far more rows come than expected, and each one is looked up 
 
 **ST-15. Know where the newest rows are.** The 8 leaves of a sample are the first ones of 8 equal parts of the table, so none is from the last eighth. A filter such as `at > $1` on the newest rows then matches no sampled row, and counts as half a row of the sample, whether it finds 1,000 rows or 36,000.
 
-- **The first and the last leaf of the table belong to the sample.** The other 6 are spread evenly between them. It still reads 8 leaves.
-- **A column follows the order of the rows** if neither the smallest nor the largest value falls from one sampled leaf to the next, and the largest of the first leaf is below the smallest of the last one. The sample keeps the smallest and the largest value of each leaf for such a column, if it has numbers or times.
-- **Comparisons of such a column with a constant** (`<`, `<=`, `>`, `>=`, `BETWEEN`) get their share from these values, and between two leaves in proportion. In a simulation with 1,000,000 rows, 20 to 400,000 newest rows were estimated almost exactly if they came at regular times. If rows were up to 2,000 places out of order, 237 instead of 700 and 2,063 instead of 3,000 were the largest errors above 20 rows.
-- **The last leaf alone is not enough.** It is an eighth of the sample, so even the newest 20 rows would count as an eighth of the table. A join of these would then no longer look them up.
-- **Rows that came after the sample** count as behind its last leaf, with values that go on at the same pace. Otherwise "the last hour" would be empty until the next edition.
+- **The last leaf of the table is read too, as a ninth one,** and only for what follows. The 8 others and their rows stay as they are.
+- **A column follows the order of the rows** if it has numbers or times, and its values rise from leaf to leaf. The sample keeps 16 values of each leaf for it, from the smallest to the largest. None of them may fall from one leaf to the next, and the largest of the first leaf has to be below the smallest of the last one. So `updated_at` does not count once 1 in 1,000 old rows was updated.
+- **Comparisons of such a column with a constant** (`<`, `<=`, `>`, `>=`, `BETWEEN`) get their share from these values, and between two leaves in proportion to the `RowId` and to how full the leaves are. In a simulation with 1,000,000 rows, the newest 20 to 400,000 were estimated almost exactly if they came at regular times. With rows up to 2,000 places out of order, 647 instead of 700 was the largest error above 20 rows, and it was similar after 9 of 10 old rows were deleted.
+- **The last leaf must not count as one of the 8.** Then even the newest 20 rows would be an eighth of the table, and so would a status that only the newest rows have. A join of these would no longer look them up.
+- **Rows that came after the sample** count as behind its last leaf, with values that go on at the same pace. The next free `RowId` says how many they are. Otherwise "the last hour" would be empty until the next edition.
 - **The other filters of the scan** are tried on the sampled rows as before, and the shares are multiplied. If an index knows fewer matches, they count as before.
 - **Prepared statements use it too,** in the check of their parameters before each execution ([ST-13](#32-what-the-planner-does-with-it)). This is the query that [stayed slower](../plans/planner_rare_results.md#phase-9-filters-that-no-index-knows) after step 7 of the planner.
 
@@ -266,21 +266,24 @@ In the first three, far more rows come than expected, and each one is looked up 
 `min(√(N/n) · once + N/n · together + others, N · changes / pairs)`
 
 - `N` and `n` are the rows of the table and of the sample. `together` are the values that were seen several times, but only on one leaf. `changes` is how many of the `pairs` of neighbours on a leaf are different, as in the [estimate of an index](../docs/SQL_INTERNALS.md#column-statistics-eng-6).
-- **The second part is a limit,** because a table cannot have more values than runs of equal ones. Without it, values that fill several leaves would be far too many.
+- **The second part is a limit,** because a table cannot have more values than runs of equal ones.
+- **If values fill whole leaves, today's formula stays:** with fewer changes than sampled leaves, one change more or less is hundreds of values. Integers in the order of the rows are the exception, because they cannot have more values than `largest - smallest + 1`.
+- **With a single sampled leaf, today's formula stays as well.** It cannot tell whether a value comes back.
 - **If the column follows the order of the rows** (ST-15), `once` is also scaled with `N/n`, because its values do not come back. So a time without an index counts as unique.
 - **An index still knows better,** and replaces the estimate for its first column.
-- **In a simulation** with 12 columns of 1,000,000 rows, the estimate was wrong by a factor of 2.1 on average instead of 18.5, and for none of them noticeably more than before:
+- **In a simulation** with 12 columns of 1,000,000 rows, the estimate was wrong by a factor of 1.7 on average instead of 15.9, and for none of them more than before:
 
 | Column | Real | Today | New |
 | --- | --- | --- | --- |
 | Runs of 4, as for sessions | 250,000 | 640 | 247,649 |
-| Runs of 2,000, as for days | 500 | 10 | 784 |
+| Runs of 2,000, as for days as a number | 500 | 11 | 500 |
+| The same days as text | 500 | 11 | 11 |
 | Unique, in the order of the rows | 1,000,000 | 50,596 | 1,000,000 |
-| Random of 50,000 | 50,000 | 48,439 | 51,166 |
-| Runs of 3 with a random value of 50,000 | 49,932 | 921 | 325,089 |
-| Random of 1,000,000 | 631,771 | 50,519 | 50,519 |
+| Random of 50,000 | 50,000 | 47,861 | 51,368 |
+| Runs of 3 with a random value of 50,000 | 49,932 | 965 | 328,639 |
+| Random of 1,000,000 | 631,771 | 50,442 | 50,442 |
 
-The last two stay wrong by a factor of 6.5 and 12.5. Eight leaves cannot tell whether such values come back elsewhere.
+The days as text are not one of the 12. The last two stay wrong by a factor of 6.6 and 12.5. Eight leaves cannot tell whether such values come back elsewhere.
 
 **ST-18. Know the keys of a view.** Since ST-10 the planner knows how many rows a view has, but nothing about its columns. So a join over its key ignores the filters of the other side, as joins of tables did before ST-11.
 
@@ -394,7 +397,7 @@ The steps are in the order of their benefit. Each one is useful alone. Step 1 is
 | 9 | ST-18 | Little in the review, but views lose joins that nobody needs |
 | 10 | ST-19 | Right sizes after opening. Its effect on plans is not known |
 
-Steps 1 to 5 are done, and 6 to 10 have no plan yet.
+Steps 1 to 5 are done. Steps 6 to 10 are in [a plan of their own](../plans/statistics_estimates_plan.md), which takes ST-19 first after the benchmark, so that the others are measured with the right sizes.
 
 **A benchmark comes with step 1,** `plan-bench` in `src/bin/`. It runs the queries of the trial with each method of a join, and prints for each query how far the chosen plan is from the best one. This is how the constants of ST-9 are measured, and how a later change shows its effect. A hidden setting for tests forces the method. Like the other benchmarks it gets its directory from `bench_tmp::local_tmp`, and is listed in [bench_tmp_tests.rs](../tests/bench_tmp_tests.rs).
 
@@ -478,5 +481,5 @@ Made on 2026-12-30 on a virtual machine with 7 processors and a local ext4 disk.
 - **Based on:** fdb `c234c31`, on a virtual machine with 16 processors and a local ext4 disk. Release build of the repository, with the default buffer pool of 512 pages. Medians of 5 executions, and for ST-15 of 6 after the first one.
 - **Data:** 1,000,000 events of 50,000 users and 250,001 sessions, 4 events after each other for each session. 300,000 log entries with rising times, and a view with the sum for each user. Indexes only on the primary keys and on the user and the value of an event. The database was opened again after loading.
 - **Better plan:** the same query with a hash join, which `+ 0` at the key forces. For ST-18, the users were computed first with `MATERIALIZED`.
-- **The simulation** of ST-15 and ST-17 is a program outside of fdb, with 320 rows per leaf and the 8 leaves of ST-15. "Today" is the present formula on the same leaves. Nothing of 3.4 was built into fdb.
+- **The simulation** of ST-15 and ST-17 is a program outside of fdb, with 320 rows per leaf and the 8 leaves of today, for ST-15 with the last one as well. "Today" is the present formula on the same leaves. Nothing of 3.4 was built into fdb.
 - **Checked, and left as it is:** reading 1,000 rows through an index takes about as long as a scan of the events, and the costs expect that at 620. An order for 10 tables around one takes 3.9 ms to plan.
