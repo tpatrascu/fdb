@@ -133,7 +133,15 @@ Three findings matter in practice, and all three are still open at HEAD:
 - **Slice / Req:** `sub:ttl-sql` / TTL-14
 - **Location:** `tests/view_ttl_tests.rs:260-318`
 - **Issue:** One reader reads `v` every 0.4 s, and the TTL is 1 s. So `v` practically never expires, and only `drop_view` removes it. The test doesn't check that an expiry happened. It accepts every error that contains the letter "v". The plan calls deleting a view in use the main risk of the TTL, and this is the test for it.
-- **Fix:** Let all readers pause for about the TTL, check that `v` expired at least once, and compare the exact error.
+
+  Other tests that the plan asks for are missing or weaker than described (read):
+  - the idle time after a crash
+  - expiry while the database is being closed
+  - whether the change log is released after expiry and reopening; only the files are checked
+  - a real WAL error before the deletion is written; a different error stands in for it
+  - the TTL tests for both kinds of view; in-memory views have only two
+  - `advance_view_event_time` as use of a view
+- **Fix:** Add these tests. Let all readers pause for about the TTL, check that `v` expired at least once, and compare the exact error.
 - **At HEAD:** unchanged.
 
 ### F-006: Waiting on a view handle doesn't count as use
@@ -202,9 +210,12 @@ Three findings matter in practice, and all three are still open at HEAD:
   - Scanning a view with keys through the Rust interface charges the keys to the view instead of the reader. SQL isn't affected.
   - Changes that were delivered and that the program keeps stay charged to the view. The docs mention only queued changes and long scans.
   - If a view's limit equals the limit for queries, a query memory shortage during creation is reported as if the view didn't fit. The reviewer found this fixed at HEAD by `ec56800`.
+  - If memory runs out while the state is merged during creation (`src/db/views.rs:1277`), the error for a query memory shortage can be returned instead of "does not fit its limit". Creation may then wait or scan again, although IMV-33 asks it to fail at once. This needs a limit that is almost exactly used up.
+  - Results of a SQL stream can share memory with the view. A program that keeps such a batch keeps the whole part of the view charged.
+  - Small buffers for each batch in `src/dbsp/ops/agg.rs` aren't charged at all.
   - Creating a durable slot on a view can fail with "cancelled" while a view that reads it is being deleted. With `DROP`, this was possible before; now expiry can cause it without anyone doing anything.
 - **Fix:** Charge the reader, document the kept changes, and skip views that are being deleted.
-- **At HEAD:** open by reading, except the third point.
+- **At HEAD:** the first and the last point are open by reading, and so is the line of the error during the merge. The third is fixed. The others weren't compared in full.
 
 ### F-012: Wrong or contradictory texts
 
@@ -266,5 +277,7 @@ The bulk runs contain 73 reads of evicted views. All gave the eviction error. Af
 
 - The full test suite was not run, at the user's request. `concurrency_tests`, which this commit also changes, was not run either.
 - F-005, F-010 and F-011 were only read.
+- Suspected, not checked: a view may be evicted although a second merge would have made enough room, because readers still hold the old output. Commits running at the same time near the limit, or creating a view from a busy in-memory view, might also cause an eviction that wouldn't happen otherwise.
+- An older problem, found by reading: if the code panics while a commit is prepared, later commits to the same tables panic too. According to the reviewer, `858c95a` fixed this.
 - Crashes with `ASYNC` in-memory views were tested only by copying the running database, not by a power failure.
 - The measurements in `plans/inmemory_results.md` were not repeated.

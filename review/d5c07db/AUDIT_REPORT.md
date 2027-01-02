@@ -22,7 +22,7 @@ The other findings are small. The text now says that it "describes the implement
 
 | Critical | High | Medium | Low |
 | --- | --- | --- | --- |
-| 1 | 0 | 1 | 4 |
+| 1 | 0 | 1 | 5 |
 
 ## 2. Subsystem slice map
 
@@ -37,7 +37,7 @@ The other findings are small. The text now says that it "describes the implement
 | Req ID | Requirement | Slice | Status | Evidence | Findings |
 | --- | --- | --- | --- | --- | --- |
 | AGG-5, DBSP-2 | `VAR_*`, `STDDEV_*` in views, rows can be removed | `sub:aggregates` | Implemented | same bits as the query, also after removing infinities and `NaN` | F-002 |
-| DBSP-3 | `STRING_AGG` in views | `sub:aggregates` | Partial | values right, but many combinations can't be reopened | F-001 |
+| DBSP-3 | `STRING_AGG` in views | `sub:aggregates` | Partial | values right, but many combinations can't be reopened | F-001, F-007 |
 | – | New state is saved and restored | `sub:aggregates` | Partial | the encoding is right and checks its lengths | F-001 |
 | AGG-3 | `STRING_AGG` with equal sort keys doesn't depend on the order of arrival | `sub:aggregates` | Implemented | right; the memory estimate isn't | F-003 |
 | – | Plan and requirements describe the implementation | `sub:claims-tests` | Partial | most changed statements are true | F-004, F-005 |
@@ -120,6 +120,7 @@ The other findings are small. The text now says that it "describes the implement
   | ENG-10: recursions report rounds and the reason for stopping | only those at the top level, as `docs/EXECUTION.md` says |
   | The plan names `SeriesSource`, `TempTxnHandle`, `MultiwayBuild` and `HoistedState`; the requirements name `RelNode::Series` | none of them exists in `src` |
   | The results list the differences from the original plan | four are missing. Three are in the G5 and G6 results, and the dropped stopping reason `RoundLimit` isn't declared anywhere |
+  | ENG-1, item 3: a join may be turned around if the fixed side is larger than `rounds_estimate × frontier_estimate` | no such estimate exists in `src`; according to the G2 results, the fixed side is always built (read) |
   | `src/sql/settings.rs:87`: `recursive_lazy_build_threshold` is the share of rows that a frontier may reach | it is compared with the expected number of rows read |
 
 - **Fix:** Correct these statements, or limit the claim to the sections that were revised.
@@ -149,9 +150,26 @@ The other findings are small. The text now says that it "describes the implement
 - **Issue:**
   - No view mixes the new aggregates in an order that fails (F-001).
   - There is no test for an `ASYNC` view with an overflow, for a `STRING_AGG` view that becomes empty and is filled again, or for the documented ascending order without `ORDER BY`. The last two work (run by the auditor).
+  - Only one of the three random runs of the generated views uses `ASYNC`.
   - `racing_drops_and_replacements_lose_no_delta_of_a_survivor` now stops after 30 s even if it's making progress. On a slow computer it could therefore fail without a defect. It took less than 0.2 s here.
 - **Fix:** Add the cases, and apply the time limit only after the first ten rounds.
 - **At HEAD:** the list of generated views and the time limit are unchanged.
+
+### F-007: Large groups and damaged files in view maintenance
+
+- **Severity:** Low
+- **Confidence:** Medium (read, not run)
+- **Category:** Performance, memory; the first three points are new for `STRING_AGG`, the last two are older than this commit
+- **Slice / Req:** `sub:aggregates` / DBSP-3
+- **Location:** `src/dbsp/ops/agg.rs:793,807,1003-1012,1483-1519`
+- **Issue:**
+  - Equal rows are added one by one in a loop that doesn't check for cancellation. If value and separator are empty, no memory limit stops it either. A very high number of equal rows could block a commit for a long time. This case is constructed.
+  - A changed row rebuilds the whole group. For a result of `L` bytes, this reserves about `12 × L`. A commit therefore fails once a group's text exceeds about a twelfth of the memory limit. The docs mention the rebuild, but not this factor.
+  - A view refuses a result of more than 2 GB with a clear error. The same query without a view has no such check.
+  - Rows and keys aren't charged to the memory limit while a change is being prepared.
+  - When a stored state is read, memory for the stored number of entries is reserved before the number is checked. Whether the checksums catch a damaged file first wasn't checked.
+- **Fix:** Check for cancellation in the loop, document the memory factor, and limit the reservation by the remaining length.
+- **At HEAD:** not checked, except that `docs/SQL.md` mentions no memory factor in the description of `STRING_AGG`.
 
 ## 5. Prioritized remediation
 
@@ -162,7 +180,7 @@ The other findings are small. The text now says that it "describes the implement
 **Tier 2**
 
 2. F-002: let `ASYNC` views recover, and document the effect on writers.
-3. F-003 to F-006.
+3. F-003 to F-007.
 
 **Take care when fixing the variance** (F-002 of `9af53f1`): a view calculates the old result again from its state when a group changes. If the formula changes, views from older checkpoints would remove a row that differs from the stored one. Such a fix must raise `CIRCUIT_STATE_VERSION` or rebuild these views.
 
@@ -200,4 +218,4 @@ For the run at this commit, the generator avoided the orders that fail. Otherwis
 - The full test suite was not run, at the user's request.
 - The higher memory use of F-003 in a release build was calculated, not measured.
 - F-003 was run with the next commit's build, because its aggregate code is the same.
-- ENG-10 and the time limit of the test in F-006 were only read.
+- ENG-10, ENG-1, the time limit of the test in F-006 and all of F-007 were only read.

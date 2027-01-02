@@ -21,7 +21,7 @@ Other problems are smaller. Variance silently returns 0 for very large values (F
 
 | Critical | High | Medium | Low |
 | --- | --- | --- | --- |
-| 1 | 0 | 6 | 7 |
+| 1 | 0 | 6 | 8 |
 
 ## 2. Subsystem slice map
 
@@ -44,7 +44,7 @@ Other problems are smaller. Variance silently returns 0 for very large values (F
 | REC-8 | Nested and correlated recursion | `sub:sql` | Implemented | equals one recursion per outer row, with NULLs and duplicates | |
 | REC-9 | `LIMIT` ends a recursion early | both | Partial | works for the simple form | F-007 |
 | TYP-2 | `array_sort`, `array_distinct` | `sub:views-exec` | Implemented | read; also used in generated views | |
-| TYP-5 | Rows in comparisons | `sub:sql` | Partial | results right. No row values (declared) | F-003 |
+| TYP-5 | Rows in comparisons | `sub:sql` | Partial | results right. No row values (declared) | F-003, F-015 |
 | AGG-5 | Variance, standard deviation, `MODE` | `sub:views-exec` | Partial | right for ordinary values | F-002, F-011 |
 | QRY-3 | `DISTINCT ON` | `sub:sql` | Partial | right in queries | F-006, F-008 |
 | QRY-4 | `USING`, `NATURAL` | `sub:sql` | Implemented | generated joins right | |
@@ -256,6 +256,7 @@ Other problems are smaller. Variance silently returns 0 for very large values (F
 - **Slice / Req:** both
 - **Location:** `tests/view_recovery_tests.rs` (`g7_views_match_their_queries_under_random_changes`); `tests/sql_query_tests.rs:2930,3543,3551`
 - **Issue:** The random view test claims to cover every kind of G7 view, but all its views list the aggregates in the order that works, so F-001 went unnoticed. It also has no transactions with several changes. Three error tests expect the text `""` or `"t"`, which nearly any error message contains. So neither the unique conflict nor the scope rule in `MERGE` is really checked.
+  The plan also asks for tests of removed rows in `tests/dbsp_circuit_tests.rs`. The commit doesn't touch that file, and the results don't mention it.
 - **Fix and test:** Generate the aggregates in random order, add transactions, and compare the kind of error.
 - **At HEAD:** the views in `tests/view_recovery_tests.rs` still use the order that works.
 
@@ -266,9 +267,20 @@ Other problems are smaller. Variance silently returns 0 for very large values (F
 - **Category:** Format, documentation; new in this commit
 - **Slice / Req:** `sub:views-exec` / DBSP-2
 - **Location:** `src/dbsp/circuit/checkpoint.rs:19-20`; `src/dbsp/ops/agg.rs:449-452,515-526,536-538`; `plans/graph/graph_G7_results.md`
-- **Issue:** The stored state of `COUNT(*)`, `MIN` and `MAX` changed. The comment on `CIRCUIT_STATE_VERSION` asks to raise it in this case, but it is still 1. A view from an older version would then open and fail only at the next change. `AGENTS.md` doesn't require compatibility, so only the clear error is missing. Also, the results file says checkpoints gained the part numbers 10 to 17, but 10 to 13 existed before.
+- **Issue:** The stored state of `COUNT(*)`, `MIN` and `MAX` changed. The comment on `CIRCUIT_STATE_VERSION` asks to raise it in this case, but it is still 1. A view from an older version would then open and fail only at the next change. `AGENTS.md` doesn't require compatibility, so only the clear error is missing. Also, the results file says checkpoints gained the part numbers 10 to 17, but 10 to 13 existed before. `docs/STORAGE_FORMAT.md`, section 8.6, explains the field `agg` only for the numbers 6, 7, 14 and 15. The recursion parts 10 to 13 and 17 use it too, for the position of the member or the join.
 - **Fix and test:** Raise the constant and correct the text.
 - **At HEAD:** the constant is still 1.
+
+### F-015: Row comparisons can evaluate a field twice
+
+- **Severity:** Low
+- **Confidence:** Medium (read, not run)
+- **Category:** Wrong results in a rare case, performance; new in this commit
+- **Slice / Req:** `sub:sql` / TYP-5
+- **Location:** `src/sql/binder/row.rs:59-103`
+- **Issue:** `(a, b) < (c, d)` becomes `a < c OR (a = c AND b < d)`, so `a` and `c` appear twice. This applies to `<`, `<=`, `>`, `>=` and `BETWEEN`, for all fields except the last one. `IN` copies the left side for every row in the list. With a function like `random()`, the two parts could see different values, and a subquery could run twice. `=` and `<>` use each field once.
+- **Fix and test:** Evaluate each field once, which would also solve F-003. Test with `random()` and with a subquery as the first field.
+- **At HEAD:** open by reading, the file is identical.
 
 ## 5. Prioritized remediation
 
@@ -282,7 +294,7 @@ Other problems are smaller. Variance silently returns 0 for very large values (F
 3. F-003: count the rewritten row comparisons against the complexity limit. The older problem with nested projections (section 7) needs the same kind of limit.
 4. F-004 and F-005: plan for `ANY`/`ALL`, storage of non-linear recursive views.
 5. F-006 and F-007: `DISTINCT ON` in derived tables, `LIMIT` for correlated recursion.
-6. F-008 to F-014.
+6. F-008 to F-015.
 
 ## 6. Adversarial tests
 
@@ -324,6 +336,7 @@ At HEAD, 4,087 comparisons of the same kinds and 2,177 with the aggregates of `d
 **Not verified**
 
 - The full test suite was not run, at the user's request.
-- F-014 was only read, not run with a database of the older version.
+- F-014 was only read, not run with a database of the older version. F-015 was only read.
+- A recursion inside a `LATERAL` in a `UNION` step that reads the outer recursion: the docs allow nesting only without such a reference, but the reviewer found that the binder accepts it. Its results were not checked.
 - `MERGE` with concurrent writers and with the change log was not tested.
 - The benchmark of the results file was not repeated.
