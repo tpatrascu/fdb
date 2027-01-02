@@ -71,7 +71,7 @@ The suspicion of the plan was right. If the parameters match far more or fewer r
 | `orders` | 62,169 | 95,893 | 100,000 |
 | `sessions`, 333,334 orders | 669,630 | 998,368 | 1,000,002 |
 
-So the goal of a factor of 1.25 for 1,000,000 rows is met for this table. [Phase 7](#the-size-of-a-large-table-can-still-be-wrong-by-a-third) found another one for which it is not. This leads to no new edition, because the rows of the last edition are corrected as well. Without that, a table like `customers` would look as if it had doubled.
+So the goal of a factor of 1.25 for 1,000,000 rows is met for this table. [Phase 7](#the-size-of-a-large-table-can-still-be-wrong-by-a-third) found another one for which it was not, until [the leaves were counted better](#after-phase-7-the-leaves-of-large-tables). This leads to no new edition, because the rows of the last edition are corrected as well. Without that, a table like `customers` would look as if it had doubled.
 
 **`plan-bench` before and after,** one turn each:
 
@@ -239,12 +239,11 @@ The four questions of the plan:
 
 ### The size of a large table can still be wrong by a third
 
-**The goal for ST-19 is not met for the events of the review:** 770,319 rows are off by a factor of 1.30, and the goal is 1.25.
+**The goal for ST-19 was not met for the events of the review:** 770,319 rows are off by a factor of 1.30, and the goal is 1.25. *This was [corrected right after this phase](#after-phase-7-the-leaves-of-large-tables).*
 
 - **The rows per leaf are right** since phase 2. The number of leaves is not.
 - **The cause:** `split_table_morsels` counts the leaves below the inner page in the middle, and takes that for every inner page. This table has three, with 1,023, 1,023 and 1,861 leaves. So 3,069 are expected instead of 3,907.
 - **Which tables:** those with at least two inner pages above their leaves, which is from about 500,000 such rows on. If rows are only added at the end, the last inner page has up to twice as many leaves as the others. The more inner pages there are, the less it matters.
-- **Open.** Counting the leaves of the last inner page as well would correct it. All scans use this function, so it needs a change and measurements of its own.
 
 ### The goals of the spec
 
@@ -257,7 +256,7 @@ The four questions of the plan:
 | The columns of the simulation within a tenth | Met, within 2 % |
 | `generate_series` with an empty range, a negative step and the largest numbers | Met, in `rows_of_a_series_are_calculated_up_to_both_ends_of_its_type` |
 | Unused joins over views, random queries on views, a view with another key | Met, in the tests of [phase 6](#phase-6-st-18-the-keys-of-views) |
-| 1,000,000 rows within a factor of 1.25 after opening, and no new edition | **Not for every table,** see above |
+| 1,000,000 rows within a factor of 1.25 after opening, and no new edition | Met since [the leaves are counted better](#after-phase-7-the-leaves-of-large-tables), not in this phase |
 | Preparing takes at most 0.05 ms longer in the middle | Met, no difference |
 | The circuits of all views are the same | Met for what was compared: `EXPLAIN DBSP` of 11 views, among them joins with sorted times, `generate_series` and views with keys |
 
@@ -267,3 +266,35 @@ The four questions of the plan:
 - **"Orders of a large customer" and "20 items of a large customer"** take 2.7 and 3.0 times as long as the best plan, as before. None of ST-15 to ST-19 is about them.
 
 **Not measured:** a cold disk, wide rows, and tables that do not fit in memory.
+
+## After phase 7: the leaves of large tables
+
+**The last inner page now counts for itself,** and the one in the middle only stands for the others (`estimate_leaves` in [btree/mod.rs](../src/btree/mod.rs)). Parts of a table are counted more exactly too, because only the children of a page that lie in the range count.
+
+The data of the review, opened again, two turns each:
+
+| | Before | Now | Real |
+| --- | --- | --- | --- |
+| Leaves of the events | 3,069 | 3,907 | 3,907 |
+| Expected events | 770,319 | **980,657** | 1,000,000 |
+| Expected sessions, when the events are grouped | 193,350 | 246,145 | 250,001 |
+| Time of that query | 51.5 and 52.5 ms | 43.3 and 45.7 ms | |
+
+- **The goal is met:** 1,000,000 rows are off by a factor of 1.02.
+- **Preparing** a statement on this table takes about 0.01 ms longer, for example 0.145 instead of 0.135 ms. One more inner page is read, and its children are listed. For tables with a single inner page, nothing changes.
+- **`plan-bench` with 100,000 orders,** one turn each: no other plan. Its tables have a single inner page.
+- **With 333,334 orders,** two turns each: 17 of 79 plans have other numbers, and none another shape. In one of the two turns, three queries on the newest events took 4 to 5 ms longer with every method, and in the other one they did not.
+
+How many rows two tables of `plan-bench` with 1,000,002 rows are expected to have, if a plan needs a sample:
+
+| Table | Before | Now |
+| --- | --- | --- |
+| `items` | 1,055,208 | 1,000,230 |
+| `sessions` | 998,368 | 961,324 |
+
+- **`sessions` was only right by chance** in phase 2: too many leaves made up for too few rows per leaf. What is left comes from the 8 sampled leaves, and is a factor of 1.04.
+- **Without a sample, the rows per leaf are still a guess,** as before. Then a better number of leaves does not always give a better size: 937,445 `items` are expected instead of 988,972.
+
+**Tests:** two in [btree/mod.rs](../src/btree/mod.rs). One has trees that only exist as numbers, with up to two levels of inner pages below the root. The other fills a real table at its end until it has several inner pages, and compares every 150 rows: the whole table, and both halves as long as it has less than three inner pages. They are within 2 %. With each of three parts switched off, at least one of them fails.
+
+**Checks:** all 2,323 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.

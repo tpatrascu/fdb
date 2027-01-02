@@ -466,10 +466,13 @@ fn collect_leaf_chain_locked(
     Ok(leaves)
 }
 
+/// A page, and the part of a range that lies below it.
+type PageRange = (PageId, Range<RowId>);
+
 fn collect_internal_overlapping_children(
     internal: &BTreeInternalRef<'_>,
     range: &Range<RowId>,
-    out: &mut Vec<(PageId, Range<RowId>)>,
+    out: &mut Vec<PageRange>,
 ) {
     let entries = internal.entries();
     let node_min = internal.min_key();
@@ -495,6 +498,26 @@ fn collect_internal_overlapping_children(
         };
         push_if_overlapping(PageId(entries[i].child), c_min, c_max);
     }
+}
+
+/// The leaves below `pages`, if `levels` levels of inner pages are left. Reads two of `pages`, and two below
+/// each of these: the one in the middle stands for the others, but the last one counts for itself. New
+/// rows come at its end and a split leaves half of a page behind, so it can have twice as many children.
+fn estimate_leaves(
+    pages: &[PageRange],
+    levels: usize,
+    children: &mut dyn FnMut(&PageRange) -> Result<Vec<PageRange>>,
+) -> Result<usize> {
+    let Some((last, others)) = pages.split_last().filter(|_| levels > 0) else {
+        return Ok(pages.len());
+    };
+    let mut leaves = estimate_leaves(&children(last)?, levels - 1, children)?;
+    if !others.is_empty() {
+        let middle = children(&others[others.len() / 2])?;
+        let below = estimate_leaves(&middle, levels - 1, children)?;
+        leaves = leaves.saturating_add(below.saturating_mul(others.len()));
+    }
+    Ok(leaves)
 }
 
 /// Partition `range` into up to `target_morsels` disjoint half-open `Range<RowId>` morsels
@@ -535,7 +558,7 @@ pub fn split_table_morsels(
             let internal = BTreeInternalRef::new(&root_guard)?;
             let mut cur_level = internal.level();
             let tree_height = cur_level as usize + 1;
-            let mut frontier: Vec<(PageId, Range<RowId>)> = Vec::new();
+            let mut frontier: Vec<PageRange> = Vec::new();
             collect_internal_overlapping_children(&internal, &range, &mut frontier);
             drop(root_guard);
 
@@ -562,27 +585,14 @@ pub fn split_table_morsels(
             }
 
             // Estimate overlapping leaf count using only internal nodes (zero leaf I/O).
-            let est_leaf_count = if cur_level <= 1 {
-                frontier.len()
-            } else {
-                let mut est = frontier.len();
-                let mut sample_pid = frontier[frontier.len() / 2].0;
-                let mut rem_level = cur_level;
-                while rem_level > 1 {
-                    let guard = bp.fetch_read(sample_pid)?;
-                    let node = BTreeInternalRef::new(&guard)?;
-                    let child_count = node.key_count() + 1;
-                    est = est.saturating_mul(child_count.max(1));
-                    let entries = node.entries();
-                    sample_pid = if entries.is_empty() {
-                        node.leftmost_child()
-                    } else {
-                        PageId(entries[entries.len() / 2].child)
-                    };
-                    rem_level -= 1;
-                }
-                est
-            };
+            let below = usize::from(cur_level).saturating_sub(1);
+            let est_leaf_count = estimate_leaves(&frontier, below, &mut |(page, range)| {
+                let guard = bp.fetch_read(*page)?;
+                let mut children = Vec::new();
+                let node = BTreeInternalRef::new(&guard)?;
+                collect_internal_overlapping_children(&node, range, &mut children);
+                Ok(children)
+            })?;
 
             let est_row_count = table.estimate_rows(est_leaf_count, bp.page_size(), &range);
 
@@ -2567,6 +2577,125 @@ mod tests {
         drop(bp);
         drop(wal);
         drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The leaves that are estimated for a tree, and the inner pages that are read for it. `tree` has the
+    /// leaves below each page of the lowest inner level, and `fan_out` of these have a common parent.
+    fn estimated_leaves(tree: &[usize], fan_out: Option<usize>) -> (usize, usize) {
+        let pages = |first: usize, count: usize| -> Vec<_> {
+            let ids = first..first + count;
+            ids.map(|id| (PageId(id as u32), RowId(0)..RowId(1)))
+                .collect()
+        };
+        let mut read = 0;
+        // Parents have the numbers from 1,000 on.
+        let mut children = |page: &PageRange| {
+            read += 1;
+            let id = page.0.0 as usize;
+            Ok(match (id.checked_sub(1000), fan_out) {
+                (Some(parent), Some(fan_out)) => {
+                    let first = parent * fan_out;
+                    pages(first, fan_out.min(tree.len() - first))
+                }
+                _ => pages(0, tree[id]),
+            })
+        };
+        let (top, levels) = match fan_out {
+            Some(fan_out) => (pages(1000, tree.len().div_ceil(fan_out)), 2),
+            None => (pages(0, tree.len()), 1),
+        };
+        let leaves = estimate_leaves(&top, levels, &mut children).unwrap();
+        (leaves, read)
+    }
+
+    /// ST-19: where rows are only added at the end, all inner pages but the last one are half full.
+    #[test]
+    fn leaves_are_estimated_with_a_last_inner_page_that_is_fuller() {
+        // The events of the review, of which 3,069 leaves were expected.
+        assert_eq!(estimated_leaves(&[1023, 1023, 1861], None), (3907, 2));
+        // The last one was the one in the middle, and stood for the other as well.
+        assert_eq!(estimated_leaves(&[1023, 2045], None), (3068, 2));
+        assert_eq!(estimated_leaves(&[1023, 1023], None), (2046, 2));
+        assert_eq!(estimated_leaves(&[700], None), (700, 1));
+        let mut many = vec![1023; 50];
+        many[49] = 1500;
+        assert_eq!(estimated_leaves(&many, None), (49 * 1023 + 1500, 2));
+        // One level more, with a last page on each level.
+        assert_eq!(estimated_leaves(&many, Some(20)), (49 * 1023 + 1500, 6));
+        assert_eq!(estimated_leaves(&many, Some(50)), (49 * 1023 + 1500, 3));
+        // No inner page is left to read.
+        let leaves = vec![(PageId(7), RowId(0)..RowId(9)); 5];
+        let found = estimate_leaves(&leaves, 0, &mut |_| unreachable!());
+        assert_eq!(found.unwrap(), 5);
+        assert_eq!(estimate_leaves(&[], 1, &mut |_| unreachable!()).unwrap(), 0);
+    }
+
+    /// The same with the pages of a table that grows at its end, and with parts of it.
+    #[test]
+    fn a_growing_table_has_as_many_leaves_as_estimated() {
+        let dir = std::env::temp_dir().join(format!("fdb_leaf_estimate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (disk, _) = DiskManager::open_or_create(dir.join("data.pax"), 8192).unwrap();
+        let disk = Arc::new(disk);
+        let wal = Arc::new(WalManager::open_or_create(dir.join("wal.log"), false).unwrap());
+        let bp = BufferPool::new(128, Arc::clone(&disk), Arc::clone(&wal));
+        let manager = TxnManager::new(TxnId(1), 1, HashMap::new());
+        let schema = TableSchema {
+            table_id: TableId(1),
+            name: "growing".into(),
+            version: 1,
+            columns: vec![ColumnDef::new("payload", DataType::VarChar, false)],
+        };
+        let root = init_empty_table_root(&bp, &schema, 64).unwrap();
+        let table = TableHandle::new(schema, root, RowId(1), 64, None, None);
+        let wide = "z".repeat(crate::page::varlen::overflow_threshold(8192));
+        let all = RowId(0)..RowId(u64::MAX);
+        let inner_pages = || {
+            let guard = bp.fetch_read(table.root_page()).unwrap();
+            match PageHeader::read_from(&guard, None).unwrap().page_type {
+                PageType::BTreeInternal => {
+                    let node = BTreeInternalRef::new(&guard).unwrap();
+                    if node.level() == 2 {
+                        node.key_count() + 1
+                    } else {
+                        1
+                    }
+                }
+                _ => 0,
+            }
+        };
+        let txn = manager.begin();
+        let (mut checked, mut largest_error) = ([0; 4], 1.0_f64);
+        let mut rows = 0;
+        while inner_pages() < 4 {
+            let row_id = table.allocate_row_id();
+            let values = [Value::VarChar(wide.clone())];
+            insert_row(&bp, &manager, &table, row_id, &values, txn.own_txn_id).unwrap();
+            rows += 1;
+            assert!(rows < 8000, "{} inner pages", inner_pages());
+            if rows % 150 > 0 {
+                continue;
+            }
+            let pages = inner_pages();
+            let half = RowId(rows / 2);
+            for range in [all.clone(), half..RowId(u64::MAX), RowId(0)..half] {
+                let real = collect_leaves_in_range(&bp, &table, range.clone()).unwrap();
+                let found = split_table_morsels(&bp, &table, range.clone(), 1).unwrap();
+                // Only the first page of three can be a part, and then it counts as a whole one.
+                if range == all || pages < 3 {
+                    let found = found.est_leaf_count as f64;
+                    let error = found / real.len() as f64;
+                    largest_error = largest_error.max(error).max(1.0 / error);
+                    checked[pages] += 1;
+                }
+            }
+        }
+        assert!(checked[1..].iter().all(|&times| times > 2), "{checked:?}");
+        assert!(largest_error < 1.02, "{largest_error}");
+        manager.commit(txn.own_txn_id, &wal).unwrap();
+        drop((bp, wal, disk));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
