@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::sql::binder::JoinKind;
+use crate::sql::binder::{JoinKind, TableFuncKind};
 use crate::sql::expr::{BinaryOp, BoundExpr};
 use crate::sql::index_keys::IndexKeys;
 use crate::sql::ir::lower::collect_subtree_col_refs;
@@ -51,6 +51,15 @@ pub const STATS_SAMPLE_LEAVES: usize = 8;
 
 /// Rows of a view whose rows are not known.
 const UNKNOWN_VIEW_ROWS: f64 = 100.0;
+
+/// Rows of a table function for each row of its input, if they cannot be calculated.
+#[doc(hidden)]
+pub fn unknown_table_func_rows(kind: TableFuncKind) -> f64 {
+    match kind {
+        TableFuncKind::GenerateSeries { .. } => 100.0,
+        TableFuncKind::Unnest { .. } => 4.0,
+    }
+}
 
 /// Step rounds of a recursive CTE assumed by its cardinality estimate (ENG-6).
 pub const RECURSION_ESTIMATE_DEPTH: i32 = 8;
@@ -295,6 +304,12 @@ pub trait TableStatsProvider {
 
     /// Rows of a materialized view (ST-10). `None` if they are not known.
     fn view_rows(&self, _name: &str, _registration_id: u64) -> Option<f64> {
+        None
+    }
+
+    /// Rows of a table function for each row of its input (ST-16). `None` if its arguments need more
+    /// than constants and parameters, and for the circuits of views.
+    fn table_func_rows(&self, _kind: TableFuncKind, _args: &[MirExpr]) -> Option<f64> {
         None
     }
 
@@ -696,11 +711,25 @@ pub(crate) fn compute_meta_with(
                 };
                 dbsp_compat[idx] = DbspCompat::Linear;
             }
-            RelNode::TableFunc { input, kind, .. } => {
-                let fanout = match kind {
-                    crate::sql::binder::TableFuncKind::GenerateSeries { .. } => 100.0,
-                    crate::sql::binder::TableFuncKind::Unnest { .. } => 4.0,
-                };
+            RelNode::TableFunc {
+                input,
+                kind,
+                args,
+                output_cols,
+            } => {
+                let known = provider.table_func_rows(*kind, args);
+                let known = known.map(|rows| rows.max(1.0));
+                let fanout = known.unwrap_or_else(|| unknown_table_func_rows(*kind));
+                if let TableFuncKind::GenerateSeries { .. } = kind
+                    && let (Some(rows), Some(&value)) = (known, output_cols.first())
+                {
+                    // All values are different. This is no unique key, which rewrites would use.
+                    let estimate = ColumnEstimate {
+                        table_rows: known,
+                        ..constant_estimate(rows)
+                    };
+                    col_stats.insert(value, estimate);
+                }
                 let est_rows = match input {
                     Some(inp) => (stats[inp.0 as usize].est_rows * fanout).max(0.0),
                     None => fanout,

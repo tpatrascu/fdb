@@ -1055,3 +1055,63 @@ fn a_filter_without_an_index_gets_a_plan_for_its_value() {
     drop(s);
     db.close();
 }
+
+/// ST-16: like the keys of an index, the arguments of a table function decide how many rows a join reads.
+#[test]
+fn a_longer_series_or_array_gets_a_plan_of_its_own() {
+    let db = orders_of_customers("series");
+    let mut s = db.session();
+    let orders =
+        "SELECT o.id, o.day FROM generate_series(1, $1) AS g(n) JOIN orders o ON o.id = g.n";
+    let statement = s.prepare(orders).unwrap();
+    let usual = statement.plan();
+    let looks_up = |plan: &str| plan.contains("IndexNestedLoopJoin [Inner, table=orders");
+    assert!(looks_up(&usual.explain()), "{}", usual.explain());
+    let expected = |n: i64| (1..=n).map(|id| vec![id, id % 1000]).collect::<Vec<_>>();
+    for n in [10, 0, 100] {
+        assert_eq!(sorted(run(&mut s, &statement, &[n])), expected(n));
+    }
+    assert!(statement.plans_for_other_values().is_empty());
+    for n in [40_000, 39_000] {
+        assert_eq!(sorted(run(&mut s, &statement, &[n])), expected(n));
+        let [other] = &statement.plans_for_other_values()[..] else {
+            panic!("one more plan");
+        };
+        assert!(!looks_up(&other.explain()), "{}", other.explain());
+    }
+    assert!(Arc::ptr_eq(&usual, &statement.plan()));
+
+    let of_list = "SELECT o.id, o.day FROM unnest($1) AS u(n) JOIN orders o ON o.id = u.n";
+    let of_list = of_list.replace("$1", "CAST($1 AS BIGINT[])");
+    let statement = s.prepare(&of_list).unwrap();
+    let list = |n: i64| {
+        let elem = fdb::ScalarType::Int64;
+        let values = (1..=n).map(Value::Int64).collect();
+        Value::List {
+            elem,
+            depth: std::num::NonZeroU8::MIN,
+            values,
+        }
+    };
+    for (n, plans) in [(10, 0), (30_000, 1)] {
+        let SqlResult::Query { rows, .. } = s.execute_prepared(&statement, &[list(n)]).unwrap()
+        else {
+            panic!("rows");
+        };
+        assert_eq!(rows.len(), n as usize);
+        assert_eq!(statement.plans_for_other_values().len(), plans);
+    }
+
+    // Wrong arguments give the same error as before.
+    let step = "SELECT o.id FROM generate_series(1, 5, $1) AS g(n) JOIN orders o ON o.id = g.n";
+    let statement = s.prepare(step).unwrap();
+    for _ in 0..2 {
+        let error = s.execute_prepared(&statement, &[Value::Int64(0)]);
+        assert!(error.unwrap_err().to_string().contains("cannot be zero"));
+        let error = s.execute_params(step, &[Value::Int64(0)]);
+        assert!(error.unwrap_err().to_string().contains("cannot be zero"));
+    }
+    assert_eq!(run(&mut s, &statement, &[2]), [[1], [3], [5]]);
+    drop((usual, statement, s));
+    db.close();
+}

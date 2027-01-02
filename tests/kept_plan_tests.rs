@@ -469,3 +469,38 @@ fn a_kept_plan_does_not_get_around_limits_of_the_session() {
     drop(s);
     db.close();
 }
+
+/// ST-16: a plan for a short series is not used for a long one.
+#[test]
+fn a_plan_is_kept_for_series_of_about_the_same_length() {
+    let db = TestDb::new("series");
+    let mut s = db.session();
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 20000) AS g",
+    )
+    .unwrap();
+    let sql = "SELECT SUM(t.v) FROM generate_series(1, $1) AS g(n) JOIN t ON t.id = g.n";
+    for (n, reused) in [
+        (10, false),
+        (60, true),
+        (20_000, false),
+        (19_000, true),
+        (10, false),
+    ] {
+        assert_eq!(reuses(&mut s, sql, &[n]), reused, "{n}");
+        let sum = n * (n + 1) / 2;
+        assert!(
+            outcome(&mut s, sql, &[n]).contains(&format!("Int64({sum})")),
+            "{n}"
+        );
+    }
+    // Nothing is known about these arguments, so their plan is only kept for the same ones.
+    let sql = "SELECT COUNT(*) FROM generate_series(1, 5, $1) AS g(n) JOIN t ON t.id = g.n";
+    for _ in 0..2 {
+        assert!(outcome(&mut s, sql, &[0]).contains("cannot be zero"));
+    }
+    assert!(!reuses(&mut s, sql, &[1]));
+    drop(s);
+    db.close();
+}

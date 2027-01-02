@@ -87,3 +87,28 @@ So the goal of a factor of 1.25 for 1,000,000 rows is met. This leads to no new 
 **Different from the plan:** the new method is called `learn_size` and not `before_size`. Recursive queries use it too, because they choose again in each round while they run. And the plan said that no test checks that reads by key take no sample after opening. There is one, and it passes unchanged.
 
 **Checks:** all 2,297 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
+
+## Phase 3: ST-16, `generate_series` and `unnest`
+
+**The planner now calculates the rows** if all arguments are constants or parameters, with the code that the execution uses. `plan-bench` before and after, one turn each:
+
+| | Before | Now | Hash join |
+| --- | --- | --- | --- |
+| Expected rows of `generate_series(1, 40000)` | 100 | 40,000 | |
+| 40,000 numbers with their events | 92.3 ms | 2.6 ms | 2.5 ms |
+| Average over the 45 queries of the first table, compared with the best plan | 1.58 | 1.46 | |
+| Preparing, in the middle | 0.37 ms | 0.30 ms | |
+
+- **The goal was at most twice the time of the hash join.** The planner now chooses that join.
+- **No other query got another plan.** "Sent orders (2 %) with customers" took 2.5 instead of 1.8 ms, which was chance: in three more turns each, both versions took between 1.8 and 2.3 ms.
+- **Parameters:** a prepared `generate_series(1, $1)` or `unnest($1)` in a join gets another plan for many rows, and a plan that is kept for SQL text is only used for about as many.
+
+**What stays at 100 and 4:** arguments with columns, `random()` or a native function, arguments with an error, and all circuits of views.
+
+**Tests:** two for the calculation in [table_func.rs](../crates/fdb-query/src/exec/pipeline/table_func.rs), and one each in [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs), [prepared_statement_tests.rs](../tests/prepared_statement_tests.rs) and [kept_plan_tests.rs](../tests/kept_plan_tests.rs). With each of four parts switched off, and with the rows calculated for circuits too, one of the last three fails.
+
+**Different from the plan:** the variants of a prepared statement use `ProbeOf::TableFunc`, for both functions. The length of an array in a parameter is read without copying it, because that happens before each execution.
+
+**Checks:** 2,301 of 2,302 tests passed in the full run, with 14 ignored, and so did the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
+
+**The one that failed shows an older error.** `an_upsert_writes_the_right_columns_while_one_is_added` fails now and then, also without this phase: 1 of 90 times before it, and 1 of 97 times with it. `TableTarget::new` in [user_dml.rs](../src/sql/statement/user_dml.rs) reads the columns of the table twice. If `ALTER TABLE ... ADD COLUMN` comes in between, an upsert of the host stores the value of the column to the left of each `EXCLUDED` column. It is not fixed here.

@@ -136,6 +136,69 @@ fn series_has_more(cur: i128, stop: i128, step: i128) -> bool {
     if step > 0 { cur <= stop } else { cur >= stop }
 }
 
+/// Start, end and step of a series without an input. `None` if it has no rows.
+fn series_range(
+    args: &[BoundExpr],
+    elem_type: DataType,
+    params: &[Value],
+) -> Result<Option<(i128, i128, i128)>> {
+    let start_v = eval_expr(&args[0], &[], params)?;
+    let stop_v = eval_expr(&args[1], &[], params)?;
+    let step_v = match args.get(2) {
+        Some(step) => Some(eval_expr(step, &[], params)?),
+        None => None,
+    };
+    let Some(start) = value_to_series_i128(&start_v, elem_type, false)? else {
+        return Ok(None);
+    };
+    let Some(stop) = value_to_series_i128(&stop_v, elem_type, false)? else {
+        return Ok(None);
+    };
+    let step = match step_v {
+        Some(sv) => match value_to_series_i128(&sv, elem_type, true)? {
+            Some(s) => s,
+            None => return Ok(None),
+        },
+        None => 1i128,
+    };
+    if step == 0 {
+        return Err(Error::SqlExec("generate_series step cannot be zero".into()));
+    }
+    Ok(series_has_more(start, stop, step).then_some((start, stop, step)))
+}
+
+/// The rows of a table function for each row of its input, for the planner (ST-16). The arguments
+/// must not need more than `params`. `None` if they have an error, which the execution then reports.
+#[doc(hidden)]
+pub fn known_rows(kind: TableFuncKind, args: &[BoundExpr], params: &[Value]) -> Option<f64> {
+    let length = |list: &Value| match list {
+        Value::Null => Some(0),
+        Value::List { values, .. } => Some(values.len()),
+        _ => None,
+    };
+    match kind {
+        TableFuncKind::GenerateSeries { elem_type, .. } => {
+            let range = series_range(args, elem_type, params).ok()?;
+            Some(range.map_or(0.0, |(start, stop, step)| {
+                ((stop - start) / step + 1) as f64
+            }))
+        }
+        TableFuncKind::Unnest { .. } => {
+            let mut longest = 0;
+            for arg in args {
+                // Long arrays are not copied.
+                let rows = match arg {
+                    BoundExpr::Literal(list) => length(list),
+                    BoundExpr::Param { index } => length(params.get(*index)?),
+                    _ => length(&eval_expr(arg, &[], params).ok()?),
+                };
+                longest = longest.max(rows?);
+            }
+            Some(longest as f64)
+        }
+    }
+}
+
 /// Standalone [`PipelineSource`] for uncorrelated `generate_series` / `unnest`.
 pub struct TableFuncSource {
     kind: TableFuncKind,
@@ -187,32 +250,10 @@ impl PipelineSource for TableFuncSource {
                 elem_type,
                 with_ordinality,
             } => {
-                let start_v = eval_expr(&self.args[0], &[], ctx.params)?;
-                let stop_v = eval_expr(&self.args[1], &[], ctx.params)?;
-                let step_v = if self.args.len() == 3 {
-                    Some(eval_expr(&self.args[2], &[], ctx.params)?)
-                } else {
-                    None
-                };
-                let Some(start) = value_to_series_i128(&start_v, elem_type, false)? else {
+                let Some((start, stop, step)) = series_range(&self.args, elem_type, ctx.params)?
+                else {
                     return Ok(TableFuncSourceLocal::Done);
                 };
-                let Some(stop) = value_to_series_i128(&stop_v, elem_type, false)? else {
-                    return Ok(TableFuncSourceLocal::Done);
-                };
-                let step = match step_v {
-                    Some(sv) => match value_to_series_i128(&sv, elem_type, true)? {
-                        Some(s) => s,
-                        None => return Ok(TableFuncSourceLocal::Done),
-                    },
-                    None => 1i128,
-                };
-                if step == 0 {
-                    return Err(Error::SqlExec("generate_series step cannot be zero".into()));
-                }
-                if !series_has_more(start, stop, step) {
-                    return Ok(TableFuncSourceLocal::Done);
-                }
                 Ok(TableFuncSourceLocal::Series {
                     elem_type,
                     with_ordinality,
@@ -654,5 +695,97 @@ impl TableFuncOp {
                 Ok(true)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU8;
+
+    use super::*;
+    use crate::sql::expr::ScalarFunc;
+    use crate::types::ScalarType;
+
+    fn series(elem_type: DataType, args: &[Value]) -> Option<f64> {
+        let kind = TableFuncKind::GenerateSeries {
+            elem_type,
+            with_ordinality: false,
+        };
+        let args: Vec<_> = args.iter().cloned().map(BoundExpr::Literal).collect();
+        known_rows(kind, &args, &[])
+    }
+
+    #[test]
+    fn rows_of_a_series_are_calculated_up_to_both_ends_of_its_type() {
+        use DataType::{Int32, Int64, Timestamp, UInt64};
+        let int = |args: &[i64]| {
+            let args: Vec<_> = args.iter().map(|&n| Value::Int64(n)).collect();
+            series(Int64, &args)
+        };
+        for (args, rows) in [
+            (&[1, 40_000][..], 40_000.0),
+            (&[5, 5], 1.0),
+            (&[5, 4], 0.0),
+            (&[1, 10, 3], 4.0),
+            (&[1, 9, 3], 3.0),
+            (&[10, 1, -3], 4.0),
+            (&[1, 10, -1], 0.0),
+            (&[i64::MIN, i64::MAX], 2_f64.powi(64)),
+            (&[i64::MAX, i64::MIN, i64::MIN], 2.0),
+        ] {
+            assert_eq!(int(args), Some(rows), "{args:?}");
+        }
+        // The execution reports these errors.
+        assert_eq!(int(&[1, 10, 0]), None);
+        assert_eq!(
+            series(Int32, &[Value::Int32(1), Value::Int64(1 << 40)]),
+            None
+        );
+        let text = Value::VarChar("1".into());
+        assert_eq!(series(Int64, &[Value::Int64(1), text]), None);
+
+        for at in 0..3 {
+            let mut args = [1, 10, 1].map(Value::Int64);
+            args[at] = Value::Null;
+            assert_eq!(series(Int64, &args), Some(0.0));
+        }
+        let all = [Value::UInt64(0), Value::UInt64(u64::MAX)];
+        assert_eq!(series(UInt64, &all), Some(2_f64.powi(64)));
+        // Each quarter of an hour of a day, with both midnights.
+        let day = [0, 86_400_000_000].map(Value::Timestamp);
+        let args = [day[0].clone(), day[1].clone(), Value::Int64(900_000_000)];
+        assert_eq!(series(Timestamp, &args), Some(97.0));
+    }
+
+    #[test]
+    fn unnest_has_as_many_rows_as_its_longest_array() {
+        let list = |values: std::ops::Range<i64>| Value::List {
+            elem: ScalarType::Int64,
+            depth: NonZeroU8::MIN,
+            values: values.map(Value::Int64).collect(),
+        };
+        let kind = TableFuncKind::Unnest {
+            with_ordinality: false,
+        };
+        let params = [list(0..7), Value::Null, Value::Int64(3)];
+        let param = |index| BoundExpr::Param { index };
+        let literal = |value| BoundExpr::Literal(value);
+        for (args, rows) in [
+            (vec![param(0)], Some(7.0)),
+            (vec![param(1)], Some(0.0)),
+            (vec![literal(list(0..2)), param(0), param(1)], Some(7.0)),
+            (vec![literal(list(0..0))], Some(0.0)),
+            // The execution reports these errors.
+            (vec![param(0), param(2)], None),
+            (vec![param(3)], None),
+        ] {
+            assert_eq!(known_rows(kind, &args, &params), rows, "{args:?}");
+        }
+        // A calculated array.
+        let more = BoundExpr::ScalarFunc {
+            func: ScalarFunc::ArrayAppend,
+            args: vec![param(0), param(2)],
+        };
+        assert_eq!(known_rows(kind, &[more], &params), Some(8.0));
     }
 }

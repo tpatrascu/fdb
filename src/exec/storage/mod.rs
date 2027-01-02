@@ -25,7 +25,9 @@ use crate::exec::spill::{MemoryManager, SpillManager, SpineSnapshot};
 use crate::exec::stop;
 use crate::index::IndexRangeCursor;
 use crate::index::key::prefix_successor;
+use crate::sql::binder::TableFuncKind;
 use crate::sql::executor::prepared_view;
+use crate::sql::ir::MirExpr;
 use crate::sql::opt::access_path::AccessCost;
 use crate::sql::opt::stats::{
     ColumnStats, IndexProbe, TableStats, TableStatsProvider, estimate_type_bytes,
@@ -77,6 +79,10 @@ impl TableStatsProvider for OwnedTransaction {
 
     fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
         self.catalog().view_rows(name, registration_id)
+    }
+
+    fn table_func_rows(&self, kind: TableFuncKind, args: &[MirExpr]) -> Option<f64> {
+        self.catalog().table_func_rows(kind, args)
     }
 
     fn multiway_join_mode(&self) -> MultiwayJoinMode {

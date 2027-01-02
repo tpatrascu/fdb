@@ -6700,3 +6700,75 @@ fn a_cross_join_can_come_before_outer_semi_and_anti_joins() {
     drop((s, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// ST-16: the planner calculates the rows of a table function like the execution does.
+#[test]
+fn rows_of_table_functions_are_known_before_they_run() {
+    let dir = temp_dir("table_func_rows");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE t (id BIGINT PRIMARY KEY, n BIGINT, list BIGINT[]);
+         INSERT INTO t VALUES (1, 3, ARRAY[1, 2]), (2, 0, NULL), (3, 5, ARRAY[7])",
+    )
+    .unwrap();
+    let estimated = |s: &mut SqlSession, from: &str| {
+        let plan = explain_logical(s, &format!("SELECT * FROM {from}"));
+        let line = plan.lines().find(|line| line.contains("TableFunc ["));
+        parse_est_rows(line.expect(&plan)).expect(&plan)
+    };
+    for from in [
+        "generate_series(1, 40000) AS g",
+        "generate_series(-5, 20, 4) WITH ORDINALITY AS g",
+        "generate_series(20, -5, -4) AS g",
+        "generate_series(1 + 1, 10 * 10) AS g",
+        "generate_series(CAST(0 AS UINT64), CAST(99 AS UINT64)) AS g",
+        "generate_series(TIMESTAMP '2026-01-01', TIMESTAMP '2026-02-01', INTERVAL '1 hour') AS g",
+        "unnest(ARRAY[1, 2, 3], ARRAY['a', 'b', 'c', 'd', 'e']) AS u",
+        "unnest(ARRAY[1, 2, 3] || 4) WITH ORDINALITY AS u",
+    ] {
+        let count = s.execute(&format!("SELECT COUNT(*) FROM {from}")).unwrap();
+        let Value::Int64(rows) = query_rows(count)[0][0] else {
+            panic!("{from}");
+        };
+        assert_eq!(estimated(&mut s, from), rows as f64, "{from}");
+    }
+    // No rows count as one, as for a table. The others are not known.
+    for (from, rows) in [
+        ("generate_series(5, 1) AS g", 1.0),
+        ("generate_series(1, NULL) AS g", 1.0),
+        (
+            "generate_series(1, 9223372036854775807) AS g",
+            2_f64.powi(63),
+        ),
+        ("generate_series(1, 5, 0) AS g", 100.0),
+        ("t, generate_series(1, t.n) AS g", 300.0),
+        ("t, unnest(t.list) AS u", 12.0),
+        (
+            "generate_series(1, 7 + CAST(random() AS BIGINT)) AS g",
+            100.0,
+        ),
+    ] {
+        assert_eq!(estimated(&mut s, from), rows, "{from}");
+    }
+    // All values are different, so each one finds one at most.
+    let plan = explain_logical(
+        &mut s,
+        "SELECT a.n FROM generate_series(1, 50000) AS a(n) JOIN generate_series(1, 1000) AS b(n) ON a.n = b.n",
+    );
+    let join = plan.lines().find(|line| line.contains("Join ["));
+    assert_eq!(parse_est_rows(join.expect(&plan)), Some(1000.0), "{plan}");
+    // The circuit of a view has to come out the same after a restart, so it does not know them.
+    let mut circuit = |last: i64| {
+        let joins = "JOIN t a ON a.n = g.n JOIN t b ON b.n = a.id";
+        let sql = format!(
+            "EXPLAIN DBSP SELECT g.n, b.id FROM generate_series(1, {last}) AS g(n) {joins}"
+        );
+        format!("{:?}", query_rows(s.execute(&sql).unwrap()))
+    };
+    assert_eq!(circuit(1), circuit(40_000_000));
+    let error = s.execute("SELECT * FROM generate_series(1, 5, 0) AS g");
+    assert!(error.unwrap_err().to_string().contains("cannot be zero"));
+    drop((s, db));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

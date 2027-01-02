@@ -8,7 +8,9 @@ use std::time::Instant;
 use crate::db::{Database, KeptSample};
 use crate::dbsp::view_plan::view_table_stats;
 use crate::error::Result;
+use crate::exec::pipeline::table_func::known_rows;
 use crate::exec::storage::{KeyRange, index_key_ranges};
+use crate::sql::binder::TableFuncKind;
 use crate::sql::expr::BoundExpr;
 use crate::sql::index_keys::IndexKeys;
 use crate::sql::ir::{ColId, MirExpr, TableColRef};
@@ -16,7 +18,7 @@ use crate::sql::kept_plans::Values;
 use crate::sql::opt::sample::ScanFilters;
 use crate::sql::opt::stats::{
     ColumnStats, ForcedJoin, IndexProbe, PlanRule, TableStats, TableStatsProvider,
-    estimate_type_bytes,
+    estimate_type_bytes, unknown_table_func_rows,
 };
 use crate::sql::planner::PlanCatalog;
 use crate::sql::prepared::{Probe, TableRead, ViewRead};
@@ -61,6 +63,9 @@ impl TableStatsProvider for Database {
     fn view_rows(&self, name: &str, registration_id: u64) -> Option<f64> {
         SessionCatalog::permanent(self).view_rows(name, registration_id)
     }
+    fn table_func_rows(&self, kind: TableFuncKind, args: &[MirExpr]) -> Option<f64> {
+        SessionCatalog::permanent(self).table_func_rows(kind, args)
+    }
 }
 
 /// What the planner was told about each table while it makes one plan. It asks for the same numbers
@@ -83,6 +88,14 @@ pub(crate) struct PlanAnswers<'a> {
     shares: RefCell<HashMap<(TableId, u64), Option<f64>>>,
     /// Rows by the registration of a view.
     views: RefCell<HashMap<u64, Option<f64>>>,
+    /// A statement has few table functions, so these are only compared.
+    table_funcs: RefCell<Vec<TableFuncAnswer>>,
+}
+
+struct TableFuncAnswer {
+    kind: TableFuncKind,
+    args: Vec<MirExpr>,
+    rows: Option<f64>,
 }
 
 /// The values of the parameters that the estimates may use.
@@ -393,6 +406,34 @@ impl SessionCatalog<'_> {
         Some(matches)
     }
 
+    /// The rows of a table function with these arguments, which have no columns.
+    fn read_table_func_rows(&self, kind: TableFuncKind, args: &[MirExpr]) -> Option<f64> {
+        let args = args
+            .iter()
+            .map(|arg| arg.to_bound_expr(&BTreeMap::new(), &[]));
+        let args: Vec<BoundExpr> = args.collect::<Result<_>>().ok()?;
+        if !args.iter().all(BoundExpr::needs_only_params) {
+            return None;
+        }
+        let answers = match self.answers {
+            Some(answers) if args.iter().any(BoundExpr::has_params) => answers,
+            _ => return known_rows(kind, &args, &[]),
+        };
+        let usual = unknown_table_func_rows(kind);
+        let Some(params) = answers.params.for_indexes() else {
+            let probe = Probe::of_table_func(kind, args, usual);
+            answers.probes.borrow_mut().push(probe);
+            return Some(usual);
+        };
+        let Some(rows) = known_rows(kind, &args, params) else {
+            answers.uses_values.set(true);
+            return Some(usual);
+        };
+        let probe = Probe::of_table_func(kind, args, rows);
+        answers.known_probes.borrow_mut().push(probe);
+        Some(rows)
+    }
+
     /// The entries of an index with keys whose values are known. All of them if there are too many
     /// ranges, because a scan then reads the table.
     pub(crate) fn matches_of_keys(
@@ -512,6 +553,26 @@ impl TableStatsProvider for SessionCatalog<'_> {
             }
             None => ask(),
         }
+    }
+
+    fn table_func_rows(&self, kind: TableFuncKind, args: &[MirExpr]) -> Option<f64> {
+        if args.iter().any(MirExpr::has_cols) {
+            return None;
+        }
+        let ask = || self.read_table_func_rows(kind, args);
+        let Some(answers) = self.answers else {
+            return ask();
+        };
+        let known = (answers.table_funcs.borrow().iter())
+            .find(|known| known.kind == kind && known.args == args)
+            .map(|known| known.rows);
+        known.unwrap_or_else(|| {
+            let rows = ask();
+            let args = args.to_vec();
+            let answer = TableFuncAnswer { kind, args, rows };
+            answers.table_funcs.borrow_mut().push(answer);
+            rows
+        })
     }
 }
 

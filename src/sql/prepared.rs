@@ -13,8 +13,9 @@ use super::stats::KnownValues;
 use super::temp_store::{SessionCatalog, SessionTempStore};
 use crate::db::{Database, EDITION_DELAY, FEW_ROWS, KeptSample};
 use crate::error::{Error, Result};
+use crate::exec::pipeline::table_func::known_rows;
 use crate::rights::Caller;
-use crate::sql::binder::StatementKind;
+use crate::sql::binder::{StatementKind, TableFuncKind};
 use crate::sql::expr::BoundExpr;
 use crate::sql::index_keys::IndexKeys;
 use crate::sql::opt::sample::{SampledFilters, ScanFilters};
@@ -250,6 +251,11 @@ enum ProbeOf {
         table_rows: f64,
         params: BTreeSet<usize>,
     },
+    /// The rows of a table function, for each row of its input.
+    TableFunc {
+        kind: TableFuncKind,
+        args: Vec<BoundExpr>,
+    },
 }
 
 impl Probe {
@@ -284,6 +290,14 @@ impl Probe {
         Some(Self { of, matches })
     }
 
+    /// For the rows of a table function, if its arguments need only parameters.
+    pub(crate) fn of_table_func(kind: TableFuncKind, args: Vec<BoundExpr>, rows: f64) -> Self {
+        Self {
+            of: ProbeOf::TableFunc { kind, args },
+            matches: rows,
+        }
+    }
+
     /// The positions of the parameters that the matches depend on.
     fn collect_params(&self, found: &mut BTreeSet<usize>) {
         match &self.of {
@@ -291,6 +305,9 @@ impl Probe {
                 keys.values().for_each(|value| value.collect_params(found));
             }
             ProbeOf::Filters { params, .. } => found.extend(params),
+            ProbeOf::TableFunc { args, .. } => {
+                args.iter().for_each(|arg| arg.collect_params(found));
+            }
         }
     }
 
@@ -310,6 +327,7 @@ impl Probe {
                 let share = sample.and_then(|sample| sample.share_of(filters, params));
                 share.map(|share| share * table_rows)
             }
+            ProbeOf::TableFunc { kind, args } => known_rows(*kind, args, params),
         };
         match matches {
             Some(matches) => (matches.max(few) / self.matches.max(few)).log(8.0) as i8,
