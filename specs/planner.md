@@ -147,7 +147,7 @@ Microseconds to prepare a statement:
 
 All rules here work on the logical plan. A rule that needs a unique index records it for the prepared statement, as [FI-52](frt_improvements_9.md#fi-52-compute-the-plan-of-a-prepared-statement-again-when-it-has-to-change) requires.
 
-**PL-8. Remove a `LEFT JOIN` that nobody needs.** If no column of the right side is used, and it has at most one row for each key (unique index, or groups over the key), the join changes nothing. **Views benefit the most,** because they usually join more than a single query needs. The join stays if its side calls a native or volatile function.
+**PL-8. Remove a `LEFT JOIN` that nobody needs.** If no column of the right side is used, and it has at most one row for each key (unique index, or groups over the key), the join changes nothing. **Views benefit the most,** because they usually join more than a single query needs. The join stays if its side calls a native or volatile function. A materialized view on the right side has no known key yet, so its join stays too. [ST-18](statistics.md#34-estimates-that-are-still-wrong) is to change that.
 
 **PL-9. Pass `LIMIT` down.**
 

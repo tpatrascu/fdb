@@ -1,6 +1,6 @@
 # Specification for the statistics service
 
-**Status:** proposed on 2026-12-30, and extended on the same day from kept plans to queries in general. ST-4 is implemented, and ST-6 for sizes, indexes, samples and matches. The service is implemented (ST-1 to ST-5, ST-7, ST-8 and ST-14), and so are ST-12 and ST-13. Prepared statements follow editions. ST-9 to ST-11 are implemented too. See the results of the [service](../plans/statistics_results.md) and the [joins](../plans/planner_results.md). All numbers come from a prototype, see [appendix A](#appendix-a-trials). Some points of the service were corrected while its [implementation plan](../plans/statistics_plan.md) was written, because the code did not allow the first version. The prototype did not have them.
+**Status:** proposed on 2026-12-30, and extended on the same day from kept plans to queries in general. ST-4 is implemented, and ST-6 for sizes, indexes, samples and matches. The service is implemented (ST-1 to ST-5, ST-7, ST-8 and ST-14), and so are ST-12 and ST-13. Prepared statements follow editions. ST-9 to ST-11 are implemented too. See the results of the [service](../plans/statistics_results.md) and the [joins](../plans/planner_results.md). All numbers come from a prototype, see [appendix A](#appendix-a-trials). Some points of the service were corrected while its [implementation plan](../plans/statistics_plan.md) was written, because the code did not allow the first version. The prototype did not have them. ST-15 to ST-19 were proposed on 2027-01-02, after a [review of the finished planner](#34-estimates-that-are-still-wrong), and are not implemented.
 **Based on:** fdb `11bd956` with [FI-51](frt_improvements_9.md#fi-51-an-estimate-below-one-match-must-not-beat-a-complete-unique-key).
 **Scope:** one component that owns what the planner knows about the data, and the decisions of the planner that will use it. The service decides when its numbers are out of date, and tells a kept plan when its table has become a different one. [FI-52](frt_improvements_9.md#fi-52-compute-the-plan-of-a-prepared-statement-again-when-it-has-to-change) needs that.
 
@@ -232,6 +232,73 @@ This needs FI-52, because the statement has to be able to plan again.
 - **Plans of views,** until [PL-24 of the planner](planner.md#36-materialized-views) stores the order of their joins. Durable circuits have to be built again in exactly the same way after a restart. `CatalogStats` gives them fixed sizes, and never asks the service. All formulas that change need the sample or a real number of rows, so nothing changes for circuits. A test compares them.
 - **`fdb-query` without a database.** `TableStatsProvider` remains the only connection.
 
+### 3.4 Estimates that are still wrong
+
+**With right estimates, the planner now chooses well.** In `plan-bench` with 100,000 orders, its plans take 1.11 times as long as the best ones on average. The tables of that benchmark hide five wrong estimates, which a review on 2027-01-02 found with [other data](#appendix-a-trials):
+
+| | Query | Rows, estimated and real | Chosen plan | Better plan |
+| --- | --- | --- | --- | --- |
+| ST-15 | The newest 3 % of a table by a column without an index, joined over a key | 275 and 9,000 | 81 ms | 7.0 ms |
+| ST-16 | `generate_series(1, 40000)`, joined over a key | 100 and 40,000 | 79 ms | 7.0 ms |
+| ST-17 | Events grouped by session, joined with the sessions | 643 and 250,001 | 546 ms | 93 ms |
+| ST-18 | Customers of a rare country, a view with one row for each customer, and their events | 1,402,998 and 975 | 28 ms | 24 ms |
+| ST-19 | Any table after the database was opened | 619,938 and 1,000,000 | Not measured | Not measured |
+
+In the first three, far more rows come than expected, and each one is looked up in an index.
+
+**ST-15. Know where the newest rows are.** The 8 leaves of a sample are the first ones of 8 equal parts of the table, so none is from the last eighth. A filter such as `at > $1` on the newest rows then matches no sampled row, and counts as half a row of the sample, whether it finds 1,000 rows or 36,000.
+
+- **The first and the last leaf of the table belong to the sample.** The other 6 are spread evenly between them. It still reads 8 leaves.
+- **A column follows the order of the rows** if neither the smallest nor the largest value falls from one sampled leaf to the next, and the largest of the first leaf is below the smallest of the last one. The sample keeps the smallest and the largest value of each leaf for such a column, if it has numbers or times.
+- **Comparisons of such a column with a constant** (`<`, `<=`, `>`, `>=`, `BETWEEN`) get their share from these values, and between two leaves in proportion. In a simulation with 1,000,000 rows, 20 to 400,000 newest rows were estimated almost exactly if they came at regular times. If rows were up to 2,000 places out of order, 237 instead of 700 and 2,063 instead of 3,000 were the largest errors above 20 rows.
+- **The last leaf alone is not enough.** It is an eighth of the sample, so even the newest 20 rows would count as an eighth of the table. A join of these would then no longer look them up.
+- **Rows that came after the sample** count as behind its last leaf, with values that go on at the same pace. Otherwise "the last hour" would be empty until the next edition.
+- **The other filters of the scan** are tried on the sampled rows as before, and the shares are multiplied. If an index knows fewer matches, they count as before.
+- **Prepared statements use it too,** in the check of their parameters before each execution ([ST-13](#32-what-the-planner-does-with-it)). This is the query that [stayed slower](../plans/planner_rare_results.md#phase-9-filters-that-no-index-knows) after step 7 of the planner.
+
+**ST-16. Count the rows of `generate_series` and `unnest`.** They always count as 100, and as 4 for each row of the input.
+
+- **If all arguments are constants,** or parameters whose values the plan may use, the rows are calculated: `(stop - start) / step + 1` or 0, and the length of the array. The values of a series are all different.
+- **Everything else keeps the fixed numbers,** such as arguments from another table.
+
+**ST-17. Count values that lie together.** Today only values that were seen once are scaled up to the whole table. Rows that are written together often share a value, such as the events of a session. Each value is then seen several times on its leaf, and nothing is scaled. The distinct values become
+
+`min(√(N/n) · once + N/n · together + others, N · changes / pairs)`
+
+- `N` and `n` are the rows of the table and of the sample. `together` are the values that were seen several times, but only on one leaf. `changes` is how many of the `pairs` of neighbours on a leaf are different, as in the [estimate of an index](../docs/SQL_INTERNALS.md#column-statistics-eng-6).
+- **The second part is a limit,** because a table cannot have more values than runs of equal ones. Without it, values that fill several leaves would be far too many.
+- **If the column follows the order of the rows** (ST-15), `once` is also scaled with `N/n`, because its values do not come back. So a time without an index counts as unique.
+- **An index still knows better,** and replaces the estimate for its first column.
+- **In a simulation** with 12 columns of 1,000,000 rows, the estimate was wrong by a factor of 2.1 on average instead of 18.5, and for none of them noticeably more than before:
+
+| Column | Real | Today | New |
+| --- | --- | --- | --- |
+| Runs of 4, as for sessions | 250,000 | 640 | 247,649 |
+| Runs of 2,000, as for days | 500 | 10 | 784 |
+| Unique, in the order of the rows | 1,000,000 | 50,596 | 1,000,000 |
+| Random of 50,000 | 50,000 | 48,439 | 51,166 |
+| Runs of 3 with a random value of 50,000 | 49,932 | 921 | 325,089 |
+| Random of 1,000,000 | 631,771 | 50,519 | 50,519 |
+
+The last two stay wrong by a factor of 6.5 and 12.5. Eight leaves cannot tell whether such values come back elsewhere.
+
+**ST-18. Know the keys of a view.** Since ST-10 the planner knows how many rows a view has, but nothing about its columns. So a join over its key ignores the filters of the other side, as joins of tables did before ST-11.
+
+- **The unique keys come from the definition alone,** such as its `GROUP BY` or `DISTINCT`, and never from an index, which can be dropped while the view lives. That is the rule of [PL-23](planner.md#36-materialized-views). They are worked out once, when the view is registered, from the plan that it keeps anyway. `TableStatsProvider` gets `view_keys`.
+- **A key of one column has as many distinct values as the view has rows.** A column that comes unchanged from a table has at most those of the table. All others, such as sums, stay unknown.
+- **The rewrites use the keys as well.** An unused `LEFT JOIN` to a view goes away ([PL-8](planner.md#33-rewriting-queries)), and so does `DISTINCT` over its key. Both stay today.
+- **This is more than an estimate:** a wrong key gives wrong rows. So it needs the tests of PL-8, and every state of an asynchronous view has to keep the key.
+- **Filters on a view keep their fixed shares.** Whether that matters was not measured.
+
+**ST-19. Know the size of a table after opening.** The rows are the leaves times the rows per leaf. These are learned when a leaf is split, by `VACUUM`, and when one cursor reads the whole table. After opening, they are guessed from the layout until then. Scans with several threads divide the table, so not even a `COUNT` over all rows corrects it: a table of 50,000 rows stayed at 26,980.
+
+- **The sample sets the rows per leaf** if nothing else has. It has counted the rows on its leaves anyway.
+- **The statement that takes the first sample asks for the size after it,** so that its own plan is right too.
+- **The rows of the last edition are corrected in the same step.** Otherwise the next check could take the correction for growth, and plan everything again.
+- **Statements that need no sample keep the guess.** The choice between index and scan depends on the matches and the leaves, and neither uses the guess.
+
+**The circuits of views stay as they are** ([3.3](#33-what-stays-as-it-is)). ST-15, ST-17 and ST-19 need a sample, which they never have. For ST-16 and ST-18, `CatalogStats` keeps the fixed numbers and returns no keys.
+
 ## 4. Cost and benefit
 
 **Queries,** 100,000 orders with 300,000 items and 20,000 customers. Median of the execution, without planning:
@@ -321,8 +388,17 @@ The steps are in the order of their benefit. Each one is useful alone. Step 1 is
 | 3 | ST-12 | To 1.35 times the best plan. FI-52 needs it for joins |
 | 4 | ST-7, together with FI-52 | Prepared statements keep up with their tables |
 | 5 | ST-13 | To 1.26 times, for parameters with very different frequencies |
+| 6 | New queries for `plan-bench`, see below | Shows the errors of [3.4](#34-estimates-that-are-still-wrong), which it hides today |
+| 7 | ST-16, then ST-15 | The query of each was about 11 times faster with the better plan |
+| 8 | ST-17, which needs the order of ST-15 | The same, about 6 times |
+| 9 | ST-18 | Little in the review, but views lose joins that nobody needs |
+| 10 | ST-19 | Right sizes after opening. Its effect on plans is not known |
+
+Steps 1 to 5 are done, and 6 to 10 have no plan yet.
 
 **A benchmark comes with step 1,** `plan-bench` in `src/bin/`. It runs the queries of the trial with each method of a join, and prints for each query how far the chosen plan is from the best one. This is how the constants of ST-9 are measured, and how a later change shows its effect. A hidden setting for tests forces the method. Like the other benchmarks it gets its directory from `bench_tmp::local_tmp`, and is listed in [bench_tmp_tests.rs](../tests/bench_tmp_tests.rs).
+
+**Step 6 extends it** with the five queries of [3.4](#34-estimates-that-are-still-wrong), and closes and opens the database between loading and measuring. The version by hand must not share the wrong estimate. "3,000 tasks from `$1` on" does so today: both versions take 9.7 ms, and the ratio is 1.00. In the review, `s.id + 0` as the key kept the planner from using the index.
 
 **Done when**
 
@@ -334,6 +410,18 @@ Planner:
 - a prepared join with one parameter alternates between a value with 5 and one with 1,250 matches. Each has its own plan, and both return the rows of a statement without optimization. A fifth group of values uses the usual plan;
 - the random queries in [random_sql_tests.rs](../tests/random_sql_tests.rs) return the same rows with each method of a join;
 - the circuits of all views in the tests are the same as before, step by step.
+
+Estimates of [3.4](#34-estimates-that-are-still-wrong):
+
+- in `plan-bench`, the new queries take at most twice as long as the best plan, and no other query takes more than 1.5 times as long as before, unless it is less than 0.1 ms;
+- the newest 0.3, 3 and 12 % of a table are estimated within a factor of 2, as a literal and as a parameter, and also if a tenth of the rows came after the sample. The newest 20 rows are still looked up;
+- a column with random values, one with a single value, and one with only `NULL` do not count as following the order of the rows;
+- the columns of the simulation get the distinct values of ST-17 within a tenth, in a unit test of `TableSample`;
+- `generate_series` with an empty range, a negative step and the largest numbers is estimated without an overflow;
+- an unused `LEFT JOIN` to a view with `GROUP BY` goes away, and one to a view with `UNION ALL` stays. The random queries read views too, and return the rows of `prepare_unoptimized`. A prepared statement still returns the right rows, or the same error as today, after the view was dropped and created with another key;
+- after opening, a table of 1,000,000 rows is estimated within a factor of 1.25 by the first join that reads it, and this leads to no new edition;
+- preparing the queries of `plan-bench` takes at most 0.05 ms longer in the middle;
+- the circuits of all views are still the same.
 
 Service:
 
@@ -384,3 +472,11 @@ Made on 2026-12-30 on a virtual machine with 7 processors and a local ext4 disk.
 **Tests.** 20 programs that concern plans, joins, prepared statements, views, rights, recovery and concurrency ran with everything switched on, in a debug build. 1,533 tests passed, among them all unit tests of both crates and the random queries. 6 failed: the three in section 6, and three because of FI-52. No test returned wrong rows.
 
 **Not measured:** a cold disk, wide rows, tables larger than the buffer pool, and several threads.
+
+**Review of 2027-01-02**
+
+- **Based on:** fdb `c234c31`, on a virtual machine with 16 processors and a local ext4 disk. Release build of the repository, with the default buffer pool of 512 pages. Medians of 5 executions, and for ST-15 of 6 after the first one.
+- **Data:** 1,000,000 events of 50,000 users and 250,001 sessions, 4 events after each other for each session. 300,000 log entries with rising times, and a view with the sum for each user. Indexes only on the primary keys and on the user and the value of an event. The database was opened again after loading.
+- **Better plan:** the same query with a hash join, which `+ 0` at the key forces. For ST-18, the users were computed first with `MATERIALIZED`.
+- **The simulation** of ST-15 and ST-17 is a program outside of fdb, with 320 rows per leaf and the 8 leaves of ST-15. "Today" is the present formula on the same leaves. Nothing of 3.4 was built into fdb.
+- **Checked, and left as it is:** reading 1,000 rows through an index takes about as long as a scan of the events, and the costs expect that at 620. An order for 10 tables around one takes 3.9 ms to plan.
