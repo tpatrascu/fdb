@@ -48,6 +48,27 @@ impl Fixture {
         fx
     }
 
+    /// Close the database and open it again, without the thread.
+    fn reopen(self) -> Self {
+        let Self {
+            dir,
+            db,
+            table,
+            now,
+        } = self;
+        db.checkpoint().unwrap();
+        let config = db.config().clone();
+        drop(db);
+        let db = Arc::new(Database::open(&dir, config).unwrap());
+        db.stop_statistics_thread();
+        Self {
+            dir,
+            db,
+            table,
+            now,
+        }
+    }
+
     fn sql(&self, sql: &str) {
         (SqlSession::new(Arc::clone(&self.db)).execute_batch(sql)).unwrap();
     }
@@ -975,4 +996,95 @@ fn a_cancelled_statement_keeps_no_sample_without_rows() {
         assert!(sample.values_bytes() > 0, "read {read}");
         fx.close();
     }
+}
+
+/// The rows that the planner expects from both sides of the join in `sql`.
+fn expected_by_join(fx: &Fixture, sql: &str) -> Vec<f64> {
+    let session = SqlSession::new(Arc::clone(&fx.db));
+    let plan = session.prepare(sql).unwrap().plan().explain();
+    let (_, sizes) = plan.split_once("rows~").expect(&plan);
+    let (sizes, _) = sizes.split_once([',', ']']).unwrap();
+    let sizes = sizes.split(" x ").map(|rows| rows.parse().unwrap());
+    sizes.collect()
+}
+
+/// ST-19: the rows per leaf are not stored, and the first sample finds them out.
+#[test]
+fn a_table_has_its_size_after_opening() {
+    let fx = Fixture::new("size_after_opening", 20_000);
+    let long = "x".repeat(300);
+    fx.sql(&format!(
+        "CREATE TABLE texts (id BIGINT PRIMARY KEY, a VARCHAR NOT NULL, b VARCHAR NOT NULL,
+                             c VARCHAR NOT NULL, d VARCHAR NOT NULL);
+         INSERT INTO texts SELECT i, 'name ' || i, 'de', 'de', 'basic' FROM generate_series(1, 20000) AS g(i);
+         CREATE TABLE wide (id BIGINT PRIMARY KEY, text VARCHAR NOT NULL);
+         INSERT INTO wide SELECT i, '{long}' || i FROM generate_series(1, 6000) AS g(i);
+         DELETE FROM wide WHERE id % 4 > 0;"
+    ));
+    let mut fx = fx.reopen();
+    let mut guesses = Vec::new();
+    for (name, rows) in [("t", 20_000.0), ("texts", 20_000.0), ("wide", 1_500.0)] {
+        fx.table = fx.db.table_id(name).unwrap();
+        assert!(!fx.pages().knows_size());
+        guesses.push(fx.pages().rows().unwrap() as f64 / rows);
+        // Already the statement that takes the sample knows the size.
+        let sql = format!("SELECT COUNT(*) FROM {name} a JOIN {name} b ON b.id = a.id");
+        for expected in expected_by_join(&fx, &sql) {
+            assert!(
+                (0.8..1.25).contains(&(expected / rows)),
+                "{name}: {expected}"
+            );
+        }
+        // The table did not grow or shrink.
+        assert_eq!(fx.statistics().current_edition(), 1);
+        fx.now += EDITION_DELAY * 2;
+        assert_eq!(fx.check(), Checked::Same, "{name}");
+        assert_eq!(fx.statistics().current_edition(), 1);
+    }
+    // Otherwise this test shows nothing.
+    assert!(guesses[1] < 0.5 && guesses[2] > 2.0, "{guesses:?}");
+    assert_eq!(fx.db.stats().statistics.samples_by_statements, 3);
+
+    // A new edition knows the size as well, although no statement took a sample.
+    let mut fx = fx.reopen();
+    fx.table = fx.db.table_id("texts").unwrap();
+    assert_eq!(fx.edition(), 1);
+    fx.db.refresh_statistics(fx.table).unwrap();
+    assert_eq!(fx.edition(), 2);
+    fx.now = Instant::now() + EDITION_DELAY * 2;
+    assert_eq!(fx.check(), Checked::Same);
+    fx.close();
+}
+
+/// The sample only reads a few leaves, and the others measure all of them.
+#[test]
+fn a_known_size_is_not_replaced_by_a_sample() {
+    let fx = Fixture::new("known_size", 20_000);
+    let same_after_sample = |fx: &Fixture| {
+        assert!(fx.pages().knows_size());
+        let rows = fx.pages().rows().unwrap();
+        fx.statistics().remove_sample();
+        assert!(fx.sampled_rows() > 0);
+        assert_eq!(fx.pages().rows().unwrap(), rows);
+        rows
+    };
+    // Leaves were split.
+    same_after_sample(&fx);
+    // More rows are left where no leaf is sampled, so that the sample would say something else.
+    let fx = fx.reopen();
+    fx.sql("DELETE FROM t WHERE id % 10 > 0 AND id < 19000; VACUUM t");
+    let rows = same_after_sample(&fx);
+    assert!((2_500..3_300).contains(&rows), "{rows}");
+    fx.close();
+}
+
+#[test]
+fn a_sample_without_rows_does_not_make_a_table_empty() {
+    let fx = Fixture::new("no_rows_in_sample", 20_000).reopen();
+    // The last leaf is not sampled.
+    fx.sql("DELETE FROM t WHERE id < 19900");
+    assert_eq!(fx.sampled_rows(), 0);
+    assert!(!fx.pages().knows_size());
+    assert!(fx.pages().rows().unwrap() >= 100);
+    fx.close();
 }

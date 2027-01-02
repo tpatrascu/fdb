@@ -217,6 +217,21 @@ impl TableHandle {
         self.est_rows_per_leaf.store(average + 1, Ordering::Relaxed);
     }
 
+    /// Whether the rows per leaf were measured. Otherwise the rows of the table are a guess from the
+    /// layout of its pages, as after opening the database.
+    pub(crate) fn knows_leaf_occupancy(&self) -> bool {
+        self.est_rows_per_leaf.load(Ordering::Relaxed) > 0
+    }
+
+    /// The same as [`Self::record_leaf_occupancy`] from only a few leaves. So it does not replace what
+    /// is known. Returns whether nothing was.
+    pub(crate) fn learn_leaf_occupancy(&self, rows: u64, leaves: u64) -> bool {
+        let average = rows.saturating_mul(OCCUPANCY_SCALE) / leaves;
+        self.est_rows_per_leaf
+            .compare_exchange(0, average + 1, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+
     fn observe_full_leaf(&self, live_rows: usize) {
         // A split measures a full page. Use typical post-insert B+ tree occupancy
         // rather than the occupancy of either newly split half.

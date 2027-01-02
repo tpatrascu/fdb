@@ -60,3 +60,30 @@ The suspicion of the plan was right. If the parameters match far more or fewer r
 ### Checks
 
 2,293 tests without a failure, Clippy with and without tests, and `cargo fmt`. Only `plan-bench` has changed, and no code of the database.
+
+## Phase 2: ST-19, the size after opening
+
+**The first sample now sets the rows per leaf,** if nothing has measured them. A plan that needs the sample takes it before it asks for the size. What the first statement expects after opening:
+
+| Table | Guess before | Now | Real |
+| --- | --- | --- | --- |
+| `customers`, 100,000 orders | 9,396 | 18,923 | 20,000 |
+| `orders` | 62,169 | 95,893 | 100,000 |
+| `sessions`, 333,334 orders | 669,630 | 998,368 | 1,000,002 |
+
+So the goal of a factor of 1.25 for 1,000,000 rows is met. This leads to no new edition, because the rows of the last edition are corrected as well. Without that, a table like `customers` would look as if it had doubled.
+
+**`plan-bench` before and after,** one turn each:
+
+- **One query got faster:** the version by hand of "all customers with their newest order" takes 19.8 instead of 49.8 ms.
+- **No other query as written** got another plan, except that one, which takes 35.3 instead of 33.7 ms. Three others took less time with the same plan, and none took more than 1.3 times as long.
+- **Preparing** takes 0.27 ms in the middle, as before.
+- **The errors of ST-15 to ST-18 are as large as before.** They do not come from the size.
+
+**What stays a guess:** the size for statements that need no sample, and for a table of which all sampled leaves have no rows left.
+
+**Tests:** three new ones in [src/db/tests/statistics.rs](../src/db/tests/statistics.rs), and one in [opt/stats.rs](../crates/fdb-query/src/sql/opt/stats.rs) for the order of the questions. With each of five parts switched off, one of the first three fails.
+
+**Different from the plan:** the new method is called `learn_size` and not `before_size`. Recursive queries use it too, because they choose again in each round while they run. And the plan said that no test checks that reads by key take no sample after opening. There is one, and it passes unchanged.
+
+**Checks:** all 2,297 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.

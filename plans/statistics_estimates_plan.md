@@ -1,6 +1,6 @@
 # Plan: Five Estimates of the Planner That Are Still Wrong
 
-Implements steps 6 to 10 of [statistics.md](../specs/statistics.md#6-implementation-and-tests): ST-15 to ST-19 of [section 3.4](../specs/statistics.md#34-estimates-that-are-still-wrong), and queries in `plan-bench` that show them. Results are in [statistics_estimates_results.md](statistics_estimates_results.md). Phase 1 is done.
+Implements steps 6 to 10 of [statistics.md](../specs/statistics.md#6-implementation-and-tests): ST-15 to ST-19 of [section 3.4](../specs/statistics.md#34-estimates-that-are-still-wrong), and queries in `plan-bench` that show them. Results are in [statistics_estimates_results.md](statistics_estimates_results.md). Phases 1 and 2 are done.
 
 - **Starting point:** fdb `e230ba5`
 - **Policy:** V1 as in [AGENTS.md](../AGENTS.md). Nothing that is stored changes
@@ -72,7 +72,7 @@ One commit each, with its tests and documentation. A phase is done when its own 
 | `a_table_has_its_size_after_opening` | Narrow and wide rows, by the first join. The edition stays the same, also after a check |
 | `a_known_occupancy_is_not_replaced_by_a_sample` | After a split and after `VACUUM` |
 | `a_sample_of_deleted_rows_does_not_make_a_table_empty` | All rows of the 8 leaves are deleted |
-| `reads_by_key_take_no_sample_after_opening` | Also an `UPDATE`, a `DELETE` and a prepared range. The [spec](../specs/statistics.md#6-implementation-and-tests) asks for it, and no test checks it yet |
+| `each_question_is_answered_once_and_only_plans_that_need_samples_take_them` in [sql/stats.rs](../src/sql/stats.rs) | Exists, and has to pass unchanged: after opening, reads by key, an `UPDATE`, a `DELETE` and a prepared range take no sample |
 
 ## Phase 3: ST-16, `generate_series` and `unnest`
 

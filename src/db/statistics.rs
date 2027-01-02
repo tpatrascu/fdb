@@ -281,9 +281,13 @@ impl TableStatistics {
             }
         }
         // First the sample, then the number: who plans again because of the number finds the sample.
+        let mut rows = rows;
         if force || self.sample_used.load(AtomicOrdering::Relaxed) {
             let sampled = pages.sample()?;
             self.sample_used.store(false, AtomicOrdering::Relaxed);
+            if sampled.has_learned_size {
+                rows = pages.rows().map_or(rows, |rows| rows.max(FEW_ROWS));
+            }
             self.keep(pages, sampled);
         } else {
             self.remove_sample();
@@ -359,10 +363,31 @@ impl TableStatistics {
         kept().or_else(|| {
             let sampled = pages.sample().ok()?;
             let sample = Arc::clone(&sampled.sample);
+            let has_learned_size = sampled.has_learned_size;
             self.keep(pages, sampled);
             self.sample_used.store(true, AtomicOrdering::Relaxed);
+            if has_learned_size {
+                self.correct_size(pages);
+            }
             Some(sample)
         })
+    }
+
+    /// The edition was made when the size of the table was only a guess, and now it is known. The next
+    /// check must not take the difference for growth.
+    ///
+    /// Waits for a check. That never waits for `first_sample`, which the caller holds.
+    fn correct_size(&self, pages: &TablePages<'_>) {
+        let Ok(rows) = pages.rows() else {
+            return;
+        };
+        let mut basis = lock(&self.basis);
+        if basis.at.is_some() {
+            basis.rows = rows.max(FEW_ROWS);
+            // If the guess was too high, the next check would come too late.
+            let next = basis.changes + basis.rows.div_ceil(4).max(FEW_ROWS);
+            self.check_at.fetch_min(next, AtomicOrdering::Relaxed);
+        }
     }
 
     /// Keep a sample, unless the table got another tree while it was taken. An empty one of a single
@@ -456,6 +481,8 @@ struct Sampled {
     table: Arc<TableHandle>,
     sample: Arc<KeptSample>,
     leaves: usize,
+    /// The size of the table was a guess before.
+    has_learned_size: bool,
 }
 
 /// Where a table can be found. While its pages are read, it can be dropped or truncated and its
@@ -543,6 +570,12 @@ impl<'a> TablePages<'a> {
         read(bp)
     }
 
+    /// Whether [`Self::rows`] is more than a guess. Never for a table with a single leaf, whose rows
+    /// are counted.
+    pub(crate) fn knows_size(&self) -> bool {
+        self.table().is_ok_and(|table| table.knows_leaf_occupancy())
+    }
+
     pub(crate) fn rows(&self) -> Result<u64> {
         let table = self.table()?;
         let all = RowId(0)..RowId(u64::MAX);
@@ -613,7 +646,14 @@ impl<'a> TablePages<'a> {
             })?;
         }
         let mut sample = sample.summary(&types);
-        let rows = (plan.est_row_count as f64).max(1.0);
+        // Without a row, these leaves say nothing about the others.
+        let has_learned_size = plan.est_leaf_count > 1
+            && sample.rows() > 0
+            && table.learn_leaf_occupancy(sample.rows(), leaves.len() as u64);
+        let rows = match has_learned_size {
+            true => plan.est_leaf_count as f64 * sample.rows() as f64 / leaves.len() as f64,
+            false => (plan.est_row_count as f64).max(1.0),
+        };
         if (sample.rows() as f64) < rows {
             // By column. An index with long entries has few of them on the leaves that are read.
             let mut best: BTreeMap<usize, PrefixNdv> = BTreeMap::new();
@@ -664,6 +704,7 @@ impl<'a> TablePages<'a> {
             table,
             sample: Arc::new(KeptSample::new(sample, changes, memory, limit)),
             leaves: leaves.len(),
+            has_learned_size,
         })
     }
 }

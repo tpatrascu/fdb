@@ -49,6 +49,9 @@ impl TableStatsProvider for Database {
     fn table_stats(&self, id: TableId) -> Option<TableStats> {
         SessionCatalog::permanent(self).table_stats(id)
     }
+    fn learn_size(&self, id: TableId) -> bool {
+        SessionCatalog::permanent(self).learn_size(id)
+    }
     fn column_stats(&self, id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
         SessionCatalog::permanent(self).column_stats(id, rows)
     }
@@ -443,6 +446,27 @@ impl TableStatsProvider for SessionCatalog<'_> {
             ),
             None => ask(),
         }
+    }
+
+    fn learn_size(&self, table_id: TableId) -> bool {
+        let has_sample = |answers: &PlanAnswers<'_>| {
+            let tables = answers.tables.borrow();
+            tables.get(&table_id).is_some_and(|t| t.sample.is_some())
+        };
+        if self.answers.is_some_and(has_sample) {
+            return false;
+        }
+        let Ok((_, pages)) = self.statistics(table_id) else {
+            return false;
+        };
+        if pages.knows_size() || self.sample(table_id).is_none() || !pages.knows_size() {
+            return false;
+        }
+        // The guess, if something has asked for it already.
+        if let Some(answers) = self.answers {
+            (answers.tables.borrow_mut().entry(table_id).or_default()).stats = None;
+        }
+        true
     }
 
     fn column_stats(&self, table_id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {

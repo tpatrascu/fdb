@@ -269,6 +269,12 @@ pub trait TableStatsProvider {
     /// Sizes and indexes. Reads no leaf, except for a table with a single page.
     fn table_stats(&self, table_id: TableId) -> Option<TableStats>;
 
+    /// If the size of a table is only a guess, take its sample now, which also counts rows (ST-19).
+    /// Returns whether the size is another one now. Only for plans that need the sample anyway.
+    fn learn_size(&self, _table_id: TableId) -> bool {
+        false
+    }
+
     /// What the values of the columns look like in a table of `rows` rows (ENG-6), by table column.
     /// Can read pages, so only plans that need it ask for it. `None` without a sample.
     fn column_stats(&self, _table_id: TableId, _rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
@@ -548,8 +554,10 @@ pub(crate) fn compute_meta_with(
                 pushed_filters,
                 ..
             } => {
-                let tstats = provider.table_stats(*table_id);
-                let base_rows = tstats.as_ref().map_or(1000.0, |s| s.est_rows);
+                if needs_columns {
+                    provider.learn_size(*table_id);
+                }
+                let mut tstats = provider.table_stats(*table_id);
 
                 // Seed unique keys from `_row_id` and any PRIMARY KEY / NOT NULL UNIQUE indexes.
                 let mut ukeys = Vec::new();
@@ -586,7 +594,12 @@ pub(crate) fn compute_meta_with(
                 }
 
                 let is_one_row = fixes_unique_key(pushed_filters, &ukeys);
-                let tried = (tries_filters && !pushed_filters.is_empty() && !is_one_row)
+                let tries_filters = tries_filters && !pushed_filters.is_empty() && !is_one_row;
+                if tries_filters && !needs_columns && provider.learn_size(*table_id) {
+                    tstats = provider.table_stats(*table_id);
+                }
+                let base_rows = tstats.as_ref().map_or(1000.0, |s| s.est_rows);
+                let tried = tries_filters
                     .then(|| {
                         let scan = ScanFilters {
                             filters: pushed_filters,
@@ -1731,6 +1744,7 @@ mod tests {
     use crate::sql::binder::AggKind;
     use crate::sql::ir::{ApplyKind, JoinEqKey, MirAggExpr, OrderKey};
     use crate::types::{IndexId, Value};
+    use std::cell::RefCell;
 
     fn eq_col_lit(col: ColId, val: i64) -> MirExpr {
         MirExpr::Binary {
@@ -1999,6 +2013,96 @@ mod tests {
             column_stats_from_sample(&[], 1, 0.0)[0],
             ColumnStats::default()
         );
+    }
+
+    /// The size of its table is a guess until a sample is taken.
+    struct Guessing {
+        table: TableStats,
+        questions: RefCell<Vec<&'static str>>,
+    }
+
+    impl TableStatsProvider for Guessing {
+        fn table_stats(&self, _id: TableId) -> Option<TableStats> {
+            let mut questions = self.questions.borrow_mut();
+            let est_rows = match questions.contains(&"sample") {
+                true => 5000.0,
+                false => 2000.0,
+            };
+            questions.push("size");
+            Some(TableStats {
+                est_rows,
+                ..self.table.clone()
+            })
+        }
+
+        fn learn_size(&self, _id: TableId) -> bool {
+            let mut questions = self.questions.borrow_mut();
+            let is_new = !questions.contains(&"sample");
+            questions.push("sample");
+            is_new
+        }
+    }
+
+    /// ST-19: the statement that takes the sample has the right size too, and no sample is taken only
+    /// for the size.
+    #[test]
+    fn a_plan_that_needs_a_sample_learns_the_size_from_it() {
+        for (filter, groups, tries_filters, questions, rows) in [
+            (None, false, false, vec!["size"], 2000.0),
+            (Some((1, 7)), false, false, vec!["size"], 200.0),
+            (None, false, true, vec!["size"], 2000.0),
+            // One row, whatever the size is.
+            (Some((0, 7)), false, true, vec!["size"], 1.0),
+            (
+                Some((1, 7)),
+                false,
+                true,
+                vec!["size", "sample", "size"],
+                500.0,
+            ),
+            (None, true, false, vec!["sample", "size"], 5000.0),
+        ] {
+            let mut g = PlanGraph::new();
+            let id = g.mint_col("id", DataType::Int64, false);
+            let n = g.mint_col("n", DataType::Int64, false);
+            let equal = |(column, value)| cmp_col_lit([id, n][column], BinaryOp::Eq, value);
+            let scan = g.add_node(RelNode::Scan {
+                table_id: TableId(1),
+                table_name: "t".into(),
+                schema_version: 1,
+                cols: vec![(TableColRef::User(0), id), (TableColRef::User(1), n)],
+                row_id_range: None,
+                pushed_filters: filter.map(equal).into_iter().collect(),
+                index_hint: None,
+            });
+            g.root = scan;
+            if groups {
+                g.root = g.add_node(RelNode::Distinct { input: scan });
+            }
+            let provider = Guessing {
+                table: TableStats {
+                    est_rows: 0.0,
+                    est_leaves: 10.0,
+                    cached_share: 1.0,
+                    avg_row_bytes: 16,
+                    indexes: vec![IndexDef {
+                        index_id: IndexId(1),
+                        table_id: TableId(1),
+                        name: "t_pkey".into(),
+                        column_indices: vec![0],
+                        unique: true,
+                        is_primary: true,
+                    }],
+                    col_types: vec![DataType::Int64; 2],
+                    col_nullable: vec![false; 2],
+                },
+                questions: RefCell::default(),
+            };
+            let meta = compute_meta_with(&g, &provider, tries_filters).unwrap();
+            let case = format!("{filter:?}, {groups}, {tries_filters}");
+            assert_eq!(provider.questions.take(), questions, "{case}");
+            assert_eq!(meta.stats[scan.0 as usize].est_rows, rows, "{case}");
+        }
     }
 
     /// The keys of a join, each with the columns `2n` and `2n + 1`.

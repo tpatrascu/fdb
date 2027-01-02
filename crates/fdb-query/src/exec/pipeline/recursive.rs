@@ -529,6 +529,9 @@ fn estimate_inner(tables: &[AdaptiveInnerTable], ctx: &ExecContext<'_>) -> Inner
     let mut rows = 0.0;
     let mut rows_per_probe = 0.0;
     for t in tables {
+        if !t.key_columns.is_empty() {
+            tables_read.learn_size(t.table_id);
+        }
         let Some(stats) = tables_read.table_stats(t.table_id) else {
             continue;
         };

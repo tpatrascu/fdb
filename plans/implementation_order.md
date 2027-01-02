@@ -70,7 +70,7 @@ The numbers come from trials and prototypes, and not from the finished steps.
 
 The rest of the [planner spec](../specs/planner.md#5-implementation-and-tests) has plans of its own, and all of them are done: [steps 2 and 3](planner_access_paths_plan.md), [steps 4, 5, 6 and 8](planner_next_plan.md), and [step 7](planner_rare_plan.md).
 
-Steps 6 to 10 of the [statistics spec](../specs/statistics.md#6-implementation-and-tests), five estimates that are still wrong, are [planned](statistics_estimates_plan.md). Of that plan, [phase 1](statistics_estimates_results.md) is done, the queries in `plan-bench`.
+Steps 6 to 10 of the [statistics spec](../specs/statistics.md#6-implementation-and-tests), five estimates that are still wrong, are [planned](statistics_estimates_plan.md). Of that plan, [phases 1 and 2](statistics_estimates_results.md) are done: the queries in `plan-bench`, and the size of a table after opening.
 
 ## Not planned yet
 

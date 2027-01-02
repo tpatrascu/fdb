@@ -63,6 +63,10 @@ impl TableStatsProvider for OwnedTransaction {
         self.catalog().table_stats(id)
     }
 
+    fn learn_size(&self, id: TableId) -> bool {
+        self.catalog().learn_size(id)
+    }
+
     fn column_stats(&self, id: TableId, rows: f64) -> Option<Arc<Vec<ColumnStats>>> {
         self.catalog().column_stats(id, rows)
     }
