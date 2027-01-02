@@ -647,8 +647,8 @@ fn a_change_of_all_rows_counts_after_most_were_deleted() {
 #[test]
 fn a_second_index_on_a_column_does_not_change_its_distinct_values() {
     let fx = Fixture::new("two_indexes", 0);
-    // 500 values, each in 100 neighbouring rows, so the sampled leaves have few of them.
-    fx.sql("INSERT INTO t SELECT i, i / 100 FROM generate_series(0, 49999) AS g(i)");
+    // All values are different. But they fall, so for the sample some may come back on other leaves.
+    fx.sql("INSERT INTO t SELECT i, 49999 - i FROM generate_series(0, 49999) AS g(i)");
     let distinct = || {
         fx.statistics().remove_sample();
         let sample = fx.statistics().sample(&fx.pages()).unwrap();
@@ -656,12 +656,40 @@ fn a_second_index_on_a_column_does_not_change_its_distinct_values() {
         sample.column_stats(50_000.0)[1].ndv.unwrap()
     };
     let sampled = distinct();
-    assert!(sampled < 150.0, "{sampled}");
+    assert!(sampled < 25_000.0, "{sampled}");
     for index in ["t_n ON t (n)", "t_n_id ON t (n, id)"] {
         fx.sql(&format!("CREATE INDEX {index}"));
         let known = distinct();
-        assert!((250.0..=1000.0).contains(&known), "{index}: {known}");
+        assert!((45_000.0..=50_000.0).contains(&known), "{index}: {known}");
     }
+    fx.close();
+}
+
+/// After `VACUUM`, updated rows go to the free slots of their leaf, wherever these are. The rows that lie
+/// together are still those with neighbouring `RowId`s.
+#[test]
+fn updated_rows_do_not_change_what_lies_together() {
+    let mut fx = Fixture::new("other_slots", 0);
+    fx.sql(
+        "CREATE TABLE days (id BIGINT PRIMARY KEY, day VARCHAR NOT NULL, seen BIGINT NOT NULL);
+         INSERT INTO days SELECT i, 'day ' || (i / 300), 0 FROM generate_series(0, 49999) AS g(i);
+         DELETE FROM days WHERE id % 10 = 0; VACUUM days",
+    );
+    fx.table = fx.db.table_id("days").unwrap();
+    let days = || {
+        fx.statistics().remove_sample();
+        let sample = fx.statistics().sample(&fx.pages()).unwrap();
+        assert!(sample.rows() < 20_000);
+        sample.column_stats(45_000.0)[1].ndv.unwrap()
+    };
+    let before = days();
+    assert!((120.0..220.0).contains(&before), "{before} of 167");
+    for rest in [7, 3, 9] {
+        fx.sql(&format!(
+            "UPDATE days SET seen = seen + 1 WHERE id % 97 = {rest}"
+        ));
+    }
+    assert_eq!(days(), before);
     fx.close();
 }
 

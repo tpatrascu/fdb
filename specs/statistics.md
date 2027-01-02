@@ -1,6 +1,6 @@
 # Specification for the statistics service
 
-**Status:** proposed on 2026-12-30, and extended on the same day from kept plans to queries in general. ST-4 is implemented, and ST-6 for sizes, indexes, samples and matches. The service is implemented (ST-1 to ST-5, ST-7, ST-8 and ST-14), and so are ST-12 and ST-13. Prepared statements follow editions. ST-9 to ST-11 are implemented too. See the results of the [service](../plans/statistics_results.md) and the [joins](../plans/planner_results.md). All numbers come from a prototype, see [appendix A](#appendix-a-trials). Some points of the service were corrected while its [implementation plan](../plans/statistics_plan.md) was written, because the code did not allow the first version. The prototype did not have them. ST-15 to ST-19 were proposed on 2027-01-02, after a [review of the finished planner](#34-estimates-that-are-still-wrong), and `plan-bench` shows them. Of these, ST-15, ST-16 and ST-19 are [implemented](../plans/statistics_estimates_results.md).
+**Status:** proposed on 2026-12-30, and extended on the same day from kept plans to queries in general. ST-4 is implemented, and ST-6 for sizes, indexes, samples and matches. The service is implemented (ST-1 to ST-5, ST-7, ST-8 and ST-14), and so are ST-12 and ST-13. Prepared statements follow editions. ST-9 to ST-11 are implemented too. See the results of the [service](../plans/statistics_results.md) and the [joins](../plans/planner_results.md). All numbers come from a prototype, see [appendix A](#appendix-a-trials). Some points of the service were corrected while its [implementation plan](../plans/statistics_plan.md) was written, because the code did not allow the first version. The prototype did not have them. ST-15 to ST-19 were proposed on 2027-01-02, after a [review of the finished planner](#34-estimates-that-are-still-wrong), and `plan-bench` shows them. Of these, all but ST-18 are [implemented](../plans/statistics_estimates_results.md).
 **Based on:** fdb `11bd956` with [FI-51](frt_improvements_9.md#fi-51-an-estimate-below-one-match-must-not-beat-a-complete-unique-key).
 **Scope:** one component that owns what the planner knows about the data, and the decisions of the planner that will use it. The service decides when its numbers are out of date, and tells a kept plan when its table has become a different one. [FI-52](frt_improvements_9.md#fi-52-compute-the-plan-of-a-prepared-statement-again-when-it-has-to-change) needs that.
 
@@ -261,7 +261,7 @@ In the first three, far more rows come than expected, and each one is looked up 
 - **If all arguments are constants,** or parameters whose values the plan may use, the rows are calculated: `(stop - start) / step + 1` or 0, and the length of the array. The values of a series are all different.
 - **Everything else keeps the fixed numbers,** such as arguments from another table.
 
-**ST-17. Count values that lie together.** Today only values that were seen once are scaled up to the whole table. Rows that are written together often share a value, such as the events of a session. Each value is then seen several times on its leaf, and nothing is scaled. The distinct values become
+**ST-17. Count values that lie together.** *Implemented.* Today only values that were seen once are scaled up to the whole table. Rows that are written together often share a value, such as the events of a session. Each value is then seen several times on its leaf, and nothing is scaled. The distinct values become
 
 `min(√(N/n) · once + N/n · together + others, N · changes / pairs)`
 
@@ -397,7 +397,7 @@ The steps are in the order of their benefit. Each one is useful alone. Step 1 is
 | 9 | ST-18 | Little in the review, but views lose joins that nobody needs |
 | 10 | ST-19 | Right sizes after opening. Its effect on plans is not known |
 
-Steps 1 to 7 and 10 are done. Steps 6 to 10 are in [a plan of their own](../plans/statistics_estimates_plan.md), which takes ST-19 first after the benchmark, so that the others are measured with the right sizes.
+Steps 1 to 8 and 10 are done. Steps 6 to 10 are in [a plan of their own](../plans/statistics_estimates_plan.md), which takes ST-19 first after the benchmark, so that the others are measured with the right sizes.
 
 **A benchmark comes with step 1,** `plan-bench` in `src/bin/`. It runs the queries of the trial with each method of a join, and prints for each query how far the chosen plan is from the best one. This is how the constants of ST-9 are measured, and how a later change shows its effect. A hidden setting for tests forces the method. Like the other benchmarks it gets its directory from `bench_tmp::local_tmp`, and is listed in [bench_tmp_tests.rs](../tests/bench_tmp_tests.rs).
 

@@ -76,15 +76,33 @@ pub struct TableSample {
     chosen: RowReservoir,
     columns: Vec<ColumnSample>,
     order: LeafValues,
+    /// The number of the current leaf.
+    leaf: usize,
     key: Vec<u8>,
 }
 
 #[derive(Debug, Default, Clone)]
 struct ColumnSample {
-    counts: HashMap<Vec<u8>, u64>,
+    counts: HashMap<Vec<u8>, Seen>,
     non_null: usize,
+    /// The value before the current one, and its leaf.
+    last: Option<(Vec<u8>, usize)>,
+    /// Leaves with a value.
+    leaves: u64,
+    /// Values that come right after another one on the same leaf, and those that are not equal to it.
+    pairs: u64,
+    changes: u64,
     /// Has a number, which stands for a long value in columns of other types.
     has_number: bool,
+}
+
+/// How often a value was seen.
+#[derive(Debug, Clone)]
+struct Seen {
+    count: u64,
+    /// The first leaf that had it, and whether another one had it too.
+    leaf: usize,
+    is_elsewhere: bool,
 }
 
 impl TableSample {
@@ -95,12 +113,14 @@ impl TableSample {
             chosen: RowReservoir::new(columns, seed),
             columns: vec![ColumnSample::default(); columns],
             order: LeafValues::new(columns),
+            leaf: 0,
             key: Vec::new(),
         }
     }
 
     /// The rows that follow are on another leaf, behind those before.
     pub fn begin_leaf(&mut self) {
+        self.leaf += 1;
         self.order.begin_leaf();
     }
 
@@ -130,7 +150,7 @@ impl TableSample {
         self.order.add_row(row_id);
     }
 
-    /// Count the value of `column` in the current row.
+    /// Count the value of `column` in the current row. The rows of a leaf have to come in their order.
     ///
     /// A number instead of a text, bytes or a list stands for a long value that was not read.
     pub fn add_value(&mut self, column: usize, value: &Value) {
@@ -146,10 +166,32 @@ impl TableSample {
         let column = &mut self.columns[column];
         column.non_null += 1;
         column.has_number |= matches!(value, Value::UInt64(_));
+        let leaf = self.leaf;
+        match &mut column.last {
+            Some((last, at)) if *at == leaf => {
+                column.pairs += 1;
+                if *last != self.key {
+                    column.changes += 1;
+                    last.clone_from(&self.key);
+                }
+            }
+            last => {
+                column.leaves += 1;
+                *last = Some((self.key.clone(), leaf));
+            }
+        }
         match column.counts.get_mut(self.key.as_slice()) {
-            Some(count) => *count += 1,
+            Some(seen) => {
+                seen.count += 1;
+                seen.is_elsewhere |= seen.leaf != leaf;
+            }
             None => {
-                column.counts.insert(self.key.clone(), 1);
+                let seen = Seen {
+                    count: 1,
+                    leaf,
+                    is_elsewhere: false,
+                };
+                column.counts.insert(self.key.clone(), seen);
             }
         }
     }
@@ -157,20 +199,32 @@ impl TableSample {
     /// What is worth keeping of a table with columns of these types: a few numbers for each, and some
     /// rows.
     pub fn summary(self, types: &[DataType]) -> SampleSummary {
-        let summary = |(at, column): (usize, &ColumnSample)| ColumnSummary {
-            non_null: column.non_null as u64,
-            distinct: column.counts.len() as u64,
-            once: column.counts.values().filter(|&&count| count == 1).count() as u64,
-            most: column.counts.values().copied().max().unwrap_or(0),
-            in_index: None,
-            has_unread: column.has_number && types.get(at) != Some(&DataType::UInt64),
-        };
         let present = |column: usize| self.columns[column].non_null as f64 / self.rows as f64;
+        let order = self.order.finish(types, present);
+        let summary = |(at, column): (usize, &ColumnSample)| {
+            let seen = || column.counts.values();
+            let order = order.as_ref().filter(|order| order.has(at));
+            let is_together = |seen: &&Seen| seen.count > 1 && !seen.is_elsewhere;
+            ColumnSummary {
+                non_null: column.non_null as u64,
+                distinct: column.counts.len() as u64,
+                once: seen().filter(|seen| seen.count == 1).count() as u64,
+                together: seen().filter(is_together).count() as u64,
+                most: seen().map(|seen| seen.count).max().unwrap_or(0),
+                leaves: column.leaves,
+                pairs: column.pairs,
+                changes: column.changes,
+                is_ordered: order.is_some(),
+                range: order.and_then(|order| order.integers(at, *types.get(at)?)),
+                in_index: None,
+                has_unread: column.has_number && types.get(at) != Some(&DataType::UInt64),
+            }
+        };
         SampleSummary {
             rows: self.rows as u64,
             columns: self.columns.iter().enumerate().map(summary).collect(),
             values: self.chosen.into_rows(types),
-            order: self.order.finish(types, present),
+            order,
         }
     }
 }
@@ -194,8 +248,20 @@ struct ColumnSummary {
     /// Different values, and those that were seen only once.
     distinct: u64,
     once: u64,
+    /// Those that were seen several times, but only on one leaf.
+    together: u64,
     /// How often the most frequent value was seen.
     most: u64,
+    /// Leaves with a value.
+    leaves: u64,
+    /// Values right after another one on the same leaf, and those that are not equal to it.
+    pairs: u64,
+    changes: u64,
+    /// The values rise with the rows of the table (ST-15), so they do not come back.
+    is_ordered: bool,
+    /// For such a column with integers: how many there are between the first and the last one, and how
+    /// many rows the table had then.
+    range: Option<(f64, f64)>,
     /// The distinct values that an index has, and what the sample alone said at that time.
     in_index: Option<(f64, f64)>,
     has_unread: bool,
@@ -290,19 +356,45 @@ impl ColumnSummary {
     /// Distinct values scale with the Guaranteed-Error Estimator of Charikar et al.:
     /// `sqrt(N / n) · f1 + (d − f1)`, where `d` values were seen and `f1` of them once. A sample
     /// covering the whole table is exact.
+    ///
+    /// Rows that are written together often share a value (ST-17). So a value that was seen several
+    /// times, but only on one leaf, stands for `N / n` others, and so does each one of a column that
+    /// rises with the rows. But there are never more values than runs of equal ones.
+    fn distinct(&self, rows: f64, total: f64) -> f64 {
+        let (d, once) = (self.distinct as f64, self.once as f64);
+        let non_null = self.non_null as f64;
+        if self.non_null == 0 || total <= non_null {
+            return d;
+        }
+        let scale = total / non_null;
+        // One leaf does not tell whether a value comes back. And if values fill several leaves, one
+        // change more or less would be hundreds of values, unless a range limits them.
+        let knows_runs = self.leaves > 1 && (self.changes >= self.leaves || self.range.is_some());
+        let distinct = if knows_runs {
+            let together = self.together as f64;
+            let scale_of_once = if self.is_ordered { scale } else { scale.sqrt() };
+            let mut limit = total;
+            if self.pairs > 0 {
+                limit = (total * self.changes as f64 / self.pairs as f64).max(d);
+            }
+            if let Some((integers, rows_then)) = self.range {
+                limit = limit.min(integers * (rows / rows_then).max(1.0));
+            }
+            (scale_of_once * once + scale * together + (d - once - together)).min(limit)
+        } else {
+            scale.sqrt() * once + (d - once)
+        };
+        distinct.clamp(d, total)
+    }
+
     fn stats(&self, sampled: u64, rows: f64) -> ColumnStats {
         if sampled == 0 {
             return ColumnStats::default();
         }
         let non_null = self.non_null as f64;
         let null_frac = (sampled - self.non_null) as f64 / sampled as f64;
-        let (d, f1) = (self.distinct as f64, self.once as f64);
         let total = (rows * (1.0 - null_frac)).max(non_null);
-        let mut ndv = if self.non_null == 0 || total <= non_null {
-            d
-        } else {
-            ((total / non_null).sqrt() * f1 + (d - f1)).clamp(d, total)
-        };
+        let mut ndv = self.distinct(rows, total);
         if let Some((distinct, estimate)) = self.in_index {
             // The index had more values as the table grew, by as much as the sample says.
             let growth = if estimate > 0.0 { ndv / estimate } else { 1.0 };
@@ -2087,6 +2179,142 @@ mod tests {
             column_stats_from_sample(&[], 1, 0.0)[0],
             ColumnStats::default()
         );
+    }
+
+    /// The name of a column, its value in each row, and how many different ones are expected.
+    type Column<'a> = (&'a str, &'a dyn Fn(u64) -> Value, f64);
+
+    /// A sample of a table with `rows` rows and `on_leaf` of them on each leaf, of which the only column
+    /// has these values.
+    fn sample_of(rows: u64, on_leaf: u64, value: &dyn Fn(u64) -> Value) -> SampleSummary {
+        let leaves = rows / on_leaf;
+        let sampled = STATS_SAMPLE_LEAVES as u64;
+        let mut sample = TableSample::new(1, 0);
+        let mut read = |leaf: u64| {
+            sample.begin_leaf();
+            for row in leaf * on_leaf..(leaf + 1) * on_leaf {
+                sample.add_row_at(row);
+                sample.add_value(0, &value(row));
+            }
+            if leaf == (sampled - 1) * leaves / sampled {
+                sample.begin_last(rows);
+            }
+        };
+        (0..sampled).for_each(|i| read(i * leaves / sampled));
+        read(leaves - 1);
+        let data_type = match value(0) {
+            Value::VarChar(_) => DataType::VarChar,
+            Value::Float64(_) => DataType::Float64,
+            _ => DataType::Int64,
+        };
+        sample.summary(&[data_type])
+    }
+
+    fn distinct(summary: &SampleSummary, rows: u64) -> f64 {
+        summary.column_stats(rows as f64)[0].ndv.unwrap()
+    }
+
+    /// A number below `limit`, always the same for the same row.
+    fn random(row: u64, limit: u64) -> u64 {
+        (crate::exec::xxh3::splitmix64_f64(9, row) * limit as f64) as u64
+    }
+
+    /// ST-17: the columns of the simulation in the spec, with its numbers for the new formula and for the
+    /// one without runs.
+    #[test]
+    fn values_that_lie_together_are_counted() {
+        const ROWS: u64 = 1_000_000;
+        let number = |n: u64| Value::Int64(n as i64);
+        let text = |n: u64| Value::VarChar(format!("{n:03}"));
+        let columns: [Column; 15] = [
+            ("unique", &number, 1_000_000.0),
+            (
+                "random of 1,000,000",
+                &|row| number(random(row, 1_000_000)),
+                50_442.0,
+            ),
+            (
+                "random of 50,000",
+                &|row| number(random(row, 50_000)),
+                51_368.0,
+            ),
+            ("random of 20", &|row| number(random(row, 20)), 20.0),
+            (
+                "very uneven",
+                &|row| {
+                    let share = random(row, 1_000_000) as f64 / 1e6;
+                    number((1.0 - share).powi(-2) as u64)
+                },
+                6419.0,
+            ),
+            ("runs of 4", &|row| number(row / 4), 247_649.0),
+            ("runs of 20", &|row| number(row / 20), 47_022.0),
+            ("runs of 2,000", &|row| number(row / 2000), 500.0),
+            ("runs of 50,000", &|row| number(row / 50_000), 20.0),
+            (
+                "4 each, mixed in 40 rows",
+                &|row| number(row / 40 * 10 + random(row, 10)),
+                245_312.0,
+            ),
+            ("every 5,000 rows again", &|row| number(row % 5000), 2101.0),
+            (
+                "runs of 3, random of 50,000",
+                &|row| number(random(row / 3, 50_000)),
+                328_639.0,
+            ),
+            // Parts of a run at both ends of a leaf count as values of their own, so that there would be
+            // 7,800 of them without the limit.
+            ("runs of 200 as text", &|row| text(row / 200), 5000.0),
+            // These fill whole leaves, and nothing limits them.
+            (
+                "20 months as text",
+                &|row| text(row / 50_000 * 7 % 20),
+                11.0,
+            ),
+            ("500 days as text", &|row| text(row / 2000 * 77 % 500), 11.0),
+        ];
+        for (name, value, expected) in columns {
+            let found = distinct(&sample_of(ROWS, 320, value), ROWS);
+            assert!(
+                (found / expected - 1.0).abs() < 0.1,
+                "{name}: {found:.0} instead of {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn values_in_the_order_of_the_rows_grow_with_the_table() {
+        const ROWS: u64 = 200_000;
+        let grown = |value: &dyn Fn(u64) -> Value| {
+            let summary = sample_of(ROWS, 320, value);
+            [ROWS, ROWS * 2].map(|rows| distinct(&summary, rows))
+        };
+        let columns: [Column; 3] = [
+            ("unique", &|row| Value::Int64(row as i64 * 5), 200_000.0),
+            ("time", &|row| Value::Float64(row as f64 + 0.5), 200_000.0),
+            ("days", &|row| Value::Int64((row / 2000) as i64), 100.0),
+        ];
+        for (name, value, expected) in columns {
+            for (found, times) in grown(value).into_iter().zip([1.0, 2.0]) {
+                let expected = expected * times;
+                assert!(
+                    (found / expected - 1.0).abs() < 0.03,
+                    "{name}: {found} instead of {expected}"
+                );
+            }
+        }
+    }
+
+    /// With a single row on each leaf, no row has a neighbour that says how long the runs are.
+    #[test]
+    fn very_wide_rows_have_no_runs() {
+        let found = distinct(
+            &sample_of(10_000, 1, &|row| Value::Int64(row as i64)),
+            10_000,
+        );
+        assert!(found > 9000.0, "{found}");
+        let found = distinct(&sample_of(10_000, 1, &|_| Value::Int64(3)), 10_000);
+        assert_eq!(found, 1.0);
     }
 
     /// The size of its table is a guess until a sample is taken.

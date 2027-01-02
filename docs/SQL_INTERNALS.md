@@ -457,9 +457,22 @@ While a statement is prepared, `SessionCatalog` remembers each answer in [`PlanA
 - **Taking it** reads up to `STATS_SAMPLE_LEAVES = 8` PAX leaves, one at the start of each of 8 evenly spread morsels, and counts the values of every live row on them (`btree::sample_leaf`). The checkpoint gate and the SMO lock are taken for each leaf anew, so writers wait for one leaf at most. The table is looked up again each time, and the sample ends if it was dropped or truncated meanwhile. The last leaf of the table is read as a ninth one, only for the [order of the columns](#the-newest-rows).
 - **Values are compared** by their canonical join-key encoding, so `3` and `3.0` are one value. Overflow pages are never read: the number of its first page stands for a long value, so planning needs little memory however long the values are. A long value that repeats therefore counts as several, and NDV is too high for such a column. That affects estimates only.
 - **What is kept** is a [`SampleSummary`](../crates/fdb-query/src/sql/opt/stats.rs) with a few numbers for each column, and up to 512 rows to [try filters on](#sampled-rows). The statistics are worked out from them for the current number of rows, so a sample stays useful while the table grows.
-- **The estimates:** when the sample covers the table, the counts are exact. Otherwise NDV uses the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and `max_freq` is the sample frequency of the most common value. If the column is the first one of an index, the NDV comes from that index instead. It is read together with the sample, and grows with the table like the estimate of the sample.
+- **The estimates:** when the sample covers the table, the counts are exact. Otherwise NDV starts from the GEE estimator, `sqrt(N/n)·f1 + Σ_{j≥2} f_j` (values seen once scale up; repeated values do not), and counts [values that lie together](#values-that-lie-together) as well. `max_freq` is the sample frequency of the most common value. If the column is the first one of an index, the NDV comes from that index instead. It is read together with the sample, and grows with the table like the estimate of the sample.
 
 `CatalogStats` (no catalog) and `StaticStatsProvider` have no column statistics, and every formula below falls back to its heuristic.
+
+#### Values that lie together
+
+Rows that are written together often share a value, such as the events of a session. Each value is then seen several times on its leaf, and the GEE estimator would not scale it. So `ColumnSummary::distinct` uses (ST-17):
+
+`min(sqrt(N/n)·f1 + N/n·together + others, N·changes/pairs)`
+
+- **`together`** are the values that were seen several times, but only on one leaf. Each one stands for `N/n` others.
+- **`changes` and `pairs`** are the limit, because there cannot be more values than runs of equal ones. `pairs` are neighbours on a leaf in the order of their `RowId`s, and `changes` those that differ.
+- **If the column rises with the rows** ([the newest rows](#the-newest-rows)), its values do not come back, so `f1` is scaled with `N/n` too. Integers also have no more values than there are from the first to the last one. That limit grows with the table.
+- **The GEE estimator alone** is used for a sample of a single leaf, which does not tell whether a value comes back. It is also used with fewer changes than leaves, unless there is a limit from integers. One change more or less would then be hundreds of values.
+
+Eight leaves do not tell whether a value comes back on another one. So random values with more distinct ones than sampled rows are still wrong by about 10 times.
 
 #### Sampled rows
 

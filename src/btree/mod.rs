@@ -647,14 +647,17 @@ pub(crate) fn sample_leaf(
     let guard = bp.fetch_read(leaf_id)?;
     let leaf = PaxLeafRef::new(&guard)?;
     let xmaxs = leaf.xmaxs();
+    let live =
+        |slot: &usize| leaf.is_occupied(*slot) && xmaxs.get(*slot).is_some_and(|&xmax| xmax == 0);
+    let mut slots: Vec<_> = (0..leaf.slot_capacity()).filter(live).collect();
+    // An update puts the new version of a row in any free slot.
+    slots.sort_by_key(|&slot| leaf.row_ids()[slot]);
     sample.begin_leaf();
-    for (slot, &row_id) in leaf.row_ids().iter().enumerate() {
-        if leaf.is_occupied(slot) && xmaxs.get(slot).is_some_and(|&x| x == 0) {
-            sample.add_row_at(row_id);
-            // A column can be added between two leaves.
-            for column in 0..sample.columns().min(schema.columns.len()) {
-                sample.add_value(column, &*leaf.sample_value(&schema, column, slot)?);
-            }
+    for slot in slots {
+        sample.add_row_at(leaf.row_ids()[slot]);
+        // A column can be added between two leaves.
+        for column in 0..sample.columns().min(schema.columns.len()) {
+            sample.add_value(column, &*leaf.sample_value(&schema, column, slot)?);
         }
     }
     Ok(())

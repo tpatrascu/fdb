@@ -4814,6 +4814,51 @@ fn the_newest_rows_are_estimated() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ST-17: the events of a session were written together, so each leaf has all events of most of its
+/// sessions. An update puts rows in other places of their leaf, which changes nothing.
+#[test]
+fn groups_of_rows_that_lie_together_are_estimated() {
+    let dir = temp_dir("lie_together");
+    let db = Arc::new(Database::open(&dir, DbConfig::default()).unwrap());
+    let mut s = SqlSession::new(Arc::clone(&db));
+    s.execute_batch(
+        "CREATE TABLE events (id BIGINT PRIMARY KEY, session BIGINT NOT NULL, day VARCHAR NOT NULL,
+                              seen BIGINT NOT NULL);
+         CREATE TABLE sessions (id BIGINT PRIMARY KEY, device VARCHAR NOT NULL);
+         INSERT INTO events SELECT i, i / 4, 'day ' || (i / 2000), 0 FROM generate_series(0, 59999) AS g(i);
+         INSERT INTO sessions SELECT i, 'd' || i FROM generate_series(0, 59999) AS g(i);",
+    )
+    .unwrap();
+    let events = db.table_id("events").unwrap();
+    let join = "SELECT s.device, e.n FROM (SELECT session, COUNT(*) AS n FROM events GROUP BY session) AS e
+                JOIN sessions s ON s.id = e.session";
+    let days =
+        "SELECT d.day, d.n, s.device FROM (SELECT day, COUNT(*) AS n FROM events GROUP BY day) AS d
+                JOIN sessions s ON s.id = d.n";
+    for change in ["", "UPDATE events SET seen = 1 WHERE id % 10 = 3"] {
+        if !change.is_empty() {
+            s.execute(change).unwrap();
+        }
+        db.refresh_statistics(events).unwrap();
+        // 15,000 sessions, which are not looked up one by one.
+        let plan = explain_logical(&mut s, join);
+        let groups = est_of(&plan, "Aggregate");
+        assert!(
+            (12_000.0..18_000.0).contains(&groups),
+            "{change}: {groups}\n{plan}"
+        );
+        let physical = s.prepare(join).unwrap().plan().explain();
+        assert!(!physical.contains("IndexNestedLoopJoin"), "{physical}");
+        // 30 days. Each one fills several leaves, so they are too few, but not hundreds.
+        let plan = explain_logical(&mut s, days);
+        let groups = est_of(&plan, "Aggregate");
+        assert!((5.0..40.0).contains(&groups), "{change}: {groups}\n{plan}");
+        assert_opt_equiv(&mut s, join, false);
+    }
+    drop((s, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// PL-9: the first rows of a left join or of `UNION ALL` need no other rows of its inputs than their
 /// first ones.
 #[test]

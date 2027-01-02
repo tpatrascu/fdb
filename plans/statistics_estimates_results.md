@@ -143,3 +143,25 @@ So the goal of a factor of 1.25 for 1,000,000 rows is met. This leads to no new 
 - The value can also be calculated, as in `at > $1 - 1000`. Such a filter had a fixed share before.
 
 **Checks:** all 2,309 tests pass, with 14 ignored, and so do the 39 of `concurrency_tests` in release mode. Clippy reports nothing with and without `--all-targets`.
+
+## Phase 5: ST-17, values that lie together
+
+**The planner now scales up values that were seen several times on a single leaf.** `plan-bench` before and after, one turn each:
+
+| | Before | Now | Hash join |
+| --- | --- | --- | --- |
+| Expected sessions in "sessions with their number of events" | 1,105 | 74,986 of 75,000 | |
+| Time of that query | 154 ms | 9.3 ms | 9.3 ms |
+| Average over the 45 queries of the first table, compared with the best plan | 1.23 | 1.14 | |
+| Preparing, in the middle | 0.35 ms | 0.30 ms | |
+
+- **No other query got another plan,** although this phase was expected to change the most.
+- **The goal was to be within a tenth of the simulation.** All 12 columns are within 2 %, and the two with texts in long runs are estimated as before.
+
+**Tests:** three in [opt/stats.rs](../crates/fdb-query/src/sql/opt/stats.rs), and one each in [src/db/tests/statistics.rs](../src/db/tests/statistics.rs) and [sql_optimizer_tests.rs](../tests/sql_optimizer_tests.rs). With each of eleven parts of the formula switched off, at least one test fails.
+
+**Different from the plan:**
+
+- **The rows of a leaf are counted in the order of their `RowId`s.** After `VACUUM`, updated rows go to any free slot of their leaf. Without sorting, 273 days were expected instead of 145 after a few updates, and 167 were real.
+- **The limit from the runs does not hold if no row has a neighbour** on its leaf, which is so for very wide rows.
+- **`a_second_index_on_a_column_does_not_change_its_distinct_values` has another column.** It needs one that the sample alone gets wrong, and the old one is now right, with 494 of 500 values.

@@ -205,6 +205,29 @@ impl RowOrder {
             + self.columns.len() * (size_of::<OrderedColumn>() + leaves * size_of::<Points>())
     }
 
+    pub(super) fn has(&self, column: usize) -> bool {
+        self.columns.contains_key(&column)
+    }
+
+    /// How many integers there are from the first to the last value of an ordered column, and how many
+    /// rows the table had then. `None` for a column of another type.
+    pub(super) fn integers(&self, column: usize, data_type: DataType) -> Option<(f64, f64)> {
+        use DataType::{Int32, Int64, UInt64};
+        if !matches!(data_type, Int32 | Int64 | UInt64) {
+            return None;
+        }
+        let points = &self.columns.get(&column)?.points;
+        let values = points[points.len() - 1][POINTS - 1] - points[0][0] + 1.0;
+        let (first, last) = self.ends();
+        Some((values, self.rows_between(first, last + 1.0)))
+    }
+
+    /// The first and the last `RowId` of the sample.
+    fn ends(&self) -> (f64, f64) {
+        let last = &self.leaves[self.leaves.len() - 1];
+        (self.leaves[0].rows[0], last.rows[POINTS - 1])
+    }
+
     /// The comparisons with ordered columns that a filter of a scan consists of. `None` if it is
     /// anything else, or needs more than constants and parameters.
     pub(super) fn comparisons(
@@ -221,7 +244,7 @@ impl RowOrder {
                 _ => None,
             })?;
             let is_fixed = !value.has_cols() && !value.has_udf() && !value.is_non_deterministic();
-            (self.columns.contains_key(&column) && is_fixed).then_some(())?;
+            (self.has(column) && is_fixed).then_some(())?;
             Some(Comparison {
                 column,
                 data_type: scan.col_infos.get(id.0 as usize)?.data_type,
@@ -257,8 +280,7 @@ impl RowOrder {
     /// The share of the rows that pass all of `bounds`, by column. The table has given out the
     /// `RowId`s up to `next_row_id` meanwhile.
     pub(super) fn share(&self, bounds: &[(usize, Bound)], next_row_id: u64) -> f64 {
-        let first = self.leaves[0].rows[0];
-        let last = self.leaves[self.leaves.len() - 1].rows[POINTS - 1];
+        let (first, last) = self.ends();
         // Rows that were deleted behind the last one have used up numbers too.
         let end = last + 1.0 + next_row_id.saturating_sub(self.next_row_id) as f64;
         let all = self.rows_between(first, end);
